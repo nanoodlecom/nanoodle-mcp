@@ -1169,6 +1169,10 @@ export function failureMessage(state, why) {
   return `humanize-comment could not return a rewrite: ${reason} ${money}`;
 }
 
+function rewriteFailure(state, code, why) {
+  return { error: failureMessage(state, why), code };
+}
+
 /** Deterministic dash fix applied to writer outputs before judging. */
 export function normalizeDashes(text) {
   return String(text).replace(/[ \t]+[\u2014\u2013-][ \t]+/g, ", ").replace(/[\u2014\u2013]/g, ", ");
@@ -2610,15 +2614,15 @@ export async function applyHumanizeFallback(wf, result, record, state) {
   if (!answered && state.spans && state.spans.length && state.stash && state.stash.length) {
     const best = [...state.stash].sort((a, b) => b.score - a.score || a.letter.charCodeAt(0) - b.letter.charCodeAt(0))[0];
     const text = ensureEnding(forceRepair(best.raw, state.spans), state.ending, state.spans, state.draft);
-    if (!acceptableDelivery(text, state)) return { error: failureMessage(state) };
+    if (!acceptableDelivery(text, state)) return rewriteFailure(state, "HUMANIZE_CONSTRAINT");
     let verdict = { ok: false };
     try {
       verdict = typeof state.reviewRepair === "function" ? await state.reviewRepair(text, best.letter, best.model) : { ok: false };
     } catch {
-      return { error: failureMessage(state, "the decider could not check the repaired text.") };
+      return rewriteFailure(state, "HUMANIZE_REVIEW_UNAVAILABLE", "the decider could not check the repaired text.");
     }
-    if (!verdict.ok) return { error: failureMessage(state, "the repaired text failed the decider's faithfulness and safety check.") };
-    if (!acceptableDelivery(text, state)) return { error: failureMessage(state) };
+    if (!verdict.ok) return rewriteFailure(state, "HUMANIZE_REVIEW_REJECTED", "the repaired text failed the decider's faithfulness and safety check.");
+    if (!acceptableDelivery(text, state)) return rewriteFailure(state, "HUMANIZE_CONSTRAINT");
     const ranked = LETTERS.map((letter) => {
       if (letter === best.letter) {
         return { writer: letter, model: best.model || record[letter].model, text, faithful: true, disqualified: false, reason: "protected spans restored; decider confirmed faithful" };
@@ -2675,18 +2679,18 @@ export async function applyHumanizeFallback(wf, result, record, state) {
       result.outputs[out.key] = JSON.stringify(parsed);
       return { note: "note: the decider's reply was not usable, so the first rewrite that fits the cap was checked again and the decider confirmed it is faithful and safe." };
     }
-    return { error: result.deciderUnusable ? deciderFailureMessage(state) : failureMessage(state) };
+    return result.deciderUnusable ? deciderFailure(state) : rewriteFailure(state, "HUMANIZE_CONSTRAINT");
   }
-  if (result.deciderUnusable) return { error: deciderFailureMessage(state) };
+  if (result.deciderUnusable) return deciderFailure(state);
   return null;
 }
 
-function deciderFailureMessage(state) {
+function deciderFailure(state) {
   const skipped = Array.isArray(state && state.skippedForBudget)
     && state.skippedForBudget.some((s) => s && s.kind === "decider");
-  if (skipped) return failureMessage(state, "the decider was skipped because it would have cost more than this request's deposit.");
-  if (state && state.judgeTruncated) return failureMessage(state, "the decider's reply was cut off before it finished a ranked list.");
-  return failureMessage(state, "the decider's reply was not valid JSON with a ranked list.");
+  if (skipped) return rewriteFailure(state, "HUMANIZE_DECIDER_BUDGET", "the decider was skipped because it would have cost more than this request's deposit.");
+  if (state && state.judgeTruncated) return rewriteFailure(state, "HUMANIZE_DECIDER_TRUNCATED", "the decider's reply was cut off before it finished a ranked list.");
+  return rewriteFailure(state, "HUMANIZE_DECIDER_INVALID", "the decider's reply was not valid JSON with a ranked list.");
 }
 
 /** A ranked rewrite the decider already marked faithful, and that fits the caps. */
@@ -2708,19 +2712,19 @@ function unjudgedFitting(parsed, state) {
  */
 async function confirmFittingRow(row, state) {
   if (typeof state.reviewRepair !== "function") {
-    return { error: failureMessage(state, "the rewrite was not confirmed faithful and safe.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_UNAVAILABLE", "the rewrite was not confirmed faithful and safe.");
   }
   let verdict = { ok: false };
   try {
     verdict = await state.reviewRepair(row.text, row.writer, row.model);
   } catch {
-    return { error: failureMessage(state, "the decider could not check the rewrite.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_UNAVAILABLE", "the decider could not check the rewrite.");
   }
   if (verdict && verdict.skipped) {
-    return { error: failureMessage(state, "the decider's check of the fitting rewrite was skipped because it would have cost more than this request's deposit.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_BUDGET", "the decider's check of the fitting rewrite was skipped because it would have cost more than this request's deposit.");
   }
   if (!verdict || verdict.ok !== true || !acceptableDelivery(row.text, state)) {
-    return { error: failureMessage(state, "the rewrite was not confirmed faithful and safe.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_REJECTED", "the rewrite was not confirmed faithful and safe.");
   }
   return {};
 }

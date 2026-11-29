@@ -431,6 +431,7 @@ test("copy says both fallback calls are charged, and the refund and cap are host
 
 test("a hosted unusable decider with one guard-dropped writer errors and refunds the deposit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "noodle-humanize-refund-"));
+  const stateFile = join(dir, "gate-state.json");
   const guidance = "Keep it to one friendly sentence and do not add facts.";
   const draft = "Thanks for the note.";
   const transfers = [];
@@ -449,6 +450,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const receivable = {};
+  let gate;
   try {
     await copyFile(new URL("./fixtures/hosted/humanize-comment.noodle-graph.json", import.meta.url), join(dir, "humanize-comment.noodle-graph.json"));
     const registry = await loadTools({
@@ -456,7 +458,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
       baseUrl: "http://127.0.0.1:" + server.address().port,
       outDir: join(dir, "out"), log: () => {},
     });
-    const gate = createChargeGate({
+    gate = createChargeGate({
       address: GATE_ADDR,
       ops: {
         rpc: async (body) => {
@@ -464,7 +466,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
           if (body.action === "account_history") return { history: [] };
           throw new Error("unexpected rpc " + body.action);
         },
-        transfer: async (to, amountRaw, describe) => {
+        transferOnce: async (to, amountRaw, { describe }) => {
           transfers.push({ to, amountRaw, describe });
           return "F".repeat(64);
         },
@@ -475,6 +477,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
       publicBase: "http://pay.test",
       pollMs: 10,
       waitMs: 300,
+      stateFile,
       validate: (p) => registry.prepareCall(p),
       usage: (e, f) => events.push([e, f]),
       log: () => {},
@@ -484,6 +487,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
     const quote = await callTool({ name: "humanize-comment", arguments: args });
     const x = quote.structuredContent.x402;
     receivable["B".repeat(64)] = { amount: x.amountRaw, source: PAYER };
+    assert.equal(await gate.waitForPayment(x.paymentId, 5000), "paid");
     const res = await callTool({ name: "humanize-comment", arguments: { ...args, _payment_id: x.paymentId } });
     assert.equal(res.isError, true);
     assert.match(res.content[0].text, /not valid JSON with a ranked list/);
@@ -498,6 +502,10 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
     assert.deepEqual(transfers, [{ to: PAYER, amountRaw: x.amountRaw, describe: "refunded" }]);
     const refund = events.find(([e]) => e === "refund");
     assert.equal(refund[1].reason, "run_failed");
+    assert.equal(refund[1].failureCode, "HUMANIZE_DECIDER_INVALID");
+    const saved = JSON.parse(await readFile(stateFile, "utf8")).quotes.find(quote => quote.id === x.paymentId);
+    assert.match(saved.error, /Failure code: HUMANIZE_DECIDER_INVALID/);
+    assert.doesNotMatch(saved.error, /Thanks for the note|Keep it to one friendly sentence|not a ranking/);
     const completedCalls = modelCalls;
     const replay = await callTool({ name: "humanize-comment", arguments: { ...args, _payment_id: x.paymentId } });
     assert.equal(replay.isError, true);
@@ -505,6 +513,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
     assert.equal(modelCalls, completedCalls, "retrying a refunded payment does not call models again");
     assert.equal(transfers.length, 1, "retrying a refunded payment does not refund twice");
   } finally {
+    await gate?.stop();
     server.close();
     await rm(dir, { recursive: true, force: true });
   }

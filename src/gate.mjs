@@ -63,6 +63,14 @@ const QUOTE_FUNDING_UNAVAILABLE = "Cannot accept a new payment right now: fundin
  * "run_failed" before it can reach usage.jsonl.
  */
 const REFUND_REASONS = new Set(["run_failed", "late_payment", "interrupted"]);
+// Retain only fixed internal codes. Provider error text can contain user input.
+const RETAINED_RUN_ERROR_CODES = new Set([
+  "HUMANIZE_CONSTRAINT", "HUMANIZE_REVIEW_UNAVAILABLE", "HUMANIZE_REVIEW_REJECTED", "HUMANIZE_REVIEW_BUDGET",
+  "HUMANIZE_DECIDER_BUDGET", "HUMANIZE_DECIDER_TRUNCATED", "HUMANIZE_DECIDER_INVALID",
+  "HOSTED_RUN_TIMEOUT", "FUNDING_INSUFFICIENT", "FUNDING_OVER_BUDGET",
+  "NANO_RPC_READ_QUORUM", "NANO_RPC_NETWORK_QUORUM", "NANO_RPC_CONFLICT", "NANO_RPC_STANDBY_BUDGET",
+  "NANO_RPC_UNCONFIRMED_FRONTIER", "NANO_RPC_LAGGING_PEERS", "NANO_RPC_STANDBY_DISAGREES",
+]);
 const INTERRUPTED_RUN = "The server restarted before recording this workflow's result.";
 const RETAIN_MS = 24 * 60 * 60 * 1000; // keep dead quotes around to auto-refund late payments
 /**
@@ -509,9 +517,11 @@ export function createChargeGate({
     }
   }
 
-  function queueRefund(q, reason) {
+  function queueRefund(q, reason, failureCode) {
     q.refundExpected = true;
-    if (!q.refundOwed && checkAddress(q.source ?? "")) q.refundOwed = queueOwed(q.source, q.amountRaw, "refund", { paymentId: q.id, tool: q.tool, reason });
+    if (!q.refundOwed && checkAddress(q.source ?? "")) q.refundOwed = queueOwed(q.source, q.amountRaw, "refund", {
+      paymentId: q.id, tool: q.tool, reason, ...(failureCode && { failureCode }),
+    });
     return q.refundOwed;
   }
 
@@ -730,6 +740,8 @@ export function createChargeGate({
         // keeping every other field intact.
         const fields = s.fields && typeof s.fields === "object" ? { ...s.fields } : s.fields;
         if (fields && "reason" in fields && !REFUND_REASONS.has(fields.reason)) fields.reason = "run_failed";
+        if (fields?.failureCode !== undefined && (s.event !== "refund" || fields.reason !== "run_failed"
+          || !RETAINED_RUN_ERROR_CODES.has(fields.failureCode))) delete fields.failureCode;
         const journaled = s.journaled === true;
         if (journaled && (typeof fields?.paymentId !== "string" || !fields.paymentId
           || (s.prepared !== null && (!isNanoHistoryHash(s.prepared?.hash) || s.prepared.block?.account !== address
@@ -1742,9 +1754,11 @@ export function createChargeGate({
               }
             } catch (e) {
               const msg = String((e && e.message) || e);
-              const refund = q.settled ? null : queueRefund(q, "run_failed");
-              recordRunFailure(q, msg);
-              if (await recordOutcome(q) && refund && await startOwed(refund)) recordRunFailure(q, msg);
+              const failureCode = RETAINED_RUN_ERROR_CODES.has(e?.code) ? e.code : undefined;
+              const detail = failureCode ? `Failure code: ${failureCode}` : undefined;
+              const refund = q.settled ? null : queueRefund(q, "run_failed", failureCode);
+              recordRunFailure(q, msg, detail);
+              if (await recordOutcome(q) && refund && await startOwed(refund)) recordRunFailure(q, msg, detail);
             }
           });
         } else if (!q.result && !q.error) {

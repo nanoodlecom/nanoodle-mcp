@@ -1485,7 +1485,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           const note = rebuildHumanizeResult(runWf, result, tool.humanize, hf.state.answered, hf.state);
           if (note) notices.push(note);
           const fb = await applyHumanizeFallback(runWf, result, tool.humanize, hf.state);
-          if (fb && fb.error) throw new Error(fb.error);
+          if (fb?.error) throw Object.assign(new Error(fb.error), { code: fb.code });
           if (fb && fb.note) notices.push(fb.note);
           // attempts whose answer never reached the engine (failed fallbacks, paid-but-failed calls,
           // timed-out re-asks) are still billed: put them in the total that feeds refund and payout math

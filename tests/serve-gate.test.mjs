@@ -1446,9 +1446,10 @@ test("gate state survives a restart: a queued refund retries under the new proce
   const { join } = await import("node:path");
   const stateFile = join(await mkdtemp(join(tmpdir(), "gate-owed-")), "gate-state.json");
   let t = 5_000_000;
+  const failureCode = "HUMANIZE_DECIDER_TRUNCATED", events = [];
 
   const chain1 = fakeChain();
-  const registry1 = fakeRegistry({ onCall: async () => { throw new Error("model exploded"); } });
+  const registry1 = fakeRegistry({ onCall: async () => { throw Object.assign(new Error("PRIVATE_PROVIDER_ERROR"), { code: failureCode }); } });
   const original = makeGate(chain1, { registry: registry1, stateFile, now: () => t, pollMs: 5 });
   const gate1 = original.wrapRegistry(registry1);
   const x = argOf(await gate1.callTool({ name: "poster", arguments: { Text: "a" } }));
@@ -1459,15 +1460,21 @@ test("gate state survives a restart: a queued refund retries under the new proce
   await untilState(stateFile, "the bounced refund to reach the owed queue on disk",
     d => d.owed.some(refund => refund.prepared && refund.nextAttemptAt > t));
   await original.stop();
+  const { readFile } = await import("node:fs/promises");
+  const saved = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(saved.owed[0].fields.failureCode, failureCode);
+  assert.match(saved.quotes.find(q => q.id === x.paymentId).error, /HUMANIZE_DECIDER_TRUNCATED/);
+  assert.doesNotMatch(JSON.stringify(saved), /PRIVATE_PROVIDER_ERROR/);
 
   const chain2 = fakeChain();
-  const gate2 = makeGate(chain2, { registry: fakeRegistry(), stateFile, now: () => t, pollMs: 5 });
+  const gate2 = makeGate(chain2, { registry: fakeRegistry(), stateFile, now: () => t, pollMs: 5, usage: (event, fields) => events.push({ event, ...fields }) });
   gate2.wrapRegistry(fakeRegistry());
   t += 31_000; // past the first retry backoff
   await until("the restored watcher to send the owed refund", () => chain2.state.transfers.length);
   assert.deepEqual(chain2.state.transfers, [{ to: PAYER, amountRaw: x.amountRaw, describe: "refunded" }],
     "the customer's refund must land even though the process that owed it died");
   await gate2.stop();
+  assert.equal(events.find(event => event.event === "refund" && event.ok)?.failureCode, failureCode);
 });
 
 test("a pre-journal refund is held and reserved, with its legacy error redacted", async t => {
@@ -1488,7 +1495,7 @@ test("a pre-journal refund is held and reserved, with its legacy error redacted"
       pair: { usdNano: "1000000000", raw: String(10n ** 30n) }, createdAt: time, expiresAt: time + 900_000, status: "paid" }],
     owed: [{
       to: PAYER, amountRaw: "50000000000000000000000000000", describe: "refunded",
-      event: "refund", fields: { paymentId: "pay_legacy", tool: "poster", reason: SENTINEL }, tries: 0,
+      event: "refund", fields: { paymentId: "pay_legacy", tool: "poster", reason: SENTINEL, failureCode: SENTINEL }, tries: 0,
     }],
   }));
 
@@ -1508,6 +1515,7 @@ test("a pre-journal refund is held and reserved, with its legacy error redacted"
   const current = JSON.parse(await readFile(stateFile, "utf8"));
   assert.equal(current.owed[0].held, true);
   assert.equal(current.owed[0].fields.reason, "run_failed");
+  assert.equal(current.owed[0].fields.failureCode, undefined);
   assert.equal(gate.fundingLiabilitiesRaw(), 50000000000000000000000000000n);
   assert.deepEqual(chain.state.transfers, []);
   assert.doesNotMatch(JSON.stringify({ current, events }), /PROMPT LEAK|abc123|SECRET/);
