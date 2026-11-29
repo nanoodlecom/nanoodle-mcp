@@ -31,7 +31,7 @@ When the successful canary's discovery proof is configured, the five-minute
 probe also reads that run's settled payment page, status, event stream, and
 result. It checks that the deposit equals the charge plus the refund, verifies
 the completed graph in the status and event stream, and compares the result to
-the canary marker's SHA-256 digest. Older proofs check the marker format until
+the canary sample's SHA-256 digest. Older proofs check the output format until
 the next successful daily canary publishes a digest. The alert omits the
 checkout ID, receipt, and output. At the checkout retention limit, the probe
 stops reporting a checkout result and continues on-chain discovery for the
@@ -75,15 +75,18 @@ cat /var/lib/nanoodle-near-check/latest.json
 ## Recovery and manual checks
 
 New canaries use `orca/orcacyber-inkling-2-mini` with reasoning disabled and a
-256-token limit. The canary sends a fresh 16-character hexadecimal marker as the
-input. The first text output must contain exactly that marker, with an optional
-`Marker: ` label. Both replay and the checkout page must return the original
-text. The two-step variant copies the marker through both models.
-The marker checks payment, execution and result delivery without
-depending on a thinking model finishing inside a tiny budget. Strict marker,
-progress, receipt, refund and replay checks still apply. Retained work keeps its
-original graph and signed payment when the script changes; an incorrect result
-stays failed and is not automatically rerun or replaced.
+256-token limit. Each run asks the model to copy a fresh phrase made of ordinary
+words. The first text output must match that phrase exactly. Both replay and
+the checkout page must return the original text. The two-step variant copies
+the phrase through both models. Retained work keeps its original graph, expected
+output and signed payment when the script changes.
+
+An incorrect result fails that day's check. On a later UTC day, the check can
+archive the failed sample and start the next day's run after it verifies the
+original settlement and finalized on-chain refund. By default this historical
+refund lookup on mainnet uses the FastNear archival RPC. The private archive
+retains the run's state, original result and finalized receipt. If settlement
+can't be verified, the original checkpoint stays active for reconciliation.
 
 State and signed transaction bytes are saved atomically before broadcasting.
 Reruns resume the same payment and graph. They never re-sign an ambiguous or
