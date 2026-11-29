@@ -2243,7 +2243,8 @@ test("scheduled readiness separates watcher failure from refund proof, shortfall
 test("the monitor verifies the completed canary checkout with read-only, redacted requests", async t => {
   const id = "nq_settledTest1", payer = "private-canary.near";
   const paymentTx = base58Encode(Buffer.alloc(32, 3)), refundTx = base58Encode(Buffer.alloc(32, 4));
-  const marker = "3afd12ab9de1a228", lostOutput = "The result text was not retained across a server restart; the run is not repeated.";
+  const marker = "3afd12ab9de1a228", sample = "nanoodle sample apple beach birch brook cloud fern garden hill";
+  const lostOutput = "The result text was not retained across a server restart; the run is not repeated.";
   const checkoutPaths = [`/pay/${id}`, `/near/status/${id}`, `/near/watch/${id}`, `/near/result/${id}`];
   const checkout = "near-settled-checkout", page = "near-settled-payment-page", graph = "near-settled-payment-workflow";
   const stream = "near-settled-payment-stream", result = "near-settled-payment-result";
@@ -2253,7 +2254,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
   const missingOutput = "near-settled-payment-output-unavailable";
   const outputMismatch = "near-settled-payment-output-mismatch", invalidOutputProof = "near-settled-payment-output-proof-invalid";
   for (const [scenario, errors] of [
-    ["complete", {}], ["prefixed-marker", {}], ["older-proof", {}], ["receipt-only", { [result]: missingOutput }],
+    ["complete", {}], ["plain-words", {}], ["prefixed-marker", {}], ["older-proof", {}], ["receipt-only", { [result]: missingOutput }],
     ["wrong-marker", { [result]: outputMismatch }], ["invalid-proof-digest", { [result]: invalidOutputProof }],
     ["page", { [page]: "near-settled-payment-page-invalid" }],
     ["status", { [checkout]: invalidReceipt }], ["unbalanced", { [checkout]: invalidReceipt, [stream]: invalidStream, [result]: invalidResult }],
@@ -2292,6 +2293,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
       }
       const text = ["receipt-only", "missing-graph-and-output"].includes(scenario) ? lostOutput
         : scenario === "prefixed-marker" ? `NANOODLE_OK:${marker}`
+          : scenario === "plain-words" ? sample
           : scenario === "wrong-marker" ? "0000000000000000" : marker;
       return Response.json(scenario === "result" ? { status: "settled" } : {
         content: [{ type: "text", text }, { type: "text", text: "PRIVATE_RECEIPT_TEXT" }], structuredContent: { receipt },
@@ -2301,7 +2303,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
     f.config.canaryPayer = { accountId: payer, maxNear: "0.01", publicKey: "ed25519:private-canary-key" };
     f.config.nearDiscoveryReport = "/discovery/latest.json";
     f.config.invocationId = ID.replaceAll("-", "");
-    const expected = scenario === "prefixed-marker" ? `NANOODLE_OK:${marker}` : marker;
+    const expected = scenario === "plain-words" ? sample : scenario === "prefixed-marker" ? `NANOODLE_OK:${marker}` : marker;
     const outputSha256 = createHash("sha256").update(expected).digest("hex");
     f.states[f.config.nearDiscoveryReport] = { v: 1, paymentTx, checkedAt: new Date(NOW - 60_000).toISOString(),
       ...(scenario !== "older-proof" && { outputSha256: scenario === "invalid-proof-digest" ? null : outputSha256 }) };
@@ -2327,7 +2329,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
     const requests = f.calls.filter(({ url }) => checkoutPaths.includes(url.pathname));
     assert.deepEqual(requests.map(({ url }) => url.pathname), ["pruned", "missing"].includes(scenario) ? [] : checkoutPaths);
     const reportText = JSON.stringify(report);
-    for (const value of [id, payer, paymentTx, refundTx, marker, outputSha256, lostOutput, "PRIVATE_RECEIPT_TEXT"]) assert.ok(!reportText.includes(value));
+    for (const value of [id, payer, paymentTx, refundTx, marker, sample, outputSha256, lostOutput, "PRIVATE_RECEIPT_TEXT"]) assert.ok(!reportText.includes(value));
     if (["missing-graph-and-output", "wrong-marker", "invalid-proof-digest"].includes(scenario)) {
       const alert = failureEvent({ MONITOR_UNIT: "nanoodle-operational-check.service", MONITOR_INVOCATION_ID: f.config.invocationId,
         MONITOR_SERVICE_RESULT: "exit-code", MONITOR_EXIT_CODE: "exited", MONITOR_EXIT_STATUS: "1" }, report, NOW);

@@ -12,20 +12,33 @@ import { atomicJson } from "./atomic-json.mjs";
 
 export { atomicJson } from "./atomic-json.mjs";
 export const DEFAULT_CHECK_MAX_NEAR = "0.01";
+const MAINNET_REFUND_HISTORY_RPC = "https://archival-rpc.mainnet.fastnear.com";
+const SAMPLE_WORDS = ["apple", "beach", "birch", "brook", "cloud", "fern", "garden", "hill",
+  "lake", "leaf", "maple", "meadow", "moss", "pebble", "pine", "rain"];
+const SAMPLE_FORMAT = new RegExp(`^nanoodle sample(?: (?:${SAMPLE_WORDS.join("|")})){8}$`);
+
+function sampleMarker() {
+  const words = Array.from(randomBytes(4)).flatMap(byte => [SAMPLE_WORDS[byte >> 4], SAMPLE_WORDS[byte & 15]]);
+  return `nanoodle sample ${words.join(" ")}`;
+}
+
+export function isCanarySample(text) {
+  return typeof text === "string" && SAMPLE_FORMAT.test(text);
+}
 
 export function checkGraph(marker, twoSteps = false) {
   // This checks the payment/runtime path, not reasoning. A thinking model can
   // spend this small output budget before emitting the marker, producing a
   // billed empty answer. Keep strict output validation and a bounded budget.
   const fields = { model: "orca/orcacyber-inkling-2-mini", reasoningEffort: "none", temperature: 0, maxTokens: 256 };
+  const system = "This is a Nanoodle copy test with synthetic sample text. Repeat the user's entire line of words exactly, with no extra text or formatting.";
   const nodes = [
     { id: "input", type: "text", name: "Marker", fields: { text: "" } },
-    { id: "extract", type: "llm", name: "Read marker", fields: { ...fields,
-      system: "Copy the user's 16 lowercase hexadecimal characters exactly. Return only those characters." } },
+    { id: "extract", type: "llm", name: "Read marker", fields: { ...fields, system } },
   ];
   const links = [{ id: "read", from: { node: "input", port: "text" }, to: { node: "extract", port: "prompt" } }];
   if (twoSteps) {
-    nodes.push({ id: "format", type: "llm", name: "Copy marker", fields: { ...fields, system: "Return the user's 16 lowercase hexadecimal characters exactly. No prefix, punctuation, spaces or explanation." } });
+    nodes.push({ id: "format", type: "llm", name: "Copy marker", fields: { ...fields, system } });
     links.push({ id: "handoff", from: { node: "extract", port: "text" }, to: { node: "format", port: "prompt" } });
   }
   return { graph: { v: 1, nodes, links }, inputs: { Marker: marker }, _pay_with: "near" };
@@ -39,8 +52,10 @@ export function canonicalCanaryOutput(text) {
 
 function correctOutput(result, state) {
   if (state.v < 2) return resultText(result).includes(`NANOODLE_OK:${state.marker}`);
+  const text = firstOutput(result);
+  if (state.v >= 3) return isCanarySample(state.marker) && typeof text === "string" && text.trim() === state.marker;
   // Accept the exact marker or the single label echoed by the earlier prompt.
-  return /^[a-f0-9]{16}$/.test(state.marker) && canonicalCanaryOutput(firstOutput(result)) === state.marker;
+  return /^[a-f0-9]{16}$/.test(state.marker) && canonicalCanaryOutput(text) === state.marker;
 }
 
 function sameOutput(result, state) {
@@ -71,6 +86,15 @@ export async function runCheck(config, deps = {}) {
     require(!body.error && body.result, "MCP returned an error"); return body.result;
   };
   const call = (name, args) => mcp("tools/call", { name, arguments: args });
+  async function verifyRefund(receipt, deposit, refundRpc = rpc) {
+    require(receipt?.outcome === "succeeded", "Workflow receipt did not succeed");
+    const refunded = BigInt(receipt.refund?.yocto ?? -1), charged = BigInt(receipt.charged?.yocto ?? -1);
+    require(BigInt(receipt.deposit?.yocto ?? -1) === deposit && receipt.deposit.txHash === state.signed.txHash && deposit - refunded === charged && charged >= 0n, "Receipt arithmetic or deposit does not match");
+    require(Number.isFinite(Number(receipt.charged.usd)) && Number(receipt.charged.usd) <= Number(maxUsd) * 1.2, "Actual charge exceeds the cost cap");
+    require(refunded > 0n && receipt.refund.status === "sent" && receipt.refund.to === payer, "Refund was not sent to the payer");
+    require((await checkTransferOnChain({ rpc: refundRpc, txHash: receipt.refund.txHash, sender: merchant, receiver: payer, amountYocto: refunded })).ok, "Refund does not match the finalized on-chain transfer");
+    return { refunded, charged };
+  }
   async function verifyPaymentPage(receipt) {
     stage = "payment_page";
     const paymentId = state.quote?.paymentId;
@@ -97,9 +121,31 @@ export async function runCheck(config, deps = {}) {
       const report = { ...state.report, checkedAt: new Date(now()).toISOString(), reused: true };
       atomicJson(latest, report); return report;
     }
+    if (state?.paymentFinal && !state.done && /^\d{4}-\d{2}-\d{2}$/.test(state.day) && state.day < day
+      && state.result?.structuredContent?.receipt?.outcome === "succeeded" && !state.result.isError
+      && !correctOutput(state.result, state)) {
+      // The output failed its check, but an independently verified settlement
+      // lets the next scheduled day proceed without retrying this payment.
+      stage = "previous_refund";
+      const { paymentId, amountYocto } = state.quote ?? {};
+      require(/^nq_[A-Za-z0-9_-]+$/.test(paymentId) && /^\d+$/.test(amountYocto)
+        && BigInt(amountYocto) > 0n && BigInt(amountYocto) <= parseNearToYocto(maxNear), "Invalid retained NEAR quote");
+      let receipt = state.incorrectOutputReceipt;
+      if (!receipt) {
+        const view = await json(`/near/status/${paymentId}`);
+        require(view?.paymentId === paymentId && view.status === "settled", "Previous canary payment has not settled");
+        const refundRpc = !deps.rpc && !config.rpc && network === "mainnet"
+          ? createNearRpcPool({ urls: [MAINNET_REFUND_HISTORY_RPC], chainId: network, timeoutMs: 20_000 }) : rpc;
+        receipt = view.receipt;
+        await verifyRefund(receipt, BigInt(amountYocto), refundRpc);
+      }
+      atomicJson(join(stateDir, `failed-${state.day}.json`), { ...state, receipt, failure: "incorrect_output" });
+      state = null;
+      stage = "quote";
+    }
     if (!state || state.done) {
-      const marker = randomBytes(8).toString("hex");
-      state = { v: 2, day, base, payer, merchant, network, marker, args: checkGraph(marker, twoSteps), progress: [], createdAt: new Date(now()).toISOString() };
+      const marker = sampleMarker();
+      state = { v: 3, day, base, payer, merchant, network, marker, args: checkGraph(marker, twoSteps), progress: [], createdAt: new Date(now()).toISOString() };
       save();
     }
     stage = "quote";
@@ -163,19 +209,26 @@ export async function runCheck(config, deps = {}) {
       state.result = result; save();
     }
     const expected = state.v < 2 ? `NANOODLE_OK:${state.marker}` : state.marker;
-    require(!state.result.isError && correctOutput(state.result, state), "Custom workflow returned an incorrect result");
-    require(state.progress.some(w => w.nodes.some(n => n.status === "running")), "No live running-node progress received");
-    stage = "refund";
+    const validOutput = !state.result.isError && correctOutput(state.result, state);
     let receipt = state.result.structuredContent?.receipt;
+    require(validOutput || (state.v >= 3 && !state.result.isError && receipt?.outcome === "succeeded" && !state.incorrectOutputReceipt),
+      "Custom workflow returned an incorrect result");
+    if (validOutput) require(state.progress.some(w => w.nodes.some(n => n.status === "running")), "No live running-node progress received");
+    stage = "refund";
     for (let i = 0; receipt?.refund?.status === "pending" && i < 90; i++) {
-      await sleep(1000); receipt = (await call("run_noodle", paidArgs)).structuredContent?.receipt || receipt;
+      await sleep(1000);
+      const view = await json(`/near/status/${q.paymentId}`);
+      require(view?.paymentId === q.paymentId, "Payment status returned a different checkout");
+      receipt = view.receipt || receipt;
     }
-    require(receipt?.outcome === "succeeded", "Workflow receipt did not succeed");
-    const refunded = BigInt(receipt.refund?.yocto ?? -1), charged = BigInt(receipt.charged?.yocto ?? -1);
-    require(BigInt(receipt.deposit?.yocto ?? -1) === deposit && receipt.deposit.txHash === state.signed.txHash && deposit - refunded === charged && charged >= 0n, "Receipt arithmetic or deposit does not match");
-    require(Number.isFinite(Number(receipt.charged.usd)) && Number(receipt.charged.usd) <= Number(maxUsd) * 1.2, "Actual charge exceeds the cost cap");
-    require(refunded > 0n && receipt.refund.status === "sent" && receipt.refund.to === payer, "Refund was not sent to the payer");
-    require((await checkTransferOnChain({ rpc, txHash: receipt.refund.txHash, sender: merchant, receiver: payer, amountYocto: refunded })).ok, "Refund does not match the finalized on-chain transfer");
+    const { refunded, charged } = await verifyRefund(receipt, deposit);
+    if (!validOutput) {
+      // Save the evidence while the checkout is still retained.
+      state.incorrectOutputReceipt = receipt;
+      save();
+      stage = "execution";
+      require(validOutput, "Custom workflow returned an incorrect result");
+    }
     stage = "replay_and_result";
     const replay = await call("run_noodle", paidArgs);
     require(isDeepStrictEqual(replay.structuredContent?.receipt, receipt), "Replay changed the receipt");
