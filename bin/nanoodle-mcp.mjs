@@ -158,6 +158,17 @@ Paid in NEAR (custom workflows too; see docs/near-payments.md):
                      (at most once per 15s); SIGHUP re-reads NEAR_USD / NEAR_SWAP_SPREAD_BPS
                      from --env-file and refetches
 
+Paid in NanoUSD (its own route; see docs/nanusd-payments.md):
+  --nanusd-serve [h:]p second HTTP listener serving the NanoUSD front door (NANUSD_SERVE)
+  --nanusd-public-url u public origin for that listener (NANUSD_PUBLIC_URL), e.g.
+                     https://nanusd.nanoodle.com; requires --nanusd-serve
+                     The door serves its front page and llms.txt as soon as it is
+                     configured, but the rail stays OFF until NANOODLE_NANUSD_ENABLED=1
+                     with NANUSD_RPC_URL and NANUSD_MERCHANT_SEED (or NANUSD_MERCHANT_KEY)
+                     set — while off, /nanusd/health answers 503 {active:false} and no
+                     tool can be paid. The merchant secret is env/--env-file only,
+                     never a command-line value, never logged.
+
 No API key? Set NANO_SEED or NANO_PRIVATE_KEY (env or --env-file) to run accountless:
 each call's HTTP 402 invoice is paid in Nano (XNO) from that wallet via x402.
 Use a dedicated wallet with a small balance — it doubles as your spend cap.
@@ -177,6 +188,7 @@ async function main() {
   let nearMerchantFlag = null, nearNetworkFlag = null, nearRpcFlag = null, nearKeyFile = null, nearUsdFlag = null, nearMaxDepositFlag = null;
   let nearSpreadFlag = null, nearQuoteTtlFlag = null, nearRefreshFlag = null;
   let nearServeFlag = null, nearPublicFlag = null;
+  let nanusdServeFlag = null, nanusdPublicFlag = null;
   let i = 0;
   const val = (flag) => {
     const v = argv[++i];
@@ -205,6 +217,8 @@ async function main() {
     else if (a === "--near-merchant") nearMerchantFlag = val("--near-merchant");
     else if (a === "--near-serve") nearServeFlag = val("--near-serve");
     else if (a === "--near-public-url") nearPublicFlag = val("--near-public-url");
+    else if (a === "--nanusd-serve") nanusdServeFlag = val("--nanusd-serve");
+    else if (a === "--nanusd-public-url") nanusdPublicFlag = val("--nanusd-public-url");
     else if (a === "--near-network") nearNetworkFlag = val("--near-network");
     else if (a === "--near-rpc") nearRpcFlag = val("--near-rpc");
     else if (a === "--near-key-file") nearKeyFile = val("--near-key-file");
@@ -279,6 +293,31 @@ async function main() {
       console.error("--near-public-url (NEAR_PUBLIC_URL) must be an HTTP(S) origin and needs --near-serve"); usage();
     }
   }
+  // NanoUSD door: its own listener, its own route — never composed with
+  // NEAR (the rail router still seats exactly one composition rail on the
+  // main listener; this door wraps the registry with the NanoUSD gate
+  // directly). Config only: the rail flag ships OFF (see src/nanusd/host.mjs).
+  const nanusdServeSpec = nanusdServeFlag ?? process.env.NANUSD_SERVE ?? null;
+  const nanusdPublicUrl = nanusdPublicFlag ?? process.env.NANUSD_PUBLIC_URL ?? null;
+  let nanusdServeHost = "127.0.0.1", nanusdServePort = null;
+  if (nanusdServeSpec !== null) {
+    const m = String(nanusdServeSpec).match(/^(?:([^:]+):)?(\d+)$/);
+    if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535 || !nanusdPublicUrl) {
+      console.error("--nanusd-serve (NANUSD_SERVE) needs [host:]port (1-65535) and --nanusd-public-url (NANUSD_PUBLIC_URL)"); usage();
+    }
+    nanusdServeHost = m[1] || nanusdServeHost;
+    nanusdServePort = Number(m[2]);
+    if (nanusdServePort === servePort && nanusdServeHost === serveHost) { console.error("--nanusd-serve must use a different listener from --serve"); usage(); }
+    if (nearServePort && nanusdServePort === nearServePort && nanusdServeHost === nearServeHost) { console.error("--nanusd-serve must use a different listener from --near-serve"); usage(); }
+  }
+  if (nanusdPublicUrl != null) {
+    let u;
+    try { u = new URL(nanusdPublicUrl); } catch { /* rejected below */ }
+    if (!nanusdServePort || !u || !["https:", "http:"].includes(u.protocol) || u.username || u.password || u.pathname !== "/" || u.search || u.hash) {
+      console.error("--nanusd-public-url (NANUSD_PUBLIC_URL) must be an HTTP(S) origin and needs --nanusd-serve"); usage();
+    }
+  }
+
   let nearQuoteTtlMin = 30, nearRefreshS = 60;
   if (nearMode) {
     if (serveSpec === null) { console.error("--near-merchant only makes sense with --serve (NEAR payments are for a hosted server)"); usage(); }
@@ -816,6 +855,42 @@ async function main() {
       } catch (e) {
         console.error(`nanoodle-mcp: NEAR endpoint ${nearPublicUrl} could not listen on ${nearServeHost}:${nearServePort}: ${e.message}`);
         console.error("nanoodle-mcp: the primary MCP listener remains available; fix --near-serve and restart to enable the second endpoint.");
+      }
+    }
+    if (nanusdServePort) {
+      // The NanoUSD door: front page + llms.txt as soon as it is configured;
+      // the gate exists only when the rail flag and config turn it on
+      // (src/nanusd/host.mjs). A door problem never takes the other
+      // endpoints down.
+      try {
+        const { nanusdConfig, createNanusdDoor } = await import("../src/nanusd/host.mjs");
+        const nanusdEnv = { ...process.env };
+        if (envText) {
+          const entry = (name) => { const m = envText.match(new RegExp(`^${name}\\s*=\\s*"?([^"\\n]+)"?`, "m")); return m ? m[1].trim() : undefined; };
+          for (const name of ["NANUSD_RPC_URL", "NANUSD_MERCHANT_SEED", "NANUSD_MERCHANT_KEY", "NANUSD_MERCHANT", "NANOODLE_NANUSD_ENABLED", "NANUSD_OPENING_DEPOSIT_USD"]) {
+            const v = entry(name); if (v !== undefined) nanusdEnv[name] = v;
+          }
+        }
+        const doorConfig = nanusdConfig({ serveSpec: nanusdServeSpec, publicUrl: nanusdPublicUrl, env: nanusdEnv });
+        // Cost forecasts so the door's first quotes price off the catalog, like the charge gate's.
+        await attachEstimates(registry, { baseUrl: catalogOrigin, log: (line) => console.error("nanoodle-mcp: " + line) }).catch(() => {});
+        const door = await createNanusdDoor({ registry, config: doorConfig, stateDir: resolvedOut, log: (line) => console.error("nanoodle-mcp: " + line) });
+        const unavailable = () => ({ content: [{ type: "text", text: `NanoUSD payments are not active on this door yet (${door.reason || "the rail is off"}). The front door is open for information; the paying endpoints are the Nano and NEAR doors today.` }], isError: true });
+        httpServers.push(await serveHttp({
+          host: nanusdServeHost, port: nanusdServePort, name: "nanoodle-mcp", version: pkg.version,
+          listTools: door.wrapped ? door.wrapped.listTools : () => [],
+          refreshCosts: registry.refreshCosts,
+          callTool: door.wrapped ? door.wrapped.callTool : unavailable,
+          instructions: door.instructions || "NanoUSD payments are in preparation on this door — live settlement is not open yet.",
+          nanusdGate: door.gate, nanusdHealth: door.health, nanusdSite: true,
+          toolInfo: registry.tools, costs: registry.costs, outDir: resolvedOut,
+          publicBase: nanusdPublicUrl.replace(/\/+$/, ""),
+          log: (...a) => console.error(...a),
+        }));
+        console.error(`nanoodle-mcp: NanoUSD endpoint ${nanusdPublicUrl}/mcp on ${nanusdServeHost}:${nanusdServePort} — ${door.active ? `rail ACTIVE, paid in NanoUSD to ${door.merchant}` : `door open, rail OFF (${door.reason})`}`);
+      } catch (e) {
+        console.error(`nanoodle-mcp: NanoUSD endpoint ${nanusdPublicUrl} could not start: ${e.message}`);
+        console.error("nanoodle-mcp: the other endpoints remain available; fix the NANUSD_* setting above and restart to enable the door.");
       }
     }
     console.error(`nanoodle-mcp: MCP over HTTP on http://${serveHost}:${servePort}/mcp` +

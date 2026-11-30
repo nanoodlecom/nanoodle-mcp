@@ -5,8 +5,9 @@
  * core, shared by design with the Nano and NEAR routes.
  *
  * The rail is inactive until an operator configures a NanUSD node RPC
- * and a merchant account (see docs/nanusd-payments.md); nothing in this
- * module is constructed by the CLI yet.
+ * and a merchant account (see docs/nanusd-payments.md). The CLI wires
+ * this gate into the NanoUSD door in src/nanusd/host.mjs — activation
+ * there is config-only and the rail flag ships OFF.
  */
 import { createPaymentRoute } from "../pay/route-core.mjs";
 import { createNanusdAdapter, NANUSD_TTL_MS } from "./adapter.mjs";

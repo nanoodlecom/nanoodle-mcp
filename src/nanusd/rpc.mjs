@@ -10,6 +10,8 @@
 // The transport is pluggable so tests can substitute an in-process mock
 // node without changing gate code.
 
+import { nanusdAddressFromPublicKey } from "./address.mjs";
+
 export function createHttpTransport(rpcUrl) {
   return async (payload) => {
     const res = await fetch(rpcUrl, {
@@ -48,14 +50,43 @@ export function createNanusdRpc({ rpcUrl, transport } = {}) {
  * A "send" here models a payer's state block already confirmed/cemented on
  * the NanUSD chain: { hash, from, to, amountRaw, timestamp }.
  */
-export function createMockNanusdNode() {
+export function createMockNanusdNode({ hashBlock } = {}) {
   const sends = [];
   const received = new Set(); // hashes the merchant account has published receives for
   const outbound = [];        // sends the gate itself broadcast (change/refunds)
+  const frontiers = new Map(); // account -> last processed block hash (wallet chain state)
+  const balanceOf = (account) => {
+    let balance = 0n;
+    for (const s of sends) if (s.to === account && received.has(s.hash)) balance += BigInt(s.amountRaw);
+    for (const s of outbound) if (s.from === account) balance -= BigInt(s.amountRaw);
+    return balance;
+  };
   const transport = async (payload) => {
     switch (payload.action) {
       case "version":
         return { node_vendor: "Mock NanUSD node", network: "NanUSD" };
+      case "account_info": {
+        if (!frontiers.has(payload.account)) return { error: "Account not found" };
+        return { frontier: frontiers.get(payload.account), balance: balanceOf(payload.account).toString(), representative: payload.account };
+      }
+      case "work_generate":
+        return { work: "0000000000000000" }; // the mock accepts any work value
+      case "process": {
+        const block = payload.block;
+        if (typeof hashBlock !== "function") throw new Error("mock node: process needs a hashBlock (pass hashNanusdBlock from src/nanusd/wallet.mjs)");
+        const hash = hashBlock(block);
+        const prev = frontiers.get(block.account) || "0".repeat(64);
+        if (block.previous !== prev) return { error: "gap previous block" };
+        if (payload.subtype === "receive") {
+          received.add(block.link);
+        } else if (payload.subtype === "send") {
+          const amount = balanceOf(block.account) - BigInt(block.balance);
+          if (amount <= 0n) return { error: "invalid block balance" };
+          outbound.push({ hash, from: block.account, to: block.link_as_account || nanusdAddressFromPublicKey(block.link), amountRaw: amount.toString(), timestamp: Math.floor(Date.now() / 1000) });
+        } else return { error: `mock node: unsupported process subtype ${payload.subtype}` };
+        frontiers.set(block.account, hash);
+        return { hash };
+      }
       case "account_balance": {
         let balance = 0n, pending = 0n;
         for (const s of sends) if (s.to === payload.account) {
