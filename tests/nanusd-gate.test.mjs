@@ -83,6 +83,49 @@ test("nanusd: quote → detect → settle at cost+20% with NANUSD change and a t
   assert.equal(view.done, true);
 });
 
+test("nanusd: a deposit pocketed before the scan still pays its quote (history-walk race cover)", async () => {
+  const { mock, gate, payer } = nanusdFixture();
+  const rpc = createNanusdRpc({ transport: mock.transport });
+  const q = await gate.issueQuote({ tool: "run_noodle", usdEstimate: "0.50" });
+  const hash = "RACE1".padEnd(64, "0");
+  mock.injectSend({ hash, from: payer, to: GENESIS, amountRaw: q.depositAtomic });
+  // The merchant wallet's own send path pockets the receivable first —
+  // the deposit leaves the receivable set before the gate ever scans.
+  mock.markReceived(hash);
+  assert.deepEqual((await rpc.receivable(GENESIS)).blocks, {});
+  assert.equal((await gate.detectPayments()).length, 1);
+  assert.equal(gate.quote(q.id).status, "paid");
+  assert.equal(gate.quote(q.id).payment.payer, payer);
+  const receipt = await gate.settle(q.id, { actualUsd: "0.30", runOk: true });
+  assert.equal(receipt.chargedUsd, "0.36");
+  assert.equal(receipt.legs.refund.to, payer);
+});
+
+test("nanusd: a stale already-received send cannot false-match a fresh quote's recycled tag", async () => {
+  const { mock, gate, payer } = nanusdFixture();
+  const q = await gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+  const hash = "OLD1".padEnd(64, "0");
+  mock.injectSend({ hash, from: payer, to: GENESIS, amountRaw: q.depositAtomic, timestamp: Math.floor(Date.now() / 1000) - 3 * 3600 });
+  mock.markReceived(hash);
+  assert.equal((await gate.detectPayments()).length, 0);
+  assert.equal(gate.quote(q.id).status, "pending");
+});
+
+test("nanusd: observe merges receivable + history without double-reporting a block", async () => {
+  const mock = createMockNanusdNode();
+  const rpc = createNanusdRpc({ transport: mock.transport });
+  const { createNanusdAdapter } = await import("../src/nanusd/adapter.mjs");
+  const adapter = createNanusdAdapter({ rpc, merchantAccount: GENESIS, broadcast: async () => "x" });
+  const payer = nanusdAddressFromPublicKey(blake2b(Buffer.from("observe-payer"), 32));
+  const hash = "OBS1".padEnd(64, "0");
+  mock.injectSend({ hash, from: payer, to: GENESIS, amountRaw: "12345" });
+  const seen = await adapter.observe();
+  const mine = seen.filter((o) => o.ref === hash);
+  assert.equal(mine.length, 1);
+  assert.equal(mine[0].payer, payer);
+  assert.equal(mine[0].amountAtomic, 12345n);
+});
+
 test("nanusd: failed run refunds the full deposit; wrong amount never marks paid", async () => {
   const { mock, gate, payer } = nanusdFixture();
   const q = await gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
