@@ -10,8 +10,7 @@
 // The transport is pluggable so tests can substitute an in-process mock
 // node without changing gate code.
 
-import { deriveAddress, hashBlock } from "nanocurrency";
-import { nanusdAddressFromPublicKey, parseNanusdAddress } from "./address.mjs";
+import { nanusdAddressFromPublicKey } from "./address.mjs";
 
 export function createHttpTransport(rpcUrl) {
   return async (payload) => {
@@ -51,7 +50,7 @@ export function createNanusdRpc({ rpcUrl, transport } = {}) {
  * A "send" here models a payer's state block already confirmed/cemented on
  * the NanUSD chain: { hash, from, to, amountRaw, timestamp }.
  */
-export function createMockNanusdNode() {
+export function createMockNanusdNode({ hashBlock } = {}) {
   const sends = [];
   const received = new Set(); // hashes the merchant account has published receives for
   const outbound = [];        // sends the gate itself broadcast (change/refunds)
@@ -74,11 +73,8 @@ export function createMockNanusdNode() {
         return { work: "0000000000000000" }; // the mock accepts any work value
       case "process": {
         const block = payload.block;
-        // hashBlock validates address prefixes (nano_/xrb_ only); the hash
-        // covers public keys, not prefixes, so hash the nano_-twin copy.
-        const twin = (a) => deriveAddress(parseNanusdAddress(a).publicKey, { useNanoPrefix: true });
-        const hash = hashBlock({ ...block, account: twin(block.account), representative: twin(block.representative),
-          ...(block.link_as_account ? { link_as_account: twin(block.link_as_account) } : {}) });
+        if (typeof hashBlock !== "function") throw new Error("mock node: process needs a hashBlock (pass hashNanusdBlock from src/nanusd/wallet.mjs)");
+        const hash = hashBlock(block);
         const prev = frontiers.get(block.account) || "0".repeat(64);
         if (block.previous !== prev) return { error: "gap previous block" };
         if (payload.subtype === "receive") {

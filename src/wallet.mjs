@@ -31,6 +31,11 @@ import {
   deriveSecretKey,
   hashBlock,
 } from "nanocurrency";
+// The GPL boundary (tests/gpl-boundary.test.mjs): nanocurrency may only be
+// imported by this module and src/gate.mjs. Other Nano-family code — the
+// NanoUSD wallet (src/nanusd/wallet.mjs) — reaches the primitives through
+// this re-export instead of importing the package itself.
+export { computeWork, createBlock, deriveAddress, derivePublicKey, hashBlock };
 import { redactUrl } from "./redact.mjs";
 import { createRunFunding, FundingError } from "./run-funding.mjs";
 import { createNanoReadPool, parseNanoRpcUrls } from "./nano-read-pool.mjs";

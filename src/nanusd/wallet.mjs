@@ -26,11 +26,21 @@
  */
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { computeWork, createBlock, deriveAddress, derivePublicKey } from "nanocurrency";
+import { computeWork, createBlock, deriveAddress, derivePublicKey, hashBlock, resolveWalletKey } from "../wallet.mjs";
 import { nanusdAddressFromPublicKey, parseNanusdAddress } from "./address.mjs";
-import { resolveWalletKey } from "../wallet.mjs";
 
 export { resolveWalletKey };
+
+/**
+ * BLAKE2b block hash for a usd_-addressed block. nanocurrency's hashBlock
+ * validates address prefixes, so it is fed the nano_-twin copy — the hash
+ * covers public keys, not prefixes, so the result is the real block hash.
+ */
+export function hashNanusdBlock(block) {
+  const twin = (a) => deriveAddress(parseNanusdAddress(a).publicKey, { useNanoPrefix: true });
+  return hashBlock({ ...block, account: twin(block.account), representative: twin(block.representative),
+    ...(block.link_as_account ? { link_as_account: twin(block.link_as_account) } : {}) });
+}
 
 /** The fork's genesis account — a known-live representative on day one. */
 export const NANUSD_DEFAULT_REPRESENTATIVE = "usd_1gzne9cau473gmnx3meopyi1trxiw4cu54bzkrm1p6khhpfinwj55k9d4eeq";

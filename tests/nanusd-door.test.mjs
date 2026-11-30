@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serveHttp } from "../src/http.mjs";
 import { createMockNanusdNode, createNanusdRpc } from "../src/nanusd/rpc.mjs";
-import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret } from "../src/nanusd/wallet.mjs";
+import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret, hashNanusdBlock } from "../src/nanusd/wallet.mjs";
 import { nanusdConfig, createNanusdDoor, createNanusdEstimator } from "../src/nanusd/host.mjs";
 import { RAW_PER_NANUSD } from "../src/nanusd/units.mjs";
 
@@ -78,7 +78,7 @@ test("estimator: forecast signal prices the deposit; no signal falls back to the
 });
 
 test("wallet: pockets receivables, sends change once, journals the broadcast, refuses nano_ destinations", async () => {
-  const mock = createMockNanusdNode();
+  const mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
   const rpc = createNanusdRpc({ transport: mock.transport });
   const dir = mkdtempSync(join(tmpdir(), "nanusd-wallet-"));
   try {
@@ -128,7 +128,7 @@ test("flag OFF: the door serves its front page and llms.txt and answers health 5
 });
 
 test("flag ON with a mock node: quote → pay → run once → settle +20% → NANUSD change through the real wallet; replay is free", async (t) => {
-  const mock = createMockNanusdNode();
+  const mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
   const registry = fakeRegistry();
   const door = await createNanusdDoor({ registry, config: doorConfig({ enabled: true }), transport: mock.transport });
   assert.equal(door.active, true);
