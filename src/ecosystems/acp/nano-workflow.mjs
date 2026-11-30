@@ -3,7 +3,8 @@ import { check, hash, uint } from './journal.mjs';
 /** Existing Nano gate protocol bridge. No wallet / Nano transfer is implemented.
  * reserveNanoQuote must reserve OPERATOR liquidity durably under idempotencyKey.
  * confirmNanoPayment must check the real downstream quote, never ACP escrow.
- * Both are deliberately required injections until the common production seam exists.
+ * Both are deliberately required injections; production.mjs composes the
+ * production implementations of all six injections (the five seams).
  */
 export function createNanoWorkflowBoundary({ registry, dispatch, gate, resolveWorkflowDigest,
   reserveNanoQuote, confirmNanoPayment, publishResult, retainCall, recoverCall, valueNanoQuote }) {

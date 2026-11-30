@@ -13,14 +13,32 @@ export function validateEconomics(e) {
   return { platformFeeEstimateAtomic: fee.toString() };
 }
 
-/** Inactive by default, OFFLINE QUALIFICATION ONLY. Does not create/start agents,
- * register offerings, construct providers/signers, transfer funds or approve jobs.
- * SDK and all effects are injected; SDK package is isolated under qualification/.
+/** Inactive by default. Two modes exist once enabled:
+ * - 'offline-qualification': the original qualification harness; forbidden
+ *   in production and never touches real funds.
+ * - 'live': constructs ONLY with a confirmed platform fee (validateEconomics
+ *   fails closed on unknown fees — the fee is never guessed) and with all
+ *   five production seams injected (see production.mjs): locked quote
+ *   valuation, durable liquidity reservation, confirmed downstream payment,
+ *   protected input recovery, approved result publication. Any missing seam
+ *   keeps the historical ACP_LIVE_NOT_IMPLEMENTED failure. In live mode the
+ *   terminal transition verifies settlement against the locked valuation
+ *   before recording revenue, then approves publication and releases the
+ *   liquidity reservation; rejection/expiry discards the staged result.
+ * Does not create/start agents or register offerings. SDK and all effects
+ * are injected; SDK package is isolated under qualification/.
  */
 export function createAcpSeller({ enabled = false, mode = 'disabled', sdk, journal, readJob,
-  workflow, offering, economics, now = Date.now, timeoutMs = 5000 }) {
+  workflow, offering, economics, seams = null, now = Date.now, timeoutMs = 5000 }) {
   if (!enabled) return Object.freeze({ handle: async () => ({ status: 'disabled' }) });
-  check(mode === 'offline-qualification' && process.env.NODE_ENV !== 'production', 'ACP_LIVE_NOT_IMPLEMENTED');
+  if (mode === 'live') {
+    check(seams && typeof seams.valuation?.verifyLocked === 'function'
+      && typeof seams.reservations?.release === 'function'
+      && typeof seams.publication?.approve === 'function'
+      && typeof seams.publication?.discard === 'function', 'ACP_LIVE_NOT_IMPLEMENTED');
+  } else {
+    check(mode === 'offline-qualification' && process.env.NODE_ENV !== 'production', 'ACP_LIVE_NOT_IMPLEMENTED');
+  }
   validateEconomics(economics);
   check(offering && typeof offering.name === 'string' && offering.name.length > 0 && offering.name.length <= 120
     && typeof offering.tool === 'string' && offering.tool !== 'run_noodle'
@@ -87,18 +105,37 @@ export function createAcpSeller({ enabled = false, mode = 'disabled', sdk, journ
       check(r.deliverableHash && completed && released && submitted
         && typeof released.args.amount === 'bigint' && released.args.amount >= 0n
         && released.args.amount <= BigInt(economics.priceAtomic), 'ACP_COMPLETION_UNVERIFIED');
-      return save(key, r, state, { evaluatorReceipt: { transactionHash: completed.transactionHash,
+      // Live mode: settlement is verified against the valuation locked at
+      // quote time before any revenue is recorded. Drift beyond tolerance
+      // throws here and the job falls to review — never a silent re-price.
+      const lockedSettlement = seams ? seams.valuation.verifyLocked(key, {
+        priceAtomic: economics.priceAtomic, platformFeeBps: economics.platformFeeBps,
+        releasedAtomic: released.args.amount.toString() }) : null;
+      const saved = save(key, r, state, { evaluatorReceipt: { transactionHash: completed.transactionHash,
         releasedAtomic: released.args.amount.toString(), asset: 'USDC',
         // Net provider revenue is not profit: downstream, FX, gas and loss
         // reconciliation remain necessary even after evaluator approval.
-        profit: null }, reviewCode: null });
+        profit: null }, reviewCode: null,
+        ...(lockedSettlement ? { lockedSettlement } : {}) });
+      // The terminal save is committed; only now may the staged result
+      // become buyer-visible and the liquidity reservation release.
+      if (seams) {
+        seams.publication.approve({ key });
+        seams.reservations.release({ key, reason: 'terminal' });
+      }
+      return saved;
     }
     const event = job.events.find(e => e.name === (state === 'rejected' ? 'JobRejected' : 'JobExpired')
       && (state !== 'rejected' || same(e.args.rejector, job.evaluator)));
     check(event, 'ACP_TERMINAL_UNVERIFIED');
-    return save(key, r, state, { evaluatorReceipt: { transactionHash: event.transactionHash,
+    const saved = save(key, r, state, { evaluatorReceipt: { transactionHash: event.transactionHash,
       releasedAtomic: '0', asset: 'USDC', profit: null },
       lossReviewRequired: !!r.funding, reviewCode: null });
+    if (seams) {
+      seams.publication.discard({ key });
+      seams.reservations.release({ key, reason: 'terminal' });
+    }
+    return saved;
   }
   async function processEntry(session, entry) {
     const key = keyOf(session);
