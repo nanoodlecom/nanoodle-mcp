@@ -1,9 +1,36 @@
 # NanoUSD payments
 
-Status: **in preparation — the rail is not live.** The gate, adapter and
-server surface are built and proven offline (tests/nanusd-gate.test.mjs);
-no deployment accepts NanoUSD yet. This document describes the design
-that will open, so reviewers can check it before any money moves.
+Status: **in preparation — the rail is not live.** The gate, adapter,
+server surface and CLI wiring are built and proven offline
+(tests/nanusd-gate.test.mjs, tests/nanusd-door.test.mjs); no deployment
+accepts NanoUSD yet. This document describes the design that will open,
+so reviewers can check it before any money moves.
+
+## Activation (config-only)
+
+The NanoUSD door is a second HTTP listener of the same server, composed
+in `src/nanusd/host.mjs`. It is configured — never coded — on:
+
+- `--nanusd-serve [host:]port` (or `NANUSD_SERVE`) and
+  `--nanusd-public-url <origin>` (or `NANUSD_PUBLIC_URL`): the door
+  exists. It serves the front page and llms.txt immediately and answers
+  `/nanusd/health` **503 `{active:false}`** — the correct pre-launch
+  posture.
+- `NANOODLE_NANUSD_ENABLED=1`: the rail flag. It ships OFF in every
+  configuration in this repository.
+- `NANUSD_RPC_URL`: the NanUSD node RPC the gate watches and pays
+  through.
+- `NANUSD_MERCHANT_SEED` or `NANUSD_MERCHANT_KEY`: the merchant secret
+  (environment or `--env-file` only — never a command-line value, never
+  logged). `NANUSD_MERCHANT` may pin the expected `usd_` account; a
+  mismatch with the secret's account refuses startup rather than
+  stranding payments.
+
+The rail turns on only when the flag, the RPC URL and the secret are
+all present; each missing piece leaves the door open-but-inactive with
+the reason logged and shown on the health answer's door. None of the
+remaining launch decisions (accepting the custodial risk, the treasury
+posture, node provisioning, the DNS attach) is a code change.
 
 ## What NanoUSD is — and is not
 
@@ -60,8 +87,12 @@ settles at most one quote, once.
 - Paid the wrong amount: nothing runs; the operator reconciles from the
   payments ledger, which records the block hash and payer of every
   observed transfer to the merchant account.
-- Server restart mid-flight: owed sends are journaled before broadcast,
-  so a restart resumes the debt instead of losing it.
+- Server restart mid-flight: owed sends are journaled before broadcast
+  (the wallet's journal is on disk), so a restart resumes the debt
+  instead of losing it. In this build the route core's quote state is
+  in-memory: a restart drops unpaid quotes (callers simply re-quote)
+  but never loses a journaled send. Durable quote state, like the
+  Nano gate's store, is the production-hardening follow-on.
 
 ## What must happen before this rail opens
 
@@ -71,5 +102,6 @@ settles at most one quote, once.
 3. Decide the confirmation bar for a small-representative network and
    the treasury posture for a thin custodial asset (operator decisions,
    tracked outside this document).
-4. Attach `nanusd.nanoodle.com` (DNS + deployment) and flip the rail on
-   explicitly. Until then every payment route on that host answers 503.
+4. Attach `nanusd.nanoodle.com` (DNS + deployment), set the activation
+   config above, and flip the rail on explicitly. Until then every
+   payment route on that host answers 503.
