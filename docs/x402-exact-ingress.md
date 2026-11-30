@@ -111,6 +111,46 @@ rename, directory fsync). A mutation returns only after it is durable.
   authoritative USDC prices per network, the downstream XNO budget and
   `ttlSeconds` (1..300). The store performs no FX, margin or swap logic.
 
+## Refund transfer executor
+
+`src/integrations/x402-refund-executor.mjs` is the transfer path the
+boundary store always pointed at: `recordRefundState` records that a
+refund happened elsewhere, and this module is the elsewhere. It is
+library code only — nothing in the CLI or HTTP server constructs it,
+so until an operator composes one with real senders, refunds remain
+state-only exactly as before.
+
+- **Claim before broadcast.** `executeRefund` reads the authoritative
+  settlement receipt and dispatch outcome from the boundary
+  (`lookupReservation` / `lookupOutcome`), records the decision
+  (`not_requested` -> `pending`), then journals a refund claim to its
+  own durable state file — same `writePrivateStateSync` primitive,
+  fingerprint guard and poison-on-uncertainty discipline as the
+  boundary store — BEFORE the sender is invoked. Partial refunds are
+  first-class: confirmed claims sum against the settled amount, and
+  the boundary is advanced to `refunded` (with the final claim's
+  refundId) only when confirmed refunds cover it in full.
+- **Exactly once per claim.** A claim in `claimed` or `uncertain`
+  state blocks any new refund for the same fundingKey across restarts.
+  Terms the operator's decision names (network, asset, recipient,
+  amount) are cross-checked against the settlement record exactly;
+  drift is rejected before anything is journaled or sent.
+- **Ambiguity is terminal until reconciled.** The injected per-network
+  sender returns `{status:"confirmed", transaction}` for a final
+  transfer, `{status:"rejected"}` (or throws `REFUND_NOT_SENT`) when
+  it guarantees nothing was broadcast — the claim is aborted and the
+  refund may be re-decided. ANY other outcome is ambiguous: the claim
+  lands in `uncertain`, the boundary is told `uncertain`, and nothing
+  is ever auto-retried. `reconcileRefund` resolves a claim only from
+  chain evidence: `confirmed` with the on-chain transaction, or
+  `not_sent` (which reopens the boundary state to `pending`).
+- **Sender contract.** `sender({network, asset, from, to,
+  amountAtomic, refundId, idempotencyKey})`; `refundId` and
+  `idempotencyKey` are the claimId, so a composed sender dedupes on
+  it at the wallet layer (transferOnce discipline). The module holds
+  no keys and performs no RPC or network I/O; composing a sender from
+  the payTo wallet is the operator's activation step.
+
 ## Bazaar discovery
 
 Passing `discoveryFor` to `createX402ExactIngress` enables CDP Bazaar
@@ -296,7 +336,12 @@ malformed/failed receipts, timeouts, cancellation, storage errors and safe error
 `tests/x402-boundary-store.test.mjs` qualifies the durable store (atomic
 grants under concurrency, restart replay, crash-orphaned dispatch intents,
 state corruption, cross-writer fingerprint guard, write-failure rollback,
-refund-state monotonicity). `tests/x402-bazaar-discovery.test.mjs` runs the
+refund-state monotonicity). `tests/x402-refund-executor.test.mjs` qualifies
+the refund transfer path (full and partial refunds over fake Base/Solana
+senders, claim-before-broadcast crash recovery, ambiguous outcomes landing
+uncertain and never retrying, decision/record drift rejection, over-refund
+rejection, state-only behaviour without a composed sender).
+`tests/x402-bazaar-discovery.test.mjs` runs the
 adapter end to end on the durable store for Base and Solana, including
 12-way concurrent duplicate payments and the Bazaar settle payload.
 They qualify adapter + store behavior, not CDP production screening, live
@@ -317,8 +362,11 @@ this PR, because each step is an operator decision or a live action:
 3. **Pricing + liquidity.** Operate `priceQuote` with a documented rate
    source and keep sufficient downstream Nano (XNO) execution liquidity.
 4. **USDC refund policy.** Settlement precedes work; a paid workflow
-   failure needs the operator's refund/recovery decision implemented via
-   `recordRefundState` + an actual refund transfer path.
+   failure needs the operator's refund/recovery decision. The transfer
+   path now exists (`src/integrations/x402-refund-executor.mjs`, above):
+   what remains is the operator decision itself — whether to launch
+   with refunds enabled — and composing a sender from the payTo wallet
+   keys. Until then refunds remain state-only via `recordRefundState`.
 5. **First live settlement (the go decision).** One real settled payment
    through the CDP Facilitator is what indexes the endpoint in the
    Bazaar. No testnet/mainnet payment, wallet action, account creation

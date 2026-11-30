@@ -257,6 +257,17 @@ test("reconcileDispatch is the only exit from a crashed dispatch intent, and it 
     /BOUNDARY_NO_DISPATCH_INTENT/);
 });
 
+test("lookupOutcome exposes the dispatched outcome and null before dispatch", async t => {
+  const s = await setup(t); const id = s.identity();
+  assert.equal(await s.boundary.lookupOutcome({ fundingKey: id.fundingKey }), null);
+  const r = await s.settle(s.boundary, id);
+  assert.equal(await s.boundary.lookupOutcome({ fundingKey: id.fundingKey }), null); // settled, not yet dispatched
+  const out = await s.boundary.dispatchSettled({ ...id, reservationId: r.reservationId, receipt: RECEIPT, request: {} });
+  assert.deepEqual(await s.boundary.lookupOutcome({ fundingKey: id.fundingKey }), out);
+  const restarted = s.make();
+  assert.deepEqual(await restarted.lookupOutcome({ fundingKey: id.fundingKey }), out);
+});
+
 test("duplicate-network pricing is rejected before it can poison a quote binding", async t => {
   const dir = await mkdtemp(join(tmpdir(), "x402-dup-")); t.after(() => rm(dir, { recursive: true, force: true }));
   const b = createDurableX402Boundary({ file: join(dir, "b.json"),
