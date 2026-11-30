@@ -1,0 +1,6 @@
+# Runtime (deploy environment only): grpcio + grpcio-tools for stub
+# generation and serving. The package's logic (config, pricing, pay,
+# dispatch) has no third-party imports and its tests run without these.
+grpcio>=1.62
+grpcio-tools>=1.62
+pytest>=8.0
