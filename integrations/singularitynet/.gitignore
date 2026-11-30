@@ -1,0 +1,3 @@
+daemon/rendered/
+__pycache__/
+*.pyc

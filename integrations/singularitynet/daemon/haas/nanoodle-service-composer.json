@@ -1,0 +1,11 @@
+{
+  "_comment": "HaaS (hosted daemon) variant for nanoodle-service-composer: the hoster runs snet-daemon + ETCD + the two custodied keys; we supply only the gRPC service endpoint and these registration fields. No daemon config, no ETCD, no keys on our side in this variant.",
+  "organization_id": "__ENV:NANOODLE_SNET_ORG_ID__",
+  "service_id": "nanoodle-service-composer",
+  "display_name": "Service Composer (AI-DSL)",
+  "proto_file": "protos/service_composer.proto",
+  "service_endpoint": "https://__ENV:SNET_DAEMON_DOMAIN__:50060",
+  "price_in_cogs": 30000000,
+  "free_calls": 0,
+  "pay_adapter_mode": "observe-only (receipts from hoster metering; see PAYMENTS.md S-SNET-5)"
+}

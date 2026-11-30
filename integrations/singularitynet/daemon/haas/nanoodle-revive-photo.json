@@ -1,0 +1,11 @@
+{
+  "_comment": "HaaS (hosted daemon) variant for nanoodle-revive-photo: the hoster runs snet-daemon + ETCD + the two custodied keys; we supply only the gRPC service endpoint and these registration fields. No daemon config, no ETCD, no keys on our side in this variant.",
+  "organization_id": "__ENV:NANOODLE_SNET_ORG_ID__",
+  "service_id": "nanoodle-revive-photo",
+  "display_name": "RevivePhoto Verified",
+  "proto_file": "protos/revive_photo.proto",
+  "service_endpoint": "https://__ENV:SNET_DAEMON_DOMAIN__:50051",
+  "price_in_cogs": 120000000,
+  "free_calls": 3,
+  "pay_adapter_mode": "observe-only (receipts from hoster metering; see PAYMENTS.md S-SNET-5)"
+}

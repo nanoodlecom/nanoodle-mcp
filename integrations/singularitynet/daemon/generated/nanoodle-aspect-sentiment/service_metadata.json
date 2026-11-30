@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "display_name": "Aspect Sentiment Ensemble",
+  "encoding": "grpc",
+  "service_type": "service",
+  "service_description": {
+    "url": "https://nanoodle.com",
+    "description": "Aspect Sentiment Ensemble \u2014 a Nanoodle workflow offered as a SingularityNET service. Typed contract: see the service proto. Pricing: model cost + 20%.",
+    "short_description": "Aspect Sentiment Ensemble"
+  },
+  "model_ipfs_hash": "__ACTIVATION:computed-at-publish__",
+  "mpe_address": "__ACTIVATION:from-registry-at-publish__",
+  "pricing": {
+    "price_model": "fixed_price",
+    "price_in_cogs": 50000000,
+    "default_freecall": false,
+    "default_freecall_signer_address": "__ACTIVATION:free-call-key-address__"
+  },
+  "groups": [
+    {
+      "group_name": "default_group",
+      "free_calls": 0,
+      "pricing": [
+        {
+          "price_model": "fixed_price",
+          "price_in_cogs": 50000000,
+          "default_freecall": false,
+          "default_freecall_signer_address": "__ACTIVATION:free-call-key-address__"
+        }
+      ],
+      "endpoints": [
+        "https://__ENV:SNET_DAEMON_DOMAIN__:7010"
+      ],
+      "group_id": "__ACTIVATION:assigned-at-registration__"
+    }
+  ],
+  "assets": {
+    "hero_image": "__ACTIVATION:ipfs-upload__"
+  }
+}

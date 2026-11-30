@@ -1,0 +1,36 @@
+{
+  "_comment": "snet-daemon v6.2.0 config for nanoodle-soundtrack-sync. Env tokens are substituted at deploy by render_daemon_configs.py from the environment; secret values never live in this repo.",
+  "blockchain_enabled": true,
+  "blockchain_network_selected": "main",
+  "daemon_endpoint": "0.0.0.0:7009",
+  "daemon_group_name": "default_group",
+  "ipfs_endpoint": "https://ipfs.singularitynet.io:443",
+  "organization_id": "__ENV:NANOODLE_SNET_ORG_ID__",
+  "service_id": "nanoodle-soundtrack-sync",
+  "service_endpoint": "http://127.0.0.1:50058",
+  "ethereum_json_rpc_http_endpoint": "__ENV:SNET_ETH_RPC_HTTP_ENDPOINT__",
+  "ethereum_json_rpc_ws_endpoint": "__ENV:SNET_ETH_RPC_WS_ENDPOINT__",
+  "payment_channel_storage_type": "etcd",
+  "payment_channel_storage_client": {
+    "connection_timeout": "5s",
+    "request_timeout": "3s",
+    "endpoints": [
+      "https://127.0.0.1:2379"
+    ]
+  },
+  "payment_channel_cert_path": "/etc/snet/etcd-certs/client.pem",
+  "payment_channel_ca_path": "/etc/snet/etcd-certs/ca.pem",
+  "payment_channel_key_path": "/etc/snet/etcd-certs/client-key.pem",
+  "ssl_cert": "/etc/letsencrypt/live/__ENV:SNET_DAEMON_DOMAIN__/fullchain.pem",
+  "ssl_key": "/etc/letsencrypt/live/__ENV:SNET_DAEMON_DOMAIN__/privkey.pem",
+  "metering_enabled": true,
+  "metering_endpoint": "https://marketplace-mt-v2.singularitynet.io",
+  "private_key_for_metering": "__ENV:SNET_PRIVATE_KEY_FOR_METERING__",
+  "private_key_for_free_calls": "__ENV:SNET_PRIVATE_KEY_FOR_FREE_CALLS__",
+  "log": {
+    "level": "info",
+    "output": {
+      "type": "stdout"
+    }
+  }
+}
