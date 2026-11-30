@@ -199,6 +199,14 @@ export function createDurableX402Boundary({ file, priceQuote, execute, now = Dat
       return run(() => clone(state.fundingByKey[fundingKey] ?? null));
     },
 
+    // Read-only view of a dispatched outcome (status + refund state). The
+    // refund executor (x402-refund-executor.mjs) reads this to decide
+    // whether a settlement is refundable before journaling a claim; all
+    // refund-state WRITES still go through recordRefundState below.
+    async lookupOutcome({ fundingKey }) {
+      return run(() => clone(state.outcomesByFunding[fundingKey] ?? null));
+    },
+
     async reserve(input) {
       return run(() => {
         const quote = state.quotesByBinding[input.binding];
