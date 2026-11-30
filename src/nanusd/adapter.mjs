@@ -10,8 +10,13 @@
  *     core's construction check runs this adapter's validator.
  *   - Detection is watch-mode (like the Nano gate): payers are wallets
  *     and NanChat, so the gate finds the money itself on its own NanUSD
- *     node — receivable scan here; the production watcher adds the Nano
- *     gate's history-walk race cover behind the same primitive.
+ *     node. observe() merges a receivable scan with a bounded
+ *     account-history walk — the race cover the Nano gate's watcher
+ *     implements with its checkpointed scanHistory: the merchant
+ *     wallet pockets receivables as part of its own send path, so a
+ *     deposit can leave the receivable set before the gate's next scan
+ *     and exist only as a confirmed history entry. Without the walk,
+ *     that quote never marks paid though the money is in the account.
  *   - The rate is the degenerate pair: a 1:1 peg assertion against
  *     Nanswap's USDC reserve, source "peg". Its honesty requirement is
  *     disclosure (docs/nanusd-payments.md), not freshness.
@@ -22,6 +27,12 @@ import { parseNanusdAddress } from "./address.mjs";
 import { rawToUsd, RAW_PER_NANUSD } from "./units.mjs";
 
 export const NANUSD_TTL_MS = 30 * 60 * 1000; // in-band family value (NEAR parity)
+
+// How far back observe()'s history walk reaches, and how many entries it
+// reads per scan. The window only needs to cover a live quote's lifetime
+// (TTL) plus grace for clock skew between this process and the node.
+export const HISTORY_WINDOW_MS = NANUSD_TTL_MS + 10 * 60 * 1000;
+export const HISTORY_COUNT = 200;
 
 export function createNanusdAdapter({ rpc, merchantAccount, broadcast }) {
   let tagCounter = 0;
@@ -58,10 +69,30 @@ export function createNanusdAdapter({ rpc, merchantAccount, broadcast }) {
     },
 
     async observe() {
+      const out = [];
+      const seen = new Set();
+      const push = (o) => { if (!seen.has(o.ref)) { seen.add(o.ref); out.push(o); } };
       const rec = await rpc.receivable(merchantAccount).catch(() => ({ blocks: {} }));
-      return Object.entries(rec.blocks || {}).map(([hash, info]) => ({
-        ref: hash, payer: info.source, amountAtomic: BigInt(info.amount),
-      }));
+      for (const [hash, info] of Object.entries(rec.blocks || {})) {
+        push({ ref: hash, payer: info.source, amountAtomic: BigInt(info.amount) });
+      }
+      // History-walk race cover (see header): confirmed receives inside
+      // the quote-lifetime window. The window is the sound bound — the
+      // core only matches quotes still pending and unexpired, and a
+      // deposit is necessarily sent after its quote was issued, so any
+      // entry that could match a live quote is younger than TTL + grace.
+      // Older entries are excluded so a recycled deposit tag can never
+      // false-match a stale, already-received send. Entries without a
+      // usable timestamp are included (the count bound still applies).
+      const cutoffSec = Math.floor((Date.now() - HISTORY_WINDOW_MS) / 1000);
+      const hist = await rpc.accountHistory(merchantAccount, HISTORY_COUNT).catch(() => ({ history: [] }));
+      for (const e of Array.isArray(hist?.history) ? hist.history : []) {
+        if (!e || e.type !== "receive" || !e.hash || !e.account) continue;
+        const ts = Number(e.local_timestamp ?? e.timestamp ?? 0);
+        if (Number.isFinite(ts) && ts > 0 && ts < cutoffSec) continue;
+        push({ ref: e.hash, payer: e.account, amountAtomic: BigInt(e.amount) });
+      }
+      return out;
     },
 
     sendBack: (entry) => broadcast(entry),
