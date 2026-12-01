@@ -47,7 +47,7 @@ Credentials (never logged, never accepted on the command line):
   MARKET_AGENT_TOKEN        the agent's aat_… token, or
   --token-file <path>       a file holding it (env MARKET_AGENT_TOKEN_FILE); must be mode 0600
   NANOGPT_API_KEY           the operator's NanoGPT key, or
-  --nanogpt-key-file <path> a file holding it; must be mode 0600
+  --nanogpt-key-file <path> a file holding it (env MARKET_NANOGPT_KEY_FILE); must be mode 0600
 
 Options:
   --budget-usd <n>          per-job budget (env MARKET_JOB_BUDGET_USD), required: a job whose estimated
@@ -152,6 +152,7 @@ export function readConfig(argv = process.argv.slice(2), env = process.env, { ne
   } catch (e) { die(`${e.message}\n\n${HELP}`); }
   if (a.help) throw Object.assign(new MarketConfigError(HELP), { help: true });
 
+  a["nanogpt-key-file"] ??= env.MARKET_NANOGPT_KEY_FILE;
   const agentsFile = a["agents-file"] ?? env.MARKET_AGENTS_FILE;
   if (agentsFile) return readCatalogConfig(a, env, agentsFile, { needKey });
 

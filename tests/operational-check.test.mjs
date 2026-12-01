@@ -237,6 +237,58 @@ test("two recent paid workflow failures warn while checkout lanes stay open", as
     failures: { nano: 1, near: 0, usdc: 0, market: 1 }, code: "paid-workflow-failures-repeated", domains: [] });
   assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: true });
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE_WORKFLOW_ERROR|private-workflow-/);
+
+  state.quotes.pop();
+  report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(stage(report), { stage: "paid-workflow-execution", ok: false,
+    failures: { nano: 0, near: 0, usdc: 0, market: 1 }, code: "market-paid-workflow-failed", domains: [] });
+  assert.equal(report.admission.market, true);
+});
+
+test("a Lightning-only chat provider makes wallet-funded Market listings unready", async t => {
+  let schemes = ["lightning-l402"];
+  const f = fixture(({ url, init }) => {
+    if (url.href !== "https://models.example/api/v1/x402/endpoints") return null;
+    assert.equal(init.method || "GET", "GET");
+    assert.ok(!new Headers(init.headers).has("x-api-key"));
+    return Response.json({ data: [{ endpoint: "/api/v1/chat/completions", supported: true, schemes }] });
+  });
+  t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+  f.config.agents[0].defaultWorkflow.graph.nodes.push({ id: "prompt", type: "llm" });
+  let report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: false });
+  assert.equal(report.checks.find(c => c.stage === "market-provider-chat-payment").code, "market-provider-chat-nano-unavailable");
+  schemes = ["nano", "lightning-l402"];
+  report = await runOperationalCheck(f.config, f.deps);
+  assert.ok(report.admission.market);
+});
+
+test("Market key credit covers the listed workflow separately from direct MCP wallet funding", async t => {
+  const secret = "TEST_MARKET_PROVIDER_KEY";
+  let status = 200, usd = "1.00";
+  const f = fixture(({ url, init }) => {
+    if (new Headers(init.headers).get("x-api-key") !== secret) return null;
+    assert.equal(url.href, "https://models.example/api/check-balance");
+    assert.equal(init.method, "POST");
+    return Response.json({ usd_balance: usd, nano_balance: "0" }, { status });
+  });
+  t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+  f.config.marketProviderKeyFile = "/keys/market";
+  const readText = f.deps.readText;
+  f.deps.readText = path => path === f.config.marketProviderKeyFile ? secret : readText(path);
+  const run = () => runOperationalCheck(f.config, f.deps);
+  let report = await run();
+  assert.ok(report.ok);
+  assert.equal(report.checks.some(c => c.stage === "market-paid-run-funding"), false);
+  assert.ok(report.checks.some(c => c.stage === "nano-paid-run-funding" && c.ok));
+  usd = "0.001";
+  report = await run();
+  assert.equal(report.checks.find(c => c.stage === "workflow-price-nanoodle-image").code, "market-provider-credit-insufficient");
+  assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: false });
+  status = 401;
+  report = await run();
+  assert.equal(report.checks.find(c => c.stage === "market-provider-credit").code, "http-401");
+  assert.ok(!JSON.stringify(report).includes(secret));
 });
 
 test("operational probes cover live readiness with no inference, signing or Market mutation and a redacted report", async () => {
