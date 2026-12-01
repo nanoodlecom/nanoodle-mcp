@@ -265,12 +265,12 @@ test("a Lightning-only chat provider makes wallet-funded Market listings unready
 
 test("Market key credit covers the listed workflow separately from direct MCP wallet funding", async t => {
   const secret = "TEST_MARKET_PROVIDER_KEY";
-  let status = 200, usd = "1.00";
+  let status = 200, spendable;
   const f = fixture(({ url, init }) => {
     if (new Headers(init.headers).get("x-api-key") !== secret) return null;
     assert.equal(url.href, "https://models.example/api/check-balance");
     assert.equal(init.method, "POST");
-    return Response.json({ usd_balance: usd, nano_balance: "0" }, { status });
+    return Response.json({ usd_balance: "1.00", usd_spendable_balance: spendable, nano_balance: "0" }, { status });
   });
   t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
   f.config.marketProviderKeyFile = "/keys/market";
@@ -281,7 +281,7 @@ test("Market key credit covers the listed workflow separately from direct MCP wa
   assert.ok(report.ok);
   assert.equal(report.checks.some(c => c.stage === "market-paid-run-funding"), false);
   assert.ok(report.checks.some(c => c.stage === "nano-paid-run-funding" && c.ok));
-  usd = "0.001";
+  spendable = "0.001";
   report = await run();
   assert.equal(report.checks.find(c => c.stage === "workflow-price-nanoodle-image").code, "market-provider-credit-insufficient");
   assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: false });

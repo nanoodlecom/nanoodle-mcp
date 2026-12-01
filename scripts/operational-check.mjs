@@ -1246,7 +1246,8 @@ export async function runOperationalCheck(config, deps = {}) {
       const key = (deps.readText || (file => readFileSync(file, "utf8")))(config.marketProviderKeyFile).trim();
       need(key, "market-provider-key-missing");
       const balance = await http(new URL("/api/check-balance", config.nanoGptBase), { method: "POST", headers: { "x-api-key": key } });
-      const available = Math.max(knownUsd(balance.usd_balance) ?? 0,
+      const usd = Object.hasOwn(balance, "usd_spendable_balance") ? balance.usd_spendable_balance : balance.usd_balance;
+      const available = Math.max(knownUsd(usd) ?? 0,
         (knownUsd(balance.nano_balance) ?? 0) * (knownUsd(rates?.xnoUsd) ?? 0));
       need(Number.isFinite(available) && available > 0, "market-provider-credit-unavailable");
       return available;
