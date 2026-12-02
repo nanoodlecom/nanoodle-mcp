@@ -137,9 +137,11 @@ attempts per rolling minute in the hosted process. Genesis proof, account and
 block reads, and failed attempts all count. The wallet also honors the provider's
 rate-limit cooldown. The local budget restarts with the process.
 
-When two primary peers provide account views, the standby stays idle. When one
-provides a view, the standby must prove mainnet and corroborate that entire
-account view. A conflicting, behind, or exhausted standby cannot fill quorum.
+The standby stays idle when the required primary peers provide the requested
+proof. If two peers can verify the account but only one current peer proves
+payment history, the standby can corroborate that peer's complete payment
+window. The standby must prove mainnet and match that peer's entire account
+view. A conflicting, behind, or exhausted standby cannot fill quorum.
 The standby may read a block outcome. The wallet publishes only through the
 corroborated primary when the account read used the standby. The standby role
 does not request work or broadcast blocks. The five-minute monitor checks a
