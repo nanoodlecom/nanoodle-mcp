@@ -9,10 +9,11 @@
  * here swaps anything.
  *
  * Sources:
- *   NEAR/USD  static (--near-usd / NEAR_USD), else CoinGecko's public price
+ *   NEAR/USD  static (--near-usd / NEAR_USD), else CoinGecko or CoinPaprika
  *   XNO/USD   static (--xno-usd), else NanoGPT's own x402 invoice pair (the
  *             rate the float is actually spent at, the same probe the Nano
- *             gate uses), else a fresh CoinGecko or Kraken price
+ *             gate uses), else a fresh market price from CoinGecko, Kraken,
+ *             or CoinPaprika
  *
  * Refresh: a background timer (refreshMs, unref'd), a lazy refresh when a
  * quote finds a live rate older than ttlMs, and a forced refresh (SIGHUP in
@@ -29,7 +30,7 @@
  */
 import { parseUsdNano, probeX402Pair, x402ProbeUrl } from "../gate.mjs";
 import { COINGECKO_RATES_URL, RAW_PER_XNO, LIVE_RATE_MAX_AGE_MS, fetchCoinGeckoRates,
-  fetchKrakenNanoRate, marketRateFresh } from "../market-rates.mjs";
+  createMarketRateReader, marketRateFresh } from "../market-rates.mjs";
 import { YOCTO_PER_NEAR } from "./amount.mjs";
 import { NearError } from "./errors.mjs";
 
@@ -157,8 +158,11 @@ export function createNearRates({
     return { ...value, at: iso(observedAt), observedAt, fetchedAt: t };
   }
 
+  const defaultMarket = createMarketRateReader({ fetch, timeoutMs: Math.min(timeoutMs, 3_000) });
   const fetchCoinGecko = marketRates?.coingecko ?? (() => fetchCoinGeckoRates(fetch, { url: coingeckoUrl, timeoutMs }));
-  const fetchKraken = marketRates?.kraken ?? (() => fetchKrakenNanoRate(fetch, { timeoutMs: Math.min(timeoutMs, 3_000) }));
+  const fetchKraken = marketRates?.kraken ?? defaultMarket.kraken;
+  const fetchCoinPaprikaNear = marketRates?.coinPaprikaNear ?? defaultMarket.coinPaprikaNear;
+  const additionalXno = marketRates?.additionalXno ?? defaultMarket.additionalXno;
 
   async function doRefresh() {
     if (!anyLive()) return;
@@ -172,6 +176,8 @@ export function createNearRates({
     const failedProbe = wantXno && probe.status === "rejected";
     const providerCache = failedProbe && xno?.source === "nanogpt-x402" && usable(xno, now());
     if (failedProbe && !providerCache && !wantNear) [cg] = await Promise.allSettled([fetchCoinGecko()]);
+    const cgNear = wantNear && cg.status === "fulfilled" ? marketObservation(cg.value.near, now()) : null;
+    const nearFallback = wantNear && !cgNear ? fetchCoinPaprikaNear().catch(() => null) : null;
     let fallback = null;
     if (wantXno && (!wantProbe || failedProbe) && !providerCache) {
       fallback = cg.status === "fulfilled" ? marketObservation(cg.value.nano, now(), { requireTimestamp: true }) : null;
@@ -179,17 +185,22 @@ export function createNearRates({
         const kraken = await fetchKraken().catch(() => null);
         fallback = marketObservation(kraken, now(), { requireTimestamp: true });
       }
+      if (!fallback) {
+        const additional = await additionalXno(now, maxStaleMs);
+        fallback = marketObservation(additional, now(), { requireTimestamp: true });
+      }
     }
+    const alternateNear = await nearFallback;
     const t = now();
     lastRefreshAt = t;
     // The configuration may have changed while the fetches ran (SIGHUP): only fill sides still live.
     if (wantNear && nearLive()) {
-      const v = cg.status === "fulfilled" ? marketObservation(cg.value.near, t) : null;
+      const v = usable(cgNear, t) ? cgNear : marketObservation(alternateNear, t, { requireTimestamp: true });
       if (v) {
         near = v;
         nearError = null;
       } else {
-        nearError = cg.status === "rejected" ? errText(cg.reason) : "CoinGecko returned no fresh NEAR/USD price";
+        nearError = cg.status === "rejected" ? errText(cg.reason) : "No fresh NEAR/USD market price";
       }
     }
     if (wantXno && xnoLive()) {
@@ -205,9 +216,9 @@ export function createNearRates({
           xnoError = `${why}using the recent NanoGPT rate`;
         } else if (fallback && usable(fallback, t)) {
           xno = { ...fallback, pair: { usdNano: fallback.usdNano, raw: RAW_PER_XNO } };
-          xnoError = why ? `${why}using ${fallback.source === "coingecko" ? "CoinGecko" : "Kraken"}` : null;
+          xnoError = why ? `${why}using ${fallback.source}` : null;
         } else {
-          xnoError = `${why}no fresh XNO/USD price from CoinGecko or Kraken`;
+          xnoError = `${why}no fresh XNO/USD market price`;
         }
       }
     }

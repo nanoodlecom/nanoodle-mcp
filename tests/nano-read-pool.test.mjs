@@ -267,6 +267,36 @@ test("a cold standby can prove a payment window in four requests with its own ac
   }
 });
 
+test("standby supplies missing primary payment history alongside the current primary", async () => {
+  for (const scenario of ["complete", "budget exhausted", "invalid history", "disagreeing account"]) {
+    const saved = [];
+    const w = world(2, scenario === "budget exhausted" ? 3 : 4, ACCOUNT, checkpoint => saved.push(checkpoint));
+    const [primary, historyUnavailable, standby] = w.peers;
+    const head = primary.info.confirmed_frontier;
+    for (const peer of w.peers) {
+      peer.info = nanoAccountInfo({ pending: "7" });
+      peer.receivable = pending(7);
+    }
+    primary.history = { account: ACCOUNT, previous: OTHER, history: [
+      { hash: head, type: "state", subtype: "epoch", confirmed: "true", height: "10", previous: OTHER },
+    ] };
+    if (scenario !== "invalid history") standby.history = primary.history;
+    if (scenario === "disagreeing account") {
+      standby.info = nanoAccountInfo({ pending: "8" });
+      standby.receivable = pending(8);
+    }
+    historyUnavailable.errorAction = "account_history";
+    historyUnavailable.error = Object.assign(Error("history rate limited"), { rateLimited: true });
+    assert.deepEqual(await w.pool.readPaymentWindow(), {
+      receivable: pending(7), history: scenario === "complete" ? primary.history : null,
+    }, scenario);
+    assert.equal(saved.at(-1).confirmed.hash, head);
+    assert.equal(w.pool.status().standby.inUse, scenario === "complete");
+    assert.deepEqual(w.calls.filter(call => call.base === standby.base).map(call => call.action),
+      scenario === "budget exhausted" ? [] : ["block_info", "receivable", "account_info", "account_history"], scenario);
+  }
+});
+
 test("funding refreshes and quote preflights leave the next standby window for an outstanding payment", async () => {
   const w = world(2, 4), [owned, spare, standby] = w.peers;
   const head = owned.info.confirmed_frontier;

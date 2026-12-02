@@ -47,6 +47,24 @@ test("hosted rates share a market fetch and skip the retired invoice probe", asy
   assert.equal(calls.probe, 0);
 });
 
+test("a NEAR quote uses a fresh backup ticker during a CoinGecko outage", async () => {
+  let at = CG_NOW;
+  const fetch = async url => {
+    if (url === COINGECKO_RATES_URL) return new Response(null, { status: 429 });
+    assert.equal(url, "https://api.coinpaprika.com/v1/tickers/near-near-protocol");
+    return Response.json({ id: "near-near-protocol", symbol: "NEAR", last_updated: new Date(CG_NOW).toISOString(),
+      quotes: { USD: { price: 3.103519796002266 } } });
+  };
+  const r = createNearRates({ xnoUsd: "0.8", fetch, now: () => at, ...noTimer });
+  const rate = await r.current();
+  assert.equal(rate.source, "coinpaprika");
+  assert.equal(rate.at, new Date(CG_NOW).toISOString());
+  assert.equal(rate.usdNano, 3_103_519_796n);
+  at += 300_000;
+  await assert.rejects(r.current(), { code: "RATE_UNAVAILABLE" });
+  assert.equal((await r.currentUsdc()).usdcUsd, "1");
+});
+
 test("spread math: exact yocto, and 0 bps is the old pair exactly", () => {
   assert.deepEqual(spreadPair(3_640_000_000n, 0), { usdNano: 3_640_000_000n, yocto: 10n ** 24n });
   const p = spreadPair(3_640_000_000n, 150);

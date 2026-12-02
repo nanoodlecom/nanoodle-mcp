@@ -15,6 +15,8 @@ import { fileURLToPath } from "node:url";
 import { createMaintenanceBarrier } from "../src/maintenance.mjs";
 import { commitCostObservations } from "../src/cost-sidecar.mjs";
 import { createChargeGate, hashArgs, parseUsdNano, pickNanoQuoteGrain, probeX402Pair } from "../src/gate.mjs";
+import { createMarketRateReader } from "../src/market-rates.mjs";
+import { createNearRates } from "../src/near/rates.mjs";
 import { serveHttp, qrSvg } from "../src/http.mjs";
 import { formatCostUsd, loadTools } from "../src/tools.mjs";
 import { SFW_MODEL } from "../src/subnano.mjs";
@@ -1827,6 +1829,55 @@ test("rate oracle: cached prices expire during an outage and recover with a fres
   const cold = makeGate(fakeChain(), { registry, xnoUsd: null, fetch }).wrapRegistry(fakeRegistry());
   await assert.rejects(() => cold.callTool({ name: "poster", arguments: { Text: "a" } }), /rate probe failed/);
   assert.ok(signals.every(signal => signal instanceof AbortSignal), "the quote oracle has a request deadline");
+});
+
+test("Nano, NEAR and USDC share verified XNO fallbacks when public quotes go stale", async () => {
+  const at = 1_796_196_880_000, seconds = at / 1000;
+  for (const sample of [
+    { source: "kraken-order-book", usdNano: 280_415_000n },
+    { source: "coinpaprika", usdNano: 283_083_143n, bidSeconds: seconds - 300 },
+    { source: "coinpaprika", usdNano: 283_083_143n, askSeconds: seconds + 31 },
+    { source: "coinpaprika", usdNano: 283_083_143n, askPrice: "0.300000" },
+    { source: "coinpaprika", usdNano: 283_083_143n, askPrice: "0.270000" },
+    { bidSeconds: seconds - 300, tickerAt: at - 300_000 },
+  ]) {
+    let bookReads = 0, tickerReads = 0;
+    const fetch = async url => {
+      const { hostname, pathname } = new URL(url);
+      if (hostname === "api.coingecko.com") return Response.json({ nano: { usd: 0.9, last_updated_at: seconds - 301 } });
+      if (pathname.endsWith("/Trades")) return Response.json({ error: [], result: { NANOUSD: [["0.9", "1", seconds - 300]] } });
+      if (pathname.endsWith("/Depth")) {
+        bookReads++;
+        return Response.json({ error: [], result: { NANOUSD: {
+          bids: [["0.278338", "656", sample.bidSeconds ?? seconds - 2]],
+          asks: [[sample.askPrice ?? "0.282492", "342", sample.askSeconds ?? seconds - 1]],
+        } } });
+      }
+      assert.equal(hostname, "api.coinpaprika.com");
+      tickerReads++;
+      return Response.json({ id: "xno-nano", symbol: "XNO", last_updated: new Date(sample.tickerAt ?? at - 1000).toISOString(),
+        quotes: { USD: { price: 0.28308314352279657 } } });
+    };
+    const now = () => at;
+    const marketRates = createMarketRateReader({ fetch });
+    const nano = createChargeGate({ address: GATE_ADDR, ops: fakeChain().ops, usd: 0.05, now,
+      fetch, probeInvoiceRate: false, marketRates });
+    const near = createNearRates({ nearUsd: "3.64", xnoRequired: true, now, fetch, probeInvoiceRate: false, marketRates, refreshMs: 0 });
+    const [nanoRate, nearRate, usdcRate] = await Promise.allSettled([nano.fundingPair(), near.current(), near.currentUsdc()]);
+    if (sample.source) {
+      assert.deepEqual(nanoRate.value, { usdNano: sample.usdNano, raw: 10n ** 30n });
+      assert.equal((await nano.rateView()).source, sample.source);
+      assert.equal(nearRate.value?.xnoSource, sample.source);
+      assert.equal(usdcRate.value?.xnoSource, sample.source);
+      assert.equal(parseUsdNano(nearRate.value.xnoUsd), sample.usdNano);
+    } else {
+      assert.match(nanoRate.reason?.message ?? "", /no fresh XNO\/USD/);
+      assert.equal(nearRate.reason?.code, "RATE_UNAVAILABLE");
+      assert.equal(usdcRate.reason?.code, "RATE_UNAVAILABLE");
+    }
+    assert.equal(bookReads, 1);
+    assert.equal(tickerReads, 1);
+  }
 });
 
 test("rate oracle accepts a valid Nano invoice after an unusable invoice and ignores other rails", async () => {
