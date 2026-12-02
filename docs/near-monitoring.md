@@ -315,8 +315,9 @@ Coverage:
 - Fresh private runtime funding telemetry, enforced spend/transfer protection,
   and active scopes older than the configured execution limit plus 15 minutes
   for payment reconciliation. See [hosted deadlines](hosted-execution.md).
-- Live exchange-rate freshness, authenticated Market token validity and worker
-  liveness. The fee probe uses the worker's 5% ceiling and reports an
+- Exchange-rate availability, authenticated Market token validity and worker
+  liveness. A last verified rate is reported as an advisory while checkout stays
+  open. The fee probe uses the worker's 5% ceiling and reports an
   unavailable fee separately from a fee above the ceiling. Listing price and
   Nano funding checks still run at the 5% allowance in either case.
 - Active Market assignments have a delivery-window check. It warns when

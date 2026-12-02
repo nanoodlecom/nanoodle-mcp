@@ -2445,7 +2445,7 @@ test("disagreeing Nano frontiers, an underfunded pool and stale exchange rates c
   }
 });
 
-test("a stale NEAR spot price leaves the fresh XNO capital checks and other lanes available", async t => {
+test("an unconfirmed stale rate is rejected by a monitor that expects verified fallback metadata", async t => {
   for (const stale of ["near", "xno"]) {
     const sources = Object.fromEntries(["near", "xno"].map(asset => [
       `${asset}Usd`, { usable: true, live: true, at: new Date(NOW - (asset === stale ? 300_000 : 0)).toISOString() },
@@ -2460,6 +2460,24 @@ test("a stale NEAR spot price leaves the fresh XNO capital checks and other lane
     assert.deepEqual(report.admission, { nano: stale === "near", near: false, usdc: stale === "near", market: stale === "near" });
     assert.equal(report.checks.some(c => c.stage === "nano-liquidity" && c.ok), stale === "near");
   }
+});
+
+test("last verified market rates are advisories while all checkout lanes remain available", async t => {
+  const observedAt = new Date(NOW - 24 * 3_600_000).toISOString();
+  const cached = { usable: true, usingLastKnown: true, source: "coingecko" };
+  const shown = { ...cached, live: true, at: observedAt };
+  const f = fixture(({ url }) => {
+    if (url.pathname === "/rates/nano") return Response.json({ ...cached, xnoUsd: 1, observedAt });
+    if (url.pathname === "/rates") return Response.json({ quoting: true, nearUsd: "3", xnoUsd: "1", xnoRequired: true,
+      sources: { nearUsd: shown, xnoUsd: shown } });
+    return null;
+  });
+  t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+  const report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: true });
+  const advisories = report.checks.filter(c => c.code === "exchange-rate-last-known");
+  assert.deepEqual(advisories.map(c => c.stage).sort(), ["last-known-rate-nano-checkout", "last-known-rate-nearUsd", "last-known-rate-xnoUsd"]);
+  assert.ok(advisories.every(c => c.domains.length === 0));
 });
 
 test("the Nano checkout probe catches an outage even when the shared rate display works", async t => {

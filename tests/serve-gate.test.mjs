@@ -1792,7 +1792,7 @@ test("rate oracle: NanoGPT's own 402 invoice implies the XNO/USD rate", async ()
   assert.ok(Math.abs(events[0][1].xnoUsd - 0.25) < 1e-9);
 });
 
-test("rate oracle: cached prices expire during an outage and recover with a fresh probe", async () => {
+test("rate oracle: the exact last verified rate survives an outage and refreshes after recovery", async () => {
   const chain = fakeChain();
   const registry = fakeRegistry();
   let t = 1_000_000, probeOk = true, probes = 0;
@@ -1816,19 +1816,72 @@ test("rate oracle: cached prices expire during an outage and recover with a fres
   const b = argOf(await callTool({ name: "poster", arguments: { Text: "b" } }));
   assert.equal(BigInt(a.amountRaw) / 10n ** 26n, BigInt(b.amountRaw) / 10n ** 26n); // same rate, different tag
   assert.equal(probes, 2);
-  t += 239_000;
-  await assert.rejects(gate.fundingPair(), /rate probe failed/);
-  await assert.rejects(() => callTool({ name: "poster", arguments: { Text: "c" } }), /rate probe failed/);
+  t += 24 * 3_600_000;
+  const c = argOf(await callTool({ name: "poster", arguments: { Text: "c" } }));
+  assert.equal(BigInt(c.amountRaw) / 10n ** 26n, BigInt(a.amountRaw) / 10n ** 26n);
+  assert.equal((await gate.rateView()).usingLastKnown, true);
   assert.equal(registry.callCount(), 0);
+  await new Promise(resolve => setImmediate(resolve));
   probeOk = true;
-  t += 5_000;
+  t += 60_000;
+  await until("the provider's fresh price to replace the saved rate", async () => (await gate.rateView()).usingLastKnown === false);
   assert.deepEqual(await gate.fundingPair(), { usdNano: 50_000_000n, raw: 10n ** 29n });
+  assert.equal((await gate.rateView()).usingLastKnown, false);
 
   // a gate that never got a rate refuses to quote, readably
   probeOk = false;
   const cold = makeGate(fakeChain(), { registry, xnoUsd: null, fetch }).wrapRegistry(fakeRegistry());
   await assert.rejects(() => cold.callTool({ name: "poster", arguments: { Text: "a" } }), /rate probe failed/);
   assert.ok(signals.every(signal => signal instanceof AbortSignal), "the quote oracle has a request deadline");
+});
+
+test("Nano, NEAR and USDC keep verified prices across a restart with stale or offline feeds", { timeout: 5_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "nanoodle-market-rates-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, "last-market-rates.json");
+  const firstAt = 1_796_196_880_000;
+  let at = firstAt, currentFeed = { near: { usd: 3, last_updated_at: at / 1000 }, nano: { usd: 0.5, last_updated_at: at / 1000 } };
+  const now = () => at;
+  let feedWait;
+  const fetch = async url => {
+    await feedWait;
+    return new URL(url).hostname === "api.coingecko.com" ? Response.json(currentFeed) : new Response(null, { status: 503 });
+  };
+  const checkout = () => {
+    const marketRates = createMarketRateReader({ fetch, now, stateFile });
+    const common = { now, fetch, probeInvoiceRate: false, marketRates };
+    return { nano: createChargeGate({ ...common, address: GATE_ADDR, ops: fakeChain().ops, usd: 0.05, monotonicNow: now }),
+      near: createNearRates({ ...common, xnoRequired: true, refreshMs: 0 }) };
+  };
+  const first = checkout();
+  assert.equal((await first.near.current()).nearUsd, "3");
+  assert.equal((await first.nano.rateView()).xnoUsd, 0.5);
+  assert.equal((await stat(stateFile)).mode & 0o777, 0o600);
+  const saved = await readFile(stateFile, "utf8");
+
+  at += 24 * 3_600_000;
+  currentFeed = { near: { usd: 1, last_updated_at: at / 1000 + 60 }, nano: { usd: 9, last_updated_at: firstAt / 1000 } };
+  let release;
+  feedWait = new Promise(resolve => { release = resolve; });
+  const restarted = checkout();
+  const [rate, nearQuote, usdcQuote] = await Promise.all([restarted.nano.rateView(), restarted.near.current(), restarted.near.currentUsdc()]);
+  const observedAt = new Date(firstAt).toISOString();
+  assert.deepEqual(rate, { usable: true, source: "coingecko", xnoUsd: 0.5, usingLastKnown: true, observedAt });
+  assert.equal(nearQuote.nearUsd, "3");
+  assert.equal(nearQuote.at, observedAt);
+  assert.equal(usdcQuote.xnoUsd, "0.5");
+  assert.equal(usdcQuote.xnoAt, observedAt);
+  assert.equal((await restarted.near.view()).sources.nearUsd.usingLastKnown, true);
+  assert.equal((await readFile(stateFile, "utf8")), saved);
+  release();
+  await restarted.near.refresh();
+
+  at += 60_000;
+  currentFeed = { near: { usd: 4, last_updated_at: at / 1000 }, nano: { usd: 0.6, last_updated_at: at / 1000 } };
+  await restarted.near.refresh();
+  assert.equal((await restarted.nano.rateView()).xnoUsd, 0.6);
+  assert.equal((await restarted.near.current()).nearUsd, "4");
+  assert.equal((await restarted.near.view()).sources.xnoUsd.usingLastKnown, false);
 });
 
 test("Nano, NEAR and USDC share verified XNO fallbacks when public quotes go stale", async () => {

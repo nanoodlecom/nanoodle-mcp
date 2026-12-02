@@ -19,10 +19,9 @@
  * quote finds a live rate older than ttlMs, and a forced refresh (SIGHUP in
  * the bin, `GET /rates?refresh=1` at most once per forceMinIntervalMs).
  *
- * Fails closed: without a NEAR/USD rate younger than maxStaleMs, current()
- * throws RATE_UNAVAILABLE (data.pair "NEAR/USD"). When the server pays NanoGPT
- * from its Nano wallet (xnoRequired), the same holds for XNO/USD; otherwise
- * XNO/USD is informational and reported as null when unavailable.
+ * A live observation must be fresh when accepted. If feeds stop updating,
+ * keep the last verified observation. RATE_UNAVAILABLE means there is no
+ * usable observation for a required pair.
  *
  * Swap margin: spreadBps (0-2000) makes every NEAR amount larger by that
  * fraction: the locked pair is { usdNano, yocto: 10^24 * (10000 + bps) / 10000 },
@@ -30,14 +29,13 @@
  */
 import { parseUsdNano, probeX402Pair, x402ProbeUrl } from "../gate.mjs";
 import { COINGECKO_RATES_URL, RAW_PER_XNO, LIVE_RATE_MAX_AGE_MS, fetchCoinGeckoRates,
-  createMarketRateReader, marketRateFresh } from "../market-rates.mjs";
+  createMarketRateReader, marketRateFresh, marketRateTimestamp } from "../market-rates.mjs";
 import { YOCTO_PER_NEAR } from "./amount.mjs";
 import { NearError } from "./errors.mjs";
 
 export { COINGECKO_RATES_URL, RAW_PER_XNO };
 export const MAX_SPREAD_BPS = 2000;
 const NANO_PER_USD = 1_000_000_000n;
-const MAX_RATE_CLOCK_SKEW_MS = 30_000;
 
 /** num/den as a decimal string, rounded half-up to `decimals`, trailing zeros trimmed. */
 export function ratioDecimal(num, den, decimals = 9) {
@@ -83,7 +81,7 @@ const errText = (e) => String((e && e.message) || e).slice(0, 200);
  * @param {number|string} [o.spreadBps]  swap margin in basis points (0-2000)
  * @param {boolean} [o.xnoRequired]   the server pays NanoGPT in XNO: no XNO/USD, no quote
  * @param {number} [o.ttlMs]          a live rate older than this is refetched before a quote (60 s)
- * @param {number} [o.maxStaleMs]     a live rate older than this is not used at all (5 min)
+ * @param {number} [o.maxStaleMs]     maximum age at verification of a new observation (5 min)
  * @param {number} [o.refreshMs]      background refresh interval; 0 disables the timer (60 s)
  * @param {number} [o.forceMinIntervalMs]  minimum gap between forced refreshes from HTTP (15 s)
  */
@@ -148,14 +146,16 @@ export function createNearRates({
   const nearLive = () => cfg.nearStatic == null;
   const xnoLive = () => cfg.xnoStatic == null;
   const anyLive = () => nearLive() || xnoLive();
-  const freshAt = (at, t) => t - at >= -MAX_RATE_CLOCK_SKEW_MS && t - at < maxStaleMs;
-  const usable = (rec, t) => !!rec && (rec.fetchedAt === Infinity || freshAt(rec.fetchedAt, t) && freshAt(rec.observedAt, t));
+  const fresh = (rec, t) => !!rec && (rec.source === "static" || marketRateFresh(rec.observedAt, t, maxStaleMs));
+  const usable = (rec, t) => fresh(rec, t) || (rec?.verified === true && marketRateTimestamp(rec.observedAt, t));
+  const servingLastKnown = t => usable(near, t) && (!xnoRequired || usable(xno, t))
+    && (!fresh(near, t) || (xnoRequired && !fresh(xno, t)));
 
   function marketObservation(value, t, { requireTimestamp = false } = {}) {
     if (!value) return null;
     const observedAt = value.observedAt ?? (requireTimestamp ? null : t);
     if (!marketRateFresh(observedAt, t, maxStaleMs)) return null;
-    return { ...value, at: iso(observedAt), observedAt, fetchedAt: t };
+    return { ...value, at: iso(observedAt), observedAt, fetchedAt: t, verified: value.observedAt != null };
   }
 
   const defaultMarket = createMarketRateReader({ fetch, timeoutMs: Math.min(timeoutMs, 3_000) });
@@ -163,6 +163,25 @@ export function createNearRates({
   const fetchKraken = marketRates?.kraken ?? defaultMarket.kraken;
   const additionalNear = marketRates?.additionalNear ?? defaultMarket.additionalNear;
   const additionalXno = marketRates?.additionalXno ?? defaultMarket.additionalXno;
+  const lastKnown = marketRates?.lastKnown ?? defaultMarket.lastKnown;
+
+  function xnoObservation(value) {
+    const pair = value.pair ?? { usdNano: value.usdNano, raw: RAW_PER_XNO };
+    return { ...value, pair, usd: value.usd ?? ratioDecimal(pair.usdNano * RAW_PER_XNO, pair.raw * NANO_PER_USD, 9) };
+  }
+
+  function knownObservation(asset, current, t) {
+    const known = lastKnown.get(asset, t);
+    if (usable(current, t) && (!known || current.observedAt >= known.observedAt)) return current;
+    if (!known) return null;
+    const observation = { ...known, at: iso(known.observedAt), fetchedAt: -Infinity, verified: true };
+    return asset === "xno" ? xnoObservation(observation) : observation;
+  }
+
+  function restorePrices(t) {
+    if (nearLive() && !usable(near, t)) near = knownObservation("near", near, t);
+    if (xnoLive() && !usable(xno, t)) xno = knownObservation("xno", xno, t);
+  }
 
   async function doRefresh() {
     if (!anyLive()) return;
@@ -174,9 +193,11 @@ export function createNearRates({
       wantProbe ? probeX402Pair({ fetch, url: probeUrl, signal: AbortSignal.timeout(timeoutMs) }) : Promise.resolve(null),
     ]);
     const failedProbe = wantXno && probe.status === "rejected";
-    const providerCache = failedProbe && xno?.source === "nanogpt-x402" && usable(xno, now());
+    const providerCache = failedProbe && xno?.source === "nanogpt-x402" && fresh(xno, now());
     if (failedProbe && !providerCache && !wantNear) [cg] = await Promise.allSettled([fetchCoinGecko()]);
-    const cgNear = wantNear && cg.status === "fulfilled" ? marketObservation(cg.value.near, now()) : null;
+    const observedNow = now();
+    const cgNear = wantNear && cg.status === "fulfilled" ? marketObservation(cg.value.near, observedNow,
+      { requireTimestamp: !!lastKnown.get("near", observedNow) }) : null;
     const nearFallback = wantNear && !cgNear ? additionalNear(now, maxStaleMs).catch(() => null) : null;
     let fallback = null;
     if (wantXno && (!wantProbe || failedProbe) && !providerCache) {
@@ -195,29 +216,32 @@ export function createNearRates({
     lastRefreshAt = t;
     // The configuration may have changed while the fetches ran (SIGHUP): only fill sides still live.
     if (wantNear && nearLive()) {
-      const v = usable(cgNear, t) ? cgNear : marketObservation(alternateNear, t, { requireTimestamp: true });
+      const v = fresh(cgNear, t) ? cgNear : marketObservation(alternateNear, t, { requireTimestamp: true });
       if (v) {
+        if (v.verified) lastKnown.remember("near", v, t, maxStaleMs);
         near = v;
         nearError = null;
       } else {
+        near = knownObservation("near", near, t);
         nearError = cg.status === "rejected" ? errText(cg.reason) : "No fresh NEAR/USD market price";
       }
     }
     if (wantXno && xnoLive()) {
       if (probe.status === "fulfilled" && probe.value) {
-        const pair = probe.value;
-        xno = { usd: ratioDecimal(pair.usdNano * RAW_PER_XNO, pair.raw * NANO_PER_USD, 9), pair,
-          source: "nanogpt-x402", at: iso(t), observedAt: t, fetchedAt: t };
+        xno = xnoObservation({ pair: probe.value, source: "nanogpt-x402", at: iso(t), observedAt: t, fetchedAt: t, verified: true });
+        lastKnown.remember("xno", xno, t, maxStaleMs);
         xnoError = null;
       } else {
         const why = probeInvoiceRate ? `NanoGPT x402 probe: ${probe.status === "rejected" ? errText(probe.reason) : "no answer"}; ` : "";
-        if (providerCache && usable(xno, t)) {
+        if (providerCache && fresh(xno, t)) {
           xno = { ...xno, fetchedAt: t };
           xnoError = `${why}using the recent NanoGPT rate`;
-        } else if (fallback && usable(fallback, t)) {
-          xno = { ...fallback, pair: { usdNano: fallback.usdNano, raw: RAW_PER_XNO } };
+        } else if (fresh(fallback, t)) {
+          lastKnown.remember("xno", fallback, t, maxStaleMs);
+          xno = xnoObservation(fallback);
           xnoError = why ? `${why}using ${fallback.source}` : null;
         } else {
+          xno = knownObservation("xno", xno, t);
           xnoError = `${why}no fresh XNO/USD market price`;
         }
       }
@@ -235,7 +259,7 @@ export function createNearRates({
     return inflight;
   }
 
-  const due = (rec, t) => !rec || t - rec.fetchedAt >= ttlMs;
+  const due = (rec, t) => !usable(rec, t) || t - Math.max(rec.fetchedAt, lastRefreshAt ?? -Infinity) >= ttlMs;
 
   function build(n, x) {
     const s = cfg.spreadBps;
@@ -258,9 +282,13 @@ export function createNearRates({
    */
   async function current() {
     let t = now();
+    restorePrices(t);
     const nearDue = nearLive() && due(near, t);
     const xnoDue = xnoLive() && due(xno, t);
-    if (nearDue || (xnoDue && xnoRequired)) await refresh();
+    if (nearDue || (xnoDue && xnoRequired)) {
+      const updating = refresh();
+      if (!servingLastKnown(t)) await updating;
+    }
     else if (xnoDue) void refresh(); // informational: never hold a quote for it
     t = now();
     if (!usable(near, t)) {
@@ -275,7 +303,12 @@ export function createNearRates({
 
   /** USDC is the quote denomination; a NEAR spot price is not needed. */
   async function currentUsdc() {
-    if (xnoLive() && due(xno, now())) await refresh();
+    const t = now();
+    restorePrices(t);
+    if (xnoLive() && due(xno, t)) {
+      const updating = refresh();
+      if (!usable(xno, t) || fresh(xno, t)) await updating;
+    }
     const x = usable(xno, now()) ? xno : null;
     if (!x && xnoRequired) throw new NearError("RATE_UNAVAILABLE", "No current provider funding rate is available", { data: { pair: "XNO/USD" } });
     return { usdNano: NANO_PER_USD, yocto: 1_000_000n, usdcUsd: "1", source: "USDC denomination", at: iso(now()),
@@ -283,14 +316,15 @@ export function createNearRates({
   }
 
   function sourceView(rec, err, live, t) {
-    const age = rec && rec.fetchedAt !== Infinity ? Math.max(0, Math.round((t - rec.fetchedAt) / 1000)) : null;
+    const age = rec?.observedAt == null ? null : Math.max(0, Math.round((t - rec.observedAt) / 1000));
     return {
       source: rec ? rec.source : live ? null : "static",
       live,
       at: rec ? rec.at : null,
-      fetchedAt: rec && rec.fetchedAt !== Infinity ? iso(rec.fetchedAt) : null,
+      fetchedAt: Number.isFinite(rec?.fetchedAt) ? iso(rec.fetchedAt) : null,
       ageSeconds: age,
       usable: usable(rec, t),
+      usingLastKnown: usable(rec, t) && !fresh(rec, t),
       lastValue: rec ? rec.usd : null,
       lastError: err,
     };
@@ -352,7 +386,10 @@ export function createNearRates({
       if (timer && typeof timer.unref === "function") timer.unref();
       nextRefreshAt = now() + refreshMs;
     }
-    return refresh();
+    const t = now();
+    restorePrices(t);
+    const updating = refresh();
+    return servingLastKnown(t) ? Promise.resolve() : updating;
   }
 
   function stop() {
