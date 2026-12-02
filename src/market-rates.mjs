@@ -3,7 +3,7 @@ import { parseUsdNano } from "./usd.mjs";
 export const COINGECKO_RATES_URL = "https://api.coingecko.com/api/v3/simple/price?ids=near,nano&vs_currencies=usd&include_last_updated_at=true";
 const KRAKEN_NANO_TRADES = "https://api.kraken.com/0/public/Trades?pair=NANOUSD&count=1";
 const KRAKEN_NANO_BOOK = "https://api.kraken.com/0/public/Depth?pair=NANOUSD&count=1";
-const COINPAPRIKA_NANO_TICKER = "https://api.coinpaprika.com/v1/tickers/xno-nano";
+const COINPAPRIKA_TICKERS = "https://api.coinpaprika.com/v1/tickers/";
 const NANO_PER_USD = 1_000_000_000n;
 export const RAW_PER_XNO = 10n ** 30n;
 export const LIVE_RATE_MAX_AGE_MS = 300_000;
@@ -70,9 +70,9 @@ async function fetchKrakenNanoBook(fetch, timeoutMs) {
     latestObservedAt: Math.max(bid.observedAt, ask.observedAt) };
 }
 
-async function fetchCoinPaprikaNanoRate(fetch, timeoutMs) {
-  const body = await readMarket(fetch, COINPAPRIKA_NANO_TICKER, timeoutMs);
-  if (body?.id !== "xno-nano" || body.symbol !== "XNO" || typeof body.last_updated !== "string"
+async function fetchCoinPaprikaRate(fetch, id, symbol, timeoutMs) {
+  const body = await readMarket(fetch, COINPAPRIKA_TICKERS + id, timeoutMs);
+  if (body?.id !== id || body.symbol !== symbol || typeof body.last_updated !== "string"
       || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(body.last_updated)) return null;
   const observedAt = Date.parse(body.last_updated);
   const rate = marketRate(body.quotes?.USD?.price, null, "coinpaprika");
@@ -95,12 +95,14 @@ export function createMarketRateReader({ fetch = globalThis.fetch, now = () => p
     };
   }
   const krakenBook = share(() => fetchKrakenNanoBook(fetch, timeoutMs).catch(() => null));
-  const coinPaprika = share(() => fetchCoinPaprikaNanoRate(fetch, timeoutMs).catch(() => null), 60_000);
+  const coinPaprika = (id, symbol) => share(() => fetchCoinPaprikaRate(fetch, id, symbol, timeoutMs).catch(() => null), 60_000);
+  const coinPaprikaNano = coinPaprika("xno-nano", "XNO");
   return {
     coingecko: share(() => fetchCoinGeckoRates(fetch, { timeoutMs })),
     kraken: share(() => fetchKrakenNanoRate(fetch, { timeoutMs })),
+    coinPaprikaNear: coinPaprika("near-near-protocol", "NEAR"),
     async additionalXno(nowWall, maxAgeMs = LIVE_RATE_MAX_AGE_MS) {
-      const rates = await Promise.all([krakenBook(), coinPaprika()]);
+      const rates = await Promise.all([krakenBook(), coinPaprikaNano()]);
       const at = nowWall();
       return rates.find(rate => rate && marketRateFresh(rate.observedAt, at, maxAgeMs)
         && marketRateFresh(rate.latestObservedAt ?? rate.observedAt, at, maxAgeMs)) ?? null;
