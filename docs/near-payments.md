@@ -700,7 +700,7 @@ either rail per call (see [One server, both rails](#one-server-both-rails)).
 | `--near-network testnet\|mainnet` | `NEAR_NETWORK` | `testnet` | Network to verify and refund on. |
 | `--near-rpc <url[,url]>` | `NEAR_RPC_URL` | testnet `https://test.rpc.fastnear.com`, then `https://rpc.testnet.near.org`; mainnet `https://free.rpc.fastnear.com`, then `https://rpc.mainnet.near.org` | JSON-RPC endpoint(s), comma-separated, tried in order. Use providers you trust: each one attests finality. See [The RPC](#the-rpc-no-node-of-your-own). |
 | `--near-key-file <path>` | `NEAR_PRIVATE_KEY` (`ed25519:...`; also read from `--env-file`) | (required) | Full-access key of the merchant account, used to sign refunds. A key file is a JSON file with `account_id`, `public_key` and `private_key`: legacy near-cli credentials, or what `scripts/near-testnet-accounts.mjs` writes. Its `account_id` must equal the merchant account. near-cli-rs key files have no `account_id` and are refused; use `NEAR_PRIVATE_KEY` for those. The key is never logged or echoed, and never accepted on the command line. |
-| `--near-usd <n>` | `NEAR_USD` (also read from `--env-file`) | (live) | Static NEAR/USD rate for tests and demos. Without it, the rate comes from CoinGecko or CoinPaprika. See [Rates](#rates-and-the-swap-margin). |
+| `--near-usd <n>` | `NEAR_USD` (also read from `--env-file`) | (live) | Static NEAR/USD rate for tests and demos. See [Rates](#rates-and-the-swap-margin). |
 | `--xno-usd <n>` | | (live) | Static XNO/USD rate; the same flag the Nano charge mode uses. Without it, XNO/USD comes from NanoGPT's own x402 invoices, else CoinGecko. |
 | `--near-swap-spread-bps <n>` | `NEAR_SWAP_SPREAD_BPS` (also read from `--env-file`) | `0` | Swap margin, 0 to 2000 basis points. NEAR amounts are computed at a NEAR/USD rate that much worse for the caller, to cover the cost of swapping received NEAR to XNO. |
 | `--near-quote-ttl-min <n>` | `NEAR_QUOTE_TTL_MIN` | `30` | Quote lifetime in minutes, 1 to 120. The quote's rates stay locked for all of it. |
@@ -738,7 +738,7 @@ keeps three rates, each with its source and timestamp:
 
 | Rate | Source, in order |
 |---|---|
-| NEAR/USD | `--near-usd` / `NEAR_USD`, then CoinGecko's simple price, then CoinPaprika's NEAR/USD ticker |
+| NEAR/USD | `--near-usd` / `NEAR_USD`, then CoinGecko's simple price, Kraken's recent USD trade, or CoinPaprika's NEAR/USD ticker |
 | XNO/USD | `--xno-usd`, then NanoGPT's x402 invoice pair when enabled, then fresh market data from CoinGecko, Kraken, or CoinPaprika |
 | swap rate | derived: `xnoPerNear = nearUsd / xnoUsd` and `nearPerXno = xnoUsd / nearUsd` |
 
@@ -1126,7 +1126,7 @@ These are deliberate cuts for this version.
   refund can in rare cases match an open Nano quote's amount. This is the same exposure the
   Nano charge mode already has for its own runs; NEAR-paid runs on a wallet-funded server
   add more of those refunds. An API-key-funded server has none.
-- Live NEAR/USD pricing requires a fresh CoinGecko or CoinPaprika observation. Use `--near-usd` to pin it.
+- Live NEAR/USD pricing requires a fresh market observation. Use `--near-usd` to pin it.
 - The swap rate is derived from two USD rates; no swap venue is queried, and the server
   does not swap NEAR to XNO. Replenishing the Nano float is a manual operator task.
 - On a wallet-funded server the receipt's XNO figure is derived from the reported USD cost

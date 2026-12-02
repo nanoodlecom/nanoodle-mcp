@@ -9,7 +9,7 @@
  * here swaps anything.
  *
  * Sources:
- *   NEAR/USD  static (--near-usd / NEAR_USD), else CoinGecko or CoinPaprika
+ *   NEAR/USD  static (--near-usd / NEAR_USD), else CoinGecko, Kraken, or CoinPaprika
  *   XNO/USD   static (--xno-usd), else NanoGPT's own x402 invoice pair (the
  *             rate the float is actually spent at, the same probe the Nano
  *             gate uses), else a fresh market price from CoinGecko, Kraken,
@@ -161,7 +161,7 @@ export function createNearRates({
   const defaultMarket = createMarketRateReader({ fetch, timeoutMs: Math.min(timeoutMs, 3_000) });
   const fetchCoinGecko = marketRates?.coingecko ?? (() => fetchCoinGeckoRates(fetch, { url: coingeckoUrl, timeoutMs }));
   const fetchKraken = marketRates?.kraken ?? defaultMarket.kraken;
-  const fetchCoinPaprikaNear = marketRates?.coinPaprikaNear ?? defaultMarket.coinPaprikaNear;
+  const additionalNear = marketRates?.additionalNear ?? defaultMarket.additionalNear;
   const additionalXno = marketRates?.additionalXno ?? defaultMarket.additionalXno;
 
   async function doRefresh() {
@@ -177,7 +177,7 @@ export function createNearRates({
     const providerCache = failedProbe && xno?.source === "nanogpt-x402" && usable(xno, now());
     if (failedProbe && !providerCache && !wantNear) [cg] = await Promise.allSettled([fetchCoinGecko()]);
     const cgNear = wantNear && cg.status === "fulfilled" ? marketObservation(cg.value.near, now()) : null;
-    const nearFallback = wantNear && !cgNear ? fetchCoinPaprikaNear().catch(() => null) : null;
+    const nearFallback = wantNear && !cgNear ? additionalNear(now, maxStaleMs).catch(() => null) : null;
     let fallback = null;
     if (wantXno && (!wantProbe || failedProbe) && !providerCache) {
       fallback = cg.status === "fulfilled" ? marketObservation(cg.value.nano, now(), { requireTimestamp: true }) : null;
