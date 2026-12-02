@@ -34,6 +34,7 @@ import { resolveJobBrief } from "../src/market/brief.mjs";
 import { createMarketClient, MarketApiError } from "../src/market/client.mjs";
 import { createMarketFeeGuard } from "../src/market/fee-guard.mjs";
 import { marketDeliveryWindow } from "../src/market/deadline.mjs";
+import { knownUsd } from "../src/usd.mjs";
 import { marketNeedUsd } from "../src/market/runner.mjs";
 import { computePrice, priceSavedWorkflow } from "../src/tools.mjs";
 import { DEFAULT_HOSTED_RUN_MS } from "../src/hosted-run.mjs";
@@ -325,6 +326,7 @@ export async function runOperationalCheck(config, deps = {}) {
   const priceWorkflow = deps.computePrice || computePrice;
   const pricePublishedWorkflow = deps.priceSavedWorkflow || priceSavedWorkflow;
   const providerUsesWallet = config.providerUsesWallet !== false;
+  const marketUsesWallet = providerUsesWallet && !config.marketProviderKeyFile;
   const providerReserveUsd = config.providerReserveUsd || (providerUsesWallet ? "2" : "0");
   const checks = [];
   const peerUrls = config.nanoStandby ? [...config.nanoRpcUrls, config.nanoStandby.url] : config.nanoRpcUrls;
@@ -469,9 +471,10 @@ export async function runOperationalCheck(config, deps = {}) {
     const liabilities = paymentLiabilities({ nano, near, market }, { now: checkedAt });
     for (const code of liabilities.issues) checks.push({ stage: code, ok: false, code, domains: [] });
     const failures = recentPaidWorkflowFailures({ nano, near, market }, checkedAt);
-    const ok = failures.nano + failures.near + failures.usdc + failures.market < 2;
+    const repeated = failures.nano + failures.near + failures.usdc + failures.market >= 2;
+    const ok = !repeated && failures.market === 0;
     checks.push({ stage: "paid-workflow-execution", ok, failures,
-      ...(ok ? {} : { code: "paid-workflow-failures-repeated", domains: [] }) });
+      ...(ok ? {} : { code: repeated ? "paid-workflow-failures-repeated" : "market-paid-workflow-failed", domains: [] }) });
     return { liabilities, near, nano };
   });
   if (state) await check("near-payment-replay-coverage", () => {
@@ -1005,7 +1008,7 @@ export async function runOperationalCheck(config, deps = {}) {
     if (rates || rateView.xnoRequired === false) need(rateView.quoting, "exchange-rate-not-usable");
   }, ["near"]);
   if (state && nano && rates) await check("nano-liquidity", async () => {
-    const liabilities = providerUsesWallet ? state.liabilities : { ...state.liabilities, marketUsdNano: 0n };
+    const liabilities = marketUsesWallet ? state.liabilities : { ...state.liabilities, marketUsdNano: 0n };
     const result = nanoLiquidityCheck({ liabilities, nanoBalanceRaw: nano.info.confirmed_balance,
       xnoUsd: rates.xnoUsd, providerReserveUsd });
     need(result.ok, result.code);
@@ -1020,7 +1023,8 @@ export async function runOperationalCheck(config, deps = {}) {
   const hasCapitalEvidence = () => state && nano && (rates || !providerUsesWallet) && runtimeFunding && now() < runtimeFunding.expiresAt;
   function hasCapital(requiredRaw, market = null) {
     if (runtimeFunding.availableRaw < requiredRaw + (market?.waitingRaw ?? 0n)) return false;
-    const liabilities = { ...state.liabilities, nanoRaw: state.liabilities.nanoRaw + requiredRaw };
+    const liabilities = { ...state.liabilities, nanoRaw: state.liabilities.nanoRaw + requiredRaw,
+      marketUsdNano: marketUsesWallet ? state.liabilities.marketUsdNano : 0n };
     // With an API key, the confirmed pool still covers creator and refund debts.
     // The provider's Market and checkout model budgets are paid by the key.
     if (!providerUsesWallet) return BigInt(nano.info.confirmed_balance) >= liabilities.nanoRaw;
@@ -1047,7 +1051,7 @@ export async function runOperationalCheck(config, deps = {}) {
     need(hasCapitalEvidence() && queuedNearRaw !== null, "nano-paid-run-funding-unverified");
     need(hasCapital(queuedNanoRaw + queuedNearRaw), "nano-paid-run-funding-insufficient");
   }, []);
-  if (state && providerUsesWallet) await check("market-paid-run-funding", () => {
+  if (state && marketUsesWallet) await check("market-paid-run-funding", () => {
     try { marketFunding = marketRunFunding(readMarketLedgers(), rates?.xnoUsd); }
     catch { throw new CheckError("market-paid-run-funding-unverified"); }
     if (marketFunding.waitingRaw === 0n) return;
@@ -1056,7 +1060,7 @@ export async function runOperationalCheck(config, deps = {}) {
   }, []);
   async function checkRunCapital(stage, requiredForRun) {
     await check(stage, () => {
-      need(hasCapitalEvidence() && queuedNearRaw !== null && queuedNanoRaw !== null && (!providerUsesWallet || marketFunding),
+      need(hasCapitalEvidence() && queuedNearRaw !== null && queuedNanoRaw !== null && (!marketUsesWallet || marketFunding),
         "workflow-nano-capital-unverified");
       // A prospective run must fit alongside already paid work that has yet
       // to reserve Nano. Compare the runtime and durable balances separately.
@@ -1234,6 +1238,29 @@ export async function runOperationalCheck(config, deps = {}) {
       }
     }, ["near", "usdc"]);
   }
+  // Market can pay for models with a dedicated account while MCP still uses Nano.
+  // The provider reports separate balances. Qualify against one usable balance.
+  let marketCreditUsd = null;
+  if (config.marketProviderKeyFile) {
+    marketCreditUsd = await check("market-provider-credit", async () => {
+      const key = (deps.readText || (file => readFileSync(file, "utf8")))(config.marketProviderKeyFile).trim();
+      need(key, "market-provider-key-missing");
+      const balance = await http(new URL("/api/check-balance", config.nanoGptBase), { method: "POST", headers: { "x-api-key": key } });
+      const usd = Object.hasOwn(balance, "usd_spendable_balance") ? balance.usd_spendable_balance : balance.usd_balance;
+      const available = Math.max(knownUsd(usd) ?? 0,
+        (knownUsd(balance.nano_balance) ?? 0) * (knownUsd(rates?.xnoUsd) ?? 0));
+      need(Number.isFinite(available) && available > 0, "market-provider-credit-unavailable");
+      return available;
+    }, ["market"]);
+  }
+  if (marketUsesWallet && config.agents.some(agent => agent.defaultWorkflow?.graph.nodes.some(node => node.type === "llm"))) {
+    await check("market-provider-chat-payment", async () => {
+      const manifest = await http(new URL("/api/v1/x402/endpoints", config.nanoGptBase));
+      const chat = manifest.data?.find(route => route.endpoint === "/api/v1/chat/completions");
+      need(Array.isArray(chat?.schemes), "market-provider-chat-schemes-unverified");
+      need(chat.supported === true && chat.schemes.includes("nano"), "market-provider-chat-nano-unavailable");
+    }, ["market"]);
+  }
   const fees = createMarketFeeGuard({ baseUrl: config.marketUrl, fetch: deps.fetch, timeoutMs: config.timeoutMs });
   await check("market-platform-fee", async () => {
     try { await fees.check(); }
@@ -1334,7 +1361,7 @@ export async function runOperationalCheck(config, deps = {}) {
       need(intake.pendingPricing.length <= MARKET_MAX_REPRICES, "market-pending-pricing-scan-incomplete");
       return prices;
     }, []) : null;
-    if (agent.bids) {
+    if (agent.bids && marketUsesWallet) {
       await checkUsdRunCapital(`workflow-nano-capital-market-bids-${agent.handle}`, budgetFromPrice(agent.maxBidUsd), true);
     }
     if (!agent.defaultWorkflow) return pendingPrices;
@@ -1344,14 +1371,15 @@ export async function runOperationalCheck(config, deps = {}) {
       const listing = await fetchListingPrice({ baseUrl: config.marketUrl, handle: agent.handle, fetch: request });
       need(listing.ok && listing.listingStatus === "live", "market-price-unavailable");
       const needUsd = marketNeedUsd(priced.pricing.estimatedCostUsd);
+      if (config.marketProviderKeyFile) need(marketCreditUsd >= needUsd, "market-provider-credit-insufficient");
       need(budgetFromPrice(listing.priceUsd) >= needUsd, "market-workflow-underpriced");
       const remote = await mcp("tools/call", { name: "price_noodle", arguments: { graph: agent.defaultWorkflow.graph, inputs: { [agent.defaultWorkflow.inputName]: "A lighthouse at dawn" } } });
       need(!remote.isError && remote.structuredContent?.pricing?.safety?.ok, "mcp-pricing-unavailable");
-      await checkUsdRunCapital(`workflow-nano-capital-market-${agent.handle}`, needUsd, Boolean(authorAddress(agent.defaultWorkflow.graph.x402)));
+      if (marketUsesWallet) await checkUsdRunCapital(`workflow-nano-capital-market-${agent.handle}`, needUsd, Boolean(authorAddress(agent.defaultWorkflow.graph.x402)));
     }, ["market"]);
     return pendingPrices;
   }));
-  if (config.providerUsesWallet !== false && pendingMarketPrices.some(prices => prices?.size)) {
+  if (marketUsesWallet && pendingMarketPrices.some(prices => prices?.size)) {
     await check("market-repriced-run-funding", () => {
       need(hasCapitalEvidence(), "market-repriced-run-funding-unverified");
       let market, queuedRaw;
@@ -1394,6 +1422,7 @@ async function productionConfig(env = process.env) {
     nearRpcUrls: env.NEAR_RPC_URL.split(",").map(s => s.trim()),
     site: env.NEAR_PUBLIC_URL || "https://near.nanoodle.com", nanoSite: env.NANO_PUBLIC_URL || "https://mcp.nanoodle.com", marketUrl: env.MARKET_BASE_URL || "https://market.near.ai",
     nanoGptBase: env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN, providerUsesWallet: !env.NANOGPT_API_KEY?.trim(),
+    marketProviderKeyFile: env.MARKET_NANOGPT_KEY_FILE || null,
     agents: readCatalog(env.MARKET_AGENTS_FILE).agents };
 }
 

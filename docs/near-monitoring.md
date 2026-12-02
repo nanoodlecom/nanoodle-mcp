@@ -277,9 +277,13 @@ Coverage:
   elapsed time comes from the counter observations.
   Wallet read quorum determines Nano payment readiness.
 - Recent paid workflow execution failures from the Nano, NEAR/USDC and
-  Market ledgers. Two or more failed runs in 30 minutes across these sources
+  Market ledgers. One failed Market run, or two failed runs across any rails in 30 minutes,
   raise an advisory while payment admission continues. Late or wrong-amount
   transfers and Market jobs declined before execution are excluded.
+- For wallet-funded Market listings with chat steps, the public provider manifest must
+  advertise a Nano scheme for chat. For a dedicated Market provider key, the monitor
+  checks account credit and compares it with each published default workflow’s budget.
+  Neither probe generates media.
 - NEAR network, syncing, finalized head age and cross-node consistency;
   payment-watcher age/lag and the merchant's current refund-key permission.
   If the watcher is still scanning historical blocks five minutes after the

@@ -615,7 +615,7 @@ node scripts/market-worker.mjs --budget-usd 0.50 --listing-price-usd 1.00 --stat
 | `--budget-usd <n>` | `MARKET_JOB_BUDGET_USD` | required | Per-job budget: the highest estimated cost + 20% accepted. |
 | `--listing-price-usd <n>` | `MARKET_LISTING_PRICE_USD` | none | The listing price. When set, the worker refuses to start unless budget ≤ price × 0.95, and the deliverable names the price. |
 | `--token-file <path>` | `MARKET_AGENT_TOKEN_FILE` | none | File holding the `aat_…` token; must not be readable by group or others. Or set `MARKET_AGENT_TOKEN`. |
-| `--nanogpt-key-file <path>` | | none | File holding the NanoGPT key (0600). Or set `NANOGPT_API_KEY`. |
+| `--nanogpt-key-file <path>` | `MARKET_NANOGPT_KEY_FILE` | none | File holding the NanoGPT key (0600). Or set `NANOGPT_API_KEY`. |
 | `--default-graph <file>` | `MARKET_DEFAULT_GRAPH` | none | A nanoodle graph to run when the brief is plain words with no workflow block; the brief becomes its text input. See [A brief in plain words](#a-brief-in-plain-words). |
 | `--default-input <name>` | `MARKET_DEFAULT_INPUT` | the graph's only named text node | Which input of the default graph receives the brief. |
 | | `MARKET_NOTIFY_URL` | none | Env only. A webhook that receives `{"text": "…"}` when a job is hired (with the price), delivered, declined, fails or needs the operator. A Slack incoming webhook works as is. The URL is a credential: it is never logged. Buyer-written text is escaped. |
@@ -630,6 +630,22 @@ node scripts/market-worker.mjs --budget-usd 0.50 --listing-price-usd 1.00 --stat
 Credentials are never accepted on the command line, never logged, and the token is sent
 only to the market's own origin (not to the presigned upload URL). The standalone worker
 pays NanoGPT with the operator's API key and refuses to start if NanoGPT rejects it.
+
+### Funding Market hires on a wallet-funded MCP server
+
+Set `MARKET_NANOGPT_KEY_FILE` in the worker service environment to the absolute path
+of a mode-0600 file containing a funded NanoGPT API key. The single-listing and catalog
+workers use this key for model submissions and status polling. Direct MCP keeps its
+own configured funding. The CLI's `--nanogpt-key-file` takes precedence.
+
+A wallet-only worker requires a provider invoice it can pay at every model step.
+On December 1, 2026, the Clip graph's chat and image endpoints offered Lightning
+only, and its H3 video endpoint required a prepaid API key. The end-to-end check
+for a change in funding is an operator-owned hire that returns a playable MP4.
+Catalog pricing and a successful balance check cover only part of this flow.
+Use a dedicated key with an appropriate provider spending limit. In API-key mode,
+the worker enforces the listing's estimated cost and escrow budget before inference.
+Actual model charges accrue to the key.
 
 ### Inside the server, paid from its Nano wallet
 
@@ -648,7 +664,7 @@ node bin/nanoodle-mcp.mjs --graphs ./noodles --serve 8402 --charge-usd 0.05 …
   for [several listings](#several-listings), on a `--serve` server turns the worker on. Its
   settings are the env names in the table above; there are no extra flags. Log lines are
   prefixed `market worker:`.
-- With an API key the server's key pays; without one the server's wallet pays each
+- Without a Market-specific key, the server’s API key pays when configured. Otherwise the server’s wallet pays each
   NanoGPT invoice. A wallet has one account chain, so the worker shares the server's send
   queue. Do not open the same wallet from a second process.
 - A problem with the market settings never stops the MCP server: it logs
