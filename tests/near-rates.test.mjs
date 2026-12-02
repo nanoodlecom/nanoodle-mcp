@@ -1,7 +1,7 @@
 /**
  * NEAR-rail rates service (src/near/rates.mjs): NEAR/USD, XNO/USD, the derived
  * swap rate, the swap margin, TTL, the background timer, forced refresh and
- * its rate limit, fail-closed staleness and the SIGHUP-style reload. Offline:
+ * its rate limit, last verified prices and the SIGHUP-style reload. Offline:
  * every fetch is a local function.
  */
 import { test } from "node:test";
@@ -67,7 +67,8 @@ test("a NEAR quote uses either fresh backup during a CoinGecko outage", async ()
     assert.equal(rate.at, new Date(CG_NOW).toISOString());
     assert.equal(rate.usdNano, source === "kraken" ? 3_115_100_000n : 3_103_519_796n);
     at += 300_000;
-    await assert.rejects(r.current(), { code: "RATE_UNAVAILABLE" });
+    assert.equal((await r.current()).nearUsd, rate.nearUsd);
+    assert.equal((await r.view()).sources.nearUsd.usingLastKnown, true);
     assert.equal((await r.currentUsdc()).usdcUsd, "1");
   }
 });
@@ -188,7 +189,7 @@ test("TTL: one fetch within the TTL, a lazy refresh at it; concurrent quotes sha
   assert.equal(calls.cg, 2);
 });
 
-test("fail closed: no fresh NEAR/USD, no quote; stale-but-young is served until maxStale", async () => {
+test("a NEAR quote without any timestamped observation eventually expires", async () => {
   let t = 0;
   const { fetch } = net({ cg: [{ text: CG_UNSTAMPED }, new Error("network down")] });
   const r = createNearRates({ fetch, now: () => t, ...noTimer });
@@ -203,7 +204,7 @@ test("fail closed: no fresh NEAR/USD, no quote; stale-but-young is served until 
   assert.match(v.sources.nearUsd.lastError, /network down/);
 });
 
-test("a frozen NEAR price expires by observation time while USDC keeps its fresh XNO funding rate", async () => {
+test("a frozen verified NEAR price keeps its original timestamp and stays usable", async () => {
   let t = CG_NOW, response = CG;
   const { fetch, calls } = net({ cg: [() => new Response(response)] });
   const r = createNearRates({ fetch, now: () => t, xnoRequired: true, ...noTimer });
@@ -214,15 +215,17 @@ test("a frozen NEAR price expires by observation time while USDC keeps its fresh
   t++;
   await r.refresh(); // The transport still returns HTTP 200 and the same old observation.
   assert.ok(calls.cg >= 3);
-  await assert.rejects(r.current(), e => e.code === "RATE_UNAVAILABLE" && e.data.pair === "NEAR/USD");
+  assert.equal((await r.current()).nearUsd, first.nearUsd);
   assert.equal((await r.currentUsdc()).xnoUsd, "0.95");
-  assert.equal((await r.view()).sources.nearUsd.usable, false);
+  const v = (await r.view()).sources.nearUsd;
+  assert.deepEqual({ usable: v.usable, usingLastKnown: v.usingLastKnown, at: v.at, ageSeconds: v.ageSeconds },
+    { usable: true, usingLastKnown: true, at: first.at, ageSeconds: 300 });
   response = JSON.stringify({ near: { usd: 4, last_updated_at: Math.floor(t / 1000) } });
   await r.refresh();
   assert.equal((await r.current()).nearUsd, "4");
 });
 
-test("future price timestamps do not replace a sound sample and stale funding fallback expires", async () => {
+test("future price timestamps do not replace the last verified XNO funding rate", async () => {
   let t = CG_NOW, response = CG;
   const { fetch } = net({ cg: [() => new Response(response)], probe: [new Error("oracle unavailable")] });
   const r = createNearRates({ fetch, now: () => t, xnoRequired: true, ...noTimer });
@@ -234,8 +237,8 @@ test("future price timestamps do not replace a sound sample and stale funding fa
   response = CG;
   t += 290_000;
   await r.refresh();
-  await assert.rejects(r.currentUsdc(), e => e.code === "RATE_UNAVAILABLE" && e.data.pair === "XNO/USD");
-  assert.equal((await r.view()).sources.xnoUsd.usable, false);
+  assert.equal((await r.currentUsdc()).xnoUsd, "0.8");
+  assert.equal((await r.view()).sources.xnoUsd.usingLastKnown, true);
 });
 
 test("XNO/USD: required when runs are paid from the Nano wallet, informational with an API key", async () => {

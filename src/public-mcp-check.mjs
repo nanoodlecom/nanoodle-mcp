@@ -174,7 +174,8 @@ export async function runPublicMcpCheck({ fetch, now = Date.now, retryMs = 2000,
       need(rates.sources?.xnoUsd?.usable === true && typeof rates.xnoUsd === "string"
         && /^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(rates.xnoUsd)
         && Number(rates.xnoUsd) > 0 && Number.isFinite(Number(rates.xnoUsd)), "xno-rate-unavailable");
-      need(fresh(now() - Date.parse(rates.sources.xnoUsd.at), 300_000), "xno-rate-stale");
+      const { at, usingLastKnown } = rates.sources.xnoUsd;
+      need(fresh(now() - Date.parse(at), usingLastKnown === true ? Infinity : 300_000), "xno-rate-stale");
     },
     "near-payment-watcher": async () => {
       const health = await json(NEAR + "/near/health");

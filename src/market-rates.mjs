@@ -1,4 +1,6 @@
 import { parseUsdNano } from "./usd.mjs";
+import { readOperatorJson } from "./operator-file.mjs";
+import { writePrivateStateSync } from "./private-state.mjs";
 
 export const COINGECKO_RATES_URL = "https://api.coingecko.com/api/v3/simple/price?ids=near,nano&vs_currencies=usd&include_last_updated_at=true";
 const KRAKEN_TRADES = "https://api.kraken.com/0/public/Trades";
@@ -7,9 +9,14 @@ const COINPAPRIKA_TICKERS = "https://api.coinpaprika.com/v1/tickers/";
 const NANO_PER_USD = 1_000_000_000n;
 export const RAW_PER_XNO = 10n ** 30n;
 export const LIVE_RATE_MAX_AGE_MS = 300_000;
+const SPOT_SOURCES = new Set(["coingecko", "kraken", "kraken-order-book", "coinpaprika"]);
+
+export function marketRateTimestamp(observedAt, now) {
+  return Number.isSafeInteger(observedAt) && observedAt >= 0 && observedAt <= now + 30_000;
+}
 
 export function marketRateFresh(observedAt, now, maxAgeMs = LIVE_RATE_MAX_AGE_MS) {
-  return Number.isSafeInteger(observedAt) && now - observedAt >= -30_000 && now - observedAt < maxAgeMs;
+  return marketRateTimestamp(observedAt, now) && now - observedAt < maxAgeMs;
 }
 
 function marketAmount(price) {
@@ -18,6 +25,66 @@ function marketAmount(price) {
   if (!/^\d{1,12}(?:\.\d{1,24})?(?:e[+-]?\d{1,2})?$/i.test(usd)) return null;
   const usdNano = parseUsdNano(usd);
   return usdNano > 0n ? { usd, usdNano } : null;
+}
+
+function selectSavedRate(asset, value) {
+  const { source, observedAt } = value ?? {};
+  if (!Number.isSafeInteger(observedAt) || observedAt < 0) return null;
+  if (source === "nanogpt-x402" && asset === "xno") {
+    const { raw, usdNano } = value;
+    const positive = s => typeof s === "string" && /^[1-9]\d{0,59}$/.test(s);
+    return positive(raw) && positive(usdNano) ? { source, observedAt, pair: { raw: BigInt(raw), usdNano: BigInt(usdNano) } } : null;
+  }
+  if (!SPOT_SOURCES.has(source) || (asset === "near" && source === "kraken-order-book")) return null;
+  const amount = marketAmount(value.usd);
+  if (!amount) return null;
+  return { ...amount, source, observedAt, ...(asset === "xno" && { pair: { raw: RAW_PER_XNO, usdNano: amount.usdNano } }) };
+}
+
+function savedRate(rate) {
+  const { source, observedAt } = rate;
+  if (source !== "nanogpt-x402") return { source, observedAt, usd: rate.usd };
+  return { source, observedAt, raw: rate.pair.raw.toString(), usdNano: rate.pair.usdNano.toString() };
+}
+
+function createLastKnownRates({ stateFile, assertWriter, log }) {
+  let saved = {};
+  if (stateFile) {
+    assertWriter();
+    const record = readOperatorJson(stateFile, process.getuid());
+    if (record.status === "valid" && record.value.v === 1) {
+      saved = { near: selectSavedRate("near", record.value.near), xno: selectSavedRate("xno", record.value.xno) };
+    } else if (record.status !== "absent") log("Cannot load the last verified checkout rates from disk.");
+  }
+  let dirty = false;
+  let failedWrite = false;
+  return {
+    get(asset, now) {
+      const rate = saved[asset];
+      return marketRateTimestamp(rate?.observedAt, now) ? rate : null;
+    },
+    remember(asset, rate, now, maxAgeMs = LIVE_RATE_MAX_AGE_MS) {
+      if (!marketRateFresh(rate.observedAt, now, maxAgeMs)
+          || !marketRateFresh(rate.latestObservedAt ?? rate.observedAt, now, maxAgeMs)) return;
+      const next = selectSavedRate(asset, savedRate(rate));
+      const previous = saved[asset];
+      if (next && (!marketRateTimestamp(previous?.observedAt, now) || next.observedAt > previous.observedAt)) {
+        saved[asset] = next;
+        dirty = true;
+      }
+      if (!stateFile || !dirty) return;
+      try {
+        assertWriter();
+        const entries = Object.entries(saved).filter(([, price]) => price).map(([key, price]) => [key, savedRate(price)]);
+        writePrivateStateSync(stateFile, JSON.stringify({ v: 1, ...Object.fromEntries(entries) }) + "\n");
+        dirty = false;
+        failedWrite = false;
+      } catch {
+        if (!failedWrite) log("Cannot save the last verified checkout rates to disk.");
+        failedWrite = true;
+      }
+    },
+  };
 }
 
 function marketRate(price, timestampSeconds, source) {
@@ -83,9 +150,9 @@ async function fetchCoinPaprikaRate(fetch, id, symbol, timeoutMs) {
   return rate && Number.isSafeInteger(observedAt) ? { ...rate, observedAt } : null;
 }
 
-// Both hosted checkout rails share a short cache. Every quote still verifies
-// the provider's observation timestamp against its existing freshness limit.
-export function createMarketRateReader({ fetch = globalThis.fetch, now = () => performance.now(), timeoutMs = 3_000 } = {}) {
+// Both hosted checkout rails share feed requests and the last verified prices.
+export function createMarketRateReader({ fetch = globalThis.fetch, now = () => performance.now(), timeoutMs = 3_000,
+  stateFile = null, assertWriter = () => {}, log = () => {} } = {}) {
   function share(read, ttlMs = 15_000) {
     let fetchedAt = -Infinity, value, inflight;
     return () => {
@@ -114,6 +181,7 @@ export function createMarketRateReader({ fetch = globalThis.fetch, now = () => p
     return null;
   }
   return {
+    lastKnown: createLastKnownRates({ stateFile, assertWriter, log }),
     coingecko: share(() => fetchCoinGeckoRates(fetch, { timeoutMs })),
     kraken: share(() => fetchKrakenNanoRate(fetch, { timeoutMs })),
     additionalXno: (nowWall, maxAgeMs = LIVE_RATE_MAX_AGE_MS) => firstFresh([krakenBook, coinPaprikaNano], nowWall, maxAgeMs),

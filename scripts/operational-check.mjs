@@ -982,12 +982,16 @@ export async function runOperationalCheck(config, deps = {}) {
     need(typeof result?.quoting === "boolean", "exchange-rate-not-usable");
     return result;
   });
+  function verifyRateTime(stage, observedAt, usingLastKnown, staleCode) {
+    const age = now() - Date.parse(observedAt);
+    need(age >= -30_000 && (age < LIVE_RATE_MAX_AGE_MS || usingLastKnown === true), staleCode);
+    if (age >= LIVE_RATE_MAX_AGE_MS) checks.push({ stage, ok: false, code: "exchange-rate-last-known", domains: [] });
+  }
   function verifyRate(name) {
     const source = rateView.sources?.[name];
     need(source?.usable === true && parseUsdNano(rateView[name]) > 0n, "exchange-rate-not-usable");
     if (source.live) {
-      const age = now() - Date.parse(source.at);
-      need(age >= -30_000 && age < LIVE_RATE_MAX_AGE_MS, "exchange-rate-stale");
+      verifyRateTime(`last-known-rate-${name}`, source.at, source.usingLastKnown, "exchange-rate-stale");
     } else checks.push({ stage: `static-rate-${name}`, ok: false, code: "static-rate-needs-operator-review", domains: [] });
   }
   const rates = rateView && await check("exchange-rate-xno", () => {
@@ -998,8 +1002,7 @@ export async function runOperationalCheck(config, deps = {}) {
     const checkout = await http(config.nanoSite + "/rates/nano");
     need(checkout.usable === true && parseUsdNano(checkout.xnoUsd) > 0n, "nano-checkout-rate-unavailable");
     if (checkout.source !== "static") {
-      const age = now() - Date.parse(checkout.observedAt);
-      need(age >= -30_000 && age < LIVE_RATE_MAX_AGE_MS, "nano-checkout-rate-stale");
+      verifyRateTime("last-known-rate-nano-checkout", checkout.observedAt, checkout.usingLastKnown, "nano-checkout-rate-stale");
     }
   }, ["nano"]);
   if (rateView) await check("exchange-rate-near", () => {
