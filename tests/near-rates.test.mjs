@@ -47,22 +47,29 @@ test("hosted rates share a market fetch and skip the retired invoice probe", asy
   assert.equal(calls.probe, 0);
 });
 
-test("a NEAR quote uses a fresh backup ticker during a CoinGecko outage", async () => {
-  let at = CG_NOW;
-  const fetch = async url => {
-    if (url === COINGECKO_RATES_URL) return new Response(null, { status: 429 });
-    assert.equal(url, "https://api.coinpaprika.com/v1/tickers/near-near-protocol");
-    return Response.json({ id: "near-near-protocol", symbol: "NEAR", last_updated: new Date(CG_NOW).toISOString(),
-      quotes: { USD: { price: 3.103519796002266 } } });
-  };
-  const r = createNearRates({ xnoUsd: "0.8", fetch, now: () => at, ...noTimer });
-  const rate = await r.current();
-  assert.equal(rate.source, "coinpaprika");
-  assert.equal(rate.at, new Date(CG_NOW).toISOString());
-  assert.equal(rate.usdNano, 3_103_519_796n);
-  at += 300_000;
-  await assert.rejects(r.current(), { code: "RATE_UNAVAILABLE" });
-  assert.equal((await r.currentUsdc()).usdcUsd, "1");
+test("a NEAR quote uses either fresh backup during a CoinGecko outage", async () => {
+  for (const source of ["kraken", "coinpaprika"]) {
+    let at = CG_NOW;
+    const fetch = async url => {
+      if (url === COINGECKO_RATES_URL) return new Response(null, { status: 429 });
+      if (url === "https://api.kraken.com/0/public/Trades?pair=NEARUSD&count=1") {
+        const tradeAt = source === "kraken" ? CG_NOW : CG_NOW - 300_000;
+        return Response.json({ error: [], result: { NEARUSD: [["3.11510", "14.677", tradeAt / 1000]] } });
+      }
+      assert.equal(url, "https://api.coinpaprika.com/v1/tickers/near-near-protocol");
+      const tickerAt = source === "coinpaprika" ? CG_NOW : CG_NOW - 300_000;
+      return Response.json({ id: "near-near-protocol", symbol: "NEAR", last_updated: new Date(tickerAt).toISOString(),
+        quotes: { USD: { price: 3.103519796002266 } } });
+    };
+    const r = createNearRates({ xnoUsd: "0.8", fetch, now: () => at, ...noTimer });
+    const rate = await r.current();
+    assert.equal(rate.source, source);
+    assert.equal(rate.at, new Date(CG_NOW).toISOString());
+    assert.equal(rate.usdNano, source === "kraken" ? 3_115_100_000n : 3_103_519_796n);
+    at += 300_000;
+    await assert.rejects(r.current(), { code: "RATE_UNAVAILABLE" });
+    assert.equal((await r.currentUsdc()).usdcUsd, "1");
+  }
 });
 
 test("spread math: exact yocto, and 0 bps is the old pair exactly", () => {
