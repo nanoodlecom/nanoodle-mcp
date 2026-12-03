@@ -11,19 +11,21 @@ import { humanizeFetch, requestOutputTokenCap } from "../src/humanize.mjs";
 import { HUMANIZE_MODEL_PRICES } from "../src/humanize-deposit.mjs";
 
 const DRAFT = "Thanks for sharing this, the drop from 14 to 6 minutes on CI is really great work.";
-// CYD/STARRY are a synthetic primary/fallback pair for this suite: since the
-// 2026-11-18 delisting repair the production panel has writer C on Starry
-// Ocean with no fallback, so the fallback payment paths are exercised here
-// with a stand-in pair injected through loadTools' humanizeFallbacks option.
-const CYD = "TheDrummer/Cydonia-24B-v4.3", STARRY = "gemma-4-12b-it-starry-ocean", ANTI = "qwen/qwen3.8-27b-antislop";
+// CYD/STARRY are a synthetic primary/fallback pair for this suite: the
+// production panel has writer C on Artemis 31B with no fallback (Starry
+// Ocean held the seat 2026-11-18 to 2026-11-23), so the fallback payment
+// paths are exercised here with a stand-in pair injected through loadTools'
+// humanizeFallbacks option; the stub rewrites the graph's current C pin
+// (CURRENT_C) to the synthetic primary.
+const CYD = "TheDrummer/Cydonia-24B-v4.3", STARRY = "gemma-4-12b-it-starry-ocean", ANTI = "qwen/qwen3.8-27b-antislop", CURRENT_C = "thedrummer/artemis-31b-v1.2";
 const PRICE = 0.0001;
 delete process.env.NANOGPT_API_KEY; // keyless runs only: never fall back to an ambient key
 
 /** Stub NanoGPT speaking x402. `plan(body, phase)` → { status } to fail, or { content }.
  * `priceOf(body)` null omits a price. `invoiceUsd(body)` is the 402 amount. */
-async function stub(t, { plan, settleOnly = () => false, invoiceUsd = () => PRICE, priceOf = () => PRICE }) {
+async function stub(t, { plan, settleOnly = () => false, invoiceUsd = () => PRICE, priceOf = () => PRICE, backup = false, billingOf = () => ({}) }) {
   const invoices = new Map(); // paymentId → { body (exact string), paid, completed }
-  const log = { chat: [], complete: [], replays: [] };
+  const log = { chat: [], complete: [], replays: [], backup: [] };
   let n = 0;
   const srv = createServer((req, res) => {
     let raw = "";
@@ -37,7 +39,7 @@ async function stub(t, { plan, settleOnly = () => false, invoiceUsd = () => PRIC
         const payload = { model: b.model, choices: [{ message: { content: p.content } }] };
         const usd = priceOf(b);
         if (usd != null) payload.x_nanogpt_pricing = { costUsd: usd };
-        return send(200, payload);
+        return send(200, { ...payload, ...billingOf(b, req.headers) });
       };
       const m = req.url.match(/^\/api\/x402\/complete\/(.+)$/);
       if (m) {
@@ -52,6 +54,14 @@ async function stub(t, { plan, settleOnly = () => false, invoiceUsd = () => PRIC
       }
       if (req.url !== "/api/v1/chat/completions") return send(404, {});
       const b = JSON.parse(raw);
+      if (backup && req.headers.authorization === "Bearer fixture-backup") {
+        log.backup.push(b.model);
+        return answer(raw);
+      }
+      if (backup) {
+        return send(402, { payment: { paymentId: "backup-" + (++n), amountUsd: PRICE,
+          accepted: [{ scheme: "lightning-l402" }] } });
+      }
       const pid = req.headers["x-x402-payment-id"];
       if (pid) { // replay after a settle-only receipt: must be the exact invoiced body, once
         const inv = invoices.get(pid);
@@ -87,11 +97,13 @@ async function stub(t, { plan, settleOnly = () => false, invoiceUsd = () => PRIC
   // Point the copied graph's writer C at the synthetic primary (its model field
   // and the judge's [C] label move together), and inject the synthetic fallback.
   const graphPath = join(dir, "humanize-comment.noodle-graph.json");
-  await writeFile(graphPath, (await readFile(graphPath, "utf8")).split(STARRY).join(CYD));
-  const registry = await loadTools({ dirs: [dir], payment, baseUrl: "http://127.0.0.1:" + srv.address().port, outDir: join(dir, "out"), log: () => {}, humanizeFallbacks: { [CYD]: STARRY } });
+  await writeFile(graphPath, (await readFile(graphPath, "utf8")).split(CURRENT_C).join(CYD));
+  const registry = await loadTools({ dirs: [dir], payment, baseUrl: "http://127.0.0.1:" + srv.address().port,
+    outDir: join(dir, "out"), log: () => {}, humanizeFallbacks: { [CYD]: STARRY },
+    ...(backup && { backupKey: "fixture-backup", authorizeBackup: async () => {} }) });
   let hook = null;
-  const run = async (args) => {
-    const result = await registry.callTool({ name: "humanize-comment", arguments: args || { Draft: DRAFT, Context: "We cut CI from 14 to 6 minutes." } });
+  const run = async (args, ctx) => {
+    const result = await registry.callTool({ name: "humanize-comment", arguments: args || { Draft: DRAFT, Context: "We cut CI from 14 to 6 minutes." } }, ctx);
     const texts = result.content.map((c) => c.text || "");
     const jt = texts.find((x) => /^\{"winner"/.test(x));
     return { result, texts, json: jt ? JSON.parse(jt) : null };
@@ -108,7 +120,7 @@ const paidOncePerInvoice = (s) => {
 };
 
 test("x402 normal: writer invoices are settled by the wrapper, dashes fixed, one payment per call, exact cost", async (t) => {
-  const s = await stub(t, { plan: (b) => ({ content: b.model === "z-ai/glm-5.3" ? judge("A") : b.model === "qwen/qwen3.8-27b-novelist" ? "Nice one \u2014 14 to 6 is a real cut." : "rewrite by " + b.model }) });
+  const s = await stub(t, { plan: (b) => ({ content: b.model === "z-ai/glm-5.3" ? judge("A") : b.model === "meta-llama/llama-4-maverick" ? "Nice one \u2014 14 to 6 is a real cut." : "rewrite by " + b.model }) });
   const { result, texts, json } = await s.run();
   assert.notEqual(result.isError, true, texts.join("\n"));
   assert.equal(json.winner, "A");
@@ -118,6 +130,70 @@ test("x402 normal: writer invoices are settled by the wrapper, dashes fixed, one
   paidOncePerInvoice(s);
   assert.equal(s.log.replays.length, 0);
   assert.ok(near(result.costUsd, 6 * PRICE), String(result.costUsd));
+});
+
+test("a paid decider invoice is counted once when its response has no price", async t => {
+  const glm = "z-ai/glm-5.3";
+  const s = await stub(t, {
+    plan: b => ({ content: b.model === glm ? judge("A") : "rewrite by " + b.model }),
+    priceOf: b => b.model === glm ? null : PRICE,
+  });
+  const { result, json } = await s.run();
+  assert.equal(json.winner, "A");
+  assert.equal(s.paid.length, 6);
+  paidOncePerInvoice(s);
+  assert.equal(result.costExact, false);
+  assert.ok(near(result.costUsd, 6 * PRICE), String(result.costUsd));
+});
+
+test("unpriced backup-key results do not appear free, and reported zero is preserved", async t => {
+  for (const providerPrice of [null, 0]) {
+    const s = await stub(t, {
+      backup: true,
+      priceOf: () => providerPrice,
+      plan: b => ({ content: b.model === "z-ai/glm-5.3" ? judge("A") : "rewrite by " + b.model }),
+    });
+    const { result, texts, json } = await s.run();
+    assert.equal(json.winner, "A");
+    assert.equal(s.log.backup.length, 6, "all five writers and the decider used the backup key");
+    assert.equal(s.paid.length, 0, "the backup quote authorized a budget, not a Nano transfer");
+    assert.equal(result.costUsd, providerPrice);
+    assert.equal(result.costExact, providerPrice !== null);
+    assert.match(texts.find(line => line.startsWith("cost:")), providerPrice === null
+      ? /unavailable/ : /^cost: \$0\.0000$/);
+  }
+});
+
+test("the funded backup requests paid usage and sums five writers and the decider in USD", async t => {
+  const glm = "z-ai/glm-5.3";
+  const s = await stub(t, {
+    backup: true,
+    priceOf: () => 0,
+    plan: b => ({ content: b.model === glm ? judge("A") : "rewrite by " + b.model }),
+    billingOf: (body, headers) => {
+      if (!body.include_usage || headers["x-billing-mode"] !== "paygo") return {};
+      return { usage: body.model === glm ? { cost: "0.002", currency: "XNO" } : { cost: 0.0004, currency: "USD" } };
+    },
+  });
+  const { result, texts, json } = await s.run(undefined, { xnoUsd: 0.3 });
+  assert.equal(json.winner, "A");
+  assert.equal(s.log.backup.length, 6);
+  assert.equal(s.paid.length, 0);
+  assert.equal(result.costExact, true);
+  assert.ok(near(result.costUsd, 0.0026), String(result.costUsd));
+  assert.equal(texts.find(line => line.startsWith("cost:")), "cost: $0.0026");
+});
+
+test("a pricing estimate is never settled as a known Humanizer charge", async t => {
+  const s = await stub(t, {
+    backup: true,
+    plan: b => ({ content: b.model === "z-ai/glm-5.3" ? judge("A") : "rewrite by " + b.model }),
+    billingOf: () => ({ x_nanogpt_pricing: { costUsd: PRICE, isEstimate: true } }),
+  });
+  const { result, json } = await s.run();
+  assert.equal(json.winner, "A");
+  assert.equal(result.costExact, false);
+  assert.equal(result.costUsd, null);
 });
 
 test("x402 fallback: Cydonia 429 before any invoice → Starry invoice paid and replayed with Starry's own body, never Cydonia's", async (t) => {
@@ -165,10 +241,16 @@ test("x402 both fail: Cydonia 429 and Starry 503 → truthful notice, nothing pa
 });
 
 test("x402 re-ask: the near-copy re-ask gets its own invoice, paid once, and replaces the first answer", async (t) => {
-  const s = await stub(t, { plan: (b) => ({ content: b.model === "z-ai/glm-5.3" ? judge("D") : b.model === ANTI ? (b.messages.length > 2 ? "You took CI from 14 to 6 minutes. Thanks!" : DRAFT) : "rewrite by " + b.model }) });
+  // Writer D is the near-copy writer. Since 2026-11-23 D shares
+  // tencent/hy4-flash with E, so the plan tells D from E by the voice line
+  // in its system prompt, as the wrapper does.
+  const isD = (b) => b.model === "tencent/hy4-flash" && (b.messages || []).some((m) => m.role === "system" && typeof m.content === "string" && m.content.includes("Voice for this rewrite: plain"));
+  const s = await stub(t, { plan: (b) => ({ content: b.model === "z-ai/glm-5.3" ? judge("D") : isD(b) ? (b.messages.length > 2 ? "You took CI from 14 to 6 minutes. Thanks!" : DRAFT) : "rewrite by " + b.model }) });
   const { result, texts, json } = await s.run();
   assert.notEqual(result.isError, true, texts.join("\n"));
-  assert.deepEqual(s.log.chat.filter((c) => c.startsWith(ANTI)).sort(), [ANTI, ANTI + " (re-ask)"]);
+  // the chat log records models only: D's two calls plus E's one, all hy4 —
+  // exactly one of them a re-ask, and the JSON below pins it to D.
+  assert.deepEqual(s.log.chat.filter((c) => c.startsWith("tencent/hy4-flash")).sort(), ["tencent/hy4-flash", "tencent/hy4-flash", "tencent/hy4-flash (re-ask)"]);
   assert.equal(json.ranked.find((r) => r.writer === "D").text, "You took CI from 14 to 6 minutes. Thanks!");
   assert.equal(json.text, "You took CI from 14 to 6 minutes. Thanks!");
   assert.equal(s.paid.length, 7, "5 writers + 1 re-ask + decider");
@@ -382,6 +464,19 @@ test("cost flag through tools: an ambiguous writer payment makes the tool's cost
 // ---- round 5 ----
 const keyed = (model, messages = [{ role: "user", content: "hi" }]) => ({ method: "POST", headers: { Authorization: "Bearer k" }, body: JSON.stringify({ model, messages }) });
 const fetchFailed = (code) => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
+
+test("an ambiguous backup-key charge is not retried on a different writer or counted as free", async () => {
+  let calls = 0;
+  const hf = humanizeFetch({ record: REC, draft: "", payment: () => assert.fail("unexpected Nano send"),
+    fetch: async () => {
+      calls++;
+      throw Object.assign(new Error("backup response lost"), { code: "x402-backup", backupChargePossible: true });
+    } });
+  const init = { method: "POST", headers: { "x-x402": "true" }, body: JSON.stringify({ model: CYD, messages: [] }) };
+  await assert.rejects(hf.fetch(CHAT, init), { code: "x402-backup" });
+  assert.equal(calls, 1);
+  assert.equal(hf.state.costUnknown, true);
+});
 
 test("keyed mode: a reset after send flags the cost as uncertain; a refused-before-write failure is free", async () => {
   const { humanizeFetch } = await import("../src/humanize.mjs");

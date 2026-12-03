@@ -8,10 +8,11 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMarketMock, MOCK_TOKEN } from "./fixtures/market-mock.mjs";
-import { nanoGptMock, WORKED_GRAPH } from "./fixtures/near-fake-chain.mjs";
+import { nanoGptMock, WORKED_GRAPH, WORKED_CATALOGS } from "./fixtures/near-fake-chain.mjs";
 import { freePort } from "../scripts/near-simulate.mjs";
 import { createWorkflowRunner } from "../src/market/runner.mjs";
 import http from "node:http";
+import { startMockServer, PNG_B64, chatJson } from "./fixtures/sdk/mock-server.mjs";
 import { readConfig, readDefaultWorkflow, createNotifier, NOTIFY_LINES, MarketConfigError } from "../src/market/service.mjs";
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "nanoodle-mcp.mjs");
@@ -135,6 +136,58 @@ test("a broken market setting leaves the MCP server serving but cannot qualify a
     assert.equal(frame.readyToStop, false);
     assert.equal((await fetch(`http://127.0.0.1:${srv.port}/`)).status, 200);
   } finally { await srv.kill(); await nano.close(); rmSync(operator, { recursive: true, force: true }); }
+});
+
+test("the hosted Market Clip listing submits and polls video with its own provider key", { timeout: 90_000 }, async t => {
+  const provider = await startMockServer();
+  t.after(() => provider.close());
+  const market = createMarketMock({ handle: "nanoodle-clip", priceAmount: "0.34" });
+  await market.listen();
+  t.after(() => market.close());
+  const dir = mkdtempSync(join(tmpdir(), "market-clip-key-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, "provider.key"), tokenFile = join(dir, "worker.token"), catalog = join(dir, "agents.json");
+  const key = "only-for-the-market-worker";
+  writeFileSync(keyFile, key, { mode: 0o600 });
+  writeFileSync(tokenFile, MOCK_TOKEN, { mode: 0o600 });
+  writeFileSync(catalog, JSON.stringify({ agents: [{ handle: "nanoodle-clip", tokenFile,
+    graph: fileURLToPath(new URL("../scripts/market-idea-to-clip.json", import.meta.url)), custom: false }] }));
+  const keyed = response => req => req.headers["x-api-key"] === key ? response : { status: 401, json: { error: "prepaid key required" } };
+  provider.script("POST /api/check-balance", keyed({ json: { usd_balance: "1.00", nano_balance: "0" } }));
+  provider.script("GET /api/v1/models", { json: { data: WORKED_CATALOGS.chat } });
+  provider.script("GET /api/v1/image-models", { json: { data: [{ id: "anima/text-to-image", pricing: { currency: "USD", per_image: { "1k": 0.01 } } }] } });
+  provider.script("GET /api/v1/video-models", { json: { data: [{ id: "minimax/h3-max", pricing: {
+    currency: "USD", per_second_by_resolution: { "480p": 0.05 }, default_duration: 5, default_resolution: "768p" },
+    supported_parameters: { parameters: { resolution: { type: "string", enum: ["480p", "768p"] }, duration: { type: "integer" } } } }] } });
+  provider.script("POST /api/v1/chat/completions", keyed(chatJson("An illuminated lighthouse.")));
+  provider.script("POST /v1/images/generations", keyed({ json: { data: [{ b64_json: PNG_B64 }], cost: 0.01 } }));
+  provider.script("POST /api/generate-video", keyed({ json: { runId: "test-clip", cost: 0.25 } }));
+  const mp4 = readFileSync(new URL("./fixtures/sdk/clipA.mp4", import.meta.url));
+  provider.script("GET /api/video/status", keyed({ json: { status: "COMPLETED",
+    output: { video: { url: "data:video/mp4;base64," + mp4.toString("base64") } } } }));
+  const srv = await serve({ NANOGPT_BASE_URL: provider.url, MARKET_BASE_URL: market.url,
+    MARKET_NANOGPT_KEY_FILE: keyFile, MARKET_AGENTS_FILE: catalog, MARKET_POLL_SECONDS: "1" });
+  t.after(() => srv.kill());
+  await srv.until(/market worker: polling/);
+  const id = market.hire({ agent: "nanoodle-clip", description: "Make a lighthouse clip." });
+  await srv.until(/: delivered|: declined/, 40_000);
+  const row = market.rows.get(id);
+  assert.equal(row.assignment.status, "submitted", srv.stderr());
+  assert.equal(row.versions.length, 1);
+  assert.equal(row.versions[0].files.length, 1);
+  const delivered = market.files.get(row.versions[0].files[0]);
+  assert.ok(delivered.completed);
+  assert.match(delivered.filename, /\.mp4$/);
+  assert.deepEqual(delivered.bytes, mp4);
+  assert.equal(provider.of("POST /api/v1/chat/completions").length, 2);
+  assert.equal(provider.of("POST /v1/images/generations").length, 1);
+  const [video] = provider.of("POST /api/generate-video");
+  assert.equal(provider.of("POST /api/generate-video").length, 1);
+  assert.equal(String(video.json.duration), "5");
+  assert.equal(video.json.resolution, "480p");
+  assert.equal(provider.of("GET /api/video/status")[0].query.requestId, "test-clip");
+  assert.ok(!srv.stderr().includes(key));
+  assert.deepEqual(market.violations, []);
 });
 
 test("configuration: a wallet-funded host needs no NanoGPT key; a runner takes a key or a payment callback", () => {

@@ -7,7 +7,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import http from "node:http";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -227,7 +227,9 @@ test("full handshake: initialize → initialized → tools/list → tools/call",
     assert.match(relist.result.tools.find((t) => t.name === "hello-noodle").description,
       /balance; last run \$0\.0012\.$/);
     const sidecar = JSON.parse(await readFile(join(outDir, "costs.json"), "utf8"));
-    assert.equal(sidecar["hello-noodle"].usd, 0.0012);
+    const [[key, record]] = Object.entries(sidecar);
+    assert.match(key, /^graph:v2:[a-f0-9]{64}$/);
+    assert.equal(record.usd, 0.0012);
 
     // -- tools/call: an author-optional input can be omitted — the run proceeds with an
     // empty value (local-only graph: text + text → join, no API traffic)
@@ -358,12 +360,56 @@ test("out dir defaults to ./nanoodle-out and media lands there", async () => {
   await new Promise((r) => child.once("exit", r));
   const files = await readdir(join(cwd, "nanoodle-out"));
   assert.ok(files.includes("costs.json"), "cost sidecar should land in the out dir too");
-  const media = files.filter((f) => f !== "costs.json");
+  const media = files.filter((f) => !["costs.json", "costs.json.lock"].includes(f));
   assert.equal(media.length, 1);
   assert.match(media[0], /^poster-Image-.*\.png$/);
 });
 
 /* ============================= run_noodle ============================= */
+
+test("colliding input names remain distinct in saved schemas, composed runs and pricing", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-input-names-"));
+  const graph = {
+    v: 1,
+    nodes: ["A B", "A@B", "A_B_2", "TITLE", "title@"].map((name, index) => ({
+      id: `input-${index}`, type: "text", name, fields: { text: "" },
+    })),
+    links: [],
+  };
+  await writeFile(join(dir, "colliding-inputs.json"), JSON.stringify(graph));
+  const srv = startServer({ graphs: dir, outDir: join(dir, "out") });
+  t.after(async () => {
+    await srv.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const list = await srv.request("tools/list");
+  const { inputSchema } = list.result.tools.find((tool) => tool.name === "colliding-inputs");
+  const inputs = { A_B: "one", A_B_3: "two", A_B_2: "three", TITLE: "four", title_2: "five" };
+  assert.deepEqual(Object.keys(inputSchema.properties), Object.keys(inputs));
+  assert.deepEqual(inputSchema.required, Object.keys(inputs));
+
+  const named = await srv.request("tools/call", { name: "colliding-inputs", arguments: inputs });
+  const composed = await srv.request("tools/call", { name: "run_noodle", arguments: { graph, inputs } });
+  for (const run of [named, composed]) {
+    assert.equal(run.error, undefined);
+    assert.equal(run.result.isError, undefined);
+    assert.deepEqual(run.result.content.slice(0, graph.nodes.length).map((block) => block.text), Object.values(inputs));
+  }
+
+  const price = async (values) => (await srv.request("tools/call", {
+    name: "price_noodle", arguments: { graph, inputs: values },
+  })).result.structuredContent.pricing.safety;
+  assert.equal((await price(inputs)).ok, true);
+  const { A_B_3, ...missing } = inputs;
+  assert.deepEqual((await price(missing)).refusals, [{ code: "BAD_INPUTS", message: 'missing required input: "A_B_3"' }]);
+
+  const conflicting = { ...inputs, "A@B": "different" };
+  const refused = await srv.request("tools/call", { name: "run_noodle", arguments: { graph, inputs: conflicting } });
+  assert.equal(refused.error.code, -32602);
+  assert.match(refused.error.message, /input "A_B_3" has conflicting values/);
+  assert.deepEqual((await price(conflicting)).refusals, [{ code: "BAD_INPUTS", message: 'input "A_B_3" has conflicting values' }]);
+});
 
 test("run_noodle is always listed, with a url-or-graph schema and the spend warning", async () => {
   const srv = startServer();
@@ -465,6 +511,25 @@ test("run_noodle: bad, internal, and unrunnable links come back as tool errors, 
   } finally {
     await srv.close();
   }
+});
+
+test("run_noodle reports a null node before catalog lookup or model dispatch", async t => {
+  const outDir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-null-node-"));
+  const srv = startServer({ outDir });
+  t.after(async () => {
+    await srv.close();
+    await rm(outDir, { recursive: true, force: true });
+  });
+  await srv.request("tools/list");
+  const before = apiRequests.length;
+  const graph = { nodes: [
+    { id: "llm", type: "llm", fields: { model: "test-model", prompt: "do not send" } },
+    null,
+  ], links: [] };
+  const response = await srv.request("tools/call", { name: "run_noodle", arguments: { graph } });
+  assert.equal(response.result.isError, true);
+  assert.match(response.result.content[0].text, /node at position 2 must be an object/);
+  assert.deepEqual(apiRequests.slice(before), []);
 });
 
 test("describeRunFailure: leads with the root-cause node, lists the cascade", async () => {
@@ -588,6 +653,48 @@ test("tool descriptions: the first comment node leads as the tool's intent", asy
   assert.equal(desc["only-comment"], `Just a note. ${TAIL}`);
 });
 
+test("a running MCP client sees observed costs committed by another server", async t => {
+  const outDir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-cost-refresh-"));
+  const reader = startServer({ outDir }), writer = startServer({ outDir });
+  t.after(async () => {
+    await Promise.all([reader.close(), writer.close()]);
+    await rm(outDir, { force: true, recursive: true });
+  });
+  const description = async () => (await reader.request("tools/list"))
+    .result.tools.find(tool => tool.name === "hello-noodle").description;
+
+  assert.doesNotMatch(await description(), /last run/);
+  const run = await writer.request("tools/call", { name: "hello-noodle", arguments: { Idea: "shared observation" } });
+  assert.equal(run.result.isError, undefined);
+  assert.match(await description(), /last run \$0\.0012/);
+  assert.match(await description(), /last run \$0\.0012/);
+  const changes = reader.messages.filter(message => message.method === "notifications/tools/list_changed");
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].id, undefined);
+});
+
+test("an unavailable sidecar does not block stdio listing or shutdown", { skip: process.platform === "win32" }, async t => {
+  const { loadTools } = await import("../src/tools.mjs");
+  const outDir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-unavailable-costs-"));
+  const costsPath = join(outDir, "costs.json");
+  const registry = await loadTools({ dirs: [FIXTURES], baseUrl: apiUrl, outDir });
+  const { costKey } = registry.tools.find(tool => tool.name === "hello-noodle");
+  await writeFile(costsPath, JSON.stringify({ [costKey]: { usd: 0.02, at: "2026-07-20T00:00:00Z" } }));
+  const reader = startServer({ outDir });
+  t.after(async () => {
+    const status = await reader.close();
+    await rm(outDir, { recursive: true, force: true });
+    assert.equal(status, 0);
+  });
+  const description = async () => (await reader.request("tools/list"))
+    .result.tools.find(tool => tool.name === "hello-noodle").description;
+  assert.match(await description(), /last run \$0\.02/);
+
+  await rm(costsPath);
+  execFileSync("mkfifo", [costsPath]);
+  assert.match(await description(), /last run \$0\.02/);
+});
+
 test("cost sidecar: a run records its price, re-renders the description, and notifies once", async () => {
   const { loadTools } = await import("../src/tools.mjs");
   const dir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-cost-"));
@@ -611,8 +718,9 @@ test("cost sidecar: a run records its price, re-renders the description, and not
   assert.match(reg.tools[0].description, /balance; last run \$0\.0012\.$/);
   assert.match(reg.listTools().find((t) => t.name === "chat").description, /last run \$0\.0012/);
   const sidecar = JSON.parse(await readFile(join(outDir, "costs.json"), "utf8"));
-  assert.equal(sidecar.chat.usd, 0.0012);
-  assert.match(sidecar.chat.at, /^\d{4}-\d{2}-\d{2}T/);
+  const record = sidecar[reg.tools[0].costKey];
+  assert.equal(record.usd, 0.0012);
+  assert.match(record.at, /^\d{4}-\d{2}-\d{2}T/);
 
   // same price again → description unchanged → no second notification
   await reg.callTool({ name: "chat", arguments: {} });
@@ -635,19 +743,19 @@ test("cost sidecar: a cheaper run keeps the worst cost on record as hiUsd", asyn
     ],
     links: [{ id: "l1", from: { node: "n1", port: "text" }, to: { node: "n2", port: "prompt" } }],
   }));
-  // a past run cost $0.02; the stub's next run charges only $0.0012
-  await writeFile(join(outDir, "costs.json"), JSON.stringify({ chat: { usd: 0.02, at: "2026-07-20T00:00:00Z" } }));
-
   const reg = await loadTools({ dirs: [dir], apiKey: "test-key", baseUrl: apiUrl, outDir });
+  const { costKey } = reg.tools[0];
+  // a past run cost $0.02; the stub's next run charges only $0.0012
+  await writeFile(join(outDir, "costs.json"), JSON.stringify({ [costKey]: { usd: 0.02, at: "2026-07-20T00:00:00Z" } }));
   await reg.callTool({ name: "chat", arguments: {} });
   let sidecar = JSON.parse(await readFile(join(outDir, "costs.json"), "utf8"));
-  assert.equal(sidecar.chat.usd, 0.0012);
-  assert.equal(sidecar.chat.hiUsd, 0.02, "the worst observed cost survives as the high-water mark");
+  assert.equal(sidecar[costKey].usd, 0.0012);
+  assert.equal(sidecar[costKey].hiUsd, 0.02, "the worst observed cost survives as the high-water mark");
 
   // and it survives further cheap runs
   await reg.callTool({ name: "chat", arguments: {} });
   sidecar = JSON.parse(await readFile(join(outDir, "costs.json"), "utf8"));
-  assert.equal(sidecar.chat.hiUsd, 0.02);
+  assert.equal(sidecar[costKey].hiUsd, 0.02);
 });
 
 test("cost sidecar: rendering — zero-trimming, tiny costs, inexact '+', corrupt file ignored", async () => {
@@ -662,11 +770,13 @@ test("cost sidecar: rendering — zero-trimming, tiny costs, inexact '+', corrup
     ],
     links: [{ id: "l1", from: { node: "n1", port: "text" }, to: { node: "n2", port: "prompt" } }],
   }));
-  const load = async () => (await loadTools({ dirs: [dir], apiKey: "test-key", outDir })).tools[0].description;
+  const load = () => loadTools({ dirs: [dir], apiKey: "test-key", outDir });
+  const { costKey } = (await load()).tools[0];
+  const description = async () => (await load()).tools[0].description;
   const at = "2026-07-19T00:00:00.000Z";
   const withRec = async (rec) => {
-    await writeFile(join(outDir, "costs.json"), JSON.stringify({ chat: rec }));
-    return load();
+    await writeFile(join(outDir, "costs.json"), JSON.stringify({ [costKey]: rec }));
+    return description();
   };
 
   assert.match(await withRec({ usd: 0.02, at }), /; last run \$0\.02\.$/);       // 0.0200 → trailing zeros trimmed
@@ -680,9 +790,9 @@ test("cost sidecar: rendering — zero-trimming, tiny costs, inexact '+', corrup
 
   // corrupt or junk sidecars are ignored, never fatal
   await writeFile(join(outDir, "costs.json"), "{not json");
-  assert.ok(!(await load()).includes("last run"));
-  await writeFile(join(outDir, "costs.json"), JSON.stringify({ chat: { usd: "expensive", at } }));
-  assert.ok(!(await load()).includes("last run"));
+  assert.ok(!(await description()).includes("last run"));
+  await writeFile(join(outDir, "costs.json"), JSON.stringify({ [costKey]: { usd: "expensive", at } }));
+  assert.ok(!(await description()).includes("last run"));
 });
 
 /* ========================= multiple --graphs dirs ========================= */

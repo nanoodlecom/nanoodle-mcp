@@ -27,7 +27,7 @@
  *
  * API key: NANOGPT_API_KEY env var, --key <key>, or --env-file <path> (.env-style file).
  * Precedence: --key > --env-file > NANOGPT_API_KEY (same as the nanoodle CLI).
- * NANOGPT_BASE_URL overrides the default https://api.nano-gpt.com.
+ * NANOGPT_BASE_URL overrides the default https://nano-gpt.com.
  *
  * Wallet mode (accountless x402, used only when no API key is set):
  * NANO_PRIVATE_KEY (64-hex secret key) or NANO_SEED (64-hex seed, account 0), from the
@@ -55,6 +55,7 @@ import { writePrivateStateSync } from "../src/private-state.mjs";
 import { createServiceLifecycle, moneyStateStatus } from "../src/service-lifecycle.mjs";
 import { createMoneyLog } from "../src/money-log.mjs";
 import { verifyStartupState } from "../src/startup-state.mjs";
+import { createMarketRateReader } from "../src/market-rates.mjs";
 /*
  * src/wallet.mjs and src/gate.mjs are the ONLY modules that reach `nanocurrency`,
  * and they load on demand (see loadWalletMod / loadGateMod below). `nanocurrency`
@@ -85,7 +86,7 @@ function usage(code = 1) {
                  customers' generations), off in stdio mode (local files are yours to keep).
                  Only media artifacts are ever deleted — never costs.json/gate-state.json/usage.jsonl
   --key K        NanoGPT API key (defaults to NANOGPT_API_KEY)
-  --env-file p   read NANOGPT_API_KEY / NANO_SEED / NANO_PRIVATE_KEY / NEAR_PRIVATE_KEY from a .env-style file
+  --env-file p   read NanoGPT API keys and Nano / NEAR wallet secrets from a .env-style file
                  (--key wins over its NANOGPT_API_KEY if both given)
   --nano-rpc u   Nano RPC node(s) for wallet reads/publishes, comma-separated,
                  tried in order with failover so one throttling node can't end a
@@ -157,6 +158,17 @@ Paid in NEAR (custom workflows too; see docs/near-payments.md):
                      (at most once per 15s); SIGHUP re-reads NEAR_USD / NEAR_SWAP_SPREAD_BPS
                      from --env-file and refetches
 
+Paid in NanoUSD (its own route; see docs/nanusd-payments.md):
+  --nanusd-serve [h:]p second HTTP listener serving the NanoUSD front door (NANUSD_SERVE)
+  --nanusd-public-url u public origin for that listener (NANUSD_PUBLIC_URL), e.g.
+                     https://nanusd.nanoodle.com; requires --nanusd-serve
+                     The door serves its front page and llms.txt as soon as it is
+                     configured, but the rail stays OFF until NANOODLE_NANUSD_ENABLED=1
+                     with NANUSD_RPC_URL and NANUSD_MERCHANT_SEED (or NANUSD_MERCHANT_KEY)
+                     set — while off, /nanusd/health answers 503 {active:false} and no
+                     tool can be paid. The merchant secret is env/--env-file only,
+                     never a command-line value, never logged.
+
 No API key? Set NANO_SEED or NANO_PRIVATE_KEY (env or --env-file) to run accountless:
 each call's HTTP 402 invoice is paid in Nano (XNO) from that wallet via x402.
 Use a dedicated wallet with a small balance — it doubles as your spend cap.
@@ -176,6 +188,7 @@ async function main() {
   let nearMerchantFlag = null, nearNetworkFlag = null, nearRpcFlag = null, nearKeyFile = null, nearUsdFlag = null, nearMaxDepositFlag = null;
   let nearSpreadFlag = null, nearQuoteTtlFlag = null, nearRefreshFlag = null;
   let nearServeFlag = null, nearPublicFlag = null;
+  let nanusdServeFlag = null, nanusdPublicFlag = null;
   let i = 0;
   const val = (flag) => {
     const v = argv[++i];
@@ -204,6 +217,8 @@ async function main() {
     else if (a === "--near-merchant") nearMerchantFlag = val("--near-merchant");
     else if (a === "--near-serve") nearServeFlag = val("--near-serve");
     else if (a === "--near-public-url") nearPublicFlag = val("--near-public-url");
+    else if (a === "--nanusd-serve") nanusdServeFlag = val("--nanusd-serve");
+    else if (a === "--nanusd-public-url") nanusdPublicFlag = val("--nanusd-public-url");
     else if (a === "--near-network") nearNetworkFlag = val("--near-network");
     else if (a === "--near-rpc") nearRpcFlag = val("--near-rpc");
     else if (a === "--near-key-file") nearKeyFile = val("--near-key-file");
@@ -278,6 +293,31 @@ async function main() {
       console.error("--near-public-url (NEAR_PUBLIC_URL) must be an HTTP(S) origin and needs --near-serve"); usage();
     }
   }
+  // NanoUSD door: its own listener, its own route — never composed with
+  // NEAR (the rail router still seats exactly one composition rail on the
+  // main listener; this door wraps the registry with the NanoUSD gate
+  // directly). Config only: the rail flag ships OFF (see src/nanusd/host.mjs).
+  const nanusdServeSpec = nanusdServeFlag ?? process.env.NANUSD_SERVE ?? null;
+  const nanusdPublicUrl = nanusdPublicFlag ?? process.env.NANUSD_PUBLIC_URL ?? null;
+  let nanusdServeHost = "127.0.0.1", nanusdServePort = null;
+  if (nanusdServeSpec !== null) {
+    const m = String(nanusdServeSpec).match(/^(?:([^:]+):)?(\d+)$/);
+    if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535 || !nanusdPublicUrl) {
+      console.error("--nanusd-serve (NANUSD_SERVE) needs [host:]port (1-65535) and --nanusd-public-url (NANUSD_PUBLIC_URL)"); usage();
+    }
+    nanusdServeHost = m[1] || nanusdServeHost;
+    nanusdServePort = Number(m[2]);
+    if (nanusdServePort === servePort && nanusdServeHost === serveHost) { console.error("--nanusd-serve must use a different listener from --serve"); usage(); }
+    if (nearServePort && nanusdServePort === nearServePort && nanusdServeHost === nearServeHost) { console.error("--nanusd-serve must use a different listener from --near-serve"); usage(); }
+  }
+  if (nanusdPublicUrl != null) {
+    let u;
+    try { u = new URL(nanusdPublicUrl); } catch { /* rejected below */ }
+    if (!nanusdServePort || !u || !["https:", "http:"].includes(u.protocol) || u.username || u.password || u.pathname !== "/" || u.search || u.hash) {
+      console.error("--nanusd-public-url (NANUSD_PUBLIC_URL) must be an HTTP(S) origin and needs --nanusd-serve"); usage();
+    }
+  }
+
   let nearQuoteTtlMin = 30, nearRefreshS = 60;
   if (nearMode) {
     if (serveSpec === null) { console.error("--near-merchant only makes sense with --serve (NEAR payments are for a hosted server)"); usage(); }
@@ -314,6 +354,7 @@ async function main() {
 
   // key precedence: --key > --env-file > NANOGPT_API_KEY (mirrors the nanoodle CLI)
   let apiKey = keyFlag ?? process.env.NANOGPT_API_KEY;
+  let backupKey = process.env.NANOGPT_FALLBACK_API_KEY?.trim();
   // wallet material: --env-file > environment; never argv (it leaks via `ps`)
   let nanoSeed = process.env.NANO_SEED, nanoKey = process.env.NANO_PRIVATE_KEY;
   let workUrl = workRpcFlag || process.env.NANO_WORK_URL || null;
@@ -328,7 +369,9 @@ async function main() {
       return m ? m[1].trim() : undefined;
     };
     const fileKey = entry("NANOGPT_API_KEY");
+    const fileBackupKey = entry("NANOGPT_FALLBACK_API_KEY");
     if (fileKey && keyFlag == null) apiKey = fileKey;
+    backupKey = fileBackupKey ?? backupKey;
     nanoSeed = entry("NANO_SEED") ?? nanoSeed;
     nanoKey = entry("NANO_PRIVATE_KEY") ?? nanoKey;
     if (!workRpcFlag) workUrl = entry("NANO_WORK_URL") ?? workUrl;
@@ -338,8 +381,8 @@ async function main() {
     if (nearUsdFlag == null) nearUsdText = entry("NEAR_USD") ?? nearUsdText;
     if (nearSpreadFlag == null) nearSpreadText = entry("NEAR_SWAP_SPREAD_BPS") ?? nearSpreadText;
     if (nearMode && nearUsdText != null) positive("--near-usd (NEAR_USD)", nearUsdText);
-    if (!fileKey && entry("NANO_SEED") === undefined && entry("NANO_PRIVATE_KEY") === undefined && !(nearMode && /^\s*(?:export\s+)?NEAR_PRIVATE_KEY\s*=/m.test(envText))) {
-      console.error(`--env-file: no NANOGPT_API_KEY, NANO_SEED, or NANO_PRIVATE_KEY entry in ${envFile}`);
+    if (!fileKey && !fileBackupKey && entry("NANO_SEED") === undefined && entry("NANO_PRIVATE_KEY") === undefined && !(nearMode && /^\s*(?:export\s+)?NEAR_PRIVATE_KEY\s*=/m.test(envText))) {
+      console.error(`--env-file: no NanoGPT API key or wallet credential entry in ${envFile}`);
       process.exit(1);
     }
   }
@@ -373,6 +416,10 @@ async function main() {
       });
     }
     const paidFunding = serveSpec !== null && (chargeUsd != null || nearMode);
+    if (backupKey && (!paidFunding || apiKey || !(nanoKey || nanoSeed))) {
+      console.error("nanoodle-mcp: NANOGPT_FALLBACK_API_KEY requires hosted payments and a Nano wallet as the primary model funding source");
+      process.exit(1);
+    }
     const marketEnabled = serveSpec !== null && !!(process.env.MARKET_AGENTS_FILE || process.env.MARKET_AGENT_TOKEN_FILE || process.env.MARKET_AGENT_TOKEN);
     // A configured rail/worker that failed initialization cannot qualify a
     // maintenance handoff. Runtime funding still observes the active writers.
@@ -502,6 +549,8 @@ async function main() {
       dirs: graphDirs,
       apiKey,
       payment: wallet && !apiKey ? wallet.payment : undefined,
+      backupKey,
+      authorizeBackup: wallet?.ops.authorizeBackup,
       baseUrl: process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN,
       outDir: resolvedOut,
       publicBase: serveSpec !== null ? publicBase : null,
@@ -589,6 +638,7 @@ async function main() {
         name: "nanoodle-mcp",
         version: pkg.version,
         listTools: () => registry.listTools(),
+        refreshCosts: registry.refreshCosts,
         // strip the gate-facing sidecars (costUsd, costExact, textOutput) — stdio clients get pure MCP content
         callTool: (params, ctx) => registry.callTool(params, ctx).then(({ costUsd, costExact, textOutput, ...r }) => r),
       });
@@ -617,6 +667,15 @@ async function main() {
     let instructions;
     let paymentNote = null;
     let nearInfo = null;
+    const catalogOrigin = process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN;
+    // The public NanoGPT hosts retired XNO x402. An alternate configured
+    // provider may still offer an invoice rate.
+    const probeInvoiceRate = !["api.nano-gpt.com", "nano-gpt.com"].includes(URL.parse(catalogOrigin)?.hostname);
+    const marketRates = createMarketRateReader({
+      stateFile: paidFunding ? join(canonicalStatePath(resolvedOut), "last-market-rates.json") : null,
+      assertWriter: () => writerLocks.assertHeld(),
+      log: line => console.error("nanoodle-mcp: " + line),
+    });
     const nearHealth = nearMode ? { merchant: nearMerchant, network: nearNetwork } : null;
     if (nearMode) {
       try {
@@ -624,10 +683,10 @@ async function main() {
           registry, merchant: nearMerchant, network: nearNetwork, rpcFlag: nearRpcFlag, keyFile: nearKeyFile,
           envText, envFile, usdText: nearUsdText, usdFlag: nearUsdFlag != null, spreadText: nearSpreadText, spreadFlag: nearSpreadFlag != null,
           xnoUsdText: xnoUsdFlag, quoteTtlMin: nearQuoteTtlMin, refreshS: nearRefreshS,
-          modelPayment: apiKey ? "api_key" : wallet ? "wallet" : null,
+          modelPayment: apiKey ? "api_key" : backupKey ? "wallet_with_key_backup" : wallet ? "wallet" : null,
           nanoOps: wallet?.ops,
           fundingSources, maintenance,
-          requireExistingState: requiredState?.requireExisting === true,
+          requireExistingState: requiredState?.requireExisting === true, probeInvoiceRate, marketRates,
           assertWriter: () => writerLocks.assertHeld(),
           maxDepositUsd: nearMaxDeposit, outDir: resolvedOut, publicBase: nearPublicUrl?.replace(/\/+$/, "") || publicBase, dual: chargeUsd != null,
         });
@@ -673,6 +732,7 @@ async function main() {
         validate: (p) => registry.prepareCall(p),
         xnoUsd,
         oracleBase: process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN,
+        probeInvoiceRate, marketRates,
         wsUrl: nanoWs,
         publicBase,
         // In-flight money (pending quotes, queued refunds) survives restarts here.
@@ -759,6 +819,7 @@ async function main() {
       name: "nanoodle-mcp",
       version: pkg.version,
       listTools,
+      refreshCosts: registry.refreshCosts,
       callTool,
       instructions,
       gate,
@@ -782,6 +843,7 @@ async function main() {
         httpServers.push(await serveHttp({
           host: nearServeHost, port: nearServePort, name: "nanoodle-mcp", version: pkg.version,
           listTools: near ? near.wrapped.listTools : () => [],
+          refreshCosts: registry.refreshCosts,
           callTool: near ? near.wrapped.callTool : unavailable,
           instructions: near ? near.nearInstructions : unavailable().content[0].text,
           paymentNote: near ? near.nearPaymentNote : unavailable().content[0].text,
@@ -797,6 +859,42 @@ async function main() {
       } catch (e) {
         console.error(`nanoodle-mcp: NEAR endpoint ${nearPublicUrl} could not listen on ${nearServeHost}:${nearServePort}: ${e.message}`);
         console.error("nanoodle-mcp: the primary MCP listener remains available; fix --near-serve and restart to enable the second endpoint.");
+      }
+    }
+    if (nanusdServePort) {
+      // The NanoUSD door: front page + llms.txt as soon as it is configured;
+      // the gate exists only when the rail flag and config turn it on
+      // (src/nanusd/host.mjs). A door problem never takes the other
+      // endpoints down.
+      try {
+        const { nanusdConfig, createNanusdDoor } = await import("../src/nanusd/host.mjs");
+        const nanusdEnv = { ...process.env };
+        if (envText) {
+          const entry = (name) => { const m = envText.match(new RegExp(`^${name}\\s*=\\s*"?([^"\\n]+)"?`, "m")); return m ? m[1].trim() : undefined; };
+          for (const name of ["NANUSD_RPC_URL", "NANUSD_MERCHANT_SEED", "NANUSD_MERCHANT_KEY", "NANUSD_MERCHANT", "NANOODLE_NANUSD_ENABLED", "NANUSD_OPENING_DEPOSIT_USD"]) {
+            const v = entry(name); if (v !== undefined) nanusdEnv[name] = v;
+          }
+        }
+        const doorConfig = nanusdConfig({ serveSpec: nanusdServeSpec, publicUrl: nanusdPublicUrl, env: nanusdEnv });
+        // Cost forecasts so the door's first quotes price off the catalog, like the charge gate's.
+        await attachEstimates(registry, { baseUrl: catalogOrigin, log: (line) => console.error("nanoodle-mcp: " + line) }).catch(() => {});
+        const door = await createNanusdDoor({ registry, config: doorConfig, stateDir: resolvedOut, log: (line) => console.error("nanoodle-mcp: " + line) });
+        const unavailable = () => ({ content: [{ type: "text", text: `NanoUSD payments are not active on this door yet (${door.reason || "the rail is off"}). The front door is open for information; the paying endpoints are the Nano and NEAR doors today.` }], isError: true });
+        httpServers.push(await serveHttp({
+          host: nanusdServeHost, port: nanusdServePort, name: "nanoodle-mcp", version: pkg.version,
+          listTools: door.wrapped ? door.wrapped.listTools : () => [],
+          refreshCosts: registry.refreshCosts,
+          callTool: door.wrapped ? door.wrapped.callTool : unavailable,
+          instructions: door.instructions || "NanoUSD payments are in preparation on this door — live settlement is not open yet.",
+          nanusdGate: door.gate, nanusdHealth: door.health, nanusdSite: true,
+          toolInfo: registry.tools, costs: registry.costs, outDir: resolvedOut,
+          publicBase: nanusdPublicUrl.replace(/\/+$/, ""),
+          log: (...a) => console.error(...a),
+        }));
+        console.error(`nanoodle-mcp: NanoUSD endpoint ${nanusdPublicUrl}/mcp on ${nanusdServeHost}:${nanusdServePort} — ${door.active ? `rail ACTIVE, paid in NanoUSD to ${door.merchant}` : `door open, rail OFF (${door.reason})`}`);
+      } catch (e) {
+        console.error(`nanoodle-mcp: NanoUSD endpoint ${nanusdPublicUrl} could not start: ${e.message}`);
+        console.error("nanoodle-mcp: the other endpoints remain available; fix the NANUSD_* setting above and restart to enable the door.");
       }
     }
     console.error(`nanoodle-mcp: MCP over HTTP on http://${serveHost}:${servePort}/mcp` +
@@ -878,7 +976,7 @@ async function startMarketWorkerInServer({ apiKey, wallet, marketWebhook, creato
  */
 async function startNearMode({
   registry, merchant, network, rpcFlag, keyFile, envText, envFile, usdText, usdFlag, spreadText, spreadFlag, xnoUsdText,
-  quoteTtlMin, refreshS, modelPayment, nanoOps, fundingSources, maxDepositUsd, outDir, publicBase, dual,
+  quoteTtlMin, refreshS, modelPayment, nanoOps, fundingSources, maxDepositUsd, outDir, publicBase, dual, probeInvoiceRate, marketRates,
   requireExistingState = false, maintenance = null,
   assertWriter = () => {},
 }) {
@@ -953,14 +1051,15 @@ async function startNearMode({
   } catch (e) { fail(e.message); }
   // NEAR/USD, XNO/USD and the swap rate derived from them. When runs are paid
   // from the Nano wallet, XNO/USD is required to quote; with an API key it is informational.
+  const walletFundsModels = modelPayment === "wallet" || modelPayment === "wallet_with_key_backup";
   let rates;
   try {
     rates = near.createNearRates({
-      nearUsd: usdText, xnoUsd: xnoUsdText, spreadBps: spreadText, xnoRequired: modelPayment === "wallet",
-      refreshMs: refreshS * 1000, nanoGptBase: process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN, log,
+      nearUsd: usdText, xnoUsd: xnoUsdText, spreadBps: spreadText, xnoRequired: walletFundsModels,
+      refreshMs: refreshS * 1000, nanoGptBase: process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN, probeInvoiceRate, marketRates, log,
     });
   } catch (e) { fail(e.message); }
-  await rates.start(); // first fetch before serving, so the first quote is warm (bounded by the fetch timeouts)
+  await rates.start(); // Load saved rates or wait for the first bounded fetch.
   // SIGHUP: re-read pinned values from --env-file (a flag still wins) and refetch the live ones.
   process.on("SIGHUP", async () => {
     let values = rates.config;
@@ -1003,7 +1102,7 @@ async function startNearMode({
   const { createAuthorPayouts } = await import("../src/author-payouts.mjs");
   const authorPayouts = nanoOps ? createAuthorPayouts({ ledger, ops: nanoOps, log, usage, maintenance,
     marketPayoutMatches: payout => fundingSources?.marketPayoutMatches(payout) ?? true }) : null;
-  const fundRun = modelPayment === "wallet" || modelPayment === "api_key" ? nanoOps?.withFunding ?? null : null;
+  const fundRun = walletFundsModels || modelPayment === "api_key" ? nanoOps?.withFunding ?? null : null;
   const creatorReservations = modelPayment === "api_key" && fundRun !== null;
   let watcher = null;
   const gate = createNearGate({
@@ -1020,6 +1119,8 @@ async function startNearMode({
   // Explicit recovery of recorded obligations; no new workflows are admitted.
   if (maintenance) await maintenance.recover(() => gate.resume());
   else await gate.resume(); // interrupted runs are refunded, never re-run
+  const resultSweep = setInterval(gate.pruneResults, 60_000);
+  resultSweep.unref();
   watcher = near.createNearWatcher({
     rpc, ledger, merchantId: merchant, pendingQuotes: gate.pendingQuotes,
     observeTransfer: gate.observeTransfer, log, tokenContracts: [usdcToken], maintenance,

@@ -56,6 +56,15 @@ about 0.000045 NEAR per transfer make a deposit and refund per call practical. T
 x402: there is no HTTP 402 and no facilitator, only an in-band MCP quote paid by a plain
 transfer. Design and threat model: [docs/near-payments.md](docs/near-payments.md).
 
+**How NanoUSD fits (in preparation — not live).** A third, separate route at
+nanusd.nanoodle.com will take NanoUSD (NANUSD): a USD-pegged asset on its own
+Nano-protocol network (accounts start with `usd_`), issued by Nanswap against
+USDC reserves — not a token on Nano, and not USDC. Its gate is an instance of
+the shared payment route (`src/pay/route-core.mjs`) with its own adapter
+(`src/nanusd/`), the same quote → settle → change lifecycle as the other
+rails, with the rate locked at the 1:1 peg so no oracle is involved. Design:
+[docs/nanusd-payments.md](docs/nanusd-payments.md).
+
 **Status.**
 - Offline: the whole payment flow passes against a local NEAR chain stand-in and a local
   NanoGPT stand-in (35 checks), and the market worker passes against a local market
@@ -400,9 +409,11 @@ key) and its raw **graph JSON** at `/graph/<tool>.json`. The page also spells
 out the economics (deposits settle at metered cost + 20%; the markup is the
 author's cut on graphs that name a payout address, and the operator's on the
 rest, and the page says which of yours do) and how to self-host — this server, the editor, and the
-executor are MIT ([licensing](#licensing)). Generated media is served
-back under unguessable `/out/…` URLs (small images also ride inline in the
-tool result). Runs themselves are **not logged**: free serve mode keeps no
+executor are MIT ([licensing](#licensing)). Generated media comes back as an
+unguessable `/out/…` URL. Download that URL when handing off the original file
+to another tool. Images up to 1,500,000 bytes also come back as a base64 image
+block for display. A 1,200,000-byte PNG takes 1,600,000 bytes in base64 before MCP
+adds the rest of the response. Runs themselves are **not logged**: free serve mode keeps no
 record of who called what, and charge mode keeps only a payments ledger (money
 events, never run telemetry — see below).
 
@@ -496,21 +507,23 @@ is issued (nobody pays for a typo), and `run_noodle` is withdrawn in Nano charge
 mode; NEAR mode prices and sells it, custom graphs included — see
 [Pay with NEAR](#pay-with-near--run-custom-workflows).
 
-Pricing: `--charge-usd` sets the **ceiling** deposit, and the opening quote
-for a tool that has never run. Once a tool has run, its deposit tracks its
-real cost automatically: quotes become twice the settle price (worst observed
-metered cost + 20%, from the `costs.json` sidecar), ceiled to a whole cent
-with a 1¢ floor — a tool that meters $0.004 quotes a $0.01 deposit, not the
-flat ceiling. Size the ceiling generously; over-covering costs callers
-nothing since the difference comes back as change, while an under-sized
-deposit means runs can cost more than was collected and *you* eat the
-difference (the gate warns at startup when a graph's deposit is below its
-last observed cost + 20%). The gate prefers the exact raw-XNO/USD pair from
-an unpaid NanoGPT invoice. It refreshes the rate after 60 seconds and can
-keep using that observation for up to five minutes during an outage.
-CoinGecko and Kraken provide timestamped XNO/USD fallbacks within the same
-freshness limit. `GET /rates/nano` checks the rate the Nano checkout would
-use. `--xno-usd` pins an operator-configured rate. Set per-graph overrides in
+For unpinned tools, the Nano deposit uses the higher of the catalog forecast
+and the observed cost high-water mark used for pricing. The gate adds 20%,
+applies a 2× variance multiplier (1.25× for a deterministic forecast that
+covers observed costs), and rounds up to a whole cent. `--charge-usd` sets
+the opening deposit when neither cost signal is available and the minimum
+when a forecast only covers some priced nodes. Inexact runs preserve earlier
+exact pricing observations for the same workflow and provider. The operator
+absorbs any overrun. The gate prefers the exact raw-XNO/USD pair from
+an unpaid NanoGPT invoice. It tries to refresh the rate every 60 seconds and
+keeps quoting with the last verified observation during an outage, including
+after a restart. It retains that observation's original timestamp.
+CoinGecko, Kraken trades, Kraken's order book, and CoinPaprika provide
+timestamped XNO/USD fallbacks. A new observation must be less than five minutes
+old to replace the saved rate. The order book
+requires a recent bid and ask with a spread of at most 2.5%. `GET /rates/nano`
+checks the rate the Nano checkout would use. `--xno-usd` pins an
+operator-configured rate. Set per-graph overrides in
 the top-level block shown below.
 
 ```json
@@ -518,7 +531,10 @@ the top-level block shown below.
 ```
 
 **humanize-comment** quotes each request on its own. The quote is built from the draft,
-context, guidance, and `maxChars` actually sent. Each call's `max_tokens` is
+context, guidance, and `maxChars` actually sent. The optional `keep` array accepts
+up to **eight** verbatim strings, each 1–500 Unicode characters. Every occurrence
+of each string in the draft is protected. A ninth entry is rejected before charging.
+Each call's `max_tokens` is
 sized from that request: `maxChars`, or the draft's length when `maxChars` is
 omitted, plus a small slack. The decider also reserves tokens for its ranking JSON and for GLM reasoning, which shares that max_tokens budget. Tokens are estimated at about 3.5 bytes each; the draft, context, and guidance the decider reads are priced at 2.5 bytes per token, so its estimate grows with context length. Until the decider starts, a hosted run admits a writer, fallback, or re-ask only if it fits the deposit with the decider's estimated cost still counted. That estimate is admission headroom, not money set aside, so it makes a skipped decider less likely but does not rule it out. The
 priced worst case is every writer once, one extra retry, the decider, and a second decider pass when
@@ -648,6 +664,14 @@ payments, sends refunds and author payouts, and — if you don't set an API
 key — also pays NanoGPT per call via x402, making the whole service
 nano-in/nano-out. With an API key, runs spend from the key and the wallet only
 handles the customer side.
+
+For hosted wallet-funded MCP workflows, set `NANOGPT_FALLBACK_API_KEY` in the
+service's secret environment or `--env-file` to add a funded NanoGPT account as
+a backup. Leave `NANOGPT_API_KEY` unset to keep the Nano wallet first. For
+synchronous model requests, Nanoodle uses the backup only when an initial,
+priced x402 quote offers a different payment method. Both methods draw from
+the run's approved USD budget. Customer checkout and refunds still use the
+configured payment rail.
 
 ### Payment detection
 
@@ -927,6 +951,11 @@ baseline. It does not create a quote, run inference or list the editor's full
 inventory. Before quoting a run, pass the actual graph, settings and inputs to
 `price_noodle`.
 
+For a rigged model or a sprite animation, call `noodle_guide` with
+`{"node_type":"slice-3d"}` or `{"node_type":"sprite-stack-render"}`. The guide
+includes ports, settings, pose playback and a wired example. Use the editor
+or a local executor to run these media transforms. [Slice 3D example](https://nanoodle.com/guide/examples/slice-3d)
+
 ## Pay with NEAR / run custom workflows
 
 A server started with `--near-merchant` sells workflow runs for **NEAR**, with
@@ -1152,8 +1181,8 @@ should send from its key.
 | `--near-rpc <url[,url]>` | `NEAR_RPC_URL` | fastnear's public RPC, then near.org's | RPC endpoint(s) you trust to report finality, tried in order with failover. The shared watcher detects exact transfers through finalized account changes and receipt-to-transaction lookup; no node or indexer is needed. |
 | | `NEAR_ARCHIVE_RPC_URL` | off | Optional comma-separated archival peers for transaction hashes, historical block hashes and receipt discovery. Choose peers you trust for finality. The primary pool handles broadcasts, current account reads and the finalized chain tip. |
 | `--near-key-file <path>` | `NEAR_PRIVATE_KEY` (env or `--env-file`) | required | The merchant's full-access key: `ed25519:…` in the env, or a JSON key file with `account_id`, `public_key` and `private_key` (legacy near-cli credentials, or what `scripts/near-testnet-accounts.mjs` writes). near-cli-rs key files have no `account_id`; use `NEAR_PRIVATE_KEY` for those. Never accepted on argv, never logged. |
-| `--near-usd <n>` | `NEAR_USD` (env or `--env-file`) | live (CoinGecko, 60 s cache) | Pin the NEAR/USD rate. Without a fresh live rate the server stops quoting rather than guess. |
-| `--xno-usd <n>` | | live (NanoGPT x402 invoices, then CoinGecko or Kraken) | Pin the XNO/USD rate (the same flag the Nano charge mode uses). Required to quote when the server pays NanoGPT from its Nano wallet. Informational with an API key. |
+| `--near-usd <n>` | `NEAR_USD` (env or `--env-file`) | live (CoinGecko, Kraken, or CoinPaprika, 60 s cache) | Pin the NEAR/USD rate. The last verified price is used when a live feed cannot update it. |
+| `--xno-usd <n>` | | live (NanoGPT x402 invoices, then public market feeds) | Pin the XNO/USD rate (the same flag the Nano charge mode uses). Required to quote when the server pays NanoGPT from its Nano wallet. Informational with an API key. |
 | `--near-swap-spread-bps <n>` | `NEAR_SWAP_SPREAD_BPS` (env or `--env-file`) | `0` | Swap margin, 0–2000 basis points: NEAR amounts are computed at a NEAR/USD rate that much worse for the caller, to cover swapping NEAR to XNO. |
 | `--near-quote-ttl-min <n>` | `NEAR_QUOTE_TTL_MIN` | `30` | Quote lifetime, 1–120 minutes; the quote's rates stay locked for all of it. |
 | `--near-rates-refresh-s <n>` | `NEAR_RATES_REFRESH_S` | `60` | Background refresh of live rates; `0` turns the timer off. |
@@ -1298,8 +1327,8 @@ neither are the built-in tools.
   a provider can still bill more than the catalog suggests (for example a reasoning
   model's hidden tokens); the charge is capped at the deposit and the operator
   absorbs the rest.
-- Text results stay in memory only; a replay after a restart returns the receipt
-  and says the text was not kept.
+- NEAR and USDC checkout text results remain available through the original
+  payment link for 24 hours, including across restarts.
 - Wallet payments have a pay page and monitoring stream. Exact transfers are
   detected automatically through RPC; unmatched payments need explicit confirmation.
 - A transfer for a quote that expired more than an hour earlier is not refunded
@@ -1326,12 +1355,20 @@ e.g. *"Renders a product mockup image from a one-line feature description."*
 Long text is truncated to 200 characters and whitespace is collapsed, so write
 for one line. Graphs without a comment just get the node chain, as before.
 
-After each successful run the tool's real cost is recorded in
-`<out>/costs.json` (a small `{tool: {usd, at}}` sidecar next to your media
-outputs) and folded into the description as `last run $X` — observed, not
-estimated. The server announces the change with a
-`notifications/tools/list_changed` notification, so MCP clients that honor it
-show updated prices mid-session; others catch up on restart.
+After each successful run the server records the tool's observed cost in
+`<out>/costs.json` and includes it in the tool description as `last run $X`.
+The stdio server announces description changes with a
+`notifications/tools/list_changed` notification. A fresh `tools/list` request
+reads committed observations, including updates from other MCP processes that
+share the output directory. The HTTP landing page and new Nano quotes also
+read those observations. Saved-workflow costs follow the executable workflow
+definition across files and tool names when they use the same provider base URL.
+Built-in tools also track costs by provider. Equivalent URLs share history, and
+different API path prefixes have separate histories. Older records without a
+workflow or provider identity remain in the sidecar for reference. Tools start
+a new observed history when no record matches both identities.
+MCP processes sharing a local output directory coordinate cost updates with
+`costs.json.lock`. Leave that file in place while the processes are running.
 
 ## Limitations
 

@@ -1,7 +1,7 @@
 /**
  * NEAR-rail rates service (src/near/rates.mjs): NEAR/USD, XNO/USD, the derived
  * swap rate, the swap margin, TTL, the background timer, forced refresh and
- * its rate limit, fail-closed staleness and the SIGHUP-style reload. Offline:
+ * its rate limit, last verified prices and the SIGHUP-style reload. Offline:
  * every fetch is a local function.
  */
 import { test } from "node:test";
@@ -10,6 +10,7 @@ import {
   createNearRates, COINGECKO_RATES_URL, parseSpreadBps, spreadPair, ratioDecimal, bpsPercent,
 } from "../src/near/rates.mjs";
 import { createNearUsdRate } from "../src/near/rate.mjs";
+import { createMarketRateReader } from "../src/market-rates.mjs";
 import { usdToYocto, settleYocto, depositYocto } from "../src/near/amount.mjs";
 
 const CG = '{"near":{"usd":3.64,"last_updated_at":1794262198},"nano":{"usd":0.8,"last_updated_at":1794262190}}';
@@ -34,6 +35,43 @@ function net({ cg = [{ text: CG_UNSTAMPED }], probe = [{ status: 402, json: PROB
 }
 
 const noTimer = { refreshMs: 0 };
+
+test("hosted rates share a market fetch and skip the retired invoice probe", async () => {
+  const { fetch, calls } = net({ cg: [{ text: CG }] });
+  const marketRates = createMarketRateReader({ fetch });
+  const r = createNearRates({ fetch, now: () => CG_NOW, probeInvoiceRate: false, marketRates, ...noTimer });
+  const [quoteRate, market] = await Promise.all([r.current(), marketRates.coingecko()]);
+  assert.equal(quoteRate.xnoUsd, market.nano.usd);
+  assert.equal(quoteRate.xnoSource, "coingecko");
+  assert.equal(calls.cg, 1);
+  assert.equal(calls.probe, 0);
+});
+
+test("a NEAR quote uses either fresh backup during a CoinGecko outage", async () => {
+  for (const source of ["kraken", "coinpaprika"]) {
+    let at = CG_NOW;
+    const fetch = async url => {
+      if (url === COINGECKO_RATES_URL) return new Response(null, { status: 429 });
+      if (url === "https://api.kraken.com/0/public/Trades?pair=NEARUSD&count=1") {
+        const tradeAt = source === "kraken" ? CG_NOW : CG_NOW - 300_000;
+        return Response.json({ error: [], result: { NEARUSD: [["3.11510", "14.677", tradeAt / 1000]] } });
+      }
+      assert.equal(url, "https://api.coinpaprika.com/v1/tickers/near-near-protocol");
+      const tickerAt = source === "coinpaprika" ? CG_NOW : CG_NOW - 300_000;
+      return Response.json({ id: "near-near-protocol", symbol: "NEAR", last_updated: new Date(tickerAt).toISOString(),
+        quotes: { USD: { price: 3.103519796002266 } } });
+    };
+    const r = createNearRates({ xnoUsd: "0.8", fetch, now: () => at, ...noTimer });
+    const rate = await r.current();
+    assert.equal(rate.source, source);
+    assert.equal(rate.at, new Date(CG_NOW).toISOString());
+    assert.equal(rate.usdNano, source === "kraken" ? 3_115_100_000n : 3_103_519_796n);
+    at += 300_000;
+    assert.equal((await r.current()).nearUsd, rate.nearUsd);
+    assert.equal((await r.view()).sources.nearUsd.usingLastKnown, true);
+    assert.equal((await r.currentUsdc()).usdcUsd, "1");
+  }
+});
 
 test("spread math: exact yocto, and 0 bps is the old pair exactly", () => {
   assert.deepEqual(spreadPair(3_640_000_000n, 0), { usdNano: 3_640_000_000n, yocto: 10n ** 24n });
@@ -101,7 +139,7 @@ test("live: CoinGecko NEAR/USD and the NanoGPT x402 pair for XNO/USD (preferred 
   assert.equal(calls.cg, 1);
   assert.equal(calls.probe, 1);
   assert.ok(calls.urls.includes(COINGECKO_RATES_URL));
-  assert.ok(calls.urls.includes("https://api.nano-gpt.com/api/v1/chat/completions"));
+  assert.ok(calls.urls.includes("https://nano-gpt.com/api/v1/chat/completions"));
 });
 
 test("probe fails: XNO/USD falls back to CoinGecko nano; with a static NEAR/USD CoinGecko is asked only then", async () => {
@@ -151,7 +189,7 @@ test("TTL: one fetch within the TTL, a lazy refresh at it; concurrent quotes sha
   assert.equal(calls.cg, 2);
 });
 
-test("fail closed: no fresh NEAR/USD, no quote; stale-but-young is served until maxStale", async () => {
+test("a NEAR quote without any timestamped observation eventually expires", async () => {
   let t = 0;
   const { fetch } = net({ cg: [{ text: CG_UNSTAMPED }, new Error("network down")] });
   const r = createNearRates({ fetch, now: () => t, ...noTimer });
@@ -166,7 +204,7 @@ test("fail closed: no fresh NEAR/USD, no quote; stale-but-young is served until 
   assert.match(v.sources.nearUsd.lastError, /network down/);
 });
 
-test("a frozen NEAR price expires by observation time while USDC keeps its fresh XNO funding rate", async () => {
+test("a frozen verified NEAR price keeps its original timestamp and stays usable", async () => {
   let t = CG_NOW, response = CG;
   const { fetch, calls } = net({ cg: [() => new Response(response)] });
   const r = createNearRates({ fetch, now: () => t, xnoRequired: true, ...noTimer });
@@ -177,15 +215,17 @@ test("a frozen NEAR price expires by observation time while USDC keeps its fresh
   t++;
   await r.refresh(); // The transport still returns HTTP 200 and the same old observation.
   assert.ok(calls.cg >= 3);
-  await assert.rejects(r.current(), e => e.code === "RATE_UNAVAILABLE" && e.data.pair === "NEAR/USD");
+  assert.equal((await r.current()).nearUsd, first.nearUsd);
   assert.equal((await r.currentUsdc()).xnoUsd, "0.95");
-  assert.equal((await r.view()).sources.nearUsd.usable, false);
+  const v = (await r.view()).sources.nearUsd;
+  assert.deepEqual({ usable: v.usable, usingLastKnown: v.usingLastKnown, at: v.at, ageSeconds: v.ageSeconds },
+    { usable: true, usingLastKnown: true, at: first.at, ageSeconds: 300 });
   response = JSON.stringify({ near: { usd: 4, last_updated_at: Math.floor(t / 1000) } });
   await r.refresh();
   assert.equal((await r.current()).nearUsd, "4");
 });
 
-test("future price timestamps do not replace a sound sample and stale funding fallback expires", async () => {
+test("future price timestamps do not replace the last verified XNO funding rate", async () => {
   let t = CG_NOW, response = CG;
   const { fetch } = net({ cg: [() => new Response(response)], probe: [new Error("oracle unavailable")] });
   const r = createNearRates({ fetch, now: () => t, xnoRequired: true, ...noTimer });
@@ -197,8 +237,8 @@ test("future price timestamps do not replace a sound sample and stale funding fa
   response = CG;
   t += 290_000;
   await r.refresh();
-  await assert.rejects(r.currentUsdc(), e => e.code === "RATE_UNAVAILABLE" && e.data.pair === "XNO/USD");
-  assert.equal((await r.view()).sources.xnoUsd.usable, false);
+  assert.equal((await r.currentUsdc()).xnoUsd, "0.8");
+  assert.equal((await r.view()).sources.xnoUsd.usingLastKnown, true);
 });
 
 test("XNO/USD: required when runs are paid from the Nano wallet, informational with an API key", async () => {

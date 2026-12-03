@@ -9,7 +9,7 @@ import { loadTools } from "../src/tools.mjs";
 import { ONE_THREAD_PREFIX, guidanceUnits, HUMANIZE_INPUT_CAPS, humanizeExtraProperties, sentencesOf, finalSentence, ensureEnding, recordReviewPrice, TITLE_OUTPUT_MAX, humanizeWriterRecord, rebuildHumanizeResult, collectSpans, writerNote, guardRetryPrompt, placeholderBudget, codePoints, MAX_CHARS_LIMIT, reinsertSpans, checkHumanizeInputs, forceRepair, moveQuestionToEnd, applyHumanizeFallback, echoesInstruction, isParagraphOutput, assessWriterOutput } from "../src/humanize.mjs";
 
 const JOKE = "Guilty, I paid for ears I don't have.";
-const MODELS = ["qwen/qwen3.8-27b-novelist", "deepseek/deepseek-v4.1-flash-1017", "gemma-4-12b-it-starry-ocean", "qwen/qwen3.8-27b-antislop", "inception/mercury-3"];
+const MODELS = ["meta-llama/llama-4-maverick", "deepseek/deepseek-v4.1-flash-1017", "thedrummer/artemis-31b-v1.2", "qwen/qwen3.8-27b-antislop", "inception/mercury-3"];
 
 function judge(winner, order, why = "ok") {
   return JSON.stringify({
@@ -66,6 +66,8 @@ test("v2.8 schema: keep, ending, maxChars, and a 600-character guidance cap", as
     const registry = await loadTools({ dirs: [dir], outDir: join(dir, "out"), log: () => {} });
     const tool = registry.listTools().find((t) => t.name === "humanize-comment");
     assert.deepEqual(tool.inputSchema.properties.keep, humanizeExtraProperties().keep);
+    assert.equal(tool.inputSchema.properties.keep.maxItems, 8);
+    assert.equal(tool.inputSchema.properties.keep.items.maxLength, 500);
     assert.deepEqual(tool.inputSchema.properties.ending, humanizeExtraProperties().ending);
     assert.deepEqual(tool.inputSchema.properties.maxChars, humanizeExtraProperties().maxChars);
     assert.deepEqual(tool.inputSchema.properties.title, humanizeExtraProperties().title);
@@ -763,6 +765,16 @@ test("keep_last through the tool keeps a closing quote on the final sentence", a
   assert.ok(asked.text.endsWith("Did you see it?'"), asked.text);
 });
 
+test("nine keep entries are rejected before any paid call", async (t) => {
+  const keep = Array.from({ length: 9 }, (_, i) => `item ${i + 1}`);
+  let hits = 0;
+  await assert.rejects(
+    runHumanize(t, () => { hits++; return "unexpected"; }, { Draft: keep.join(", "), Context: "a list", keep }),
+    (e) => e.mcpCode === -32602 && /at most 8 spans.*Nothing was charged/.test(e.message),
+  );
+  assert.equal(hits, 0);
+});
+
 test("impossible keep constraints are rejected before any paid call", async (t) => {
   let hits = 0;
   await assert.rejects(
@@ -990,19 +1002,16 @@ test("the decider prompt is the writers' own outputs, with no MCP rebuild (#98)"
   const { Workflow } = await import("nanoodle");
   const graphText = await readFile(new URL("./fixtures/hosted/humanize-comment.noodle-graph.json", import.meta.url), "utf8");
   const graph = JSON.parse(graphText);
-  const lines = {
-    "qwen/qwen3.8-27b-novelist": "NOVELIST-LINE",
-    "deepseek/deepseek-v4.1-flash-1017": "DEEPSEEK-LINE",
-    "gemma-4-12b-it-starry-ocean": "STARRY-LINE",
-    "qwen/qwen3.8-27b-antislop": "ANTISLOP-LINE",
-    "tencent/hy4-flash": "HY4-LINE",
-  };
-  const labels = {
-    "qwen/qwen3.8-27b-novelist": "A",
-    "deepseek/deepseek-v4.1-flash-1017": "B",
-    "gemma-4-12b-it-starry-ocean": "C",
-    "qwen/qwen3.8-27b-antislop": "D",
-    "tencent/hy4-flash": "E",
+  // D and E share tencent/hy4-flash since 2026-11-23; the mock tells them
+  // apart by the voice line in their system prompts, as the wrapper does.
+  const lines = { A: "MAVERICK-LINE", B: "DEEPSEEK-LINE", C: "ARTEMIS-LINE", D: "PLAIN-LINE", E: "HY4-LINE" };
+  const models = { A: "meta-llama/llama-4-maverick", B: "deepseek/deepseek-v4.1-flash-1017", C: "thedrummer/artemis-31b-v1.2", D: "tencent/hy4-flash", E: "tencent/hy4-flash" };
+  const letterOf = (body) => {
+    if (body.model === "tencent/hy4-flash") {
+      const sys = (body.messages || []).filter((m) => m.role === "system").map((m) => m.content).join("\n");
+      return sys.includes("Voice for this rewrite: plain") ? "D" : "E";
+    }
+    return Object.keys(models).find((k) => models[k] === body.model);
   };
   const nodes = { A: "w-a", B: "w-b", C: "w-c", D: "w-d", E: "w-e" };
   const rankedIds = {
@@ -1016,19 +1025,19 @@ test("the decider prompt is the writers' own outputs, with no MCP rebuild (#98)"
     const body = JSON.parse(init.body);
     const user = (body.messages || []).filter((m) => m.role === "user").map((m) => m.content).join("\n");
     if (body.model === "z-ai/glm-5.3") judgeUser = user;
-    const content = lines[body.model] || JSON.stringify(rankedIds);
+    const content = lines[letterOf(body)] || JSON.stringify(rankedIds);
     return new Response(JSON.stringify({ choices: [{ message: { content } }], x_nanogpt_pricing: { costUsd: 0.0001 } }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const wf = Workflow.fromJSON(graphText, { apiKey: "test-key", baseUrl: "http://nano.test", fetch });
   const result = await wf.run({ Draft: "Draft line.", Context: "Context line.", Guidance: "Guidance line." });
-  for (const [model, line] of Object.entries(lines)) {
-    assert.ok(judgeUser.includes(`[${labels[model]}] ${model}\n${line}`), `${model} missing from decider prompt`);
+  for (const [letter, line] of Object.entries(lines)) {
+    assert.ok(judgeUser.includes(`[${letter}] ${models[letter]}\n${line}`), `${models[letter]} (${letter}) missing from decider prompt`);
   }
   const returned = JSON.parse(result.get("Decider (GLM-5.3)"));
   assert.deepEqual(returned, rankedIds, "the graph returns the decider's ranked ids, not copied writer text");
   for (const row of returned.ranked) assert.equal(row.text, undefined);
-  for (const [model, line] of Object.entries(lines)) {
-    const id = nodes[labels[model]];
+  for (const [letter, line] of Object.entries(lines)) {
+    const id = nodes[letter];
     assert.equal(result.nodes[id].status, "done");
     assert.equal(result.nodes[id].out.text, line, `${id} keeps the writer's own text`);
   }
@@ -1036,7 +1045,7 @@ test("the decider prompt is the writers' own outputs, with no MCP rebuild (#98)"
   assert.equal(rebuildHumanizeResult(wf, result, record), null);
   const adapted = JSON.parse(result.get("Decider (GLM-5.3)"));
   assert.equal(adapted.winner, "C");
-  assert.equal(adapted.text, "STARRY-LINE", "the consumer adapter attaches the winning writer's text");
+  assert.equal(adapted.text, "ARTEMIS-LINE", "the consumer adapter attaches the winning writer's text");
   for (const [letter, id] of Object.entries(nodes)) {
     const row = adapted.ranked.find((r) => r.writer === letter);
     assert.equal(row.text, result.nodes[id].out.text);

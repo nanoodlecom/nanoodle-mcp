@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runCheck, checkGraph } from "../scripts/near-check.mjs";
@@ -30,6 +30,7 @@ async function fixture() {
     if (String(url).includes("/near/result/")) {
       if (change.unreadyPage) return Response.json({ status: "settled" }, { status: 202 });
       if (change.markerOnlyInPageMetadata) return response({ ...result, content: [], hidden: result.content[0].text });
+      if (change.pageRemovesLabel) return response({ ...result, content: [{ type: "text", text: result.content[0].text.replace(/^Marker: /, "") }] });
       if (change.wrongPageReceipt) return response({ ...result, structuredContent: { receipt: { outcome: "succeeded" } } });
       return response(result);
     }
@@ -53,7 +54,8 @@ async function fixture() {
       const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
       const deposit = BigInt(state.quote.amountYocto), charged = parseNearToYocto("0.0001"), refunded = deposit - charged;
       const refund = await sendTransfer({ rpc, signer, signerId: merchant, receiverId: payer, amountYocto: refunded });
-      result = { content: [{ type: "text", text: change.wrongOutput ? "wrong" : change.markerOnlyInBilling ? "" : state.v < 2 ? `Answer: NANOODLE_OK:${state.marker}` : state.marker },
+      const marker = state.v < 2 ? `Answer: NANOODLE_OK:${state.marker}` : (change.echoLabel ? `Marker: ${state.marker}` : state.marker);
+      result = { content: [{ type: "text", text: change.wrongOutput ? "wrong" : change.markerOnlyInBilling ? "" : marker },
         ...(change.markerOnlyInBilling ? [{ type: "text", text: `billing note: ${state.marker}` }] : [])], structuredContent: { receipt: {
         outcome: "succeeded", deposit: { yocto: deposit.toString(), txHash: state.signed.txHash }, charged: { yocto: charged.toString(), usd: "0.0003" },
         refund: { yocto: refunded.toString(), txHash: refund.txHash, to: change.wrongRefund ? merchant : payer, status: "sent" },
@@ -61,7 +63,9 @@ async function fixture() {
     }
     if (new Headers(init.headers).get("accept") !== "text/event-stream") return ok(result);
     const workflow = { v: 1, status: "running", nodes: [{ id: "extract", status: "running" }], links: [] };
-    const events = [change.noProgress ? null : { jsonrpc: "2.0", method: "notifications/progress", params: { _meta: { [WORKFLOW_META_KEY]: workflow } } }, { jsonrpc: "2.0", id: req.id, result }].filter(Boolean);
+    const streamed = change.pendingResult ? { ...result, structuredContent: { receipt: { ...result.structuredContent.receipt,
+      refund: { status: "pending" } } } } : result;
+    const events = [change.noProgress ? null : { jsonrpc: "2.0", method: "notifications/progress", params: { _meta: { [WORKFLOW_META_KEY]: workflow } } }, { jsonrpc: "2.0", id: req.id, result: streamed }].filter(Boolean);
     return new Response(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
   } };
   return { config, deps, chain, change, seen, quotes: () => quotes, runs: () => runs,
@@ -78,7 +82,12 @@ test("daily canary resumes an ambiguous broadcast, verifies the refund, and pays
   const reads = f.chain.log.filter(row => row.params?.request_type === "view_account").length;
   const report = await runCheck(f.config, f.deps);
   assert.equal(report.ok, true); assert.equal(report.modelSteps, 2); assert.equal(f.quotes(), 1); assert.equal(f.runs(), 1);
-  assert.equal(report.model, "openai/gpt-4.1-nano");
+  assert.equal(report.model, "orca/orcacyber-inkling-2-mini");
+  assert.equal(retained.v, 3);
+  assert.match(report.output, /^nanoodle sample(?: [a-z]+){8}$/);
+  assert.equal(retained.args.inputs.Marker, report.output);
+  assert.deepEqual(retained.args.graph.nodes.filter(node => node.type === "llm").map(node => node.fields.reasoningEffort),
+    ["none", "none"]);
   assert.equal(f.chain.sendTxCount, 2, "one deposit and one refund; no replacement deposit");
   assert.equal(f.chain.log.filter(row => row.params?.request_type === "view_account").length, reads, "an existing signed payment is reconciled without a new funding check");
   assert.equal(report.paymentTx, retained.signed.txHash);
@@ -148,6 +157,22 @@ test("same-day canary reuse requires the live payment-page result and refund wit
   });
 });
 
+test("the canary recognizes a labeled marker and requires the original text on readback", async () => {
+  const f = await fixture(), marker = "0123456789abcdef", file = join(f.config.stateDir, "state.json");
+  writeFileSync(file, JSON.stringify({ v: 2, day: new Date(f.deps.now()).toISOString().slice(0, 10), base: f.config.url,
+    payer: f.config.payer, merchant: f.config.merchant, network: f.config.network, marker, args: checkGraph(marker), progress: [] }));
+  f.change.echoLabel = true;
+  const report = await runCheck(f.config, f.deps);
+  assert.equal(report.output, marker);
+  const state = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(state.args.inputs.Marker, state.marker);
+  assert.equal(state.result.content[0].text, `Marker: ${report.output}`);
+  f.change.pageRemovesLabel = true;
+  await assert.rejects(runCheck(f.config, f.deps), /Payment page result or receipt differs/);
+  assert.equal(f.chain.sendTxCount, 2);
+  assert.equal(f.runs(), 1);
+});
+
 test("version-one canary checkpoints retain their original expected output and graph", async () => {
   const f = await fixture(), marker = "0123456789abcdef", args = checkGraph(marker, true);
   for (const node of args.graph.nodes) if (node.type === "llm") node.fields.model = "z-ai/glm-5.3-flash";
@@ -188,4 +213,63 @@ test("incorrect model output, missing live progress, and wrong refund recipient 
     assert.equal(f.chain.sendTxCount, 2); assert.equal(f.runs(), 1); assert.equal(f.quotes(), 1);
     assert.equal(JSON.parse(readFileSync(join(f.config.stateDir, "latest.json"))).ok, false);
   });
+});
+
+test("an incorrect sample is archived on the next day only after the old refund is proven", async () => {
+  const f = await fixture(), marker = "0123456789abcdef", file = join(f.config.stateDir, "state.json");
+  const day = new Date(f.deps.now()).toISOString().slice(0, 10);
+  writeFileSync(file, JSON.stringify({ v: 2, day, base: f.config.url, payer: f.config.payer, merchant: f.config.merchant,
+    network: f.config.network, marker, args: checkGraph(marker), progress: [] }));
+  f.change.wrongOutput = true;
+  await assert.rejects(runCheck(f.config, f.deps), /incorrect result/);
+  const retained = readFileSync(file, "utf8"), old = JSON.parse(retained);
+  const archive = join(f.config.stateDir, `failed-${day}.json`);
+  await assert.rejects(runCheck(f.config, f.deps), /incorrect result/);
+  assert.equal(f.chain.sendTxCount, 2);
+  assert.equal(existsSync(archive), false);
+
+  f.nextDay();
+  f.change.staleStatus = true;
+  await assert.rejects(runCheck(f.config, f.deps), error => error.report?.stage === "previous_refund");
+  assert.equal(readFileSync(file, "utf8"), retained);
+  assert.equal(existsSync(archive), false);
+  assert.equal(f.chain.sendTxCount, 2);
+
+  f.change.staleStatus = false;
+  f.change.wrongOutput = false;
+  const report = await runCheck(f.config, f.deps);
+  assert.notEqual(report.runDay, day);
+  assert.notEqual(report.paymentTx, old.signed.txHash);
+  assert.equal(f.quotes(), 2);
+  assert.equal(f.runs(), 2);
+  assert.equal(f.chain.sendTxCount, 4);
+  const archived = JSON.parse(readFileSync(archive, "utf8"));
+  assert.equal(archived.failure, "incorrect_output");
+  assert.deepEqual(archived.result, old.result);
+  assert.equal(archived.receipt.refund.status, "sent");
+  assert.equal(statSync(archive).mode & 0o777, 0o600);
+});
+
+test("a new incorrect sample saves a refund proof before its checkout expires", async () => {
+  const f = await fixture(), file = join(f.config.stateDir, "state.json");
+  f.change.wrongOutput = true;
+  f.change.pendingResult = true;
+  await assert.rejects(runCheck(f.config, f.deps), /incorrect result/);
+  const failed = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(failed.result.structuredContent.receipt.refund.status, "pending");
+  assert.equal(failed.incorrectOutputReceipt.refund.status, "sent");
+  assert.equal(f.seen.filter(req => req.params?.arguments?._payment_id).length, 1);
+  assert.equal(f.chain.sendTxCount, 2);
+
+  f.nextDay();
+  f.change.wrongOutput = false;
+  const fetch = f.deps.fetch;
+  f.deps.fetch = (url, init) => {
+    assert.ok(!String(url).endsWith(`/near/status/${failed.quote.paymentId}`));
+    return fetch(url, init);
+  };
+  assert.equal((await runCheck(f.config, f.deps)).ok, true);
+  assert.equal(f.chain.sendTxCount, 4);
+  const archive = JSON.parse(readFileSync(join(f.config.stateDir, `failed-${failed.day}.json`), "utf8"));
+  assert.deepEqual(archive.receipt, failed.incorrectOutputReceipt);
 });

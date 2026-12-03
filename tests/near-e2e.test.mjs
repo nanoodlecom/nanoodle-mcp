@@ -9,7 +9,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,7 +48,55 @@ async function fixtureDirs() {
   return { graphsDir, outDir };
 }
 
-for (const name of ["idea-poster", "run_noodle"]) test(`${name}: payment page streams progress and retains the finished graph across restart`, { timeout: 60_000 }, async () => {
+test("the paid server refuses malformed saved and composed graphs before model dispatch", { timeout: 60_000 }, async t => {
+  const { graphsDir, outDir } = await fixtureDirs();
+  const badTarget = structuredClone(WORKED_GRAPH);
+  badTarget.links[0].to.port = "promtp";
+  const dangling = structuredClone(WORKED_GRAPH);
+  dangling.links[0].from.node = "missing";
+  const competing = {
+    ...WORKED_GRAPH,
+    nodes: [...WORKED_GRAPH.nodes, { id: "second", type: "text", fields: { text: "competing input" } }],
+    links: [...WORKED_GRAPH.links, { from: { node: "second", port: "text" }, to: WORKED_GRAPH.links[0].to }],
+  };
+  const cases = [
+    ["bad-target", badTarget, "UNSAFE_WIRING", /undeclared target port "promtp"/],
+    ["dangling-source", dangling, "UNSAFE_WIRING", /missing source node "missing"/],
+    ["competing-inputs", competing, "UNSAFE_WIRING", /has competing wires/],
+    ["missing-node-id", { ...WORKED_GRAPH, nodes: [...WORKED_GRAPH.nodes, { type: "text" }] }, "BAD_GRAPH", /missing or invalid id/],
+    ["missing-node-type", { ...WORKED_GRAPH, nodes: [...WORKED_GRAPH.nodes, { id: "incomplete" }] }, "BAD_GRAPH", /missing or invalid type/],
+    ["null-node", { ...WORKED_GRAPH, nodes: [...WORKED_GRAPH.nodes, null] }, "BAD_GRAPH", /must be an object/],
+  ];
+  await Promise.all(cases.map(([name, graph]) => writeFile(join(graphsDir, `${name}.json`), JSON.stringify(graph))));
+  const chain = createFakeChain(), key = await throwawayNearKey(), nano = nanoGptMock();
+  chain.addAccount("merchant.testnet", parseNearToYocto("1"), key.publicKey);
+  let srv;
+  t.after(async () => {
+    await srv?.kill();
+    await Promise.all([chain.close(), nano.close?.()]);
+    await rm(dirname(outDir), { recursive: true, force: true });
+  });
+  await Promise.all([chain.listen(), nano.listen()]);
+  const port = await freePort();
+  srv = await startServer({ graphsDir, outDir, chainUrl: chain.url, nanoUrl: nano.url, secretKey: key.secretKey, port });
+  const mcp = mcpClient(`http://127.0.0.1:${port}`);
+  const listed = new Set((await mcp.list()).map(tool => tool.name));
+  assert.ok(listed.has("idea-poster") && listed.has("run_noodle"));
+  for (const [name, graph, code, detail] of cases) {
+    assert.equal(listed.has(name), false, name);
+    const saved = await mcp.call(name, { Idea: "a testing brief" });
+    assert.equal(saved.rpcError?.code, -32602, name);
+    const composed = await mcp.call("run_noodle", { graph, inputs: { Idea: "a testing brief" } });
+    assert.equal(composed.isError, true, name);
+    assert.equal(composed.structuredContent.payment, undefined, name);
+    assert.ok(composed.structuredContent.refusals.some(r => r.code === code && detail.test(r.message)), name);
+  }
+  assert.ok((await mcp.call("idea-poster", { Idea: "a testing brief" })).structuredContent?.payment);
+  assert.equal(nano.runs(), 0);
+});
+
+for (const workflow of ["idea-poster", "run_noodle", "text-only"]) test(`${workflow}: payment page streams progress and retains the result across restart`, { timeout: 60_000 }, async () => {
+  const textOnly = workflow === "text-only", name = textOnly ? "run_noodle" : workflow;
   const { graphsDir, outDir } = await fixtureDirs();
   const chain = createFakeChain(), key = await throwawayNearKey();
   chain.addAccount("merchant.testnet", parseNearToYocto("1"), key.publicKey);
@@ -63,7 +111,8 @@ for (const name of ["idea-poster", "run_noodle"]) test(`${name}: payment page st
   let srv = await startServer(serverOptions);
   const base = `http://127.0.0.1:${port}`, snapshots = [];
   try {
-    const args = name === "run_noodle" ? { graph: WORKED_GRAPH, inputs: { Idea: "PRIVATE BRIEF" } } : { Idea: "PRIVATE BRIEF" };
+    const graph = textOnly ? { ...WORKED_GRAPH, nodes: WORKED_GRAPH.nodes.slice(0, 2), links: WORKED_GRAPH.links.slice(0, 1) } : WORKED_GRAPH;
+    const args = name === "run_noodle" ? { graph, inputs: { Idea: "PRIVATE BRIEF" } } : { Idea: "PRIVATE BRIEF" };
     const quote = await mcpClient(base).call(name, args), p = quote.structuredContent.payment;
     const unpaidResult = await fetch(`${base}/near/result/${p.paymentId}`);
     assert.equal(unpaidResult.status, 202, "reading a result never starts unpaid work");
@@ -126,11 +175,20 @@ for (const name of ["idea-poster", "run_noodle"]) test(`${name}: payment page st
     const data = terminalStream.split("\n").find(line => line.startsWith("data: "));
     assert.deepEqual(JSON.parse(data.slice(6)).workflow, restored.workflow);
     const restoredResult = await (await fetch(`${base}/near/result/${p.paymentId}`)).json();
-    const media = done.content.find(part => part.type === "text" && part.text.includes("/out/"));
-    assert.ok(media);
-    assert.ok(restoredResult.content.some(part => part.text === media.text));
-    await mcpClient(base).call(name, { ...args, _payment_id: p.paymentId });
+    const replay = await mcpClient(base).call(name, { ...args, _payment_id: p.paymentId });
+    if (textOnly) {
+      assert.ok(done.content.some(part => part.text === nano.REPLY));
+      assert.deepEqual(restoredResult, done);
+      assert.deepEqual(replay, done);
+      const sidecar = await fetch(`${base}/out/.near-results%2F${p.paymentId}.json`);
+      assert.equal(sidecar.status, 404);
+    } else {
+      const media = done.content.find(part => part.type === "text" && part.text.includes("/out/"));
+      assert.ok(media);
+      assert.ok(restoredResult.content.some(part => part.text === media.text));
+    }
     assert.equal(nano.runs(), 1, "reconnecting or replaying never starts another model call");
+    assert.equal(chain.sendTxCount, 1);
   } finally { releaseChat(); await srv?.kill(); await chain.close(); await nano.close(); }
 });
 

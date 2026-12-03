@@ -42,19 +42,20 @@ function covers(args) {
 
 test("the catalog and a legacy mounted graph keep their respective writer C price reserves", () => {
   const starryOcean = "gemma-4-12b-it-starry-ocean";
+  const artemis = "thedrummer/artemis-31b-v1.2";
   const cydonia = "TheDrummer/Cydonia-24B-v4.3";
   const currentWriter = humanizeWriterRecord(graph).C;
-  assert.equal(currentWriter.model, starryOcean);
+  assert.equal(currentWriter.model, artemis);
   assert.equal(currentWriter.fallbackModel, null);
 
   const legacy = structuredClone(graph);
   legacy.nodes.find((node) => node.id === currentWriter.nodeId).fields.model = cydonia;
-  const writerLabel = legacy.nodes.find((node) => node.fields?.sep?.includes(`[C] ${starryOcean}`));
-  writerLabel.fields.sep = writerLabel.fields.sep.replace(starryOcean, cydonia);
+  const writerLabel = legacy.nodes.find((node) => node.fields?.sep?.includes(`[C] ${artemis}`));
+  writerLabel.fields.sep = writerLabel.fields.sep.replace(artemis, cydonia);
   const legacyWriter = humanizeWriterRecord(legacy).C;
   assert.equal(legacyWriter.model, cydonia);
   assert.equal(legacyWriter.fallbackModel, starryOcean);
-  assert.equal(humanizeCeilingDepositUsd(legacy).toFixed(8), "0.05319217");
+  assert.equal(humanizeCeilingDepositUsd(legacy).toFixed(8), "0.05897091");
 });
 
 test("known USD amounts accept an exponent and a leading dot, and reject garbage", () => {
@@ -109,11 +110,11 @@ test("short, typical, and maximum-length deposits cover their own worst case and
   assert.ok(short < typical, `${short} should be under the 1,500-character draft`);
   assert.ok(typical < maximum, `${typical} should be under the capped request`);
   assert.ok(typical <= 0.012, `typical deposit ${typical} is above $0.012`);
-  assert.equal(typical.toFixed(8), "0.00812563");
-  assert.equal(maximum.toFixed(8), "0.02707485");
+  assert.equal(typical.toFixed(8), "0.00954790");
+  assert.equal(maximum.toFixed(8), "0.03034516");
   const ceiling = humanizeCeilingDepositUsd(graph);
   assert.ok(maximum <= ceiling + 1e-12);
-  assert.equal(ceiling.toFixed(8), "0.05272831");
+  assert.equal(ceiling.toFixed(8), "0.05948152");
   assert.equal(ceiling.toFixed(8), graph.x402.usd.toFixed(8));
 });
 
@@ -271,7 +272,7 @@ test("the quote is at least the max charge, including a restore that grows 1732 
   const emberDeposit = humanizeDepositUsd(graph, ember);
   assert.ok(emberDeposit >= emberCharge);
   const ceiling = humanizeCeilingDepositUsd(graph);
-  assert.equal(ceiling.toFixed(8), "0.05272831");
+  assert.equal(ceiling.toFixed(8), "0.05948152");
   assert.ok(emberDeposit <= ceiling);
   assert.ok(grewDeposit <= ceiling);
   assert.equal(graph.x402.usd, ceiling);
@@ -430,6 +431,7 @@ test("copy says both fallback calls are charged, and the refund and cap are host
 
 test("a hosted unusable decider with one guard-dropped writer errors and refunds the deposit", async () => {
   const dir = await mkdtemp(join(tmpdir(), "noodle-humanize-refund-"));
+  const stateFile = join(dir, "gate-state.json");
   const guidance = "Keep it to one friendly sentence and do not add facts.";
   const draft = "Thanks for the note.";
   const transfers = [];
@@ -448,6 +450,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const receivable = {};
+  let gate;
   try {
     await copyFile(new URL("./fixtures/hosted/humanize-comment.noodle-graph.json", import.meta.url), join(dir, "humanize-comment.noodle-graph.json"));
     const registry = await loadTools({
@@ -455,7 +458,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
       baseUrl: "http://127.0.0.1:" + server.address().port,
       outDir: join(dir, "out"), log: () => {},
     });
-    const gate = createChargeGate({
+    gate = createChargeGate({
       address: GATE_ADDR,
       ops: {
         rpc: async (body) => {
@@ -463,7 +466,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
           if (body.action === "account_history") return { history: [] };
           throw new Error("unexpected rpc " + body.action);
         },
-        transfer: async (to, amountRaw, describe) => {
+        transferOnce: async (to, amountRaw, { describe }) => {
           transfers.push({ to, amountRaw, describe });
           return "F".repeat(64);
         },
@@ -474,6 +477,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
       publicBase: "http://pay.test",
       pollMs: 10,
       waitMs: 300,
+      stateFile,
       validate: (p) => registry.prepareCall(p),
       usage: (e, f) => events.push([e, f]),
       log: () => {},
@@ -483,6 +487,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
     const quote = await callTool({ name: "humanize-comment", arguments: args });
     const x = quote.structuredContent.x402;
     receivable["B".repeat(64)] = { amount: x.amountRaw, source: PAYER };
+    assert.equal(await gate.waitForPayment(x.paymentId, 5000), "paid");
     const res = await callTool({ name: "humanize-comment", arguments: { ...args, _payment_id: x.paymentId } });
     assert.equal(res.isError, true);
     assert.match(res.content[0].text, /not valid JSON with a ranked list/);
@@ -497,6 +502,10 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
     assert.deepEqual(transfers, [{ to: PAYER, amountRaw: x.amountRaw, describe: "refunded" }]);
     const refund = events.find(([e]) => e === "refund");
     assert.equal(refund[1].reason, "run_failed");
+    assert.equal(refund[1].failureCode, "HUMANIZE_DECIDER_INVALID");
+    const saved = JSON.parse(await readFile(stateFile, "utf8")).quotes.find(quote => quote.id === x.paymentId);
+    assert.match(saved.error, /Failure code: HUMANIZE_DECIDER_INVALID/);
+    assert.doesNotMatch(saved.error, /Thanks for the note|Keep it to one friendly sentence|not a ranking/);
     const completedCalls = modelCalls;
     const replay = await callTool({ name: "humanize-comment", arguments: { ...args, _payment_id: x.paymentId } });
     assert.equal(replay.isError, true);
@@ -504,6 +513,7 @@ test("a hosted unusable decider with one guard-dropped writer errors and refunds
     assert.equal(modelCalls, completedCalls, "retrying a refunded payment does not call models again");
     assert.equal(transfers.length, 1, "retrying a refunded payment does not refund twice");
   } finally {
+    await gate?.stop();
     server.close();
     await rm(dir, { recursive: true, force: true });
   }

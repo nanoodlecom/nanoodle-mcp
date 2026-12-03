@@ -32,11 +32,10 @@ function inputShape(graph, inputNodeIds) {
   const wf = Workflow.fromJSON(JSON.stringify(graph), { quiet: true });
   // Absent on legacy records: retain their published interface exactly.
   const visible = new Set(inputNodeIds || graph.nodes.filter(n => ["text", "choice"].includes(n.type) && n.name).map(n => String(n.id)));
-  const inputs = keyedInputs(wf).filter(({ inp }) => visible.has(String(inp.nodeId)));
+  const inputs = keyedInputs(wf, { exactAliases: true }).filter(({ inp }) => visible.has(String(inp.nodeId)));
   if (inputs.some(({ inp, safe }) => safe.startsWith("_") || ["__proto__", "constructor", "prototype"].includes(safe) || (inputNodeIds && (inp.key.startsWith("_") || ["__proto__", "constructor", "prototype"].includes(inp.key))))) throw new ParamsError("Customer input names must not begin with an underscore or use a reserved object key");
-  const schema = buildInputSchema(wf), allowed = new Set(inputs.map(i => i.safe));
-  return { inputs, schema: { type: "object", properties: Object.fromEntries(Object.entries(schema.properties).filter(([key]) => allowed.has(key))),
-    required: (schema.required || []).filter(key => allowed.has(key)), additionalProperties: false } };
+  const schema = buildInputSchema(wf, inputs);
+  return { inputs, schema: { ...schema, required: schema.required || [], additionalProperties: false } };
 }
 
 /** Immutable hosted workflows. Graphs stay server-side. */
@@ -98,6 +97,13 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
     const record = get(id); if (!record) return [];
     const { schema } = inputShape(record.graph, record.inputNodeIds);
     return ["run_workflow", "price_workflow"].map(name => ({ name,
+      // Directory reviewers (Claude Connectors, OpenAI) require a title and
+      // readOnlyHint/destructiveHint on every tool — classified honestly:
+      // price_workflow only reads, run_workflow executes and spends per call.
+      title: name === "price_workflow" ? `Price ${record.name} (free)` : record.name,
+      annotations: name === "price_workflow"
+        ? { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+        : { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       description: name === "price_workflow" ? "Check the cost of this hosted workflow for free; no models run."
         : `${record.description || record.name} Hosted by Nanoodle. Quote first; pay NEAR or USDC; unused funds return automatically. ${record.author ? "Creator earnings go to the graph's embedded Nano address." : "No creator payout is configured for this workflow."}`,
       inputSchema: { ...schema, properties: { ...schema.properties,

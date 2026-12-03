@@ -1,13 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { readdirSync } from "node:fs";
+import { mkdtemp, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Workflow } from "nanoodle";
 import { withHostedRun, hostedRunOptions, hostedRunTimeout, hostedRunFetch } from "../src/hosted-run.mjs";
 import { createRunFunding } from "../src/run-funding.mjs";
 import { loadTools } from "../src/tools.mjs";
+import { serveHttp } from "../src/http.mjs";
 import { createWorkflowRunner } from "../src/market/runner.mjs";
 import { nanoGptMock, WORKED_GRAPH } from "./fixtures/near-fake-chain.mjs";
 
@@ -164,6 +166,63 @@ test("saved, custom and Market execution use the same hosted timeout", async t =
   await assert.rejects(runner.run({ pricing: priced.pricing, inputs: priced.inputs, outDir: dir }), /hosted execution limit/);
 });
 
+test("a funded workflow preflight refusal reports one terminal failure without executing", async t => {
+  const nano = nanoGptMock(); await nano.listen(); t.after(() => nano.close());
+  const dir = await mkdtemp(join(tmpdir(), "hosted-preflight-progress-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "poster.json"), JSON.stringify(WORKED_GRAPH));
+  const registry = await loadTools({ dirs: [dir], apiKey: "fixture", baseUrl: nano.url, outDir: dir, remote: true });
+  const snapshots = [];
+  await assert.rejects(registry.callTool({ name: "poster", arguments: { Idea: "a river" } }, {
+    fundedMaxUsd: 0.001, workflow: state => snapshots.push(state),
+  }), { code: "QUOTE_BUDGET_EXCEEDED" });
+  assert.equal(nano.runs(), 0);
+  assert.deepEqual(snapshots.map(state => state.status), ["running", "failed"]);
+  assert.ok(snapshots.at(-1).finishedAt);
+  assert.ok(snapshots.at(-1).nodes.every(node => node.startedAt === undefined));
+});
+
+test("hosted saved and custom graphs use a backup key only after an unpaid provider quote", async t => {
+  const providerCalls = [];
+  let quotes = 0;
+  const baseUrl = await server(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    res.setHeader("Content-Type", "application/json");
+    if (req.url !== "/api/v1/chat/completions") {
+      res.end(JSON.stringify({ data: [{ id: "z-ai/glm-5.3-flash", pricing: { prompt: 0.1, completion: 0.3 } }] }));
+      return;
+    }
+    providerCalls.push({ body, key: req.headers["x-api-key"], x402: req.headers["x-x402"] });
+    if (req.headers["x-x402"] === "true") {
+      res.writeHead(402);
+      res.end(JSON.stringify({ payment: { paymentId: `quote-${++quotes}`, amountUsd: "0.01",
+        accepted: [{ scheme: "lightning-l402" }] } }));
+    } else {
+      res.end(JSON.stringify({ choices: [{ message: { content: "Backup model result" } }],
+        x_nanogpt_pricing: { costUsd: 0.008 } }));
+    }
+  });
+  const dir = await mkdtemp(join(tmpdir(), "hosted-backup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const graph = { v: 1, nodes: [{ id: "l", type: "llm", name: "Answer",
+    fields: { model: "z-ai/glm-5.3-flash", prompt: "Hello", maxTokens: 32 } }], links: [] };
+  await writeFile(join(dir, "backed.json"), JSON.stringify(graph));
+  const pool = createRunFunding({ serial: async fn => fn(), balance: async () => 100n, requireScope: true });
+  const registry = await loadTools({ dirs: [dir], baseUrl, outDir: dir, hosted: true, remote: true,
+    payment: () => assert.fail("unexpected Nano payment"), backupKey: "fixture-key", authorizeBackup: pool.authorizeBackup });
+  for (const params of [{ name: "backed", arguments: {} }, { name: "run_noodle", arguments: { graph } }]) {
+    const result = await pool.run({ id: params.name, maxUsd: 0.05, maxRaw: 30n }, () => registry.callTool(params));
+    assert.match(JSON.stringify(result), /Backup model result/);
+  }
+  assert.equal(providerCalls.length, 4);
+  for (const i of [0, 2]) {
+    const [initial, backup] = providerCalls.slice(i, i + 2);
+    assert.deepEqual(initial, { body: backup.body, key: undefined, x402: "true" });
+    assert.deepEqual(backup, { body: initial.body, key: "fixture-key", x402: undefined });
+  }
+});
+
 test("the Market assignment can shorten the actual hosted run deadline", { timeout: 5_000 }, async t => {
   const started = deferred();
   const nano = nanoGptMock({ beforeChat: () => started.resolve() });
@@ -203,9 +262,128 @@ test("the deadline includes output downloads after the model has completed", asy
   const graph = { v: 1, nodes: [{ id: "i", type: "image", fields: { model: "fixture/image", prompt: "a river", size: "1024x1024" } }], links: [] };
   await writeFile(join(dir, "image.json"), JSON.stringify(graph));
   const registry = await loadTools({ dirs: [dir], apiKey: "fixture", baseUrl: base, outDir: dir, remote: true, runTimeoutMs: 500 });
-  await assert.rejects(registry.callTool({ name: "image", arguments: {} }), /hosted execution limit/);
+  for (const params of [{ name: "image", arguments: {} }, { name: "run_noodle", arguments: { graph } }]) {
+    const snapshots = [];
+    await assert.rejects(registry.callTool(params, { workflow: state => snapshots.push(state) }), /hosted execution limit/);
+    assert.equal(snapshots[0].status, "running");
+    assert.deepEqual(snapshots.filter(state => state.status !== "running").map(state => state.status), ["failed"]);
+    assert.equal(snapshots.at(-1).nodes[0].status, "done", "artifact failure preserves the completed model step");
+  }
   const runner = createWorkflowRunner({ apiKey: "fixture", baseUrl: base, budgetUsd: 1, runTimeoutMs: 500 });
   const priced = await runner.price({ graph }); assert.equal(priced.ok, true);
   await assert.rejects(runner.run({ pricing: priced.pricing, inputs: priced.inputs, outDir: dir }), /hosted execution limit/);
-  assert.equal(models, 2); assert.equal(downloads, 2, "both engines completed and the artifact read was cancelled");
+  assert.equal(models, 3); assert.equal(downloads, 3, "each model completed and each artifact read was cancelled");
+});
+
+async function twoMediaOutputs(t, { failSecond = false, publicBase = null, outputNames = ["first", "second"], media = "fixture media" } = {}) {
+  const downloads = [];
+  let base;
+  base = await server(t, async (req, res) => {
+    if (req.url === "/v1/images/generations") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const name = JSON.parse(body).prompt;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: [{ url: `${base}/${name}.png` }], cost: 0.01 }));
+      return;
+    }
+    if (req.url === "/api/v1/image-models") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: [{ id: "fixture/image" }] }));
+      return;
+    }
+    downloads.push(req.url);
+    if (failSecond && req.url === "/second.png") {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "image/png" }).end(media);
+  });
+  const outDir = await mkdtemp(join(tmpdir(), "hosted-outputs-"));
+  t.after(() => rm(outDir, { recursive: true, force: true }));
+  await writeFile(join(outDir, "other-run.png"), "previous result");
+  const graph = { v: 1, links: [], nodes: ["first", "second"].map((id, index) => ({
+    id, name: outputNames[index], type: "image", fields: { model: "fixture/image", prompt: id, size: "1024x1024" },
+  })) };
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", baseUrl: base, outDir, publicBase, remote: true });
+  const snapshots = [], terminalFiles = [];
+  const run = () => registry.callTool({ name: "run_noodle", arguments: { graph } }, {
+    workflow(state) {
+      snapshots.push(state);
+      if (state.status !== "running") terminalFiles.push(readdirSync(outDir));
+    },
+  });
+  return { run, outDir, downloads, snapshots, terminalFiles };
+}
+
+test("long output labels publish distinct artifacts before terminal success", async t => {
+  const publicBase = "https://artifacts.example";
+  const outputNames = ["first", "second"].map(label => "Long output ".repeat(25) + label);
+  const { run, outDir, downloads, snapshots, terminalFiles } = await twoMediaOutputs(t, { publicBase, outputNames });
+  const result = await run();
+  const pointers = result.content.filter(block => block.type === "text" && block.text.includes(`${publicBase}/out/`));
+  assert.deepEqual(downloads, ["/first.png", "/second.png"]);
+  assert.equal(pointers.length, 2);
+  const filenames = pointers.map(({ text }, index) => {
+    const prefix = `${outputNames[index]}: ${publicBase}/out/`;
+    assert.ok(text.startsWith(prefix), text);
+    const filename = text.slice(prefix.length);
+    assert.match(filename, /-\d+-\d+-[a-f0-9]{12}\.png$/);
+    assert.ok(Buffer.byteLength(filename) <= 255);
+    return filename;
+  });
+  assert.equal(new Set(filenames).size, 2);
+  for (const filename of filenames) assert.equal(await readFile(join(outDir, filename), "utf8"), "fixture media");
+  assert.deepEqual(snapshots.filter(state => state.status !== "running").map(state => state.status), ["succeeded"]);
+  assert.deepEqual(terminalFiles.map(files => files.toSorted()), [[...filenames, "other-run.png"].sort()]);
+});
+
+test("hosted PNG handoff downloads the original bytes through its artifact URL", async t => {
+  // The mock serves opaque PNG response bytes. MCP should preserve their length and content.
+  const bytes = Buffer.alloc(1_200_000, 0xab);
+  Buffer.from("89504e470d0a1a0a", "hex").copy(bytes);
+  const { run, outDir } = await twoMediaOutputs(t, { publicBase: "https://artifacts.example", media: bytes });
+  const result = await run();
+  const pointer = result.content.find(block => block.type === "text" && block.text.startsWith("first: https://"));
+  const inline = result.content.find(block => block.type === "image");
+  assert.equal(inline.mimeType, "image/png");
+  assert.equal(inline.data.length, 1_600_000);
+  assert.deepEqual(Buffer.from(inline.data, "base64"), bytes);
+
+  const app = await serveHttp({ port: 0, name: "fixture", version: "fixture", outDir, listTools: () => [], log: () => {} });
+  t.after(() => new Promise(resolve => app.close(resolve)));
+  const path = new URL(pointer.text.slice("first: ".length)).pathname;
+  const download = await fetch(`http://127.0.0.1:${app.address().port}${path}`);
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes);
+});
+
+test("a later failed media download discards only the artifacts of that call", async t => {
+  const { run, outDir, downloads, snapshots, terminalFiles } = await twoMediaOutputs(t, { failSecond: true, publicBase: "https://artifacts.example" });
+  await assert.rejects(run(), /404/);
+  assert.deepEqual(downloads, ["/first.png", "/second.png"]);
+  assert.deepEqual(await readdir(outDir), ["other-run.png"]);
+  assert.equal(await readFile(join(outDir, "other-run.png"), "utf8"), "previous result");
+  assert.deepEqual(snapshots.filter(state => state.status !== "running").map(state => state.status), ["failed"]);
+  assert.deepEqual(terminalFiles, [["other-run.png"]]);
+  assert.ok(snapshots.at(-1).nodes.every(node => node.status === "done"));
+});
+
+test("the outer hosted deadline discards completed artifacts before reporting failure", async t => {
+  const { run, outDir, snapshots, terminalFiles } = await twoMediaOutputs(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let filesBeforeDeadline, statusBeforeDeadline;
+  await assert.rejects(withHostedRun(async () => {
+    const result = await run();
+    filesBeforeDeadline = await readdir(outDir);
+    statusBeforeDeadline = snapshots.at(-1).status;
+    t.mock.timers.tick(5_000);
+    return result;
+  }, 5_000), { code: "HOSTED_RUN_TIMEOUT" });
+  assert.equal(filesBeforeDeadline.length, 3, "both artifacts were written before the outer deadline");
+  assert.equal(statusBeforeDeadline, "running");
+  assert.deepEqual(await readdir(outDir), ["other-run.png"]);
+  assert.deepEqual(snapshots.filter(state => state.status !== "running").map(state => state.status), ["failed"]);
+  assert.deepEqual(terminalFiles, [["other-run.png"]]);
 });

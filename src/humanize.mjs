@@ -1000,9 +1000,9 @@ export function humanizeExtraProperties() {
   return {
     keep: {
       type: "array",
-      items: { type: "string", minLength: 1 },
+      items: { type: "string", minLength: 1, maxLength: KEEP_MAX_CHARS },
       maxItems: KEEP_MAX_ITEMS,
-      description: `optional; verbatim spans (a joke, a closing line) that must survive exactly. Each span is swapped for a placeholder before the rewrite and put back after. Every match in the draft counts, and the placeholder draft must stay within the draft cap. Overlapping keeps are protected together so each one survives. A rewrite that drops, duplicates, or changes a span is rejected. At most ${KEEP_MAX_ITEMS} spans, each at most ${KEEP_MAX_CHARS} characters.`,
+      description: `Optional array of up to ${KEEP_MAX_ITEMS} verbatim strings, each at most ${KEEP_MAX_CHARS} characters. Every occurrence in the draft is replaced with a placeholder before rewriting and restored afterward. The placeholder draft must stay within the draft cap. Overlapping matches are protected together. A rewrite that drops, duplicates, or changes protected text is rejected.`,
     },
     ending: {
       type: "string",
@@ -1169,6 +1169,10 @@ export function failureMessage(state, why) {
   return `humanize-comment could not return a rewrite: ${reason} ${money}`;
 }
 
+function rewriteFailure(state, code, why) {
+  return { error: failureMessage(state, why), code };
+}
+
 /** Deterministic dash fix applied to writer outputs before judging. */
 export function normalizeDashes(text) {
   return String(text).replace(/[ \t]+[\u2014\u2013-][ \t]+/g, ", ").replace(/[\u2014\u2013]/g, ", ");
@@ -1217,23 +1221,32 @@ function parsePricedInvoice(body, baseUrl) {
   return { ...inv, amountUsd: knownUsd(invoiceUsdRaw(body)) };
 }
 
-const usdOf = (j, r) => {
-  const p = j && j.x_nanogpt_pricing;
-  const pUsd = p && (p.costUsd != null ? p.costUsd : p.cost != null ? p.cost : p.amount);
-  const mUsd = j && j.metadata && j.metadata.cost;
-  const top = j && j.cost != null ? knownUsd(j.cost) : null;
+function chargeInUsd(cost, currency, xnoUsd) {
+  const amount = knownUsd(cost);
+  if (amount === 0 || currency === "USD") return amount;
+  if (amount != null && currency === "XNO" && xnoUsd > 0) return knownUsd(amount * xnoUsd);
+  return null;
+}
+
+const usdOf = (j, r, xnoUsd) => {
+  const usage = j?.usage;
+  const pricing = j?.x_nanogpt_pricing;
+  const p = pricing?.isEstimate === true ? null : pricing;
+  const explicitUsd = knownUsd(p?.costUsd);
+  // The usage charge is final and carries its own currency. A legacy
+  // placeholder zero must never override a known positive usage charge.
+  if (knownUsd(usage?.cost) != null) {
+    const usageUsd = chargeInUsd(usage.cost, usage.currency, xnoUsd);
+    return usageUsd ?? (explicitUsd > 0 ? explicitUsd : null);
+  }
+  const top = knownUsd(j?.cost);
   if (top != null && top > 0) return top;
-  if (pUsd != null) {
-    const n = knownUsd(pUsd);
-    if (n != null) return n;
-  }
-  if (mUsd != null) {
-    const n = knownUsd(mUsd);
-    if (n != null) return n;
-  }
-  if (top != null) return top;
+  const pricingUsd = explicitUsd ?? chargeInUsd(p?.cost ?? p?.amount, p?.currency ?? p?.paymentSource ?? "USD", xnoUsd);
+  if (pricingUsd != null) return pricingUsd;
+  const metadataUsd = knownUsd(j?.metadata?.cost);
+  if (metadataUsd != null) return metadataUsd;
   const header = r && r.headers && r.headers.get ? (r.headers.get("x-cost") || r.headers.get("x-nano-cost")) : null;
-  return header == null ? null : knownUsd(header);
+  return knownUsd(header) ?? top;
 };
 
 /**
@@ -1286,7 +1299,7 @@ export function failedBeforeSend(e, signal) {
  * that invoice was issued for. Once a primary's invoice is paid there is no fallback:
  * a paid call that then fails is reported as failed, never re-sent to another model and paid again.
  */
-export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment = null, baseUrl = NANOGPT_API_ORIGIN, pollMs = 3000, now = Date.now, primaryTimeoutMs = PRIMARY_TIMEOUT_MS, reaskDeadlineMs = REASK_DEADLINE_MS, reaskEndMs = REASK_END_MS, maxReasks = MAX_REASKS, spans = [], writerDraft = null, ending = "any", maxChars = null, guidance = "", title = false, budgetUsd = null, deciderReserveUsd = 0, prices = null, writerTokenCap = 0, judgeTokenCap = 0, hosted = false }) {
+export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment = null, baseUrl = NANOGPT_API_ORIGIN, pollMs = 3000, now = Date.now, primaryTimeoutMs = PRIMARY_TIMEOUT_MS, reaskDeadlineMs = REASK_DEADLINE_MS, reaskEndMs = REASK_END_MS, maxReasks = MAX_REASKS, spans = [], writerDraft = null, ending = "any", maxChars = null, guidance = "", title = false, budgetUsd = null, deciderReserveUsd = 0, prices = null, writerTokenCap = 0, judgeTokenCap = 0, hosted = false, xnoUsd = null }) {
   // null is "no cap". An explicit amount, including 0, stays that amount.
   // A value that does not parse throws here, so it cannot become "no cap".
   const budget = budgetCap(budgetUsd);
@@ -1303,13 +1316,45 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
   // including one that re-enters this wrapper with the caller's original body, sends this string.
   const billedBodies = new Map();
   let reasksLeft = maxReasks;
-  const byModel = new Map();
-  const dupes = new Set();
+  // Writers are told apart by model AND system prompt: two writers may share
+  // a model (Hy4 Flash writes two voices since 2026-11-23) and differ only by
+  // their voice prompt, so keying on the model alone would leave both outside
+  // every guard below (keep spans, re-asks, budget metering). The key is the
+  // pair. A record entry without a system (hand-built records) keys on the
+  // model alone; a key that still collides is left alone, as before.
+  const systemTextOf = (body) => {
+    const parts = [];
+    for (const m of (body && body.messages) || []) {
+      if (!m || m.role !== "system") continue;
+      if (typeof m.content === "string") parts.push(m.content);
+      else if (Array.isArray(m.content)) for (const part of m.content) if (part && typeof part.text === "string") parts.push(part.text);
+    }
+    return parts.join("\n");
+  };
+  const byKey = new Map();
+  const keyDupes = new Set();
+  for (const l of LETTERS) {
+    const r = record[l];
+    const k = r.model + "\n" + (typeof r.system === "string" ? r.system : "");
+    if (byKey.has(k)) keyDupes.add(k); else byKey.set(k, l);
+  }
+  for (const k of keyDupes) byKey.delete(k);
+  const byModelOnly = new Map();
+  const modelDupes = new Set();
   for (const l of LETTERS) {
     const m = record[l].model;
-    if (byModel.has(m)) dupes.add(m); else byModel.set(m, l);
+    if (byModelOnly.has(m)) modelDupes.add(m); else byModelOnly.set(m, l);
   }
-  for (const m of dupes) byModel.delete(m); // two writers on one model can't be told apart: leave them alone
+  for (const m of modelDupes) byModelOnly.delete(m);
+  const identify = (body) => {
+    if (!body || typeof body.model !== "string") return undefined;
+    const sys = systemTextOf(body);
+    if (sys) {
+      const hit = byKey.get(body.model + "\n" + sys);
+      if (hit) return hit;
+    }
+    return byModelOnly.get(body.model);
+  };
   const hdr = (h, k) => { if (!h) return null; if (typeof h.get === "function") return h.get(k); const e = Object.entries(h).find(([n]) => n.toLowerCase() === k); return e ? e[1] : null; };
   const wait = (ms, signal) => new Promise((res, rej) => {
     if (signal && signal.aborted) return rej(signal.reason);
@@ -1492,12 +1537,21 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
   const failCost = (rec, x402) => {
     if (!rec) return 0;
     if (rec.paid) { rec.counted = true; return rec.usd; }
-    if (rec.paymentStarted) return null;
+    if (rec.paymentStarted || rec.backupChargePossible) return null;
     if (rec.status !== "request error" && rec.status != null && rec.usd != null) return rec.usd;
     if (x402) return 0;
     return rec.beforeSend ? 0 : null;
   };
   const jsonResponse = (j, status = 200) => new Response(JSON.stringify(j), { status, headers: { "content-type": "application/json" } });
+  // Give the workflow engine a single USD value that it already understands.
+  const costResponse = (json, usd, status) => {
+    const out = { ...json };
+    delete out.cost;
+    delete out.metadata;
+    delete out.x_nanogpt_pricing;
+    if (usd != null) out.x_nanogpt_pricing = { costUsd: usd };
+    return jsonResponse(out, status);
+  };
   const messageBytes = (messages) => {
     let n = 0;
     for (const m of messages || []) if (m && typeof m.content === "string") n += tokenUpperBound(m.content);
@@ -1579,12 +1633,12 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
     if (!init || typeof init.body !== "string") return fetch(url, init);
     let body;
     try { body = JSON.parse(init.body); } catch { return fetch(url, init); }
-    const letter = body && byModel.get(body.model);
+    const letter = body && identify(body);
     if (!letter) {
       if (body && body.model === "z-ai/glm-5.3" && !state.judgeReq) {
         const user = (body.messages || []).filter((m) => m.role === "user" && typeof m.content === "string").map((m) => m.content).join("\n");
         const outCap = sizedCap(true);
-        body = { ...body, max_tokens: outCap };
+        body = { ...body, max_tokens: outCap, include_usage: true };
         const held = hold("decider", null, body.model, body.messages, body.max_tokens);
         if (held == null) return skippedResponse();
         state.judgeReq = { url: String(url), headers: init.headers, body, user, signal: init.signal || null };
@@ -1592,7 +1646,10 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
         let r;
         try { r = await fetch(url, { ...init, body: sentBody }); }
         catch (e) {
-          finishPaid(held, failedBeforeSend(e, init.signal) ? 0 : null);
+          const usd = e?.code === "x402-backup" ? (e.backupChargePossible ? null : 0)
+            : failedBeforeSend(e, init.signal) ? 0 : null;
+          finishPaid(held, usd);
+          if (e?.backupChargePossible) state.costUnknown = true;
           throw e;
         }
         const x402Judge = !!payment && String(hdr(init.headers, "x-x402")) === "true" && !hdr(init.headers, "authorization");
@@ -1632,7 +1689,7 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
               if (cr.ok) {
                 let cj = null;
                 try { cj = await cr.clone().json(); } catch { cj = null; }
-                if (cj && typeof cj === "object" && (cj.choices || cj.error == null && cj.data)) { settled = jsonResponse(cj); break; }
+                if (cj && typeof cj === "object" && (cj.choices || cj.error == null && cj.data)) { settled = cr; break; }
                 settled = await fetch(url, { ...init, body: replayBody, headers: { ...(init.headers || {}), "x-x402-payment-id": inv.paymentId } });
                 if (settled.status === 402) {
                   rec.status = 402;
@@ -1661,11 +1718,14 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
             let judged = null;
             try { judged = await settled.clone().json(); } catch { judged = null; }
             noteJudgeFinish(judged);
-            const reported = usdOf(judged, settled);
+            const reported = usdOf(judged, settled, xnoUsd);
             if (reported != null) rec.usd = reported;
-            else if (rec.paid) state.costUnknown = true;
+            else if (rec.paid) {
+              state.costUnknown = true;
+              state.unreportedUsd += rec.usd ?? 0;
+            }
             finishPaid(held, reported == null ? (settled.ok ? null : rec.usd) : reported, rec.invoiceCommitted);
-            return settled;
+            return settled.ok && judged ? costResponse(judged, reported, settled.status) : settled;
           } catch (e) {
             if (e && (e.budgetRefused || e.priceUnknown)) {
               rec.paymentStarted = false;
@@ -1695,9 +1755,9 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
         let judged = null;
         try { judged = await r.clone().json(); } catch { judged = null; }
         noteJudgeFinish(judged);
-        const reported = usdOf(judged, r);
+        const reported = usdOf(judged, r, xnoUsd);
         finishPaid(held, reported == null ? (r.ok ? null : 0) : reported);
-        return r;
+        return r.ok && judged ? costResponse(judged, reported, r.status) : r;
       }
       return fetch(url, init);
     }
@@ -1707,7 +1767,7 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
     // max_tokens follows the request (maxChars, or the draft length) plus a small
     // slack. The model's own output cap is not what this call can spend.
     const tokenCap = sizedCap();
-    body = { ...body, max_tokens: tokenCap };
+    body = { ...body, max_tokens: tokenCap, include_usage: true };
     const forwardCap = writerForwardByteCap(tokenCap);
     const t0 = now();
     const x402 = !!payment && String(hdr(init.headers, "x-x402")) === "true" && !hdr(init.headers, "authorization");
@@ -1729,7 +1789,12 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
       let r;
       if (signal && signal.aborted) { rec.status = "request error"; rec.beforeSend = true; throw signal.reason; } // never sent
       try { r = await fetch(url, req); }
-      catch (e) { rec.status = "request error"; rec.beforeSend = failedBeforeSend(e, signal); throw e; }
+      catch (e) {
+        rec.status = "request error";
+        rec.beforeSend = failedBeforeSend(e, signal);
+        if (e?.backupChargePossible) rec.backupChargePossible = true;
+        throw e;
+      }
       if (r.status === 402 && !x402) await rememberUnpaid(r, bodyStr);
       if (r.status === 402 && x402) {
         const raw = await r.text();
@@ -1775,8 +1840,8 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
           }
           if (cr.ok) {
             let cj = null;
-            try { cj = await cr.json(); } catch { cj = null; }
-            if (cj && typeof cj === "object" && (cj.choices || cj.error == null && cj.data)) { r = jsonResponse(cj); break; }
+            try { cj = await cr.clone().json(); } catch { cj = null; }
+            if (cj && typeof cj === "object" && (cj.choices || cj.error == null && cj.data)) { r = cr; break; }
             // settle-only receipt: replay THIS attempt's exact billed body, stamped with its own payment id
             const replayBody = billedBodies.get(String(inv.paymentId)) || bodyStr;
             r = await fetch(url, { ...req, body: replayBody, headers: { ...(init.headers || {}), "x-x402-payment-id": inv.paymentId } });
@@ -1800,7 +1865,7 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
       rec.status = r.status;
       let j = null;
       try { j = await r.clone().json(); } catch { j = null; }
-      const reported = usdOf(j, r); // error answers can carry a price too (kept, not dropped)
+      const reported = usdOf(j, r, xnoUsd); // error answers can carry a price too (kept, not dropped)
       if (reported != null) rec.usd = reported;
       else if (!rec.paid) rec.usd = r.ok ? null : 0; // an error answer with no price is not billed
       if (!r.ok) j = null;
@@ -2032,10 +2097,8 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
       if (text) state.answered[letter] = model;
     }
     const out = { ...j, choices: [{ ...j.choices[0], message: { ...msg, content: text } }] };
-    delete out.cost; delete out.metadata;
-    if (usdKnown) out.x_nanogpt_pricing = { costUsd: usd };
-    else { delete out.x_nanogpt_pricing; state.unreportedUsd += usd; state.costUnknown = true; }
-    return jsonResponse(out);
+    if (!usdKnown) { state.unreportedUsd += usd; state.costUnknown = true; }
+    return costResponse(out, usdKnown ? usd : null);
   };
 
   const headerCopy = (h) => {
@@ -2066,7 +2129,7 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
     const sentBody = JSON.stringify(body);
     const init = { method: "POST", headers: headerCopy(headers), body: sentBody, signal };
     const chatPrice = (j, r, paidUsd) => {
-      const usd = usdOf(j, r);
+      const usd = usdOf(j, r, xnoUsd);
       const n = knownUsd(usd);
       const paid = knownUsd(paidUsd);
       if (n == null) return { known: false, usd: null, paidUsd: paid };
@@ -2075,7 +2138,12 @@ export function humanizeFetch({ record, draft, fetch = globalThis.fetch, payment
     if (signal && signal.aborted) { rec.status = "request error"; rec.beforeSend = true; throw signal.reason; }
     let r;
     try { r = await fetch(url, init); }
-    catch (e) { rec.status = "request error"; rec.beforeSend = failedBeforeSend(e, signal); throw e; }
+    catch (e) {
+      rec.status = "request error";
+      rec.beforeSend = failedBeforeSend(e, signal);
+      if (e?.backupChargePossible) rec.backupChargePossible = true;
+      throw e;
+    }
     let paidUsd = null;
     const x402 = !!payment && String(hget(init.headers, "x-x402")) === "true" && !hget(init.headers, "authorization");
     if (r.status === 402 && !x402) await rememberUnpaid(r, sentBody);
@@ -2245,7 +2313,7 @@ export function humanizeWriterRecord(graph, fallbacks = HUMANIZE_FALLBACKS) {
     const w = link && nodes.get(link.from.node);
     if (!w || w.type !== "llm") return null;
     if (w.fields.model !== m[2]) throw new Error(`humanize-comment: join ${n.id} labels [${m[1]}] ${m[2]} but its writer ${w.id} runs ${w.fields.model}`);
-    record[m[1]] = Object.freeze({ writer: m[1], nodeId: w.id, model: w.fields.model, maxTokens: Number(w.fields.maxTokens) || 600, fallbackModel: fallbacks[w.fields.model] || null });
+    record[m[1]] = Object.freeze({ writer: m[1], nodeId: w.id, model: w.fields.model, system: typeof w.fields.system === "string" ? w.fields.system : null, maxTokens: Number(w.fields.maxTokens) || 600, fallbackModel: fallbacks[w.fields.model] || null });
   }
   return LETTERS.every((l) => record[l]) && nodes.has("judge") && nodes.has("draft") ? Object.freeze(record) : null;
 }
@@ -2546,15 +2614,15 @@ export async function applyHumanizeFallback(wf, result, record, state) {
   if (!answered && state.spans && state.spans.length && state.stash && state.stash.length) {
     const best = [...state.stash].sort((a, b) => b.score - a.score || a.letter.charCodeAt(0) - b.letter.charCodeAt(0))[0];
     const text = ensureEnding(forceRepair(best.raw, state.spans), state.ending, state.spans, state.draft);
-    if (!acceptableDelivery(text, state)) return { error: failureMessage(state) };
+    if (!acceptableDelivery(text, state)) return rewriteFailure(state, "HUMANIZE_CONSTRAINT");
     let verdict = { ok: false };
     try {
       verdict = typeof state.reviewRepair === "function" ? await state.reviewRepair(text, best.letter, best.model) : { ok: false };
     } catch {
-      return { error: failureMessage(state, "the decider could not check the repaired text.") };
+      return rewriteFailure(state, "HUMANIZE_REVIEW_UNAVAILABLE", "the decider could not check the repaired text.");
     }
-    if (!verdict.ok) return { error: failureMessage(state, "the repaired text failed the decider's faithfulness and safety check.") };
-    if (!acceptableDelivery(text, state)) return { error: failureMessage(state) };
+    if (!verdict.ok) return rewriteFailure(state, "HUMANIZE_REVIEW_REJECTED", "the repaired text failed the decider's faithfulness and safety check.");
+    if (!acceptableDelivery(text, state)) return rewriteFailure(state, "HUMANIZE_CONSTRAINT");
     const ranked = LETTERS.map((letter) => {
       if (letter === best.letter) {
         return { writer: letter, model: best.model || record[letter].model, text, faithful: true, disqualified: false, reason: "protected spans restored; decider confirmed faithful" };
@@ -2611,18 +2679,18 @@ export async function applyHumanizeFallback(wf, result, record, state) {
       result.outputs[out.key] = JSON.stringify(parsed);
       return { note: "note: the decider's reply was not usable, so the first rewrite that fits the cap was checked again and the decider confirmed it is faithful and safe." };
     }
-    return { error: result.deciderUnusable ? deciderFailureMessage(state) : failureMessage(state) };
+    return result.deciderUnusable ? deciderFailure(state) : rewriteFailure(state, "HUMANIZE_CONSTRAINT");
   }
-  if (result.deciderUnusable) return { error: deciderFailureMessage(state) };
+  if (result.deciderUnusable) return deciderFailure(state);
   return null;
 }
 
-function deciderFailureMessage(state) {
+function deciderFailure(state) {
   const skipped = Array.isArray(state && state.skippedForBudget)
     && state.skippedForBudget.some((s) => s && s.kind === "decider");
-  if (skipped) return failureMessage(state, "the decider was skipped because it would have cost more than this request's deposit.");
-  if (state && state.judgeTruncated) return failureMessage(state, "the decider's reply was cut off before it finished a ranked list.");
-  return failureMessage(state, "the decider's reply was not valid JSON with a ranked list.");
+  if (skipped) return rewriteFailure(state, "HUMANIZE_DECIDER_BUDGET", "the decider was skipped because it would have cost more than this request's deposit.");
+  if (state && state.judgeTruncated) return rewriteFailure(state, "HUMANIZE_DECIDER_TRUNCATED", "the decider's reply was cut off before it finished a ranked list.");
+  return rewriteFailure(state, "HUMANIZE_DECIDER_INVALID", "the decider's reply was not valid JSON with a ranked list.");
 }
 
 /** A ranked rewrite the decider already marked faithful, and that fits the caps. */
@@ -2644,19 +2712,19 @@ function unjudgedFitting(parsed, state) {
  */
 async function confirmFittingRow(row, state) {
   if (typeof state.reviewRepair !== "function") {
-    return { error: failureMessage(state, "the rewrite was not confirmed faithful and safe.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_UNAVAILABLE", "the rewrite was not confirmed faithful and safe.");
   }
   let verdict = { ok: false };
   try {
     verdict = await state.reviewRepair(row.text, row.writer, row.model);
   } catch {
-    return { error: failureMessage(state, "the decider could not check the rewrite.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_UNAVAILABLE", "the decider could not check the rewrite.");
   }
   if (verdict && verdict.skipped) {
-    return { error: failureMessage(state, "the decider's check of the fitting rewrite was skipped because it would have cost more than this request's deposit.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_BUDGET", "the decider's check of the fitting rewrite was skipped because it would have cost more than this request's deposit.");
   }
   if (!verdict || verdict.ok !== true || !acceptableDelivery(row.text, state)) {
-    return { error: failureMessage(state, "the rewrite was not confirmed faithful and safe.") };
+    return rewriteFailure(state, "HUMANIZE_REVIEW_REJECTED", "the rewrite was not confirmed faithful and safe.");
   }
   return {};
 }

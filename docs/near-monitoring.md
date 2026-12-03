@@ -31,7 +31,7 @@ When the successful canary's discovery proof is configured, the five-minute
 probe also reads that run's settled payment page, status, event stream, and
 result. It checks that the deposit equals the charge plus the refund, verifies
 the completed graph in the status and event stream, and compares the result to
-the canary marker's SHA-256 digest. Older proofs check the marker format until
+the canary sample's SHA-256 digest. Older proofs check the output format until
 the next successful daily canary publishes a digest. The alert omits the
 checkout ID, receipt, and output. At the checkout retention limit, the probe
 stops reporting a checkout result and continues on-chain discovery for the
@@ -74,15 +74,19 @@ cat /var/lib/nanoodle-near-check/latest.json
 
 ## Recovery and manual checks
 
-New canaries use the non-reasoning `openai/gpt-4.1-nano` model with a 256-token
-limit. New version-two checkpoints require the model's first text output to
-equal a fresh 16-character hexadecimal marker. No decorative prefix is required;
-the two-step variant extracts and copies that marker through both models.
-The marker checks payment, execution and result delivery without
-depending on a thinking model finishing inside a tiny budget. Strict marker,
-progress, receipt, refund and replay checks still apply. Retained work keeps its
-original graph and signed payment when the script changes; an incorrect result
-stays failed and is not automatically rerun or replaced.
+New canaries use `orca/orcacyber-inkling-2-mini` with reasoning disabled and a
+256-token limit. Each run asks the model to copy a fresh phrase made of ordinary
+words. The first text output must match that phrase exactly. Both replay and
+the checkout page must return the original text. The two-step variant copies
+the phrase through both models. Retained work keeps its original graph, expected
+output and signed payment when the script changes.
+
+An incorrect result fails that day's check. On a later UTC day, the check can
+archive the failed sample and start the next day's run after it verifies the
+original settlement and finalized on-chain refund. By default this historical
+refund lookup on mainnet uses the FastNear archival RPC. The private archive
+retains the run's state, original result and finalized receipt. If settlement
+can't be verified, the original checkpoint stays active for reconciliation.
 
 State and signed transaction bytes are saved atomically before broadcasting.
 Reruns resume the same payment and graph. They never re-sign an ambiguous or
@@ -108,11 +112,11 @@ is rejected, inspect the recorded hash and account on chain before archiving the
 state. Do not delete state to blindly retry. If recovery finds a completed run
 whose original progress stream was lost, missing live progress correctly fails
 the check rather than claiming that streaming was verified.
-The server also keeps paid text output in memory: a restart between execution
-and replay can preserve the receipt and refund while losing replayable text.
-This check reports that as a failure. Finish paid checks before restarting the
-app, and inspect the retained original result and on-chain receipt before
-archiving an interrupted manual check.
+The server saves text outputs privately before settling, so the same paid
+result must remain readable after a restart within the 24-hour window. The
+monitor still checks the original marker and receipt. A run settled by a
+previous release may lack a saved output. Inspect its canary checkpoint and
+on-chain receipt before archiving an interrupted manual check.
 
 The five-minute read-only check reports the retained canary's checkout page,
 receipt, graph, event stream and result separately. It can report a missing
@@ -273,9 +277,13 @@ Coverage:
   elapsed time comes from the counter observations.
   Wallet read quorum determines Nano payment readiness.
 - Recent paid workflow execution failures from the Nano, NEAR/USDC and
-  Market ledgers. Two or more failed runs in 30 minutes across these sources
+  Market ledgers. One failed Market run, or two failed runs across any rails in 30 minutes,
   raise an advisory while payment admission continues. Late or wrong-amount
   transfers and Market jobs declined before execution are excluded.
+- For wallet-funded Market listings with chat steps, the public provider manifest must
+  advertise a Nano scheme for chat. For a dedicated Market provider key, the monitor
+  checks account credit and compares it with each published default workflow’s budget.
+  Neither probe generates media.
 - NEAR network, syncing, finalized head age and cross-node consistency;
   payment-watcher age/lag and the merchant's current refund-key permission.
   If the watcher is still scanning historical blocks five minutes after the
@@ -307,8 +315,9 @@ Coverage:
 - Fresh private runtime funding telemetry, enforced spend/transfer protection,
   and active scopes older than the configured execution limit plus 15 minutes
   for payment reconciliation. See [hosted deadlines](hosted-execution.md).
-- Live exchange-rate freshness, authenticated Market token validity and worker
-  liveness. The fee probe uses the worker's 5% ceiling and reports an
+- Exchange-rate availability, authenticated Market token validity and worker
+  liveness. A last verified rate is reported as an advisory while checkout stays
+  open. The fee probe uses the worker's 5% ceiling and reports an
   unavailable fee separately from a fee above the ceiling. Listing price and
   Nano funding checks still run at the 5% allowance in either case.
 - Active Market assignments have a delivery-window check. It warns when

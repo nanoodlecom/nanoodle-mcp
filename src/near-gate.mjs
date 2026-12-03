@@ -19,8 +19,8 @@
  *   4. Repeating the paying call returns the stored outcome. It never runs,
  *      charges or refunds again, also across restarts.
  *
- * Money state lives in src/near/ledger.mjs (sync, fsync'd). Text output, the
- * caller's paid content, is kept in memory only. See docs/near-payments.md.
+ * Money state lives in src/near/ledger.mjs (sync, fsync'd). A private result
+ * file is committed before settlement and expires after the replay window.
  */
 import { randomBytes } from "node:crypto";
 import { graphModelKinds } from "nanoodle";
@@ -50,12 +50,16 @@ import { FundingError } from "./run-funding.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
 import { nearRefundTerms, sameNearRefund } from "./near/refund-terms.mjs";
 import { sameCreatorPayout } from "./creator-payout-evidence.mjs";
+import { SETTLED_NEAR_QUOTE_RETENTION_MS } from "./near/ledger.mjs";
+import { createNearResultStore } from "./near/result-store.mjs";
 
 const RUN_NOODLE = "run_noodle";
 const refundReference = result => ({ refundId: result.refundId, ...(result.status === "none" && { refundWaived: true }) });
 const FINAL = new Set(["settled", "failed", "rejected"]);
 const SIDE_CARS = ["costUsd", "costExact", "providerUsd", "providerExact", "billedUsd", "textOutput"];
 const TEXT_NOT_RETAINED = "The result text was not retained across a server restart; the run is not repeated.";
+const RESULT_UNAVAILABLE = "The saved result is temporarily unavailable. Keep your original payment ID for recovery.";
+const RESULT_EXPIRED = "The 24-hour result retention window has expired.";
 const ERROR_NOT_RETAINED = "Details: (error details not retained across restarts)";
 
 const errResult = (text, structuredContent) => ({
@@ -100,7 +104,7 @@ function strip(res) {
  * @param {object} [opts.limits]     custom-workflow caps, incl. maxDepositUsd
  * @param {string} [opts.baseUrl]    NanoGPT base for the public model catalogs
  * @param {number} [opts.quoteTtlMs] quote lifetime (30 min); the quote's rates stay locked for all of it
- * @param {"wallet"|"api_key"|null} [opts.modelPayment]  how this server pays NanoGPT for runs:
+ * @param {"wallet"|"api_key"|"wallet_with_key_backup"|null} [opts.modelPayment]  how this server pays NanoGPT for runs:
  *                                   from its Nano wallet (XNO) or its API key's balance; shown in receipts
  * @param {number} [opts.skewMs]     tolerated clock skew between the chain and this server
  * @param {(line: string) => void} [opts.log]
@@ -166,8 +170,9 @@ export function createNearGate({
   const ev = (event, fields) => {
     try { usage(event, { rail: "near", ...fields }); } catch { /* the ledger sink never breaks a call */ }
   };
+  const resultStore = createNearResultStore(ledger.file, { now, retentionMs: SETTLED_NEAR_QUOTE_RETENTION_MS, log });
 
-  /** Full results (incl. text) of finished calls in this process, by payment id. */
+  /** Optional inline media and failure details for this process, by payment id. */
   const results = new Map();
   // Stream live snapshots in memory. The terminal snapshot joins the receipt.
   const workflows = new Map();
@@ -207,21 +212,23 @@ export function createNearGate({
    */
   function modelSpend(q) {
     const s = q.settlement;
+    const fundedBy = s?.modelPayment ?? (s && modelPayment === "wallet_with_key_backup" ? "wallet" : modelPayment);
     const ran = q.outcome === "succeeded" || q.outcome === "run_failed" || q.outcome === "interrupted";
     const usd = s && s.costUsd != null ? exactUsd(s.costUsd) : null;
     let xno = null;
-    if (usd != null && modelPayment === "wallet" && q.rate && q.rate.xnoUsd) {
+    if (usd != null && fundedBy === "wallet" && q.rate && q.rate.xnoUsd) {
       try {
         const xnoNano = parseUsdNano(q.rate.xnoUsd);
         if (xnoNano > 0n) xno = ratioXno(parseUsdNano(usd), xnoNano);
       } catch { xno = null; }
     }
-    return { ran, usd, xno };
+    return { ran, usd, xno, fundedBy };
   }
 
   /** The three money legs of a receipt, each with its own honest status. */
   function receiptLegs(q, r) {
     const m = modelSpend(q);
+    const { fundedBy } = m;
     const caller = {
       leg: "caller payment", asset: symbol(q),
       amount: amountText(q, r.deposit.amountAtomic ?? r.deposit.yocto),
@@ -231,17 +238,17 @@ export function createNearGate({
     };
     let model;
     if (!m.ran) {
-      model = { leg: "model payment", status: "none", usd: "0", xno: null, basis: "nothing ran", fundedBy: modelPayment };
+      model = { leg: "model payment", status: "none", usd: "0", xno: null, basis: "nothing ran", fundedBy };
     } else if (m.usd == null) {
-      model = { leg: "model payment", status: "unknown", usd: null, xno: null, basis: q.outcome === "succeeded" ? "the provider reported no cost" : "the run did not complete; any provider cost is unknown and the operator's", fundedBy: modelPayment };
+      model = { leg: "model payment", status: "unknown", usd: null, xno: null, basis: q.outcome === "succeeded" ? "the provider reported no cost" : "the run did not complete; any provider cost is unknown and the operator's", fundedBy };
     } else {
       model = {
         leg: "model payment", status: "paid", usd: m.usd,
         xno: m.xno,
-        basis: modelPayment === "wallet"
+        basis: fundedBy === "wallet"
           ? (m.xno != null ? "XNO derived from the reported cost at the locked XNO/USD rate" : "paid in XNO from the operator's Nano wallet; XNO amount unknown (no XNO/USD rate was locked)")
-          : modelPayment === "api_key" ? "paid from the operator's NanoGPT balance" : "paid by the operator",
-        fundedBy: modelPayment,
+          : fundedBy === "api_key" ? "paid from the operator's NanoGPT balance" : "paid by the operator",
+        fundedBy,
       };
     }
     const refund = {
@@ -366,8 +373,14 @@ export function createNearGate({
   /** The stored outcome of a finished quote. Never runs, charges or refunds. */
   function replay(q) {
     if (q.status === "settled") {
+      if (q.resultRef && now() >= q.resultRef.expiresAt) return withReceipt(q, { content: [] }, RESULT_EXPIRED);
       const mem = results.get(q.id);
       if (mem) return withReceipt(q, mem);
+      if (q.resultRef) {
+        const stored = resultStore.load(q.id, q.resultRef);
+        if (stored) return withReceipt(q, stored);
+        return withReceipt(q, { isError: true, content: [] }, RESULT_UNAVAILABLE);
+      }
       if (q.result) return withReceipt(q, q.result);
       return withReceipt(q, { content: [] }, TEXT_NOT_RETAINED);
     }
@@ -393,7 +406,7 @@ export function createNearGate({
       paidYocto: q.paidYocto,
       ...(assetOf(q) === "usdc" ? { asset: "USDC", chargedUsdc: formatUsdc(charged), refundUsdc: formatUsdc(refunded) }
         : { chargedNear: formatYoctoAsNear(charged), refundNear: formatYoctoAsNear(refunded) }),
-      modelUsd: m.usd, modelPayment, modelXno: m.xno, modelXnoBasis: m.xno != null ? "derived" : null,
+      modelUsd: m.usd, modelPayment: m.fundedBy, modelXno: m.xno, modelXnoBasis: m.xno != null ? "derived" : null,
       rate: rateView(q),
     };
   }
@@ -426,6 +439,15 @@ export function createNearGate({
     if (t - lastPrune < 60_000) return;
     lastPrune = t;
     try { ledger.prune({ unpaidRetainMs: expiredRetainMs }); } catch (e) { log(`NEAR state prune failed: ${(e && e.message) || e}`); }
+  }
+
+  function pruneResults() {
+    const t = now();
+    resultStore.sweep();
+    for (const id of results.keys()) {
+      const q = ledger.getQuote(id);
+      if (!q || (q.resultRef && t >= q.resultRef.expiresAt)) results.delete(id);
+    }
   }
 
   async function catalogsFor(graph) {
@@ -512,6 +534,7 @@ export function createNearGate({
       // Only what payment and settlement need is stored; the itemized pricing is in the answer.
       const record = {
         id, tool: name, ...(resumeTool ? { resumeTool } : {}), argsHash: hashArgs(name, args), status: "pending", author,
+        ...(tool?.costKey && { savedWorkflowKey: tool.costKey }),
         ...(asset === "usdc" ? { asset, tokenContract: usdcToken } : {}),
         amountYocto: amountYocto.toString(),
         depositUsd: exactUsd(pricing.depositUsd),
@@ -845,6 +868,10 @@ export function createNearGate({
     // The bound MCP call is still checked before any model work can begin.
     let prepared = null, budget = null, prepError = null;
     try {
+      // Saved-tool arguments carry no graph. An active quote must still refer to the same workflow after a restart.
+      if (q.savedWorkflowKey != null && q.savedWorkflowKey !== tool?.costKey) {
+        throw new NearError("QUOTED_WORKFLOW_CHANGED", "The saved workflow changed after this quote.");
+      }
       prepared = await prepare(registry, name, args, tool);
       if (fundRun && (providerUsesWallet || q.author)) {
         budget = nearRunFundingBudget(q, { providerUsesWallet });
@@ -858,7 +885,7 @@ export function createNearGate({
       catch { return errResult("Your payment is verified. The run is paused while the operator restores NEAR refund funding. Retry this same payment id; no model work was started and no new payment is needed.",
         { payment: { paymentId: q.id, status: "paid", retryable: true, code: "NEAR_FUNDING_UNAVAILABLE" } }); }
     }
-    let res;
+    let res, resultRef;
     try {
       if (prepError) throw prepError;
       const execute = async () => {
@@ -866,8 +893,16 @@ export function createNearGate({
         ctx?.announce?.(`payment verified — running ${name}`);
         const result = await registry.callTool(prepared.run, {
           ...ctx,
+          xnoUsd: q.rate?.xnoUsd,
           workflow(state) { workflows.set(q.id, state); changed(q.id); ctx?.workflow?.(state); },
         });
+        if (result.textOutput) {
+          try {
+            resultRef = resultStore.store(q.id, result.content.filter(part => part?.type === "text"));
+          } catch {
+            throw new NearError("RESULT_WRITE_FAILED", "The checkout result could not be saved.");
+          }
+        }
         // Money-only checkpoint before the funding scope releases creator
         // overhead. No result text is persisted by this handoff.
         if (budget) q = ledger.updateQuote(q.id, { fundingOutcomeReady: true });
@@ -876,11 +911,16 @@ export function createNearGate({
       res = await withHostedRun(() => budget ? fundRun(budget, execute) : execute(), executionLimit);
     } catch (e) {
       const msg = String((e && e.message) || e);
-      const error = prepError?.code === "QUOTE_BUDGET_EXCEEDED"
-        ? "The current model estimate exceeds this quote's budget. No model work started. The full deposit is being returned. Request a new quote to try again."
-        : q.status === "paid" && budget?.maxRaw === 0n && e?.code === "FUNDING_INSUFFICIENT"
-          ? "The shared Nano wallet cannot cover the creator payout. No model work started. The full deposit is being returned."
-        : "The run did not complete. Provider costs already incurred are the operator's, not yours; you can try again with a new quote.";
+      let error = "The run did not complete. Provider costs already incurred are the operator's, not yours; you can try again with a new quote.";
+      if (prepError?.code === "QUOTE_BUDGET_EXCEEDED") {
+        error = "The current model estimate exceeds this quote's budget. No model work started. The full deposit is being returned. Request a new quote to try again.";
+      } else if (prepError?.code === "QUOTED_WORKFLOW_CHANGED") {
+        error = "The saved workflow changed after this quote. The full deposit is being returned.";
+      } else if (q.status === "paid" && budget?.maxRaw === 0n && e?.code === "FUNDING_INSUFFICIENT") {
+        error = "The shared Nano wallet cannot cover the creator payout. No model work started. The full deposit is being returned.";
+      } else if (e?.code === "RESULT_WRITE_FAILED") {
+        error = "The result could not be saved. The full deposit is being returned.";
+      }
       // Persist the failure before the refund goes out, so a restart never re-runs it.
       q = ledger.updateQuote(q.id, {
         status: "failed", outcome: "run_failed", error, finishedAt: now(), ...finishedWorkflow(q.id),
@@ -911,14 +951,16 @@ export function createNearGate({
     });
     const costUsd = s.known ? knownUsd(settleUsd) : null;
     const authorRaw = q.author ? authorPayoutRaw(s, q.rate, parseUsdNano(q.rate.xnoUsd)) : 0n;
-    // Keep the media-only result and terminal progress with the settlement so
-    // the payment page can recover them even if the refund is still pending.
+    // Record the durable result reference and terminal graph with the money
+    // outcome, before sending the refund. Media-only links use the legacy field.
     const persisted = res.textOutput ? null : { content: (body.content || []).filter((c) => c && c.type === "text") };
     q = ledger.updateQuote(q.id, {
       ...finishedWorkflow(q.id),
       result: persisted,
+      ...(resultRef && { resultRef, finishedAt: resultRef.expiresAt - SETTLED_NEAR_QUOTE_RETENTION_MS }),
       settlement: {
         costUsd, exact: s.known ? res.costExact !== false && billedAs === "reported" : false,
+        modelPayment,
         billedAs, reportedUsd: reportedUsd ?? null,
         costYocto: s.costYocto.toString(), feeYocto: s.feeYocto.toString(),
         chargedYocto: s.chargedYocto.toString(), refundYocto: s.refundYocto.toString(),
@@ -927,9 +969,9 @@ export function createNearGate({
     });
     workflows.delete(q.id);
     ensureAuthorPayout(q);
-    results.set(q.id, body);
+    if (!resultRef || body.content.some(part => part?.type !== "text")) results.set(q.id, body);
     const rf = await refunder.refund({ paymentId: q.id, to: q.payer, amountYocto: s.refundYocto, reason: "change", ...refundAsset(q) });
-    q = ledger.updateQuote(q.id, { status: "settled", outcome: "succeeded", ...refundReference(rf), finishedAt: now() });
+    q = ledger.updateQuote(q.id, { status: "settled", outcome: "succeeded", ...refundReference(rf), finishedAt: q.finishedAt ?? now() });
     ev("change", {
       paymentId: q.id, tool: name, to: q.payer, costUsd,
       chargedYocto: s.chargedYocto.toString(), refundYocto: s.refundYocto.toString(), status: rf.status, hash: rf.txHash || null,
@@ -951,7 +993,7 @@ export function createNearGate({
           ensureAuthorPayout(q);
           // The run finished and was settled; only the refund intent may be missing.
           const rf = await refunder.refund({ paymentId: q.id, to: q.payer, amountYocto: BigInt(q.settlement.refundYocto), reason: "change", ...refundAsset(q) });
-          ledger.updateQuote(q.id, { status: "settled", outcome: "succeeded", ...refundReference(rf), finishedAt: t });
+          ledger.updateQuote(q.id, { status: "settled", outcome: "succeeded", ...refundReference(rf), finishedAt: q.finishedAt ?? t });
           log(`NEAR payment ${q.id}: settled after a restart`);
         } else {
           const error = "The server restarted while this run was in progress.";
@@ -973,6 +1015,7 @@ export function createNearGate({
     await refunder.resume();
     await authorPayouts?.resume();
     ledger.prune({ unpaidRetainMs: expiredRetainMs });
+    pruneResults();
   }
 
   /* ---------------- registry wrapper ---------------- */
@@ -1083,6 +1126,7 @@ export function createNearGate({
   }
 
   return { wrapRegistry, resume: maintenance ? () => maintenance.run(resume, "background") : resume, authorPayouts,
+    pruneResults,
     fundingLiabilitiesRaw: context => nearCreatorLiabilities({ quotes: ledger.quotes(), payouts: ledger.payouts() }, context),
     quote: paymentView,
     confirmPayment: maintenance ? (...args) => maintenance.run(() => confirmPayment(...args)) : confirmPayment,

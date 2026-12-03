@@ -288,7 +288,7 @@ function clientFor(ctx) {
 }
 
 async function loadDecide() {
-  return import("../node_modules/nanoodle/src/decide.mjs");
+  return import(new URL("./decide.mjs", import.meta.resolve("nanoodle")));
 }
 
 async function runSfw(args, ctx) {
@@ -866,10 +866,11 @@ function spendLine(spendSource) {
 }
 
 // The registry offers this built-in only when at least one graph loads.
-export function createSfwTool({ spendSource, hosted = false, remote = false }) {
+export function createSfwTool({ spendSource, hosted = false, remote = false, providerKey }) {
   const noLocal = remote || hosted;
   const sfw = {
     name: SFW_TOOL,
+    costKey: `builtin:v2:${SFW_TOOL}:${SFW_MODEL}:${providerKey}`,
     builtin: true,
     pricedPerRequest: true,
     depositNote: SFW_NOTE,

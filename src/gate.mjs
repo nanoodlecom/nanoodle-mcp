@@ -28,7 +28,7 @@
  * payment (observed live 2026-07-22).
  */
 import { NANOGPT_API_ORIGIN } from "./nanogpt-origin.mjs";
-import { fetchCoinGeckoRates, fetchKrakenNanoRate, marketRateFresh, LIVE_RATE_MAX_AGE_MS, RAW_PER_XNO } from "./market-rates.mjs";
+import { createMarketRateReader, marketRateFresh, marketRateTimestamp, RAW_PER_XNO } from "./market-rates.mjs";
 import { randomBytes, randomInt, createHash } from "node:crypto";
 import { readFileSync, constants } from "node:fs";
 import { open, rename, mkdir } from "node:fs/promises";
@@ -38,6 +38,7 @@ import { checkAddress } from "nanocurrency";
 import { rawToXno, authorAddress } from "./wallet.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { fmtDur, formatCostUsd, ParamsError } from "./tools.mjs";
+import { observedQuoteHighWater } from "./cost-sidecar.mjs";
 import { redactUrl } from "./redact.mjs";
 import { runFundingBudget } from "./run-funding.mjs";
 import { nanoFundingCoverage, nanoFundingLiabilities, nanoQuoteClaim } from "./funding-liabilities.mjs";
@@ -50,7 +51,7 @@ import { NANO_STANDBY_BUDGET_MS } from "./nano-read-pool.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
-export { LIVE_RATE_MAX_AGE_MS };
+export { LIVE_RATE_MAX_AGE_MS } from "./market-rates.mjs";
 const QUOTE_READ_PROOF_TTL_MS = 30_000;
 const QUOTE_READ_RETRY_MS = 5_000;
 const QUOTE_READ_UNAVAILABLE = "Nano payment detection is temporarily unavailable. Try again shortly. Nothing was quoted or charged.";
@@ -62,6 +63,14 @@ const QUOTE_FUNDING_UNAVAILABLE = "Cannot accept a new payment right now: fundin
  * "run_failed" before it can reach usage.jsonl.
  */
 const REFUND_REASONS = new Set(["run_failed", "late_payment", "interrupted"]);
+// Retain only fixed internal codes. Provider error text can contain user input.
+const RETAINED_RUN_ERROR_CODES = new Set([
+  "HUMANIZE_CONSTRAINT", "HUMANIZE_REVIEW_UNAVAILABLE", "HUMANIZE_REVIEW_REJECTED", "HUMANIZE_REVIEW_BUDGET",
+  "HUMANIZE_DECIDER_BUDGET", "HUMANIZE_DECIDER_TRUNCATED", "HUMANIZE_DECIDER_INVALID",
+  "HOSTED_RUN_TIMEOUT", "FUNDING_INSUFFICIENT", "FUNDING_OVER_BUDGET",
+  "NANO_RPC_READ_QUORUM", "NANO_RPC_NETWORK_QUORUM", "NANO_RPC_CONFLICT", "NANO_RPC_STANDBY_BUDGET",
+  "NANO_RPC_UNCONFIRMED_FRONTIER", "NANO_RPC_LAGGING_PEERS", "NANO_RPC_STANDBY_DISAGREES",
+]);
 const INTERRUPTED_RUN = "The server restarted before recording this workflow's result.";
 const RETAIN_MS = 24 * 60 * 60 * 1000; // keep dead quotes around to auto-refund late payments
 /**
@@ -233,6 +242,8 @@ export function createChargeGate({
   validate = null,
   xnoUsd = null,
   oracleBase = null,
+  probeInvoiceRate = true,
+  marketRates = null,
   wsUrl = null,
   publicBase,
   pollMs = 1000,
@@ -283,6 +294,11 @@ export function createChargeGate({
   // provider rate through brief outages, then try independent market data.
   const oracleUrl = x402ProbeUrl(oracleBase);
   const nanoGptPair = () => probeX402Pair({ fetch, url: oracleUrl, signal: AbortSignal.timeout(8_000) });
+  const defaultMarket = createMarketRateReader({ fetch, now: monotonicNow });
+  const coinGecko = marketRates?.coingecko ?? defaultMarket.coingecko;
+  const kraken = marketRates?.kraken ?? defaultMarket.kraken;
+  const additionalXno = marketRates?.additionalXno ?? defaultMarket.additionalXno;
+  const lastKnown = marketRates?.lastKnown ?? defaultMarket.lastKnown;
 
   let rate = Number.isFinite(xnoUsd) && xnoUsd > 0
     ? { pair: { usdNano: parseUsdNano(xnoUsd), raw: RAW_PER_XNO }, at: Infinity, source: "static" }
@@ -293,52 +309,70 @@ export function createChargeGate({
     if (!rate) return false;
     if (rate.at === Infinity) return true;
     const age = monotonicNow() - rate.at;
-    return age >= 0 && age < limit && marketRateFresh(rate.observedAt, now());
+    return age >= 0 && age < limit && marketRateTimestamp(rate.observedAt, now());
   }
   async function refreshRate() {
-    try {
-      const pair = await nanoGptPair();
-      rate = { pair, at: monotonicNow(), observedAt: now(), source: "nanogpt-x402" };
-      return pair;
-    } catch {
-      if (rate?.source === "nanogpt-x402" && rateYoungerThan(LIVE_RATE_MAX_AGE_MS)) {
-        rate.at = monotonicNow();
-        log("NanoGPT XNO/USD probe failed. Using the recent NanoGPT rate.");
-        return rate.pair;
+    if (probeInvoiceRate) {
+      try {
+        const pair = await nanoGptPair();
+        rate = { pair, at: monotonicNow(), observedAt: now(), source: "nanogpt-x402" };
+        lastKnown.remember("xno", rate, now());
+        return rate;
+      } catch {
+        if (rate?.source === "nanogpt-x402" && marketRateFresh(rate.observedAt, now())) {
+          rate.at = monotonicNow();
+          log("NanoGPT XNO/USD probe failed. Using the recent NanoGPT rate.");
+          return rate;
+        }
       }
     }
 
     const signals = await Promise.allSettled([
-      fetchCoinGeckoRates(fetch).then(prices => prices.nano),
-      fetchKrakenNanoRate(fetch),
+      coinGecko().then(prices => prices.nano),
+      kraken(),
     ]);
-    const fallback = signals.map(result => result.status === "fulfilled" ? result.value : null)
+    let fallback = signals.map(result => result.status === "fulfilled" ? result.value : null)
       .find(value => value && marketRateFresh(value.observedAt, now()));
+    fallback ??= await additionalXno(now);
     if (fallback) {
       const pair = { usdNano: fallback.usdNano, raw: RAW_PER_XNO };
-      if (rate?.source !== fallback.source) log(`NanoGPT XNO/USD probe failed. Using ${fallback.source}.`);
+      if (rate?.source !== fallback.source) log(`Using ${fallback.source} for XNO/USD.`);
+      lastKnown.remember("xno", fallback, now());
       rate = { pair, at: monotonicNow(), observedAt: fallback.observedAt, source: fallback.source };
-      return pair;
+      return rate;
     }
-    if (rateYoungerThan(LIVE_RATE_MAX_AGE_MS)) {
-      rate.at = monotonicNow();
-      return rate.pair;
+    const cached = lastKnown.get("xno", now());
+    if (cached) {
+      rate = { ...cached, at: monotonicNow() };
+      return rate;
     }
-    throw new Error("Cannot price this call: the NanoGPT x402 rate probe failed and no fresh CoinGecko or Kraken XNO/USD rate was available. Try again shortly.");
+    const failed = probeInvoiceRate ? "the NanoGPT x402 rate probe failed and " : "";
+    throw new Error(`Cannot price this call: ${failed}no fresh XNO/USD market rate was available. Try again shortly.`);
   }
-  async function ratePair() {
-    if (rateYoungerThan(60_000)) return rate.pair;
-    if (rateFailure && monotonicNow() - rateFailure.at < 5_000) throw rateFailure.error;
-    rateProbe ??= refreshRate().then(pair => {
+  function probeRate() {
+    rateProbe ??= refreshRate().then(record => {
       rateFailure = null;
-      return pair;
+      return record;
     }, error => {
       rateFailure = { error, at: monotonicNow() };
       throw error;
     }).finally(() => { rateProbe = null; });
     return rateProbe;
   }
-  const rateSource = () => (rate ? rate.source : null);
+  async function rateRecord() {
+    if (rateYoungerThan(60_000)) return rate;
+    const recentFailure = rateFailure && monotonicNow() - rateFailure.at < 5_000;
+    const t = now();
+    const cached = lastKnown.get("xno", t);
+    if (cached && !marketRateFresh(cached.observedAt, t)) {
+      if (!marketRateTimestamp(rate?.observedAt, t) || cached.observedAt > rate.observedAt) rate = { ...cached, at: -Infinity };
+      if (!recentFailure) void probeRate().catch(() => {});
+      return rate;
+    }
+    if (recentFailure) throw rateFailure.error;
+    return probeRate();
+  }
+  const ratePair = async () => (await rateRecord()).pair;
   /** Display-only float view of the pair — never used for money. */
   const rateDisplay = (pair) => (Number(pair.usdNano) / 1e9) * (1e30 / Number(pair.raw));
 
@@ -501,9 +535,11 @@ export function createChargeGate({
     }
   }
 
-  function queueRefund(q, reason) {
+  function queueRefund(q, reason, failureCode) {
     q.refundExpected = true;
-    if (!q.refundOwed && checkAddress(q.source ?? "")) q.refundOwed = queueOwed(q.source, q.amountRaw, "refund", { paymentId: q.id, tool: q.tool, reason });
+    if (!q.refundOwed && checkAddress(q.source ?? "")) q.refundOwed = queueOwed(q.source, q.amountRaw, "refund", {
+      paymentId: q.id, tool: q.tool, reason, ...(failureCode && { failureCode }),
+    });
     return q.refundOwed;
   }
 
@@ -722,6 +758,8 @@ export function createChargeGate({
         // keeping every other field intact.
         const fields = s.fields && typeof s.fields === "object" ? { ...s.fields } : s.fields;
         if (fields && "reason" in fields && !REFUND_REASONS.has(fields.reason)) fields.reason = "run_failed";
+        if (fields?.failureCode !== undefined && (s.event !== "refund" || fields.reason !== "run_failed"
+          || !RETAINED_RUN_ERROR_CODES.has(fields.failureCode))) delete fields.failureCode;
         const journaled = s.journaled === true;
         if (journaled && (typeof fields?.paymentId !== "string" || !fields.paymentId
           || (s.prepared !== null && (!isNanoHistoryHash(s.prepared?.hash) || s.prepared.block?.account !== address
@@ -1304,9 +1342,10 @@ export function createChargeGate({
     fundingPair: ratePair,
     async rateView() {
       try {
-        const pair = await ratePair();
-        return { usable: true, source: rateSource(), xnoUsd: rateDisplay(pair),
-          observedAt: rate.observedAt == null ? null : new Date(rate.observedAt).toISOString() };
+        const { pair, source, observedAt } = await rateRecord();
+        return { usable: true, source, xnoUsd: rateDisplay(pair),
+          usingLastKnown: source !== "static" && !marketRateFresh(observedAt, now()),
+          observedAt: observedAt == null ? null : new Date(observedAt).toISOString() };
       } catch {
         return { usable: false, code: "xno-rate-unavailable" };
       }
@@ -1408,8 +1447,8 @@ export function createChargeGate({
        *   2. Otherwise a graph's own x402.usd is pinned and wins.
        *   3. Otherwise quote off the largest of two cost signals — an UP-FRONT
        *      catalog forecast (registry.estimates, valid before the tool has ever
-       *      run) and the worst metered cost actually seen (registry.costs, a live
-       *      high-water mark) — times a safety multiplier for run-to-run variance:
+       *      run) and the observed cost high-water mark used for pricing —
+       *      times a safety multiplier for run-to-run variance:
        *      1.25× when the cost is deterministic (image only), 2× otherwise.
        *   4. With no signal at all (never run, uncatalogued), fall back to the flat
        *      --charge-usd opening deposit.
@@ -1435,10 +1474,7 @@ export function createChargeGate({
         }
         const pin = pinned.get(name);
         if (pin) return pin;
-        const rec = registry.costs && registry.costs[name];
-        const obsHi = rec && rec.exact !== false
-          ? Math.max(Number.isFinite(rec.usd) ? rec.usd : 0, Number.isFinite(rec.hiUsd) ? rec.hiUsd : 0)
-          : 0;
+        const obsHi = observedQuoteHighWater(registry.costs?.[name]);
         const est = registry.estimates && registry.estimates[name];
         const estUsd = est && Number.isFinite(est.usd) ? est.usd : 0;
         const basis = Math.max(estUsd, obsHi);
@@ -1588,8 +1624,10 @@ export function createChargeGate({
           if (await canQuote() !== true) return errResult(QUOTE_FUNDING_UNAVAILABLE);
           // After validation, so the quote is for a call that will run and matches
           // the arguments the caller will pay for.
+          await registry.refreshCosts?.();
           const price = priceFor(name, args);
-          const pair = await ratePair();
+          const etaMs = etaOf(name);
+          const { pair, source: rateSource } = await rateRecord();
           if (verifyPaymentReads) {
             if (!await paymentReadsReady()) return errResult(QUOTE_READ_UNAVAILABLE);
             if (await canQuote() !== true) return errResult(QUOTE_FUNDING_UNAVAILABLE);
@@ -1611,7 +1649,7 @@ export function createChargeGate({
             createdAt: now(), expiresAt: now() + QUOTE_TTL_MS,
             ...(isNanoHistoryHeight(confirmedHeight) && { historyAfter: confirmedHeight }),
             status: "pending", unpublished: true, waiters: [],
-            etaMs: etaOf(name),
+            etaMs,
           };
           if (fundRun && canFundQuote) {
             const { maxRaw, overheadRaw } = fundingTerms(q);
@@ -1627,7 +1665,7 @@ export function createChargeGate({
           }
           delete q.unpublished;
           watchNow();
-          usage("quote", { paymentId: q.id, tool: name, usd: q.usd, amountRaw: q.amountRaw, xnoUsd: rateDisplay(pair), rateSource: rateSource() });
+          usage("quote", { paymentId: q.id, tool: name, usd: q.usd, amountRaw: q.amountRaw, xnoUsd: rateDisplay(pair), rateSource });
           // Phase 1: this tools/call always HANGS UP with the payment-required
           // quote as its RESULT — every MCP client surfaces a result, so the pay
           // link is always seen. (An earlier build held streaming calls open and
@@ -1703,7 +1741,9 @@ export function createChargeGate({
             try {
               note(`payment received — running ${name}` + (q.etaMs ? ` (typically ~${fmtDur(q.etaMs)})` : ""));
               const budget = fundRun && fundingTerms(q);
-              const execute = () => registry.callTool({ name, arguments: args }, budget ? { ...ctx, fundedMaxUsd: budget.maxUsd } : ctx);
+              const execute = () => registry.callTool({ name, arguments: args }, {
+                ...ctx, xnoUsd: rateDisplay(q.pair), ...(budget && { fundedMaxUsd: budget.maxUsd }),
+              });
               const { costUsd, costExact, providerUsd, providerExact, billedUsd, textOutput, ...result } = await withHostedRun(() => budget
                 ? fundRun(budget, execute)
                 : execute(), executionLimit);
@@ -1733,9 +1773,11 @@ export function createChargeGate({
               }
             } catch (e) {
               const msg = String((e && e.message) || e);
-              const refund = q.settled ? null : queueRefund(q, "run_failed");
-              recordRunFailure(q, msg);
-              if (await recordOutcome(q) && refund && await startOwed(refund)) recordRunFailure(q, msg);
+              const failureCode = RETAINED_RUN_ERROR_CODES.has(e?.code) ? e.code : undefined;
+              const detail = failureCode ? `Failure code: ${failureCode}` : undefined;
+              const refund = q.settled ? null : queueRefund(q, "run_failed", failureCode);
+              recordRunFailure(q, msg, detail);
+              if (await recordOutcome(q) && refund && await startOwed(refund)) recordRunFailure(q, msg, detail);
             }
           });
         } else if (!q.result && !q.error) {

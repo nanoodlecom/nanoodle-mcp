@@ -33,6 +33,7 @@ function world(count = 3, requestsPerMinute = 0, account = ACCOUNT, persistConfi
       if (body.action === "receivable") { assert.equal(body.include_only_confirmed, "true"); return p.receivable; }
       if (body.action === "account_history") return p.historyRead ? p.historyRead(body) : p.history;
       if (body.action === "block_info") { const value = p.blocks[body.hash]; if (value instanceof Error) throw value; if (!value) throw absent(); return value; }
+      if (body.action === "blocks_info" && p.blockBatch) return p.blockBatch(body);
       assert.fail("not a read-only request");
     } });
   return { pool, peers, calls, tick: ms => { at += ms; elapsed += ms; }, jumpWall: ms => { at += ms; } };
@@ -273,6 +274,36 @@ test("a cold standby can prove a payment window in four requests with its own ac
       assert.equal(standbyActions().length, NANO_COLD_STANDBY_SCAN_REQUESTS);
       assert.deepEqual(await w.pool.publishBases(), [owned.base]);
     }
+  }
+});
+
+test("standby supplies missing primary payment history alongside the current primary", async () => {
+  for (const scenario of ["complete", "budget exhausted", "invalid history", "disagreeing account"]) {
+    const saved = [];
+    const w = world(2, scenario === "budget exhausted" ? 3 : 4, ACCOUNT, checkpoint => saved.push(checkpoint));
+    const [primary, historyUnavailable, standby] = w.peers;
+    const head = primary.info.confirmed_frontier;
+    for (const peer of w.peers) {
+      peer.info = nanoAccountInfo({ pending: "7" });
+      peer.receivable = pending(7);
+    }
+    primary.history = { account: ACCOUNT, previous: OTHER, history: [
+      { hash: head, type: "state", subtype: "epoch", confirmed: "true", height: "10", previous: OTHER },
+    ] };
+    if (scenario !== "invalid history") standby.history = primary.history;
+    if (scenario === "disagreeing account") {
+      standby.info = nanoAccountInfo({ pending: "8" });
+      standby.receivable = pending(8);
+    }
+    historyUnavailable.errorAction = "account_history";
+    historyUnavailable.error = Object.assign(Error("history rate limited"), { rateLimited: true });
+    assert.deepEqual(await w.pool.readPaymentWindow(), {
+      receivable: pending(7), history: scenario === "complete" ? primary.history : null,
+    }, scenario);
+    assert.equal(saved.at(-1).confirmed.hash, head);
+    assert.equal(w.pool.status().standby.inUse, scenario === "complete");
+    assert.deepEqual(w.calls.filter(call => call.base === standby.base).map(call => call.action),
+      scenario === "budget exhausted" ? [] : ["block_info", "receivable", "account_info", "account_history"], scenario);
   }
 });
 
@@ -525,12 +556,20 @@ test("a frozen first peer cannot hide a confirmed payment behind an empty list",
   assert.ok(w.calls.every(c => ["block_info", "account_info", "receivable"].includes(c.action)));
 });
 
+test("a peer can prove zero receivable with an empty array", async () => {
+  const w = world(2);
+  w.peers[0].receivable = { blocks: [] };
+  assert.deepEqual(await w.pool.read(receivable), { blocks: "" });
+  w.peers[0].receivable = { blocks: [SEND] };
+  await assert.rejects(w.pool.read(receivable), { code: "NANO_RPC_READ_QUORUM" });
+});
+
 test("a cached incomplete list cannot contradict its atomic account pending total", async () => {
   const w = world();
   for (const p of w.peers) { p.info = nanoAccountInfo({ pending: "7" }); p.receivable = pending(7); }
   w.peers[0].receivable = { blocks: "" };
   assert.equal((await w.pool.read(receivable)).blocks[SEND].amount, "7");
-  w.peers[1].receivable = { blocks: "" };
+  w.peers[1].receivable = { blocks: [] };
   await assert.rejects(w.pool.read(receivable), { code: "NANO_RPC_READ_QUORUM" });
 });
 
@@ -707,6 +746,33 @@ test("anchored raw history falls back when a peer cannot prove continuous confir
   w.peers[1].history = { ...page, history: [] };
   await assert.rejects(w.pool.read(request), { code: "NANO_RPC_READ_QUORUM" });
   assert.equal(w.pool.status().readablePeers, 0);
+});
+
+test("anchored payment reads qualify compact history only with matching confirmed blocks", async () => {
+  const w = world(2);
+  const contents = { type: "state", account: ACCOUNT, representative: ACCOUNT, balance: "100", previous: OTHER, link: SEND };
+  const head = hashBlock(contents).toUpperCase();
+  const row = { hash: head, type: "receive", account: PAYER, amount: "7", height: "10", confirmed: "true" };
+  const page = { account: ACCOUNT, previous: OTHER, history: [row] };
+  const witness = { subtype: "receive", amount: "7", source_account: PAYER, height: "10", confirmed: "true", contents };
+  const [compact, complete] = w.peers;
+  compact.info = complete.info = nanoAccountInfo({ frontier: head });
+  compact.receivable = { blocks: [] };
+  compact.history = page;
+  complete.history = { ...page, history: [{ ...row, previous: OTHER }] };
+  compact.blockBatch = request => {
+    assert.deepEqual(request.hashes, [head]);
+    assert.equal(request.source, "true");
+    return { blocks: { [head]: witness } };
+  };
+  assert.deepEqual((await w.pool.readPaymentWindow()).history, complete.history);
+  for (const changed of [
+    { confirmed: "false" }, { source_account: ACCOUNT }, { height: "9" }, { amount: "8" },
+    { contents: { ...contents, previous: SEND } },
+  ]) {
+    compact.blockBatch = () => ({ blocks: { [head]: { ...witness, ...changed } } });
+    assert.equal((await w.pool.readPaymentWindow()).history, null);
+  }
 });
 
 test("a stale negative block lookup cannot hide a positive confirmation", async () => {

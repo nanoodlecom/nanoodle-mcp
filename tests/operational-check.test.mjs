@@ -237,6 +237,58 @@ test("two recent paid workflow failures warn while checkout lanes stay open", as
     failures: { nano: 1, near: 0, usdc: 0, market: 1 }, code: "paid-workflow-failures-repeated", domains: [] });
   assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: true });
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE_WORKFLOW_ERROR|private-workflow-/);
+
+  state.quotes.pop();
+  report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(stage(report), { stage: "paid-workflow-execution", ok: false,
+    failures: { nano: 0, near: 0, usdc: 0, market: 1 }, code: "market-paid-workflow-failed", domains: [] });
+  assert.equal(report.admission.market, true);
+});
+
+test("a Lightning-only chat provider makes wallet-funded Market listings unready", async t => {
+  let schemes = ["lightning-l402"];
+  const f = fixture(({ url, init }) => {
+    if (url.href !== "https://models.example/api/v1/x402/endpoints") return null;
+    assert.equal(init.method || "GET", "GET");
+    assert.ok(!new Headers(init.headers).has("x-api-key"));
+    return Response.json({ data: [{ endpoint: "/api/v1/chat/completions", supported: true, schemes }] });
+  });
+  t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+  f.config.agents[0].defaultWorkflow.graph.nodes.push({ id: "prompt", type: "llm" });
+  let report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: false });
+  assert.equal(report.checks.find(c => c.stage === "market-provider-chat-payment").code, "market-provider-chat-nano-unavailable");
+  schemes = ["nano", "lightning-l402"];
+  report = await runOperationalCheck(f.config, f.deps);
+  assert.ok(report.admission.market);
+});
+
+test("Market key credit covers the listed workflow separately from direct MCP wallet funding", async t => {
+  const secret = "TEST_MARKET_PROVIDER_KEY";
+  let status = 200, spendable;
+  const f = fixture(({ url, init }) => {
+    if (new Headers(init.headers).get("x-api-key") !== secret) return null;
+    assert.equal(url.href, "https://models.example/api/check-balance");
+    assert.equal(init.method, "POST");
+    return Response.json({ usd_balance: "1.00", usd_spendable_balance: spendable, nano_balance: "0" }, { status });
+  });
+  t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+  f.config.marketProviderKeyFile = "/keys/market";
+  const readText = f.deps.readText;
+  f.deps.readText = path => path === f.config.marketProviderKeyFile ? secret : readText(path);
+  const run = () => runOperationalCheck(f.config, f.deps);
+  let report = await run();
+  assert.ok(report.ok);
+  assert.equal(report.checks.some(c => c.stage === "market-paid-run-funding"), false);
+  assert.ok(report.checks.some(c => c.stage === "nano-paid-run-funding" && c.ok));
+  spendable = "0.001";
+  report = await run();
+  assert.equal(report.checks.find(c => c.stage === "workflow-price-nanoodle-image").code, "market-provider-credit-insufficient");
+  assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: false });
+  status = 401;
+  report = await run();
+  assert.equal(report.checks.find(c => c.stage === "market-provider-credit").code, "http-401");
+  assert.ok(!JSON.stringify(report).includes(secret));
 });
 
 test("operational probes cover live readiness with no inference, signing or Market mutation and a redacted report", async () => {
@@ -2243,7 +2295,8 @@ test("scheduled readiness separates watcher failure from refund proof, shortfall
 test("the monitor verifies the completed canary checkout with read-only, redacted requests", async t => {
   const id = "nq_settledTest1", payer = "private-canary.near";
   const paymentTx = base58Encode(Buffer.alloc(32, 3)), refundTx = base58Encode(Buffer.alloc(32, 4));
-  const marker = "3afd12ab9de1a228", lostOutput = "The result text was not retained across a server restart; the run is not repeated.";
+  const marker = "3afd12ab9de1a228", sample = "nanoodle sample apple beach birch brook cloud fern garden hill";
+  const lostOutput = "The result text was not retained across a server restart; the run is not repeated.";
   const checkoutPaths = [`/pay/${id}`, `/near/status/${id}`, `/near/watch/${id}`, `/near/result/${id}`];
   const checkout = "near-settled-checkout", page = "near-settled-payment-page", graph = "near-settled-payment-workflow";
   const stream = "near-settled-payment-stream", result = "near-settled-payment-result";
@@ -2253,7 +2306,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
   const missingOutput = "near-settled-payment-output-unavailable";
   const outputMismatch = "near-settled-payment-output-mismatch", invalidOutputProof = "near-settled-payment-output-proof-invalid";
   for (const [scenario, errors] of [
-    ["complete", {}], ["prefixed-marker", {}], ["older-proof", {}], ["receipt-only", { [result]: missingOutput }],
+    ["complete", {}], ["plain-words", {}], ["prefixed-marker", {}], ["older-proof", {}], ["receipt-only", { [result]: missingOutput }],
     ["wrong-marker", { [result]: outputMismatch }], ["invalid-proof-digest", { [result]: invalidOutputProof }],
     ["page", { [page]: "near-settled-payment-page-invalid" }],
     ["status", { [checkout]: invalidReceipt }], ["unbalanced", { [checkout]: invalidReceipt, [stream]: invalidStream, [result]: invalidResult }],
@@ -2292,6 +2345,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
       }
       const text = ["receipt-only", "missing-graph-and-output"].includes(scenario) ? lostOutput
         : scenario === "prefixed-marker" ? `NANOODLE_OK:${marker}`
+          : scenario === "plain-words" ? sample
           : scenario === "wrong-marker" ? "0000000000000000" : marker;
       return Response.json(scenario === "result" ? { status: "settled" } : {
         content: [{ type: "text", text }, { type: "text", text: "PRIVATE_RECEIPT_TEXT" }], structuredContent: { receipt },
@@ -2301,7 +2355,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
     f.config.canaryPayer = { accountId: payer, maxNear: "0.01", publicKey: "ed25519:private-canary-key" };
     f.config.nearDiscoveryReport = "/discovery/latest.json";
     f.config.invocationId = ID.replaceAll("-", "");
-    const expected = scenario === "prefixed-marker" ? `NANOODLE_OK:${marker}` : marker;
+    const expected = scenario === "plain-words" ? sample : scenario === "prefixed-marker" ? `NANOODLE_OK:${marker}` : marker;
     const outputSha256 = createHash("sha256").update(expected).digest("hex");
     f.states[f.config.nearDiscoveryReport] = { v: 1, paymentTx, checkedAt: new Date(NOW - 60_000).toISOString(),
       ...(scenario !== "older-proof" && { outputSha256: scenario === "invalid-proof-digest" ? null : outputSha256 }) };
@@ -2327,7 +2381,7 @@ test("the monitor verifies the completed canary checkout with read-only, redacte
     const requests = f.calls.filter(({ url }) => checkoutPaths.includes(url.pathname));
     assert.deepEqual(requests.map(({ url }) => url.pathname), ["pruned", "missing"].includes(scenario) ? [] : checkoutPaths);
     const reportText = JSON.stringify(report);
-    for (const value of [id, payer, paymentTx, refundTx, marker, outputSha256, lostOutput, "PRIVATE_RECEIPT_TEXT"]) assert.ok(!reportText.includes(value));
+    for (const value of [id, payer, paymentTx, refundTx, marker, sample, outputSha256, lostOutput, "PRIVATE_RECEIPT_TEXT"]) assert.ok(!reportText.includes(value));
     if (["missing-graph-and-output", "wrong-marker", "invalid-proof-digest"].includes(scenario)) {
       const alert = failureEvent({ MONITOR_UNIT: "nanoodle-operational-check.service", MONITOR_INVOCATION_ID: f.config.invocationId,
         MONITOR_SERVICE_RESULT: "exit-code", MONITOR_EXIT_CODE: "exited", MONITOR_EXIT_STATUS: "1" }, report, NOW);
@@ -2391,7 +2445,7 @@ test("disagreeing Nano frontiers, an underfunded pool and stale exchange rates c
   }
 });
 
-test("a stale NEAR spot price leaves the fresh XNO capital checks and other lanes available", async t => {
+test("an unconfirmed stale rate is rejected by a monitor that expects verified fallback metadata", async t => {
   for (const stale of ["near", "xno"]) {
     const sources = Object.fromEntries(["near", "xno"].map(asset => [
       `${asset}Usd`, { usable: true, live: true, at: new Date(NOW - (asset === stale ? 300_000 : 0)).toISOString() },
@@ -2406,6 +2460,24 @@ test("a stale NEAR spot price leaves the fresh XNO capital checks and other lane
     assert.deepEqual(report.admission, { nano: stale === "near", near: false, usdc: stale === "near", market: stale === "near" });
     assert.equal(report.checks.some(c => c.stage === "nano-liquidity" && c.ok), stale === "near");
   }
+});
+
+test("last verified market rates are advisories while all checkout lanes remain available", async t => {
+  const observedAt = new Date(NOW - 24 * 3_600_000).toISOString();
+  const cached = { usable: true, usingLastKnown: true, source: "coingecko" };
+  const shown = { ...cached, live: true, at: observedAt };
+  const f = fixture(({ url }) => {
+    if (url.pathname === "/rates/nano") return Response.json({ ...cached, xnoUsd: 1, observedAt });
+    if (url.pathname === "/rates") return Response.json({ quoting: true, nearUsd: "3", xnoUsd: "1", xnoRequired: true,
+      sources: { nearUsd: shown, xnoUsd: shown } });
+    return null;
+  });
+  t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+  const report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: true });
+  const advisories = report.checks.filter(c => c.code === "exchange-rate-last-known");
+  assert.deepEqual(advisories.map(c => c.stage).sort(), ["last-known-rate-nano-checkout", "last-known-rate-nearUsd", "last-known-rate-xnoUsd"]);
+  assert.ok(advisories.every(c => c.domains.length === 0));
 });
 
 test("the Nano checkout probe catches an outage even when the shared rate display works", async t => {

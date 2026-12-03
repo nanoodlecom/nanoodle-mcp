@@ -8,7 +8,7 @@
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fetchCatalogs, loadTools } from "../src/tools.mjs";
@@ -31,6 +31,7 @@ const DEPOSIT = 8379000000000000000000n;          // docs/near-payments.md#worke
 const CHARGED = 3102197802197802197803n;
 const REFUND = 5276802197802197802197n;
 const INPUTS = { Idea: "a lighthouse at dawn" };
+const TEXT_GRAPH = { ...WORKED_GRAPH, nodes: WORKED_GRAPH.nodes.slice(0, 2), links: WORKED_GRAPH.links.slice(0, 1) };
 
 let realFetch, mock, key, graphsDir;
 
@@ -57,7 +58,7 @@ async function world({ limits, dust = 137, publicBase, canQuote, canFundQuote, f
   const registry = await loadTools({ dirs: [graphsDir], apiKey: "test-key", baseUrl, outDir: out, publicBase: "http://127.0.0.1:1", log: () => {} });
   const file = join(out, "near-state.json");
   const events = [];
-  const make = () => {
+  const make = (currentRegistry = registry) => {
     const rpc = rpcForChain(chain);
     const ledger = openNearLedger({ file, network: "testnet", merchant: MERCHANT, now, watchPaymentHistory });
     const signer = parseNearSecretKey(key.secretKey);
@@ -72,11 +73,11 @@ async function world({ limits, dust = 137, publicBase, canQuote, canFundQuote, f
       baseUrl, now, ...(usdcToken && { usdcEnabled: true, usdcToken }),
       usage: (event, fields) => events.push({ event, ...fields }),
     });
-    const { listTools, callTool } = gate.wrapRegistry(registry);
+    const { listTools, callTool } = gate.wrapRegistry(currentRegistry);
     return { gate, ledger, rpc, refunder, listTools, callTool };
   };
   const g = make();
-  return { ...g, chain, registry, file, out, events, restart: async () => { const n = make(); await n.gate.resume(); return n; } };
+  return { ...g, chain, registry, file, out, events, restart: async currentRegistry => { const n = make(currentRegistry); await n.gate.resume(); return n; } };
 }
 
 const call = (w, name, args) => w.callTool({ name, arguments: args });
@@ -591,6 +592,53 @@ async function quoteAndPay(w, name, args, { amount, blockTimeMs } = {}) {
   return { p, tx, pay: () => call(w, name, { ...args, _payment_id: p.paymentId, _payment_tx: tx, _payment_sender: PAYER }) };
 }
 
+test("an existing paid quote cannot run a replacement saved graph after restart", async t => {
+  const w = await world();
+  const finished = await quoteAndPay(w, "idea-poster", INPUTS);
+  const original = await finished.pay();
+  const { p, tx } = await quoteAndPay(w, "idea-poster", INPUTS);
+  assert.equal((await w.gate.confirmPayment(p.paymentId, tx, PAYER)).status, "paid");
+  const graph = structuredClone(WORKED_GRAPH);
+  graph.nodes.find(n => n.type === "llm").fields.system = "A different saved workflow";
+  const dir = await mkdtemp(join(tmpdir(), "near-replaced-graph-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "idea-poster.json"), JSON.stringify(graph));
+  const replacement = await loadTools({ dirs: [dir], outDir: w.out, apiKey: "test-key", log: () => {} });
+  const restarted = await w.restart(replacement);
+  const args = { ...INPUTS, _payment_id: p.paymentId };
+  const runs = mock.runs();
+  const result = await call(restarted, "idea-poster", args);
+  assert.equal(mock.runs(), runs, "the replacement must not reach the provider");
+  assert.match(text(result), /saved workflow changed after this quote/);
+  const { receipt } = result.structuredContent;
+  assert.equal(receipt.outcome, "run_failed");
+  assert.equal(receipt.charged.yocto, "0");
+  assert.equal(receipt.refund.yocto, p.amountYocto);
+  assert.equal(receipt.refund.status, "sent");
+  assert.deepEqual(await call(restarted, "idea-poster", args), result);
+  assert.equal(restarted.ledger.refunds().filter(r => r.paymentId === p.paymentId).length, 1);
+  const replay = await call(restarted, "idea-poster", { ...INPUTS, _payment_id: finished.p.paymentId });
+  assert.deepEqual(replay.structuredContent.receipt, original.structuredContent.receipt);
+  assert.ok(replay.content.some(part => part.type === "text" && part.text.includes("/out/")));
+  assert.equal(mock.runs(), runs);
+});
+
+test("a stored paid quote from before saved-workflow binding still resumes", async () => {
+  const w = await world();
+  const { p, tx } = await quoteAndPay(w, "idea-poster", INPUTS);
+  assert.equal((await w.gate.confirmPayment(p.paymentId, tx, PAYER)).status, "paid");
+  const state = JSON.parse(await readFile(w.file, "utf8"));
+  assert.ok(state.quotes[p.paymentId].savedWorkflowKey);
+  delete state.quotes[p.paymentId].savedWorkflowKey;
+  await writeFile(w.file, JSON.stringify(state));
+
+  const restarted = await w.restart();
+  const runs = mock.runs();
+  const result = await call(restarted, "idea-poster", { ...INPUTS, _payment_id: p.paymentId });
+  assert.equal(result.structuredContent.receipt.outcome, "succeeded");
+  assert.equal(mock.runs(), runs + 1);
+});
+
 test("tools/list offers run_noodle, the free helpers and safe saved graphs, with payment arguments", async () => {
   const w = await world();
   const names = w.listTools().map((t) => t.name).sort();
@@ -914,26 +962,83 @@ test("concurrent duplicate paying calls run once", async () => {
   assert.equal(w.ledger.refunds().length, 1);
 });
 
-test("text output is never written to near-state.json", async () => {
+test("paid MCP heartbeats continue during settlement without repeating terminal workflow progress", async t => {
   const w = await world();
-  const textGraph = {
-    nodes: [
-      { id: "t", type: "text", name: "Topic", fields: { text: "" } },
-      { id: "l", type: "llm", fields: { model: "z-ai/glm-5.3-flash", system: "Write a haiku." } },
-    ],
-    links: [{ from: { node: "t", port: "text" }, to: { node: "l", port: "prompt" } }],
+  const { p, tx } = await quoteAndPay(w, "idea-poster", INPUTS);
+  const refund = w.refunder.refund;
+  w.refunder.refund = async (...args) => {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return refund(...args);
   };
-  const { pay, p } = await quoteAndPay(w, "run_noodle", { graph: textGraph, inputs: { Topic: "tides" } });
+  const server = await serveHttp({ port: 0, name: "test", version: "test", listTools: w.listTools, callTool: w.callTool,
+    nearGate: w.gate, progressMs: 5, log: () => {} });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const response = await realFetch(`http://127.0.0.1:${server.address().port}/mcp`, {
+    method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "idea-poster", arguments: { ...INPUTS, _payment_id: p.paymentId, _payment_tx: tx, _payment_sender: PAYER },
+      _meta: { progressToken: "paid-run" },
+    } }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  const events = (await response.text()).split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+  const terminals = events.filter(event => event.params?._meta?.["com.nanoodle/workflow"]?.status === "succeeded");
+  assert.equal(terminals.length, 1);
+  assert.ok(events.slice(events.indexOf(terminals[0]) + 1).some(event => /elapsed\)$/.test(event.params?.message)));
+  assert.equal(events.at(-1).result.structuredContent.receipt.outcome, "succeeded");
+});
+
+test("a settled text result expires and stays out of the financial ledger", async () => {
+  let now = Date.now();
+  const w = await world({ now: () => now });
+  const args = { graph: TEXT_GRAPH, inputs: { Idea: "private fixture input" } };
+  const { pay, p } = await quoteAndPay(w, "run_noodle", args);
   const r = await pay();
   assert.ok(!r.isError, text(r));
   assert.ok(text(r).includes(mock.REPLY));
   const disk = await readFile(w.file, "utf8");
-  assert.ok(!disk.includes(mock.REPLY), "the paid text stays in memory");
-  assert.ok(!disk.includes("tides"), "inputs are not stored either");
+  assert.ok(!disk.includes(mock.REPLY));
+  assert.ok(!disk.includes("private fixture input"));
+  const file = join(w.out, ".near-results", p.paymentId + ".json");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal((await stat(join(w.out, ".near-results"))).mode & 0o777, 0o700);
+  assert.ok(!((await readFile(file, "utf8")).includes("private fixture input")));
   const n = await w.restart();
-  const replay = await n.callTool({ name: "run_noodle", arguments: { graph: textGraph, inputs: { Topic: "tides" }, _payment_id: p.paymentId, _payment_tx: r.structuredContent.receipt.deposit.txHash, _payment_sender: PAYER } });
-  assert.match(text(replay), /not retained across a server restart; the run is not repeated/);
-  assert.ok(!text(replay).includes(mock.REPLY));
+  assert.deepEqual(n.gate.result(p.paymentId), r);
+  now += 24 * 60 * 60_000 + 5_000;
+  assert.match(text(n.gate.result(p.paymentId)), /retention window has expired/);
+  n.gate.pruneResults();
+  await assert.rejects(stat(file), { code: "ENOENT" });
+});
+
+test("restart before recording change still delivers the saved text and refunds exactly once", async () => {
+  const w = await world();
+  const { p, pay } = await quoteAndPay(w, "run_noodle", { graph: TEXT_GRAPH, inputs: INPUTS });
+  w.refunder.refund = async () => { throw new Error("simulated stop before refund"); };
+  const runs = mock.runs(), sends = w.chain.sendTxCount;
+  await assert.rejects(pay(), /simulated stop before refund/);
+  assert.ok(w.ledger.getQuote(p.paymentId).resultRef);
+  const n = await w.restart();
+  const r = n.gate.result(p.paymentId);
+  assert.ok(text(r).includes(mock.REPLY));
+  assert.equal(r.structuredContent.receipt.refund.status, "sent");
+  await n.gate.resume();
+  assert.equal(mock.runs(), runs + 1);
+  assert.equal(w.chain.sendTxCount, sends + 1);
+});
+
+test("failed text storage refunds the full deposit", async () => {
+  const w = await world();
+  await writeFile(join(w.out, ".near-results"), "directory unavailable");
+  const { pay, p } = await quoteAndPay(w, "run_noodle", { graph: TEXT_GRAPH, inputs: INPUTS });
+  const r = await pay();
+  assert.match(text(r), /result could not be saved/);
+  assert.equal(r.structuredContent.receipt.refund.yocto, p.amountYocto);
+  assert.equal(r.structuredContent.receipt.refund.status, "sent");
+  const before = w.chain.sendTxCount;
+  const n = await w.restart();
+  assert.equal(n.gate.result(p.paymentId).structuredContent.receipt.outcome, "run_failed");
+  assert.equal(w.chain.sendTxCount, before);
 });
 
 test("no rate, no quote", async () => {

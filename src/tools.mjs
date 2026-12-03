@@ -11,8 +11,8 @@
  * All heavy lifting (graph parsing, input derivation, execution, NanoGPT transport)
  * is the `nanoodle` library's; this file only adapts it to the MCP tool shape.
  */
-import { NANOGPT_API_ORIGIN } from "./nanogpt-origin.mjs";
-import { readdir, readFile, mkdir, writeFile, rename } from "node:fs/promises";
+import { NANOGPT_API_ORIGIN, NANOGPT_ALTERNATE_ORIGIN } from "./nanogpt-origin.mjs";
+import { readdir, readFile, mkdir, open, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, join, resolve } from "node:path";
@@ -22,8 +22,11 @@ import { HUMANIZE_TOOL, HUMANIZE_FALLBACKS, HUMANIZE_INPUT_CAPS, ONE_THREAD_PREF
 import { humanizeCeilingDepositUsd, humanizeDeciderReserveUsd, humanizeDepositUsd, humanizePriceTable } from "./humanize-deposit.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { FundingError } from "./run-funding.mjs";
-import { withHostedRun, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "./hosted-run.mjs";
+import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "./hosted-run.mjs";
+import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
+import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSidecar, workflowCostKey } from "./cost-sidecar.mjs";
 import { createWorkflowProgress } from "./workflow-progress.mjs";
+import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS } from "./custom-workflow.mjs";
@@ -68,6 +71,27 @@ const CATALOG_FAIL_TTL_MS = 60 * 1000;
  */
 const CATALOG_TIMEOUT_MS = 8000;
 
+async function readCatalog(base, kind, fetch, timeoutMs) {
+  const fallback = base === NANOGPT_API_ORIGIN && timeoutMs >= 2;
+  const started = performance.now();
+  const read = async (origin, limit) => {
+    const response = await fetch(origin + CATALOG_PATH[kind], {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(limit),
+    });
+    if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+    return (await response.json()).data;
+  };
+  try {
+    return await read(base, fallback ? Math.floor(timeoutMs / 2) : timeoutMs);
+  } catch (error) {
+    const remaining = Math.floor(timeoutMs - (performance.now() - started));
+    if (!fallback || remaining < 1
+        || !(error.name === "TimeoutError" || error instanceof TypeError || error.status === 408 || error.status >= 500)) throw error;
+    return read(NANOGPT_ALTERNATE_ORIGIN, remaining);
+  }
+}
+
 /**
  * Fetch the raw public catalog array for each pricing `kind`, keyed for the
  * library's opt-in `catalog` option AND for estimateGraphCost — same shape,
@@ -110,12 +134,7 @@ export async function fetchCatalogs(kinds, { baseUrl = NANOGPT_API_ORIGIN, fetch
       return; // already logged when the failure was recorded
     }
     try {
-      const r = await fetch(base + CATALOG_PATH[kind], {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const data = (await r.json()).data;
+      const data = await readCatalog(base, kind, fetch, timeoutMs);
       if (Array.isArray(data) && data.length) {
         catalogs[kind] = data;
         catalogCache.set(key, { at: Date.now(), data });
@@ -210,7 +229,7 @@ export async function attachEstimates(registry, { baseUrl = NANOGPT_API_ORIGIN, 
 }
 
 /** Input kinds whose values are media (file path or URL), mirroring the library's MEDIA_KINDS. */
-const MEDIA_KINDS = new Set(["image", "audio", "video", "inpaint"]);
+const MEDIA_KINDS = new Set(["image", "audio", "video", "model3d", "inpaint"]);
 
 /** Best-effort file extension for a media MIME type (the library doesn't export its own map). */
 const MIME_EXT = {
@@ -363,6 +382,14 @@ function describeOutputs(wf) {
   const byId = new Map(wf.graph.nodes.map((n) => [n.id, n]));
   let mediaFiles = 0;
   const parts = wf.outputs.map((o) => {
+    if (o.type === "slice-3d") {
+      mediaFiles += 2;
+      return "slice sheet, layout and image preview";
+    }
+    if (o.type === "sprite-stack-render") {
+      mediaFiles += 2;
+      return "image preview and MP4 for animated sheets or turntables";
+    }
     const kind = (o.ports && o.ports[0] && o.ports[0].type) || o.type; // odd types may declare no ports
     if (kind === "text") return "text";
     const f = (byId.get(o.nodeId) || {}).fields || {};
@@ -454,44 +481,12 @@ function withObservedCost(description, rec) {
   return stripped.replace(/(every call spends real credit from [^.;]+)/, `$1; ${cost}`);
 }
 
-/** Clamp an input key to the property-key charset MCP clients enforce (^[a-zA-Z0-9_.-]{1,64}$). */
-function schemaKey(key) {
-  const safe = String(key).replace(/[^a-zA-Z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
-  return safe || "input";
-}
+export { keyedInputs };
 
-/**
- * Author-marked optional node (the editor's "optional input" checkbox, saved as
- * fields.optional). Read off the graph itself so it holds even when the installed
- * nanoodle library predates optional-aware deriveInputs (< 0.6.0).
- */
-function authorOptional(wf, inp) {
-  const nodes = (wf.graph && wf.graph.nodes) || [];
-  const n = nodes.find((x) => x.id === inp.nodeId);
-  const v = n && n.fields && n.fields.optional;
-  return v === true || v === "true";
-}
-
-/** Derived inputs paired with schema-safe keys ("System prompt" → "System_prompt"), deduped. */
-export function keyedInputs(wf) {
-  const used = new Map();
-  return wf.inputs.map((inp) => {
-    let safe = schemaKey(inp.key);
-    const count = (used.get(safe) || 0) + 1;
-    used.set(safe, count);
-    if (count > 1) safe = `${safe.slice(0, 61)}_${count}`;
-    return {
-      inp, safe,
-      optional: !!inp.optional || authorOptional(wf, inp),
-      hasDef: inp.def != null && String(inp.def) !== "",
-    };
-  });
-}
-
-export function buildInputSchema(wf) {
+export function buildInputSchema(wf, inputs = keyedInputs(wf)) {
   const properties = {};
   const required = [];
-  for (const { inp, safe, optional, hasDef } of keyedInputs(wf)) {
+  for (const { inp, safe, optional, hasDef } of inputs) {
     const prop = { type: "string" };
     const bits = [];
     if (MEDIA_KINDS.has(inp.kind)) bits.push(`${inp.kind === "inpaint" ? "image" : inp.kind} — file path or https URL`);
@@ -564,11 +559,31 @@ const graphArgProperties = () => ({
 });
 
 /**
+ * MCP tool annotations (the spec's ToolAnnotations) plus a human title for
+ * every tool this server lists. Directory reviewers read them: the Claude
+ * Connectors Directory portal flags any tool missing a title or a
+ * readOnlyHint/destructiveHint, and OpenAI's directory asks for all three
+ * hints — so they are classified honestly here, once, at the source:
+ * - READ: free lookups that run nothing and change nothing (price/guide).
+ * - EXECUTE: runs a workflow on hosted models; every call spends real credit
+ *   and produces a new result, so it is neither read-only nor idempotent.
+ *   No tool here deletes or overwrites caller data, so destructiveHint stays
+ *   false throughout — the spend is disclosed in each description instead.
+ */
+const READ_ANNOTATIONS = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+const EXECUTE_ANNOTATIONS = Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+
+/** Human-readable tool title from its machine name ("hello-noodle" → "Hello noodle"). */
+const toolTitle = (name) => name.replace(/[_-]+/g, " ").replace(/^./, (c) => c.toUpperCase());
+
+/**
  * The one tool that isn't tied to a saved file: it takes any nanoodle share
  * link, or a graph the caller composed, and runs it.
  */
 const runNoodleTool = (spendSource) => ({
   name: RUN_NOODLE_NAME,
+  title: "Run a workflow",
+  annotations: EXECUTE_ANNOTATIONS,
   description:
     "Run any nanoodle workflow: pass a share link as `url` (a nanoodle.com/#g=… workflow link, a " +
     "nanoodle.com/play.html#a=… app link, or a da.gd/TinyURL short link to one) OR a custom " +
@@ -582,6 +597,9 @@ const runNoodleTool = (spendSource) => ({
 /** Free: the itemized price of a graph, without running it or creating a quote. */
 const priceNoodleTool = () => ({
   name: PRICE_NOODLE_NAME,
+  title: "Price a workflow (free)",
+  // openWorldHint: resolving a fragment-less short link reads the network.
+  annotations: { ...READ_ANNOTATIONS, openWorldHint: true },
   description:
     "Free, never charged: price a workflow before you run it. Takes the same `url` OR `graph` " +
     "and `inputs` as run_noodle and returns the estimated cost (itemized per paid node: node, " +
@@ -595,10 +613,12 @@ const priceNoodleTool = () => ({
 /** Free: how to author a graph, plus the priced models. */
 const noodleGuideTool = () => ({
   name: NOODLE_GUIDE_NAME,
+  title: "Workflow authoring guide (free)",
+  annotations: READ_ANNOTATIONS,
   description:
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
-    "graph, and hosted NanoGPT model candidates with their unit prices (cheapest first). Filter with " +
+    "graph, hosted NanoGPT model candidates with their unit prices, and local slice-3d and sprite-stack-render wiring. Filter with " +
     "`kind`, `node_type`, `search` (model ID substring) and `limit`. Use `format_only` to skip catalog reads. " +
     "Then check the estimated cost with price_noodle before calling run_noodle.",
   inputSchema: {
@@ -606,7 +626,7 @@ const noodleGuideTool = () => ({
     properties: {
       kind: { type: "string", enum: GUIDE_KINDS, description: "Only list models of this kind." },
       search: { type: "string", description: "Only list models whose id contains this text." },
-      node_type: { type: "string", enum: Object.keys(GUIDE_NODE_MODEL_KIND), description: "Only list model candidates for this hosted node type." },
+      node_type: { type: "string", enum: Object.keys(GUIDE_NODE_MODEL_KIND), description: "Look up a node and limit model candidates to its catalog. Local sprite nodes have no model catalog." },
       format_only: { type: "boolean", description: "Return the graph format, rules and example without looking up models." },
       limit: { type: "integer", minimum: 1, maximum: 50, description: "How many models to list (default 20)." },
     },
@@ -616,36 +636,29 @@ const noodleGuideTool = () => ({
 /**
  * Map friendly-keyed tool arguments onto a workflow's derived inputs, resolving
  * local media paths to inline data via the library. Throws ParamsError (→ -32602)
- * for unknown keys, non-string values, or a missing required input.
+ * for unknown keys, conflicting assignments, non-string values, or a missing required input.
  */
 async function resolveInputs(wf, args, label) {
   const keyed = keyedInputs(wf);
-  // Both spellings resolve: the schema-safe key the tool advertises and the graph's own key.
-  const inputsByKey = new Map();
-  for (const { inp, safe } of keyed) {
-    inputsByKey.set(safe.toLowerCase(), inp);
-    inputsByKey.set(inp.key.toLowerCase(), inp);
+  const { assignments, unknown, duplicates, missing } = matchInputs(keyed, args);
+  if (unknown.length) {
+    throw new ParamsError(`unknown input "${unknown[0]}" for ${label} — inputs: ${keyed.map(({ safe }) => `"${safe}"`).join(", ") || "(none)"}`);
   }
-  const inputs = {};
-  for (const [k, v] of Object.entries(args)) {
-    const entry = inputsByKey.get(String(k).trim().toLowerCase());
-    if (!entry) {
-      throw new ParamsError(`unknown input "${k}" for ${label} — inputs: ${keyed.map(({ safe }) => `"${safe}"`).join(", ") || "(none)"}`);
-    }
-    if (typeof v !== "string") {
-      throw new ParamsError(`input "${k}" must be a string`);
-    }
-    if (MEDIA_KINDS.has(entry.kind) && !/^(data:|https?:)/i.test(v) && existsSync(v)) {
-      inputs[entry.key] = await mediaFromFile(v);
-    } else {
-      inputs[entry.key] = v;
-    }
+  if (duplicates.length) {
+    throw new ParamsError(`input "${duplicates[0].safe}" has conflicting values for ${label}`);
   }
-  const missing = keyed.filter(({ inp, optional, hasDef }) => !optional && !hasDef && inputs[inp.key] === undefined);
   if (missing.length) {
     throw new ParamsError(`missing required input${missing.length > 1 ? "s" : ""} for ${label}: ${missing.map(({ safe }) => `"${safe}"`).join(", ")}`);
   }
-  return inputs;
+  const inputs = [];
+  for (const [{ inp }, { key, value }] of assignments) {
+    if (typeof value !== "string") {
+      throw new ParamsError(`input "${key}" must be a string`);
+    }
+    const localMedia = MEDIA_KINDS.has(inp.kind) && !/^(data:|https?:)/i.test(value) && existsSync(value);
+    inputs.push([inp.key, localMedia ? await mediaFromFile(value) : value]);
+  }
+  return Object.fromEntries(inputs);
 }
 
 /**
@@ -685,7 +698,8 @@ export function describeRunFailure(e) {
  * the one they sent. Trim-and-disclose is the contract; without the disclose half it
  * is just a silent edit.
  *
- * Returns { onProgress, notices } — pass onProgress to wf.run and notices to emitResult.
+ * Pass onProgress to wf.run and notices to emitResult. Finish once those outputs
+ * are ready to return, or any part of the call has failed.
  */
 export function runNotices(wf, ctx = null) {
   const progress = createWorkflowProgress(wf.graph, { publish: state => ctx?.workflow?.(state) });
@@ -733,6 +747,22 @@ export function gateNotices(wf, result) {
 /** Small enough to ride inline as an MCP image block alongside its download URL. */
 const INLINE_IMAGE_MAX = 1_500_000;
 const EXT_MIME = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+const MAX_ARTIFACT_NAME_BYTES = 255;
+
+function* resultPorts(wf, result) {
+  for (const sink of wf.outputs) {
+    const { key, nodeId } = sink;
+    yield { key, nodeId, value: result.outputs[key] };
+    if (sink.type !== "slice-3d" && sink.type !== "sprite-stack-render") continue;
+    // RunResult exposes the primary port in outputs and every generated port in nodes.
+    const out = result.nodes[nodeId]?.out;
+    for (const port of sink.ports.slice(1)) {
+      const raw = out?.[port.name];
+      if (raw == null) continue;
+      yield { key: `${key}.${port.name}`, nodeId, value: port.type === "text" ? raw : new MediaRef(raw) };
+    }
+  }
+}
 
 /**
  * Turn a completed run into MCP tool-result content: media saved to disk, text
@@ -744,7 +774,7 @@ const EXT_MIME = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: 
  * `notices` lead the content (see runNotices): a caller who scrolls no further
  * than the first block still learns the run did not do exactly what they asked.
  */
-async function emitResult(wf, result, prefix, outDir, { publicBase = null, notices = [] } = {}) {
+async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, notices }) {
   const content = notices.map((text) => ({ type: "text", text }));
   for (const text of gateNotices(wf, result)) content.push({ type: "text", text });
   const gateName = (id) => {
@@ -753,12 +783,11 @@ async function emitResult(wf, result, prefix, outDir, { publicBase = null, notic
   };
   // Does any content block carry an actual tool OUTPUT as text (an LLM/text
   // node's result), as opposed to a /out/ URL, a "saved <path>" pointer, or the
-  // cost line? Only true text output is the customer's paid content; the gate
-  // uses this flag to keep it off disk (media pointers + receipts are safe to
-  // persist, the files themselves die by --out-ttl).
+  // cost line? The paid gates use this flag to distinguish text outputs from
+  // media pointers when choosing how to retain a result.
   let textOutput = false;
-  for (const o of wf.outputs) {
-    const value = result.outputs[o.key];
+  for (const o of resultPorts(wf, result)) {
+    const value = o.value;
     if (value === undefined) {
       // an output a closed gate skipped: say so (it is not paid content — textOutput untouched)
       const rec = result.nodes && result.nodes[o.nodeId];
@@ -776,8 +805,23 @@ async function emitResult(wf, result, prefix, outDir, { publicBase = null, notic
       const safeKey = o.key.replace(/[^\w.-]+/g, "_");
       const ext = extForMedia(bytes, value.mime);
       const stamp = `${Date.now()}-${++saveSeq}` + (publicBase ? `-${randomBytes(6).toString("hex")}` : "");
-      const path = resolve(outDir, `${prefix}-${safeKey}-${stamp}.${ext}`);
-      await writeFile(path, bytes);
+      const suffix = `-${stamp}.${ext}`;
+      // Both stem parts are ASCII. Leave space for the full collision suffix and extension.
+      const stem = `${prefix}-${safeKey}`.slice(0, MAX_ARTIFACT_NAME_BYTES - suffix.length);
+      const path = resolve(outDir, `${stem}${suffix}`);
+      const { signal } = hostedRunOptions();
+      // Take ownership before writing so rollback can also remove a partial
+      // file. Exclusive creation preserves an existing result on a collision.
+      const artifact = await open(path, "wx");
+      artifacts.push(path);
+      try {
+        await artifact.writeFile(bytes, { signal });
+      } catch (error) {
+        signal?.throwIfAborted();
+        throw error;
+      } finally {
+        await artifact.close();
+      }
       if (publicBase) {
         content.push({ type: "text", text: `${o.key}: ${publicBase}/out/${basename(path)}` });
         const mime = /^image\//.test(value.mime || "") ? value.mime : EXT_MIME[ext];
@@ -794,24 +838,17 @@ async function emitResult(wf, result, prefix, outDir, { publicBase = null, notic
   }
   if (typeof result.costUsd === "number" && Number.isFinite(result.costUsd)) {
     content.push({ type: "text", text: `cost: $${formatCostUsd(result.costUsd)}${result.costExact === false ? " (a lower bound — some calls did not report a price, so the actual cost may be higher)" : ""}` });
+  } else if (result.costUsd === null && result.costExact === false) {
+    content.push({ type: "text", text: "cost: unavailable (some provider calls did not report a price)" });
   }
   // costUsd and textOutput ride as structured sidecars for the --charge gate:
   // costUsd feeds its margin math (author payout = charge − cost), textOutput
-  // tells persist() this result holds paid content that must never hit disk.
+  // distinguishes generated text from result notices and media pointers.
   // Every serving layer strips BOTH before replying to an MCP client.
   // costExact rides along so the gate can label a lower-bound total as one instead of as the actual cost
   return { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
 }
 
-/**
- * tools/call handler for run_noodle: decode a share link, build the workflow, run it.
- *
- * Argument-shape problems (missing url, wrong types, unknown input key) throw
- * ParamsError (→ -32602). Everything about the link's *contents* — a bad or
- * truncated link, the internal #ga= handoff, a graph needing unknown nodes,
- * or a run failure — throws a plain error the server surfaces as
- * an isError tool result, so the agent gets a readable message, never a crash.
- */
 /**
  * Everything run_noodle does before it runs: read `url` or `graph` and
  * `inputs`, decode, load the catalogs, build the Workflow and resolve the
@@ -824,7 +861,7 @@ async function emitResult(wf, result, prefix, outDir, { publicBase = null, notic
  * @returns {Promise<{ graph: object, workflowGraph: object, inputs: object, wf: Workflow, catalogs: object, source: string, url: string|null }>}
  */
 export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGPT_API_ORIGIN, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
-  allowShortLinks = true, read = null, requireFreshCatalogs = false } = {}) {
+  allowShortLinks = true, read = null, requireFreshCatalogs = false, executionFetch = hostedRunFetch(fetch) } = {}) {
   if (args == null) args = {};
   if (typeof args !== "object" || Array.isArray(args)) {
     throw new ParamsError("tools/call arguments must be an object");
@@ -833,6 +870,13 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
   // fragment-less short links fetch, and those are redirect-header reads with
   // no credentials attached.
   const r = read || await readGraphArgs(args, { allowShortLinks, fetch });
+  const wf = new Workflow(r.graph, { apiKey, payment, baseUrl, quiet: true, fetch: executionFetch });
+  // Older SDKs silently drop null nodes. Reject them before running any sibling.
+  const nullNode = r.graph.nodes.indexOf(null);
+  if (nullNode !== -1) throw new Error(`node at position ${nullNode + 1} must be an object`);
+  if (wf.warnings.length) {
+    throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${wf.warnings.join("; ")}`);
+  }
   // The graph is a stranger's, so the catalog matters MOST here: it's what
   // clamps variations to the model's real max_output_images and refs to
   // max_input_images before anything is billed. Cached, timeout-bounded and
@@ -840,7 +884,7 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
   // and a hanging or down endpoint delays the run by the fetch timeout once a
   // minute at worst (the failure marker covers the calls in between) before the
   // run proceeds unclamped.
-  const catalogs = await fetchCatalogs(graphModelKinds(r.graph), {
+  const catalogs = await fetchCatalogs(graphModelKinds(wf.graph), {
     baseUrl: baseUrl || undefined,
     fetch,
     log,
@@ -848,44 +892,27 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
     ...(catalogTimeoutMs ? { timeoutMs: catalogTimeoutMs } : {}),
     consequence: requireFreshCatalogs ? ", so graphs using it cannot be quoted" : ", so this link runs with whatever payload it asked for",
   });
-  const wf = new Workflow(r.graph, { apiKey, payment, baseUrl, quiet: true, catalog: catalogs, fetch: hostedRunFetch(fetch) });
-  if (wf.warnings.length) {
-    // unknown node types: the graph decodes but run() would always refuse
-    throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${wf.warnings.join("; ")}`);
-  }
+  wf.catalog = catalogs;
   const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`);
   return { graph: r.graph, workflowGraph: wf.graph, inputs, wf, catalogs, source: r.source, url: r.url };
 }
 
-async function runNoodle(params, { apiKey, payment, baseUrl, outDir, publicBase, log, catalogTimeoutMs, ctx }) {
-  const { wf, inputs } = await prepareRunNoodle(params.arguments, { apiKey, payment, baseUrl, log, catalogTimeoutMs, allowShortLinks: true });
-  const { onProgress, notices, finish } = runNotices(wf, ctx);
-  const result = await wf.run(inputs, hostedRunOptions({ onProgress })).catch((e) => { finish(e.result, e); throw describeRunFailure(e); });
-  finish(result);
-  return emitResult(wf, result, RUN_NOODLE_NAME, outDir, { publicBase, notices });
-}
-
 /**
- * Inputs a graph would refuse at run time (unknown key, missing required
- * input), as refusals — price_noodle reports them instead of throwing, so an
- * agent sees every problem in one answer.
+ * Report bad runtime inputs as refusals so price_noodle can show every problem
+ * in one answer.
  */
 function inputRefusals(workflowGraph, given) {
   let wf;
   try { wf = new Workflow(workflowGraph, { quiet: true }); } catch { return []; }
   const keyed = keyedInputs(wf);
-  const known = new Set();
-  for (const { inp, safe } of keyed) { known.add(safe.toLowerCase()); known.add(inp.key.toLowerCase()); }
+  const { unknown, duplicates, missing } = matchInputs(keyed, given);
   const out = [];
-  const seen = new Set();
-  for (const k of Object.keys(given || {})) {
-    const lk = String(k).trim().toLowerCase();
-    if (!known.has(lk)) {
-      out.push({ code: "BAD_INPUTS", message: `unknown input "${k}" — this graph's inputs: ${keyed.map(({ safe }) => `"${safe}"`).join(", ") || "(none)"}` });
-    }
-    seen.add(lk);
+  for (const key of unknown) {
+    out.push({ code: "BAD_INPUTS", message: `unknown input "${key}" — this graph's inputs: ${keyed.map(({ safe }) => `"${safe}"`).join(", ") || "(none)"}` });
   }
-  const missing = keyed.filter(({ inp, safe, optional, hasDef }) => !optional && !hasDef && !seen.has(inp.key.toLowerCase()) && !seen.has(safe.toLowerCase()));
+  for (const { safe } of duplicates) {
+    out.push({ code: "BAD_INPUTS", message: `input "${safe}" has conflicting values` });
+  }
   if (missing.length) {
     out.push({ code: "BAD_INPUTS", message: `missing required input${missing.length > 1 ? "s" : ""}: ${missing.map(({ safe }) => `"${safe}"`).join(", ")}` });
   }
@@ -990,7 +1017,7 @@ export async function noodleGuide(args, { baseUrl, fetch = globalThis.fetch, log
     throw new ParamsError('noodle_guide "limit" must be an integer from 1 to 50');
   }
   if (a.node_type != null && (typeof a.node_type !== "string" || !Object.hasOwn(GUIDE_NODE_MODEL_KIND, a.node_type))) {
-    throw new ParamsError('noodle_guide "node_type" must be an allowed hosted node type');
+    throw new ParamsError('noodle_guide "node_type" must be one of the node types in the tool schema');
   }
   if (a.format_only != null && typeof a.format_only !== "boolean") {
     throw new ParamsError('noodle_guide "format_only" must be a boolean');
@@ -1071,18 +1098,25 @@ export class HumanizeUnpriceableError extends Error {
   constructor(m) { super(m); this.name = "HumanizeUnpriceableError"; this.refuse = true; }
 }
 
-export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_ORIGIN, outDir, publicBase = null, log = (line) => console.error("nanoodle-mcp: " + line), catalogTimeoutMs, hosted = false, remote = false, runTimeoutMs = null, humanizeFallbacks = null }) {
+export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBackup, baseUrl = NANOGPT_API_ORIGIN, outDir, publicBase = null, log = (line) => console.error("nanoodle-mcp: " + line), catalogTimeoutMs, hosted = false, remote = false, runTimeoutMs = null, humanizeFallbacks = null }) {
   const executionLimit = hosted || remote ? hostedRunTimeout(runTimeoutMs ?? undefined) : null;
-  const runtimeFetch = hostedRunFetch();
+  if (backupKey && (apiKey || !payment)) throw new TypeError("NanoGPT backup requires x402 as the primary funding method");
+  if (backupKey) apiKey = null; // Keep the executor from loading a primary key from its own environment.
+  const scopedFetch = hostedRunFetch();
+  const runtimeFetch = backupKey ? nanoGptBackupFetch({ baseUrl, key: backupKey, authorize: authorizeBackup, fetch: scopedFetch }) : scopedFetch;
   // Wallet mode (payment callback, no key) changes only where money comes from.
   const spendSource = apiKey || !payment ? "your API key's balance" : "your x402 Nano wallet";
-  // Last-observed-cost sidecar: purely informational, so it must never block startup.
+  // Observed costs inform quotes and descriptions. A missing sidecar must not block startup.
   const costsPath = join(outDir, "costs.json");
-  let costs = {};
+  const providerKey = costProviderKey(baseUrl);
+  const costs = Object.create(null);
+  let storedCosts;
+  let costWriteTail = Promise.resolve();
+  let queuedCostWrite;
+  const pendingCosts = new Map();
   try {
-    const parsed = JSON.parse(await readFile(costsPath, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) costs = parsed;
-  } catch { /* missing or corrupt → no cost segments yet */ }
+    storedCosts = await readCostSidecar(costsPath);
+  } catch { /* unavailable → no cost segments yet */ }
   const tools = [];
   const failures = [];
   // Seed the reserved run_noodle name so a file that sanitizes to it gets suffixed, not shadowed.
@@ -1119,18 +1153,20 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
         failures.push({ file, dir, reason: wf.warnings.join("; ") });
         continue;
       }
-      let name = sanitizeName(file);
-      const count = (usedNames.get(name) || 0) + 1;
-      usedNames.set(name, count);
-      if (count > 1) name = `${name}-${count}`;
-      // cost records written before ".noodle-graph" was stripped keep pricing deposits
-      if (!costs[name] && costs[`${name}-noodle-graph`]) {
-        costs[name] = costs[`${name}-noodle-graph`];
-        delete costs[`${name}-noodle-graph`];
-      }
+      const stem = sanitizeName(file);
+      let name = stem, count = usedNames.get(stem) || 1;
+      while (usedNames.has(name)) name = `${stem}-${++count}`;
+      usedNames.set(stem, count);
+      if (name !== stem) usedNames.set(name, 1);
       if (name === HUMANIZE_TOOL) x402 = humanizeColdPin(wf.graph, x402, log);
+      // The special humanize runner can use different models from the saved graph.
+      const humanize = name === HUMANIZE_TOOL ? humanizeWriterRecord(wf.graph, humanizeFallbacks === null ? HUMANIZE_FALLBACKS : humanizeFallbacks) : null;
+      const costKey = workflowCostKey(wf.graph, humanize, providerKey);
+      const observed = storedCosts?.[costKey];
+      if (Number.isFinite(observed?.usd)) costs[name] = observed;
       tools.push({
         name,
+        costKey,
         file,
         dir,
         wf,
@@ -1143,7 +1179,7 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
         description: buildDescription(wf, spendSource, { cost: renderCost(costs[name]), name }),
         inputSchema: buildInputSchema(wf),
         // humanize-comment: input caps + writer record + exact ranked texts (src/humanize.mjs)
-        humanize: name === HUMANIZE_TOOL ? humanizeWriterRecord(wf.graph, humanizeFallbacks === null ? HUMANIZE_FALLBACKS : humanizeFallbacks) : null,
+        humanize,
         // Quoted per request from length and maxChars. The gate reads quoteDeposit.
         pricedPerRequest: name === HUMANIZE_TOOL,
       });
@@ -1166,42 +1202,97 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
     }
     Object.assign(t.inputSchema.properties, humanizeExtraProperties());
   }
-  if (tools.length) tools.push(createSfwTool({ spendSource, hosted, remote }));
+  if (tools.length) {
+    const tool = createSfwTool({ spendSource, hosted, remote, providerKey });
+    const observed = storedCosts?.[tool.costKey];
+    if (Number.isFinite(observed?.usd)) costs[tool.name] = observed;
+    tool.description = withObservedCost(tool.description, costs[tool.name]);
+    tools.push(tool);
+  }
   const byName = new Map(tools.map((t) => [t.name, t]));
+  const byCostKey = Map.groupBy(tools, tool => tool.costKey);
+
+  function refreshCostDescriptions(changedTools) {
+    let changed = false;
+    for (const tool of changedTools) {
+      const rec = costs[tool.name];
+      const description = tool.wf
+        ? buildDescription(tool.wf, spendSource, { cost: renderCost(rec), name: tool.name })
+        : withObservedCost(tool.description, rec);
+      if (description !== tool.description) {
+        tool.description = description;
+        changed = true;
+      }
+    }
+    if (changed) {
+      try { registry.onToolsChanged?.(); }
+      catch { /* notification listeners must not fail a completed run */ }
+    }
+  }
+
+  function applyCostSnapshot(records) {
+    const changedTools = [];
+    for (const [key, aliases] of byCostKey) {
+      const current = costs[aliases[0].name];
+      // A local observation or another read can finish while this snapshot is in flight.
+      const available = mergeCostRecords(current, records[key]);
+      const merged = mergeCostRecords(available, pendingCosts.get(key));
+      if (merged === current) continue;
+      const changed = renderCost(current) !== renderCost(merged);
+      for (const tool of aliases) {
+        costs[tool.name] = merged;
+        if (changed) changedTools.push(tool);
+      }
+    }
+    refreshCostDescriptions(changedTools);
+  }
+
+  async function refreshCosts() {
+    // Atomic rename lets readers see a committed snapshot without taking the writer lock.
+    let records;
+    try { records = await readCostSidecar(costsPath); }
+    catch { return; } // The current observations still serve if the sidecar is unavailable.
+    applyCostSnapshot(records);
+  }
+
+  function queueCostWrite() {
+    if (queuedCostWrite) return queuedCostWrite;
+    // At most one active write and one queued batch share the per-process tail.
+    queuedCostWrite = costWriteTail.then(async () => {
+      queuedCostWrite = null;
+      const observations = new Map(pendingCosts);
+      const stored = await commitCostObservations(costsPath, observations);
+      for (const [key, record] of observations) {
+        if (pendingCosts.get(key) === record) pendingCosts.delete(key);
+      }
+      applyCostSnapshot(stored);
+    }).catch(error => {
+      try { log(`cannot write ${costsPath}: ${error.message}`); }
+      catch { /* logging must not wedge the writer */ }
+    });
+    costWriteTail = queuedCostWrite;
+    return queuedCostWrite;
+  }
 
   /** Record a run's observed cost + duration and refresh the tool's description. Best-effort — never throws. */
   async function recordCost(tool, result, ms) {
-    const observedUsd = typeof result.providerUsd === "number" && Number.isFinite(result.providerUsd) ? result.providerUsd : result.costUsd;
-    const observedExact = typeof result.providerUsd === "number" ? result.providerExact !== false : result.costExact !== false;
-    if (typeof observedUsd !== "number" || !Number.isFinite(observedUsd)) return;
-    const rec = { usd: observedUsd, at: new Date().toISOString() };
+    const hasProviderCost = Number.isFinite(result.providerUsd);
+    const observedUsd = hasProviderCost ? result.providerUsd : result.costUsd;
+    const observedExact = hasProviderCost ? result.providerExact !== false : result.costExact !== false;
+    if (!Number.isFinite(observedUsd)) return;
+    const atMs = performance.timeOrigin + performance.now();
+    const rec = { usd: observedUsd, at: new Date(atMs).toISOString(), atMs };
     if (Number.isFinite(ms)) rec.ms = Math.round(ms); // the tool's typical runtime — ETA copy reads this
     if (!observedExact) rec.exact = false; // renders "$X+"
-    // High-water mark across runs — the charge gate prices deposits off the
-    // worst run on record, so one cheap run can't shrink the deposit below it.
-    const prev = costs[tool.name];
-    const hi = Math.max(
-      prev && Number.isFinite(prev.hiUsd) ? prev.hiUsd : 0,
-      prev && Number.isFinite(prev.usd) ? prev.usd : 0);
-    if (hi > observedUsd) rec.hiUsd = hi;
-    costs[tool.name] = rec;
-    try {
-      await mkdir(outDir, { recursive: true });
-      // write-then-rename: overlapping runs may record concurrently, and two
-      // writeFile calls on the same path can interleave — rename is atomic.
-      const tmp = `${costsPath}.${++saveSeq}.tmp`;
-      await writeFile(tmp, JSON.stringify(costs, null, 2) + "\n");
-      await rename(tmp, costsPath);
-    } catch (e) {
-      console.error(`nanoodle-mcp: cannot write ${costsPath}: ${e.message}`);
-    }
-    const description = tool.wf
-      ? buildDescription(tool.wf, spendSource, { cost: renderCost(rec), name: tool.name })
-      : withObservedCost(tool.description, rec);
-    if (description !== tool.description) {
-      tool.description = description;
-      if (registry.onToolsChanged) registry.onToolsChanged();
-    }
+    const { costKey } = tool;
+    const aliases = byCostKey.get(costKey);
+    const merged = mergeCostRecords(costs[tool.name], rec);
+    for (const alias of aliases) costs[alias.name] = merged;
+    pendingCosts.set(costKey, mergeCostRecords(pendingCosts.get(costKey), rec));
+    const saved = queueCostWrite();
+    // Publish the matching description before yielding to another observation.
+    refreshCostDescriptions(aliases);
+    await saved;
   }
 
   const registry = {
@@ -1209,6 +1300,7 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
     failures,
     /** Live last-observed-cost records by tool name — the --charge gate reads these to sanity-check deposits. */
     costs,
+    refreshCosts,
     /** Up-front per-run cost forecasts by tool name (attachEstimates fills this) — the gate quotes off it before a tool has ever run. */
     estimates: {},
     /** Public catalogs, filled by attachCatalogs. Humanize quotes read prices from here. */
@@ -1224,6 +1316,11 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
       return [
         ...tools.map((t) => ({
           name: t.name,
+          // Every saved-workflow tool runs its graph on hosted models when
+          // called — EXECUTE class. sfw_check's name titles poorly, so it
+          // gets its intent as the title instead.
+          title: t.name === SFW_TOOL ? "Check if media is safe for work" : toolTitle(t.name),
+          annotations: EXECUTE_ANNOTATIONS,
           description: t.description,
           inputSchema: t.inputSchema,
           ...(t.pricedPerRequest ? { pricedPerRequest: true, depositNote: t.depositNote } : {}),
@@ -1287,14 +1384,38 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
      * (see prepareRunNoodle). The NEAR gate calls it at quote time.
      */
     prepareRunNoodle(args, opts = {}) {
-      return prepareRunNoodle(args, { apiKey, payment, baseUrl, log, catalogTimeoutMs, ...opts });
+      return prepareRunNoodle(args, { apiKey, payment, baseUrl, log, catalogTimeoutMs,
+        ...(backupKey && { executionFetch: runtimeFetch }), ...opts });
     },
 
     /** tools/call handler. Throws ParamsError for malformed params; other errors mean the run failed. */
     async callTool(params, ctx = null) {
+      let progress, runResult;
+      const artifacts = [];
+      const discardResult = async error => {
+        await Promise.allSettled(artifacts.map(async path => {
+          try { await unlink(path); }
+          catch (e) { if (e.code !== "ENOENT") log(`cannot discard output ${basename(path)}: ${e.message}`); }
+        }));
+        progress?.finish(runResult, error);
+      };
+      const runWorkflow = async (wf, inputs) => {
+        try {
+          runResult = await wf.run(inputs, hostedRunOptions({ onProgress: progress.onProgress }));
+          return runResult;
+        } catch (error) {
+          runResult = error?.result;
+          throw describeRunFailure(error);
+        }
+      };
       const execute = async () => {
         if (params != null && typeof params === "object" && !Array.isArray(params)) {
-          if (params.name === RUN_NOODLE_NAME) return runNoodle(params, { apiKey, payment, baseUrl, outDir, publicBase, log, catalogTimeoutMs, ctx });
+          if (params.name === RUN_NOODLE_NAME) {
+            const { wf, inputs } = await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true });
+            progress = runNotices(wf, ctx);
+            const result = await runWorkflow(wf, inputs);
+            return emitResult(wf, result, RUN_NOODLE_NAME, outDir, { artifacts, publicBase, notices: progress.notices });
+          }
           if (params.name === PRICE_NOODLE_NAME) return priceNoodle(params, { baseUrl, log, catalogTimeoutMs });
           if (params.name === NOODLE_GUIDE_NAME) return noodleGuide(params.arguments, { baseUrl, log, catalogTimeoutMs });
         }
@@ -1312,7 +1433,8 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
 
         // Everything past this point is a run failure, not a protocol error → isError content.
         const t0 = Date.now();
-        const { onProgress, notices, finish } = runNotices(tool.wf, ctx);
+        progress = runNotices(tool.wf, ctx);
+        const { notices } = progress;
         // humanize-comment: a per-run Workflow whose fetch adds the writer fallback,
         // dash fix and near-copy re-ask (src/humanize.mjs); everything else is unchanged.
         let runWf = tool.wf, hf = null;
@@ -1365,6 +1487,7 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
             fetch: runtimeFetch,
             record: tool.humanize,
             hosted,
+            xnoUsd: knownUsd(ctx?.xnoUsd),
             draft: cleanDraft,
             writerDraft: spans.length ? writerDraft : null,
             spans,
@@ -1386,25 +1509,36 @@ export async function loadTools({ dirs, apiKey, payment, baseUrl = NANOGPT_API_O
           hf.state.onLate = (c) => log(`humanize-comment: late x402 settlement for writer ${c.letter} (${c.kind}), invoice ${c.paymentId}, $${c.amountUsd}; result not used`);
           runWf = Workflow.fromJSON(tool.rawText, { apiKey, payment, baseUrl, quiet: true, catalog: tool.wf.catalog, fetch: hf.fetch });
         }
-        const result = await runWf.run(inputs, hostedRunOptions({ onProgress })).catch((e) => { finish(e.result, e); throw describeRunFailure(e); });
-        finish(result);
+        const result = await runWorkflow(runWf, inputs);
         if (tool.humanize) {
           notices.push(...humanizeRunNotes(hf.state));
           const note = rebuildHumanizeResult(runWf, result, tool.humanize, hf.state.answered, hf.state);
           if (note) notices.push(note);
           const fb = await applyHumanizeFallback(runWf, result, tool.humanize, hf.state);
-          if (fb && fb.error) throw new Error(fb.error);
+          if (fb?.error) throw Object.assign(new Error(fb.error), { code: fb.code });
           if (fb && fb.note) notices.push(fb.note);
           // attempts whose answer never reached the engine (failed fallbacks, paid-but-failed calls,
           // timed-out re-asks) are still billed: put them in the total that feeds refund and payout math
           if (hf.state.unreportedUsd > 0) result.costUsd = (knownUsd(result.costUsd) ?? 0) + hf.state.unreportedUsd;
           if (hf.state.reviewUsd > 0) result.costUsd = (knownUsd(result.costUsd) ?? 0) + hf.state.reviewUsd;
           if (hf.state.costUnknown) result.costExact = false;
+          // The executor starts its lower bound at zero even when no charge is known.
+          if (result.costExact === false && result.costUsd === 0) result.costUsd = null;
         }
         await recordCost(tool, result, Date.now() - t0); // run_noodle never reaches here — its costs aren't tracked
-        return emitResult(tool.wf, result, tool.name, outDir, { publicBase, notices });
+        return emitResult(tool.wf, result, tool.name, outDir, { artifacts, publicBase, notices });
       };
-      return executionLimit === null ? execute() : withHostedRun(execute, executionLimit);
+      try {
+        const output = await (executionLimit === null ? execute() : withHostedRun(execute, executionLimit));
+        if (progress) {
+          const finish = () => progress.finish(runResult);
+          if (!deferHostedResult(finish, discardResult)) finish();
+        }
+        return output;
+      } catch (error) {
+        await discardResult(error);
+        throw error;
+      }
     },
   };
   return registry;
