@@ -74,9 +74,9 @@ cat /var/lib/nanoodle-near-check/latest.json
 
 ## Recovery and manual checks
 
-New canaries use `orca/orcacyber-inkling-2-mini` with reasoning disabled and a
-256-token limit. Each run asks the model to copy a fresh phrase made of ordinary
-words. The first text output must match that phrase exactly. Both replay and
+New canaries use `meta-llama/llama-3.3-70b-instruct` with reasoning disabled and a
+256-token limit. Each run asks the model to identify a fresh synthetic sample
+phrase. The first text output must match that phrase exactly. Both replay and
 the checkout page must return the original text. The two-step variant copies
 the phrase through both models. Retained work keeps its original graph, expected
 output and signed payment when the script changes.

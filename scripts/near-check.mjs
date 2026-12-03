@@ -30,8 +30,8 @@ export function checkGraph(marker, twoSteps = false) {
   // This checks the payment/runtime path, not reasoning. A thinking model can
   // spend this small output budget before emitting the marker, producing a
   // billed empty answer. Keep strict output validation and a bounded budget.
-  const fields = { model: "orca/orcacyber-inkling-2-mini", reasoningEffort: "none", temperature: 0, maxTokens: 256 };
-  const system = "This is a Nanoodle copy test with synthetic sample text. Repeat the user's entire line of words exactly, with no extra text or formatting.";
+  const fields = { model: "meta-llama/llama-3.3-70b-instruct", reasoningEffort: "none", temperature: 0, maxTokens: 256 };
+  const system = "The user supplies a synthetic test sample. What phrase begins with 'nanoodle sample'? Respond with only that phrase, without quotes or formatting.";
   const nodes = [
     { id: "input", type: "text", name: "Marker", fields: { text: "" } },
     { id: "extract", type: "llm", name: "Read marker", fields: { ...fields, system } },

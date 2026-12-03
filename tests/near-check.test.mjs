@@ -82,7 +82,7 @@ test("daily canary resumes an ambiguous broadcast, verifies the refund, and pays
   const reads = f.chain.log.filter(row => row.params?.request_type === "view_account").length;
   const report = await runCheck(f.config, f.deps);
   assert.equal(report.ok, true); assert.equal(report.modelSteps, 2); assert.equal(f.quotes(), 1); assert.equal(f.runs(), 1);
-  assert.equal(report.model, "orca/orcacyber-inkling-2-mini");
+  assert.equal(report.model, "meta-llama/llama-3.3-70b-instruct");
   assert.equal(retained.v, 3);
   assert.match(report.output, /^nanoodle sample(?: [a-z]+){8}$/);
   assert.equal(retained.args.inputs.Marker, report.output);
