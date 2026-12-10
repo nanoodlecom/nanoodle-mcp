@@ -460,7 +460,9 @@ async function main() {
           maintenance,
           fundingLiabilities: context => fundingSources ? fundingSources.liabilitiesRaw(context) : 0n,
           nanoTransferClaimed: (hash, id) => fundingSources?.nanoTransferClaimed(hash, id) === true,
-          requireFunding: paidFunding && !apiKey,
+          // Any provider invoice paid from a hosted checkout wallet needs a
+          // reservation, including when model calls normally use an API key.
+          requireFunding: paidFunding,
           protectTransfers: guardedFunding,
           verifyRpcReads: guardedFunding,
           trustOwnedPrimary: process.env.NANO_RPC_TRUST_OWNED_PRIMARY === "1",
