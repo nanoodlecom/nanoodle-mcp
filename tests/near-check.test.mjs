@@ -23,6 +23,7 @@ async function fixture() {
   const response = body => Response.json(body);
   const deps = { rpc, sleep: async () => {}, now: () => day, fetch: async (url, init) => {
     if (String(url).includes("/near/status/")) {
+      if (change.expiredStatus) return new Response(null, { status: 404 });
       if (!result) return response({ status: "paid" });
       return response({ status: "settled", paymentId: new URL(url).pathname.split("/").at(-1),
         receipt: change.staleStatus ? { outcome: "succeeded", refund: { status: "pending" } } : result.structuredContent.receipt });
@@ -52,7 +53,7 @@ async function fixture() {
     if (!result) {
       runs++;
       const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
-      const deposit = BigInt(state.quote.amountYocto), charged = parseNearToYocto("0.0001"), refunded = deposit - charged;
+      const deposit = BigInt(state.quote.amountYocto), charged = change.failedRun ? 0n : parseNearToYocto("0.0001"), refunded = deposit - charged;
       const refund = await sendTransfer({ rpc, signer, signerId: merchant, receiverId: payer, amountYocto: refunded });
       const marker = state.v < 2 ? `Answer: NANOODLE_OK:${state.marker}` : (change.echoLabel ? `Marker: ${state.marker}` : state.marker);
       result = { content: [{ type: "text", text: change.wrongOutput ? "wrong" : change.markerOnlyInBilling ? "" : marker },
@@ -60,6 +61,13 @@ async function fixture() {
         outcome: "succeeded", deposit: { yocto: deposit.toString(), txHash: state.signed.txHash }, charged: { yocto: charged.toString(), usd: "0.0003" },
         refund: { yocto: refunded.toString(), txHash: refund.txHash, to: change.wrongRefund ? merchant : payer, status: "sent" },
       } } };
+      if (change.failedRun) {
+        result.isError = true;
+        const { receipt } = result.structuredContent;
+        receipt.outcome = "run_failed";
+        receipt.charged.usd = "0";
+        receipt.refund.status = "pending";
+      }
     }
     if (new Headers(init.headers).get("accept") !== "text/event-stream") return ok(result);
     const workflow = { v: 1, status: "running", nodes: [{ id: "extract", status: "running" }], links: [] };
@@ -272,4 +280,39 @@ test("a new incorrect sample saves a refund proof before its checkout expires", 
   assert.equal(f.chain.sendTxCount, 4);
   const archive = JSON.parse(readFileSync(join(f.config.stateDir, `failed-${failed.day}.json`), "utf8"));
   assert.deepEqual(archive.receipt, failed.incorrectOutputReceipt);
+});
+
+test("a failed workflow's finalized full refund releases the next day's canary after checkout expiry", async () => {
+  const f = await fixture(), file = join(f.config.stateDir, "state.json");
+  f.change.failedRun = true;
+  await assert.rejects(runCheck(f.config, f.deps), error => error.report?.stage === "execution");
+  const failed = JSON.parse(readFileSync(file, "utf8"));
+  const statusPath = `/near/status/${failed.quote.paymentId}`;
+  const refund = { ...failed.result.structuredContent.receipt.refund };
+  await assert.rejects(runCheck(f.config, f.deps), error => error.report?.stage === "execution");
+  assert.equal(f.chain.sendTxCount, 2);
+
+  f.nextDay();
+  f.change.failedRun = false;
+  f.change.expiredStatus = true;
+  failed.result.structuredContent.receipt.refund.txHash = failed.signed.txHash;
+  writeFileSync(file, JSON.stringify(failed));
+  await assert.rejects(runCheck(f.config, f.deps), error => error.report?.stage === "previous_refund");
+  const archive = join(f.config.stateDir, `failed-${failed.day}.json`);
+  assert.equal(existsSync(archive), false);
+  assert.equal(f.chain.sendTxCount, 2);
+
+  failed.result.structuredContent.receipt.refund = refund;
+  writeFileSync(file, JSON.stringify(failed));
+  const fetch = f.deps.fetch;
+  f.change.expiredStatus = false;
+  f.deps.fetch = (url, init) => {
+    assert.ok(!String(url).endsWith(statusPath));
+    return fetch(url, init);
+  };
+  const report = await runCheck(f.config, f.deps);
+  assert.equal(report.ok, true);
+  assert.notEqual(report.paymentTx, failed.signed.txHash);
+  assert.equal(f.chain.sendTxCount, 4);
+  assert.equal(JSON.parse(readFileSync(archive, "utf8")).failure, "run_failed");
 });
