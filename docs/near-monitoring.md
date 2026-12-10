@@ -87,6 +87,9 @@ original settlement and finalized on-chain refund. By default this historical
 refund lookup on mainnet uses the FastNear archival RPC. The private archive
 retains the run's state, original result and finalized receipt. If settlement
 can't be verified, the original checkpoint stays active for reconciliation.
+When execution fails after payment, the next day's check can recover after the
+checkout expires by verifying the original transfer and its full refund on-chain.
+The archive preserves the failed result and the refund hash used for verification.
 
 State and signed transaction bytes are saved atomically before broadcasting.
 Reruns resume the same payment and graph. They never re-sign an ambiguous or
