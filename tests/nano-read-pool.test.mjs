@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createBlock, checkAddress, hashBlock } from "nanocurrency";
-import { createNanoReadPool, nanoStandbyConfig, NANO_COLD_STANDBY_SCAN_REQUESTS } from "../src/nano-read-pool.mjs";
+import { createNanoReadPool, nanoOwnedPrimary, nanoStandbyConfig, NANO_COLD_STANDBY_SCAN_REQUESTS } from "../src/nano-read-pool.mjs";
 import { rpcPeerSetId } from "../src/rpc-backoff.mjs";
 import { NANO_GENESIS_HASH, NANO_GENESIS_REPLY, nanoAccountInfo } from "./fixtures/nano-protocol.mjs";
 
@@ -40,6 +40,16 @@ function world(count = 3, requestsPerMinute = 0, account = ACCOUNT, persistConfi
 }
 const receivable = { action: "receivable", account: ACCOUNT, count: "50", threshold: "1", source: "true" };
 const info = { action: "account_info", account: ACCOUNT };
+
+test("the owned Nano RPC opt-in requires a private Tailscale IPv4 address and fallback coverage", () => {
+  const backups = ["https://a.example", "https://b.example"];
+  const owned = "http://100.100.0.1:7077";
+  assert.equal(nanoOwnedPrimary([owned, ...backups], true), owned);
+  for (const first of ["https://100.100.rpc.example", "http://100.128.0.1:7077", "http://192.168.1.9"]) {
+    assert.throws(() => nanoOwnedPrimary([first, ...backups], true), /Tailscale IPv4 address/);
+  }
+  assert.throws(() => nanoOwnedPrimary([owned, backups[0]], true), /two fallback endpoints/);
+});
 
 test("a reachable owned Nano primary verifies the stored checkpoint without consulting public RPCs", async () => {
   const persisted = [];
@@ -264,6 +274,36 @@ test("a cold standby can prove a payment window in four requests with its own ac
       assert.equal(standbyActions().length, NANO_COLD_STANDBY_SCAN_REQUESTS);
       assert.deepEqual(await w.pool.publishBases(), [owned.base]);
     }
+  }
+});
+
+test("standby supplies missing primary payment history alongside the current primary", async () => {
+  for (const scenario of ["complete", "budget exhausted", "invalid history", "disagreeing account"]) {
+    const saved = [];
+    const w = world(2, scenario === "budget exhausted" ? 3 : 4, ACCOUNT, checkpoint => saved.push(checkpoint));
+    const [primary, historyUnavailable, standby] = w.peers;
+    const head = primary.info.confirmed_frontier;
+    for (const peer of w.peers) {
+      peer.info = nanoAccountInfo({ pending: "7" });
+      peer.receivable = pending(7);
+    }
+    primary.history = { account: ACCOUNT, previous: OTHER, history: [
+      { hash: head, type: "state", subtype: "epoch", confirmed: "true", height: "10", previous: OTHER },
+    ] };
+    if (scenario !== "invalid history") standby.history = primary.history;
+    if (scenario === "disagreeing account") {
+      standby.info = nanoAccountInfo({ pending: "8" });
+      standby.receivable = pending(8);
+    }
+    historyUnavailable.errorAction = "account_history";
+    historyUnavailable.error = Object.assign(Error("history rate limited"), { rateLimited: true });
+    assert.deepEqual(await w.pool.readPaymentWindow(), {
+      receivable: pending(7), history: scenario === "complete" ? primary.history : null,
+    }, scenario);
+    assert.equal(saved.at(-1).confirmed.hash, head);
+    assert.equal(w.pool.status().standby.inUse, scenario === "complete");
+    assert.deepEqual(w.calls.filter(call => call.base === standby.base).map(call => call.action),
+      scenario === "budget exhausted" ? [] : ["block_info", "receivable", "account_info", "account_history"], scenario);
   }
 });
 

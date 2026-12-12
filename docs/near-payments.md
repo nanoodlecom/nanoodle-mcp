@@ -248,7 +248,7 @@ six-decimal human amount), `tokenContract`, and `decimals: 6`. It deliberately h
 no `amountYocto` or `amountNear` fields. A small unique amount suffix identifies
 the quote. USDC quotes use a denomination of **1 USD per USDC**, not a live peg
 price; no NEAR/USD conversion is involved. The provider still uses the existing
-Nano funding pool and requires its fresh XNO/USD rate.
+Nano funding pool and requires a verified XNO/USD rate.
 
 Send one transaction to the quoted token contract with one `FunctionCall` action:
 
@@ -700,7 +700,7 @@ either rail per call (see [One server, both rails](#one-server-both-rails)).
 | `--near-network testnet\|mainnet` | `NEAR_NETWORK` | `testnet` | Network to verify and refund on. |
 | `--near-rpc <url[,url]>` | `NEAR_RPC_URL` | testnet `https://test.rpc.fastnear.com`, then `https://rpc.testnet.near.org`; mainnet `https://free.rpc.fastnear.com`, then `https://rpc.mainnet.near.org` | JSON-RPC endpoint(s), comma-separated, tried in order. Use providers you trust: each one attests finality. See [The RPC](#the-rpc-no-node-of-your-own). |
 | `--near-key-file <path>` | `NEAR_PRIVATE_KEY` (`ed25519:...`; also read from `--env-file`) | (required) | Full-access key of the merchant account, used to sign refunds. A key file is a JSON file with `account_id`, `public_key` and `private_key`: legacy near-cli credentials, or what `scripts/near-testnet-accounts.mjs` writes. Its `account_id` must equal the merchant account. near-cli-rs key files have no `account_id` and are refused; use `NEAR_PRIVATE_KEY` for those. The key is never logged or echoed, and never accepted on the command line. |
-| `--near-usd <n>` | `NEAR_USD` (also read from `--env-file`) | (live) | Static NEAR/USD rate for tests and demos. Without it, the rate comes from CoinGecko's public simple-price endpoint. See [Rates](#rates-and-the-swap-margin). |
+| `--near-usd <n>` | `NEAR_USD` (also read from `--env-file`) | (live) | Static NEAR/USD rate for tests and demos. See [Rates](#rates-and-the-swap-margin). |
 | `--xno-usd <n>` | | (live) | Static XNO/USD rate; the same flag the Nano charge mode uses. Without it, XNO/USD comes from NanoGPT's own x402 invoices, else CoinGecko. |
 | `--near-swap-spread-bps <n>` | `NEAR_SWAP_SPREAD_BPS` (also read from `--env-file`) | `0` | Swap margin, 0 to 2000 basis points. NEAR amounts are computed at a NEAR/USD rate that much worse for the caller, to cover the cost of swapping received NEAR to XNO. |
 | `--near-quote-ttl-min <n>` | `NEAR_QUOTE_TTL_MIN` | `30` | Quote lifetime in minutes, 1 to 120. The quote's rates stay locked for all of it. |
@@ -738,8 +738,8 @@ keeps three rates, each with its source and timestamp:
 
 | Rate | Source, in order |
 |---|---|
-| NEAR/USD | `--near-usd` / `NEAR_USD`, else CoinGecko's public simple price (`near`) |
-| XNO/USD | `--xno-usd`, else NanoGPT's own x402 invoice pair (the rate the Nano float is actually spent at; the same probe the Nano charge mode uses), else CoinGecko (`nano`) |
+| NEAR/USD | `--near-usd` / `NEAR_USD`, then CoinGecko's simple price, Kraken's recent USD trade, or CoinPaprika's NEAR/USD ticker |
+| XNO/USD | `--xno-usd`, then NanoGPT's x402 invoice pair when enabled, then fresh market data from CoinGecko, Kraken, or CoinPaprika |
 | swap rate | derived: `xnoPerNear = nearUsd / xnoUsd` and `nearPerXno = xnoUsd / nearUsd` |
 
 The swap rate is **derived from the two USD rates; no swap venue is queried**, and the
@@ -764,17 +764,15 @@ quote refetches a live rate older than 60 s, and a forced refresh refetches now:
   quotes keep the rate they locked.
 - `GET /rates` returns the current rates as JSON: `nearUsd`, `xnoUsd`, `xnoPerNear`,
   `nearPerXno`, `spreadBps`, `effectiveNearUsd`, whether quoting is possible, each source
-  with `at`, `fetchedAt`, `ageSeconds` and its last error, and the next scheduled refresh.
+  with `at`, `fetchedAt`, `ageSeconds`, `usingLastKnown` and its last error, and the next scheduled refresh.
   `GET /rates?refresh=1` refetches at most once every 15 seconds; inside that window it
   answers from cache and says so in `refresh.note`.
 
-**Fail closed.** Without a NEAR/USD rate younger than 5 minutes there is no NEAR quote.
-When CoinGecko provides an observation time, the five-minute limit uses that
-time even if repeated fetches succeed. A timestamp more than 30 seconds in the
-future is ignored.
-On a server that pays NanoGPT from its Nano wallet the same holds for XNO/USD (the swap
-rate is unknown). On an API-key server XNO/USD is informational: its absence never blocks
-a quote and the rate line says "XNO/USD unavailable".
+**Last verified rates.** A new observation must be less than five minutes old.
+A timestamp more than 30 seconds in the future is ignored. During an outage
+checkout uses the last verified observation with its original value and timestamp,
+even after a restart. A required pair without any usable observation blocks
+new quotes. On an API-key server XNO/USD is informational.
 
 ## One server, both rails
 
@@ -1088,7 +1086,7 @@ and the amount counts toward `charged`.
 | **Restart mid-run** | The consumed hash and the `running` status are on disk before the run. On restart the quote becomes `interrupted` and is fully refunded, and it is never re-run. |
 | **Refund failure** | The signed refund is persisted with its hash and retried with the same bytes. It is re-signed only when the old transaction is provably dead. The receipt shows `pending` until it is sent. |
 | **Rate movement** | The quote locks NEAR/USD, XNO/USD and the swap rate for its whole lifetime (30 minutes by default, `--near-quote-ttl-min`). Settlement uses them even if NEAR or XNO moves, so the operator carries NEAR/XNO price movement for up to the quote lifetime, and on a wallet-funded server until the received NEAR is swapped by hand. The swap margin (`--near-swap-spread-bps`) is the operator's cushion for it. |
-| **Stale rate** | A live NEAR/USD older than 5 minutes stops quoting; it does not guess. On a wallet-funded server the same applies to XNO/USD. Refreshes run every 60 s, lazily before a quote and on demand (`SIGHUP`, `/rates?refresh=1`, at most once per 15 s so the public endpoint cannot be used to hammer the rate sources). |
+| **Stale rate** | Checkout uses the last verified NEAR/USD and XNO/USD observations until fresh rates arrive. `GET /rates` identifies the fallback and preserves the observation time. |
 | **Swap exposure** | The swap rate is derived from two USD prices, not quoted by a venue, and the server never swaps. The NEAR the operator receives and the XNO it spends are recorded separately in the ledger; a real swap can cost more than the derived rate (fees, slippage, delay). Size the swap margin for that. |
 | **Malicious graph** | Allowlisted nodes only, typed wiring, no URL or data fields, no `modelOpts`/`extraJson`, fragment-only share links, and caps on size (checked before a share link is inflated), nodes, inputs and deposit. The run is bound to the priced graph. Everything is checked before a quote exists, so nobody pays for a call that could not run. |
 | **Quote spam** | Quotes are free. At most 1,000 unpaid quotes are open at once; unpaid quotes are pruned an hour after expiry; a stored quote is a few hundred bytes. A flood can make the server answer "busy" for a while (denial of service), but it cannot grow the state file without bound or block payments already quoted. There is no per-client rate limit; put one in front of the server if that matters. |
@@ -1126,7 +1124,7 @@ These are deliberate cuts for this version.
   refund can in rare cases match an open Nano quote's amount. This is the same exposure the
   Nano charge mode already has for its own runs; NEAR-paid runs on a wallet-funded server
   add more of those refunds. An API-key-funded server has none.
-- The live NEAR/USD rate comes from a single public source (CoinGecko). Use `--near-usd` to pin it.
+- Live NEAR/USD pricing needs a verified market observation. Use `--near-usd` to pin it.
 - The swap rate is derived from two USD rates; no swap venue is queried, and the server
   does not swap NEAR to XNO. Replenishing the Nano float is a manual operator task.
 - On a wallet-funded server the receipt's XNO figure is derived from the reported USD cost

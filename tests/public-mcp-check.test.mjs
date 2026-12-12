@@ -11,6 +11,7 @@ const archivedReceipt = "EmdtjzQtQWvmbkeZrgSQwqbyAuevicEYTVUxLhAmUEe4";
 const receiptBlock = "3bssBpNw6rN4sbthUgELgdT4xpkWL2ZDUnrt9yddDB8q";
 
 function fixture({ missingTool = false, scanAt = stamp, funded = true, usdcUnavailable = false, lostHost, transientRates = false,
+  rateAt = stamp, usingLastKnown = false,
   missingDecision = false, missingNanoBranch = false, invalidDeposit = false, demo = null,
   missingHistory = [], wrongHistoricalBlock = [], missingReceiptChanges = [], wrongReceiptOrigin = [] } = {}) {
   const calls = [];
@@ -58,7 +59,7 @@ function fixture({ missingTool = false, scanAt = stamp, funded = true, usdcUnava
     }
     if (pathname === "/rates") {
       if (transientRates && calls.filter(call => call.pathname === pathname).length === 1) return new Response(null, { status: 503 });
-      return Response.json({ xnoUsd: "0.61", sources: { xnoUsd: { usable: true, at: stamp } } });
+      return Response.json({ xnoUsd: "0.61", sources: { xnoUsd: { usable: true, at: rateAt, usingLastKnown } } });
     }
     if (pathname === "/near/health") {
       return Response.json({ active: true, network: "mainnet", merchant: "nanoodle.near",
@@ -99,6 +100,15 @@ function fixture({ missingTool = false, scanAt = stamp, funded = true, usdcUnava
   }
   return { calls, run: () => runPublicMcpCheck({ fetch, now: () => NOW, retryMs: 0, demoMedia: Boolean(demo) }) };
 }
+
+test("public availability accepts a last verified Nano rate but rejects a future timestamp", async () => {
+  const old = new Date(NOW - 3_600_000).toISOString();
+  const future = new Date(NOW + 31_000).toISOString();
+  for (const [rateAt, usingLastKnown, expected] of [[old, true, true], [old, false, false], [future, true, false]]) {
+    const report = await fixture({ rateAt, usingLastKnown }).run();
+    assert.equal(report.checks.find(check => check.stage === "nano-rates").ok, expected);
+  }
+});
 
 test("public availability uses discovery, status and free pricing, and retries a transient failure", async () => {
   const { calls, run } = fixture({ transientRates: true });

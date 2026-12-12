@@ -515,11 +515,15 @@ the opening deposit when neither cost signal is available and the minimum
 when a forecast only covers some priced nodes. Inexact runs preserve earlier
 exact pricing observations for the same workflow and provider. The operator
 absorbs any overrun. The gate prefers the exact raw-XNO/USD pair from
-an unpaid NanoGPT invoice. It refreshes the rate after 60 seconds and can
-keep using that observation for up to five minutes during an outage.
-CoinGecko and Kraken provide timestamped XNO/USD fallbacks within the same
-freshness limit. `GET /rates/nano` checks the rate the Nano checkout would
-use. `--xno-usd` pins an operator-configured rate. Set per-graph overrides in
+an unpaid NanoGPT invoice. It tries to refresh the rate every 60 seconds and
+keeps quoting with the last verified observation during an outage, including
+after a restart. It retains that observation's original timestamp.
+CoinGecko, Kraken trades, Kraken's order book, and CoinPaprika provide
+timestamped XNO/USD fallbacks. A new observation must be less than five minutes
+old to replace the saved rate. The order book
+requires a recent bid and ask with a spread of at most 2.5%. `GET /rates/nano`
+checks the rate the Nano checkout would use. `--xno-usd` pins an
+operator-configured rate. Set per-graph overrides in
 the top-level block shown below.
 
 ```json
@@ -1177,8 +1181,8 @@ should send from its key.
 | `--near-rpc <url[,url]>` | `NEAR_RPC_URL` | fastnear's public RPC, then near.org's | RPC endpoint(s) you trust to report finality, tried in order with failover. The shared watcher detects exact transfers through finalized account changes and receipt-to-transaction lookup; no node or indexer is needed. |
 | | `NEAR_ARCHIVE_RPC_URL` | off | Optional comma-separated archival peers for transaction hashes, historical block hashes and receipt discovery. Choose peers you trust for finality. The primary pool handles broadcasts, current account reads and the finalized chain tip. |
 | `--near-key-file <path>` | `NEAR_PRIVATE_KEY` (env or `--env-file`) | required | The merchant's full-access key: `ed25519:…` in the env, or a JSON key file with `account_id`, `public_key` and `private_key` (legacy near-cli credentials, or what `scripts/near-testnet-accounts.mjs` writes). near-cli-rs key files have no `account_id`; use `NEAR_PRIVATE_KEY` for those. Never accepted on argv, never logged. |
-| `--near-usd <n>` | `NEAR_USD` (env or `--env-file`) | live (CoinGecko, 60 s cache) | Pin the NEAR/USD rate. Without a fresh live rate the server stops quoting rather than guess. |
-| `--xno-usd <n>` | | live (NanoGPT x402 invoices, then CoinGecko or Kraken) | Pin the XNO/USD rate (the same flag the Nano charge mode uses). Required to quote when the server pays NanoGPT from its Nano wallet. Informational with an API key. |
+| `--near-usd <n>` | `NEAR_USD` (env or `--env-file`) | live (CoinGecko, Kraken, or CoinPaprika, 60 s cache) | Pin the NEAR/USD rate. The last verified price is used when a live feed cannot update it. |
+| `--xno-usd <n>` | | live (NanoGPT x402 invoices, then public market feeds) | Pin the XNO/USD rate (the same flag the Nano charge mode uses). Required to quote when the server pays NanoGPT from its Nano wallet. Informational with an API key. |
 | `--near-swap-spread-bps <n>` | `NEAR_SWAP_SPREAD_BPS` (env or `--env-file`) | `0` | Swap margin, 0–2000 basis points: NEAR amounts are computed at a NEAR/USD rate that much worse for the caller, to cover swapping NEAR to XNO. |
 | `--near-quote-ttl-min <n>` | `NEAR_QUOTE_TTL_MIN` | `30` | Quote lifetime, 1–120 minutes; the quote's rates stay locked for all of it. |
 | `--near-rates-refresh-s <n>` | `NEAR_RATES_REFRESH_S` | `60` | Background refresh of live rates; `0` turns the timer off. |

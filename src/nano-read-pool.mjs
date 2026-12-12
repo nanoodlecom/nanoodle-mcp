@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { performance } from "node:perf_hooks";
 import { MAX_RPC_RETRY_MS, rpcPeerSetId, selectRpcCooldowns } from "./rpc-backoff.mjs";
 import { NANO_GENESIS, selectNanoCheckpoint } from "./nano-checkpoint.mjs";
@@ -49,11 +50,13 @@ export function nanoOwnedPrimary(bases, enabled) {
   if (!enabled) return null;
   const url = URL.parse(bases[0]);
   // Trust is explicitly assigned to the first RPC on the private tailnet.
-  const octets = url?.hostname.split(".").map(Number);
   if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash
-      || octets.length !== 4 || octets[0] !== 100 || octets[1] < 64 || octets[1] > 127
-      || bases.length < 3) {
+      || !isIPv4(url.hostname) || bases.length < 3) {
     throw new TypeError("An owned Nano primary requires a first RPC at a Tailscale IPv4 address and two fallback endpoints");
+  }
+  const [first, second] = url.hostname.split(".").map(Number);
+  if (first !== 100 || second < 64 || second > 127) {
+    throw new TypeError("An owned Nano primary must use a Tailscale IPv4 address");
   }
   return bases[0];
 }
@@ -455,11 +458,18 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
       const verified = floor ? await anchoredRows(valid, floor) : valid;
       return result(select(verified), verified, minimum);
     }
-    if (rows.length === 1 && standby && !blocked) {
-      const { base, view: primary } = rows[0];
+    // An account quorum can still lack payment history. In that case try
+    // the standby alongside the one current peer that proved a full window.
+    const paymentPeers = paymentWindow && standby && rows.length >= minimum
+      ? rows.filter(row => row.history && row.view.confirmedHeight === latestConfirmed?.confirmedHeight) : [];
+    const replacingHistoryPeer = paymentPeers.length === 1;
+    const standbyPrimary = rows.length === 1 ? rows[0] : replacingHistoryPeer ? paymentPeers[0] : null;
+    if (standbyPrimary && standby && !blocked) {
+      const { base, view: primary } = standbyPrimary;
       // An invalid history or receivable response does not erase a valid,
       // competing account view the primary returned during that request.
       if (current.some(row => confirmedNow(row) && !sameAccountView(primary, row.view))) {
+        if (replacingHistoryPeer) return finish(rows);
         readPeers = 0; throw fail("NANO_RPC_CONFLICT");
       }
       if (standbyAccountEvidence && (standbyAccountEvidence.base !== base || !sameAccountView(standbyAccountEvidence.view, primary))) {
@@ -480,10 +490,15 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         const other = await readPeer(standbyUrl);
         if (!other || !hasProof(standbyUrl) || !hasProof(base)) return null;
         if (!sameAccountView(primary, other.view)) {
+          if (replacingHistoryPeer) return null;
           readPeers = 0; throw fail("NANO_RPC_STANDBY_DISAGREES");
         }
-        return finish([...rows, other]);
-      }, { existingPayments, background });
+        if (replacingHistoryPeer && !other.history) return null;
+        return finish([standbyPrimary, other]);
+      }, { existingPayments, background }).catch(error => {
+        if (!replacingHistoryPeer || error?.code !== "NANO_RPC_STANDBY_BUDGET") throw error;
+        return null; // The original account quorum can still prove receivables.
+      });
       if (confirmed) return confirmed;
     }
     return finish(rows);

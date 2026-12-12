@@ -460,7 +460,9 @@ async function main() {
           maintenance,
           fundingLiabilities: context => fundingSources ? fundingSources.liabilitiesRaw(context) : 0n,
           nanoTransferClaimed: (hash, id) => fundingSources?.nanoTransferClaimed(hash, id) === true,
-          requireFunding: paidFunding && !apiKey,
+          // Any provider invoice paid from a hosted checkout wallet needs a
+          // reservation, including when model calls normally use an API key.
+          requireFunding: paidFunding,
           protectTransfers: guardedFunding,
           verifyRpcReads: guardedFunding,
           trustOwnedPrimary: process.env.NANO_RPC_TRUST_OWNED_PRIMARY === "1",
@@ -671,7 +673,11 @@ async function main() {
     // The public NanoGPT hosts retired XNO x402. An alternate configured
     // provider may still offer an invoice rate.
     const probeInvoiceRate = !["api.nano-gpt.com", "nano-gpt.com"].includes(URL.parse(catalogOrigin)?.hostname);
-    const marketRates = createMarketRateReader();
+    const marketRates = createMarketRateReader({
+      stateFile: paidFunding ? join(canonicalStatePath(resolvedOut), "last-market-rates.json") : null,
+      assertWriter: () => writerLocks.assertHeld(),
+      log: line => console.error("nanoodle-mcp: " + line),
+    });
     const nearHealth = nearMode ? { merchant: nearMerchant, network: nearNetwork } : null;
     if (nearMode) {
       try {
@@ -1055,7 +1061,7 @@ async function startNearMode({
       refreshMs: refreshS * 1000, nanoGptBase: process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN, probeInvoiceRate, marketRates, log,
     });
   } catch (e) { fail(e.message); }
-  await rates.start(); // first fetch before serving, so the first quote is warm (bounded by the fetch timeouts)
+  await rates.start(); // Load saved rates or wait for the first bounded fetch.
   // SIGHUP: re-read pinned values from --env-file (a flag still wins) and refetch the live ones.
   process.on("SIGHUP", async () => {
     let values = rates.config;

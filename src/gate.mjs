@@ -28,7 +28,7 @@
  * payment (observed live 2026-07-22).
  */
 import { NANOGPT_API_ORIGIN } from "./nanogpt-origin.mjs";
-import { fetchCoinGeckoRates, fetchKrakenNanoRate, marketRateFresh, LIVE_RATE_MAX_AGE_MS, RAW_PER_XNO } from "./market-rates.mjs";
+import { createMarketRateReader, marketRateFresh, marketRateTimestamp, RAW_PER_XNO } from "./market-rates.mjs";
 import { randomBytes, randomInt, createHash } from "node:crypto";
 import { readFileSync, constants } from "node:fs";
 import { open, rename, mkdir } from "node:fs/promises";
@@ -51,7 +51,7 @@ import { NANO_STANDBY_BUDGET_MS } from "./nano-read-pool.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
-export { LIVE_RATE_MAX_AGE_MS };
+export { LIVE_RATE_MAX_AGE_MS } from "./market-rates.mjs";
 const QUOTE_READ_PROOF_TTL_MS = 30_000;
 const QUOTE_READ_RETRY_MS = 5_000;
 const QUOTE_READ_UNAVAILABLE = "Nano payment detection is temporarily unavailable. Try again shortly. Nothing was quoted or charged.";
@@ -294,6 +294,11 @@ export function createChargeGate({
   // provider rate through brief outages, then try independent market data.
   const oracleUrl = x402ProbeUrl(oracleBase);
   const nanoGptPair = () => probeX402Pair({ fetch, url: oracleUrl, signal: AbortSignal.timeout(8_000) });
+  const defaultMarket = createMarketRateReader({ fetch, now: monotonicNow });
+  const coinGecko = marketRates?.coingecko ?? defaultMarket.coingecko;
+  const kraken = marketRates?.kraken ?? defaultMarket.kraken;
+  const additionalXno = marketRates?.additionalXno ?? defaultMarket.additionalXno;
+  const lastKnown = marketRates?.lastKnown ?? defaultMarket.lastKnown;
 
   let rate = Number.isFinite(xnoUsd) && xnoUsd > 0
     ? { pair: { usdNano: parseUsdNano(xnoUsd), raw: RAW_PER_XNO }, at: Infinity, source: "static" }
@@ -304,57 +309,70 @@ export function createChargeGate({
     if (!rate) return false;
     if (rate.at === Infinity) return true;
     const age = monotonicNow() - rate.at;
-    return age >= 0 && age < limit && marketRateFresh(rate.observedAt, now());
+    return age >= 0 && age < limit && marketRateTimestamp(rate.observedAt, now());
   }
   async function refreshRate() {
     if (probeInvoiceRate) {
       try {
         const pair = await nanoGptPair();
         rate = { pair, at: monotonicNow(), observedAt: now(), source: "nanogpt-x402" };
-        return pair;
+        lastKnown.remember("xno", rate, now());
+        return rate;
       } catch {
-        if (rate?.source === "nanogpt-x402" && rateYoungerThan(LIVE_RATE_MAX_AGE_MS)) {
+        if (rate?.source === "nanogpt-x402" && marketRateFresh(rate.observedAt, now())) {
           rate.at = monotonicNow();
           log("NanoGPT XNO/USD probe failed. Using the recent NanoGPT rate.");
-          return rate.pair;
+          return rate;
         }
       }
     }
 
-    const coinGecko = marketRates?.coingecko ?? (() => fetchCoinGeckoRates(fetch));
-    const kraken = marketRates?.kraken ?? (() => fetchKrakenNanoRate(fetch));
     const signals = await Promise.allSettled([
       coinGecko().then(prices => prices.nano),
       kraken(),
     ]);
-    const fallback = signals.map(result => result.status === "fulfilled" ? result.value : null)
+    let fallback = signals.map(result => result.status === "fulfilled" ? result.value : null)
       .find(value => value && marketRateFresh(value.observedAt, now()));
+    fallback ??= await additionalXno(now);
     if (fallback) {
       const pair = { usdNano: fallback.usdNano, raw: RAW_PER_XNO };
       if (rate?.source !== fallback.source) log(`Using ${fallback.source} for XNO/USD.`);
+      lastKnown.remember("xno", fallback, now());
       rate = { pair, at: monotonicNow(), observedAt: fallback.observedAt, source: fallback.source };
-      return pair;
+      return rate;
     }
-    if (rateYoungerThan(LIVE_RATE_MAX_AGE_MS)) {
-      rate.at = monotonicNow();
-      return rate.pair;
+    const cached = lastKnown.get("xno", now());
+    if (cached) {
+      rate = { ...cached, at: monotonicNow() };
+      return rate;
     }
     const failed = probeInvoiceRate ? "the NanoGPT x402 rate probe failed and " : "";
-    throw new Error(`Cannot price this call: ${failed}no fresh CoinGecko or Kraken XNO/USD rate was available. Try again shortly.`);
+    throw new Error(`Cannot price this call: ${failed}no fresh XNO/USD market rate was available. Try again shortly.`);
   }
-  async function ratePair() {
-    if (rateYoungerThan(60_000)) return rate.pair;
-    if (rateFailure && monotonicNow() - rateFailure.at < 5_000) throw rateFailure.error;
-    rateProbe ??= refreshRate().then(pair => {
+  function probeRate() {
+    rateProbe ??= refreshRate().then(record => {
       rateFailure = null;
-      return pair;
+      return record;
     }, error => {
       rateFailure = { error, at: monotonicNow() };
       throw error;
     }).finally(() => { rateProbe = null; });
     return rateProbe;
   }
-  const rateSource = () => (rate ? rate.source : null);
+  async function rateRecord() {
+    if (rateYoungerThan(60_000)) return rate;
+    const recentFailure = rateFailure && monotonicNow() - rateFailure.at < 5_000;
+    const t = now();
+    const cached = lastKnown.get("xno", t);
+    if (cached && !marketRateFresh(cached.observedAt, t)) {
+      if (!marketRateTimestamp(rate?.observedAt, t) || cached.observedAt > rate.observedAt) rate = { ...cached, at: -Infinity };
+      if (!recentFailure) void probeRate().catch(() => {});
+      return rate;
+    }
+    if (recentFailure) throw rateFailure.error;
+    return probeRate();
+  }
+  const ratePair = async () => (await rateRecord()).pair;
   /** Display-only float view of the pair — never used for money. */
   const rateDisplay = (pair) => (Number(pair.usdNano) / 1e9) * (1e30 / Number(pair.raw));
 
@@ -1324,9 +1342,10 @@ export function createChargeGate({
     fundingPair: ratePair,
     async rateView() {
       try {
-        const pair = await ratePair();
-        return { usable: true, source: rateSource(), xnoUsd: rateDisplay(pair),
-          observedAt: rate.observedAt == null ? null : new Date(rate.observedAt).toISOString() };
+        const { pair, source, observedAt } = await rateRecord();
+        return { usable: true, source, xnoUsd: rateDisplay(pair),
+          usingLastKnown: source !== "static" && !marketRateFresh(observedAt, now()),
+          observedAt: observedAt == null ? null : new Date(observedAt).toISOString() };
       } catch {
         return { usable: false, code: "xno-rate-unavailable" };
       }
@@ -1608,7 +1627,7 @@ export function createChargeGate({
           await registry.refreshCosts?.();
           const price = priceFor(name, args);
           const etaMs = etaOf(name);
-          const pair = await ratePair();
+          const { pair, source: rateSource } = await rateRecord();
           if (verifyPaymentReads) {
             if (!await paymentReadsReady()) return errResult(QUOTE_READ_UNAVAILABLE);
             if (await canQuote() !== true) return errResult(QUOTE_FUNDING_UNAVAILABLE);
@@ -1646,7 +1665,7 @@ export function createChargeGate({
           }
           delete q.unpublished;
           watchNow();
-          usage("quote", { paymentId: q.id, tool: name, usd: q.usd, amountRaw: q.amountRaw, xnoUsd: rateDisplay(pair), rateSource: rateSource() });
+          usage("quote", { paymentId: q.id, tool: name, usd: q.usd, amountRaw: q.amountRaw, xnoUsd: rateDisplay(pair), rateSource });
           // Phase 1: this tools/call always HANGS UP with the payment-required
           // quote as its RESULT — every MCP client surfaces a result, so the pay
           // link is always seen. (An earlier build held streaming calls open and

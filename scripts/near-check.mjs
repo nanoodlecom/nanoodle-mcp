@@ -30,8 +30,8 @@ export function checkGraph(marker, twoSteps = false) {
   // This checks the payment/runtime path, not reasoning. A thinking model can
   // spend this small output budget before emitting the marker, producing a
   // billed empty answer. Keep strict output validation and a bounded budget.
-  const fields = { model: "orca/orcacyber-inkling-2-mini", reasoningEffort: "none", temperature: 0, maxTokens: 256 };
-  const system = "This is a Nanoodle copy test with synthetic sample text. Repeat the user's entire line of words exactly, with no extra text or formatting.";
+  const fields = { model: "meta-llama/llama-3.3-70b-instruct", reasoningEffort: "none", temperature: 0, maxTokens: 256 };
+  const system = "Copy the entire user message exactly, including every word in order. Output only the copied text. Do not omit words or add formatting.";
   const nodes = [
     { id: "input", type: "text", name: "Marker", fields: { text: "" } },
     { id: "extract", type: "llm", name: "Read marker", fields: { ...fields, system } },
@@ -78,7 +78,7 @@ export async function runCheck(config, deps = {}) {
   let id = 0;
   const json = async path => {
     const response = await request(base + path, { cache: "no-store" });
-    require(response.status === 200, "HTTP status check failed"); return response.json();
+    require(response.status === 200, `HTTP status check failed (${response.status})`); return response.json();
   };
   const mcp = async (method, params) => {
     const response = await request(base + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) });
@@ -94,6 +94,15 @@ export async function runCheck(config, deps = {}) {
     require(refunded > 0n && receipt.refund.status === "sent" && receipt.refund.to === payer, "Refund was not sent to the payer");
     require((await checkTransferOnChain({ rpc: refundRpc, txHash: receipt.refund.txHash, sender: merchant, receiver: payer, amountYocto: refunded })).ok, "Refund does not match the finalized on-chain transfer");
     return { refunded, charged };
+  }
+  async function verifyFailedRunRefund(receipt, deposit, historyRpc, paidAt) {
+    if (receipt?.outcome !== "run_failed" || receipt.deposit?.txHash !== state.signed?.txHash
+      || receipt.deposit?.yocto !== deposit.toString() || receipt.charged?.yocto !== "0"
+      || receipt.refund?.yocto !== deposit.toString() || receipt.refund?.to !== payer
+      || !receipt.refund?.txHash || receipt.refund.txHash === state.signed.txHash) return false;
+    const transfer = await checkTransferOnChain({ rpc: historyRpc, txHash: receipt.refund.txHash,
+      sender: merchant, receiver: payer, amountYocto: deposit });
+    return transfer.ok && transfer.blockTimeMs >= paidAt;
   }
   async function verifyPaymentPage(receipt) {
     stage = "payment_page";
@@ -121,27 +130,46 @@ export async function runCheck(config, deps = {}) {
       const report = { ...state.report, checkedAt: new Date(now()).toISOString(), reused: true };
       atomicJson(latest, report); return report;
     }
+    const retainedReceipt = state?.result?.structuredContent?.receipt;
+    const runFailed = state?.result?.isError === true && retainedReceipt?.outcome === "run_failed";
+    const wrongOutput = retainedReceipt?.outcome === "succeeded" && !state.result.isError && !correctOutput(state.result, state);
     if (state?.paymentFinal && !state.done && /^\d{4}-\d{2}-\d{2}$/.test(state.day) && state.day < day
-      && state.result?.structuredContent?.receipt?.outcome === "succeeded" && !state.result.isError
-      && !correctOutput(state.result, state)) {
-      // The output failed its check, but an independently verified settlement
-      // lets the next scheduled day proceed without retrying this payment.
+      && (runFailed || wrongOutput)) {
       stage = "previous_refund";
       const { paymentId, amountYocto } = state.quote ?? {};
       require(/^nq_[A-Za-z0-9_-]+$/.test(paymentId) && /^\d+$/.test(amountYocto)
         && BigInt(amountYocto) > 0n && BigInt(amountYocto) <= parseNearToYocto(maxNear), "Invalid retained NEAR quote");
-      let receipt = state.incorrectOutputReceipt;
-      if (!receipt) {
+      const historyRpc = !deps.rpc && !config.rpc && network === "mainnet"
+        ? createNearRpcPool({ urls: [MAINNET_REFUND_HISTORY_RPC], chainId: network, timeoutMs: 20_000 }) : rpc;
+      const deposit = BigInt(amountYocto);
+      let receipt = runFailed ? retainedReceipt : state.incorrectOutputReceipt;
+      if (runFailed) {
+        const payment = await checkTransferOnChain({ rpc: historyRpc, txHash: state.signed.txHash,
+          sender: payer, receiver: merchant, amountYocto: deposit });
+        require(payment.ok, "Previous failed canary's deposit is not proven on-chain");
+        // The checkout may have expired. Recover from the exact on-chain refund
+        // retained in the failed result, even if the receipt still said pending.
+        let verified = await verifyFailedRunRefund(receipt, deposit, historyRpc, payment.blockTimeMs);
+        if (!verified) {
+          const view = await json(`/near/status/${paymentId}`);
+          require(view?.paymentId === paymentId && view.status === "failed", "Previous failed canary checkout was not found");
+          receipt = view.receipt;
+          verified = await verifyFailedRunRefund(receipt, deposit, historyRpc, payment.blockTimeMs);
+        }
+        require(verified, "Previous failed canary's full refund is not proven on-chain");
+      } else if (!receipt) {
         const view = await json(`/near/status/${paymentId}`);
         require(view?.paymentId === paymentId && view.status === "settled", "Previous canary payment has not settled");
-        const refundRpc = !deps.rpc && !config.rpc && network === "mainnet"
-          ? createNearRpcPool({ urls: [MAINNET_REFUND_HISTORY_RPC], chainId: network, timeoutMs: 20_000 }) : rpc;
         receipt = view.receipt;
-        await verifyRefund(receipt, BigInt(amountYocto), refundRpc);
+        await verifyRefund(receipt, deposit, historyRpc);
       }
-      atomicJson(join(stateDir, `failed-${state.day}.json`), { ...state, receipt, failure: "incorrect_output" });
+      atomicJson(join(stateDir, `failed-${state.day}.json`), { ...state, receipt,
+        failure: runFailed ? "run_failed" : "incorrect_output" });
       state = null;
       stage = "quote";
+    } else if (runFailed && state.paymentFinal && !state.done) {
+      stage = "execution";
+      require(false, "Workflow execution failed after payment detection");
     }
     if (!state || state.done) {
       const marker = sampleMarker();
@@ -211,6 +239,7 @@ export async function runCheck(config, deps = {}) {
     const expected = state.v < 2 ? `NANOODLE_OK:${state.marker}` : state.marker;
     const validOutput = !state.result.isError && correctOutput(state.result, state);
     let receipt = state.result.structuredContent?.receipt;
+    require(!(state.result.isError && receipt?.outcome === "run_failed"), "Workflow execution failed after payment detection");
     require(validOutput || (state.v >= 3 && !state.result.isError && receipt?.outcome === "succeeded" && !state.incorrectOutputReceipt),
       "Custom workflow returned an incorrect result");
     if (validOutput) require(state.progress.some(w => w.nodes.some(n => n.status === "running")), "No live running-node progress received");
