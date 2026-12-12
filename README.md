@@ -163,10 +163,11 @@ timing metadata. The coding agent then implements physics, combat and game
 rules. The finished game demonstrates that combination; one MCP call returns
 the reference and parts images, not the complete game.
 
-Mount the [character-sprites graph](https://github.com/nanoodlecom/awesome-noodles/blob/main/graphs/character-sprites.noodle-graph.json)
-in your server's graph folder to expose it as a tool. Use `tools/list` to check
-whether a given server has it mounted and read its input schema before calling.
-For the published graph, the generation step is:
+[Download the character workflow](https://nanoodle.com/examples/gallery/character-sprites/workflow.json)
+and save it as `character-sprites.json` in your server’s `--graphs` directory.
+Restart the server, then check `tools/list` for `character-sprites` and its
+`Character` input. [See the saved art and limitations](https://nanoodle.com/guide/examples/character-sprites)
+before paying for a new generation. To generate a character, call the mounted tool.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"character-sprites","arguments":{"Character":"A compact furnace knight with an ivory helmet, amber visor, navy armor and brass gauntlets. Outlined 2D platformer art. No weapon or wings."}}}
@@ -920,22 +921,23 @@ In charge mode, the number of pictures determines the deposit. The run stops
 before any check the remaining budget cannot cover. The service charges metered
 cost plus 20%, capped at the deposit, and returns the difference.
 
-## Run any share link
+## Run a shared workflow
 
-Every nanoodle share link is an executable tool. Alongside your saved graphs the
-server always exposes one more tool, **`run_noodle`**, that takes any share link
-and runs it — no file needed:
+First open the workflow in the [editor](https://nanoodle.com/) and check its
+inputs. For a link starting with `#example=`, `#library=` or `#field=`, choose
+**Share workflow** to copy the complete graph. The name alone can only open
+the example in the editor.
 
-```
-run_noodle("https://nanoodle.com/#g=…", { "Text": "a lighthouse at dawn" })
-```
+Pass the copied link as `url` to `price_noodle` for a free estimate. To make
+a **paid generation**, call `run_noodle` with the same `url` and any overrides
+in `inputs`. For example, the
+[song workflow](https://nanoodle.com/guide/examples/sing) accepts
+`{"Song idea": "A slow song about a lighthouse at dawn"}`. Media inputs can
+use a local file path or an HTTPS URL.
 
-Pass the link as `url` and any workflow inputs as `inputs` (the same friendly
-keys the graph's own tool would take; media inputs take a file path or https
-URL). It accepts `#g=`/`#j=` workflow links, `#a=` app links, and short links
-to one. Direct links decode locally; only fragment-less short links trigger a
-network read, and it carries no credentials. Like every other tool, a run
-**spends real money** and ends with a `cost: $X.XXXX` line.
+The server accepts `#g=` and `#j=` workflow links, `#a=` app links and short
+links to them. It decodes a complete link locally. Resolving a short link
+requires a network request without credentials.
 
 From version 0.7.0, `run_noodle` also takes a workflow you composed yourself: pass the graph JSON as
 `graph` instead of `url`. Two free helpers sit next to it: `noodle_guide` explains
