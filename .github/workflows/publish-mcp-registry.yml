@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Guard the release manifests and requested version
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
