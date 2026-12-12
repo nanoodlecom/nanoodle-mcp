@@ -19,7 +19,7 @@ const revision = 'b'.repeat(40), tree = 'c'.repeat(64), request = { v: 1, token:
 const json = (file, value, mode = 0o600) => writeFileSync(file, JSON.stringify(value), { mode });
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
-function fixture(t, nodeVersion = '22.23.5') {
+function fixture(t, nodeVersion = '22.24.0') {
   const root = mkdtempSync(join(tmpdir(), 'startup-permit-')), release = join(root, 'release'), file = join(root, 'control.json'), startupFile = join(root, 'startup.json');
   mkdirSync(release);
   const manifest = { v: 1, revision, repository: 'https://github.com/nanoodlecom/nanoodle-mcp.git', node: nodeVersion,
@@ -72,8 +72,10 @@ test('old PID reuse identity, wrong request/release, malformed grants and writab
 });
 
 test('startup accepts the previous sealed runtime and refuses an unqualified runtime', async t => {
-  const legacy = fixture(t, '22.23.4'); legacy.put();
-  await legacy.barrier().start(() => assert.equal(legacy.barrier().accepting(), false));
+  for (const version of ['22.23.4', '22.23.5']) {
+    const legacy = fixture(t, version); legacy.put();
+    await legacy.barrier().start(() => assert.equal(legacy.barrier().accepting(), false));
+  }
   const unknown = fixture(t, '22.23.3'); unknown.put();
   await assert.rejects(unknown.barrier().start(() => assert.fail('Unqualified runtime initialized')), { code: 'MAINTENANCE_STARTUP_UNAVAILABLE' });
 });
