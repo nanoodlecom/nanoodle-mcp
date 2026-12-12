@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - run: npm ci --ignore-scripts
       - run: npm --prefix qualification/acp-v2 ci --ignore-scripts
       - run: npm --prefix qualification/acp-v2 test
