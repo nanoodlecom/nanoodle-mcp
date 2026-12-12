@@ -834,6 +834,31 @@ Cat poem: skipped — gate "Is it a cat?" answered no
 cost: $0.000003
 ```
 
+**Send the request to one writer.** A `decide-branch` node can send a No
+answer to a second decision. Only the chosen route continues.
+
+In the [three-writer example](tests/fixtures/conditional/decider-branches.json), follow **Request**
+to the first decision. Only a No from **Technical topic?** reaches the
+**Creative topic?** step.
+
+| Try this request | Expected decisions | Writer |
+| --- | --- | --- |
+| How does a phone know which way is up? | Yes | Technical answer |
+| Tell a tiny story about a lost mitten. | No → Yes | Playful answer |
+| Make a grocery list for a picnic. | No → No | Direct answer |
+
+Each writer keeps its own instructions. The chosen writer gets the original request
+and one point from **Shared context**. **Answer** receives just that writer’s reply.
+The estimate reserves for all six model steps. A successful run of this graph
+normally uses three calls on the first route or four on the other two.
+
+Live decisions can vary and use balance. From this checkout, test all three routes
+with simulated responses for free.
+
+```sh
+node --test tests/decider-branches.test.mjs
+```
+
 Protocol behavior worth knowing: malformed calls (unknown tool, unknown /
 missing / non-string argument) are rejected as JSON-RPC `-32602` **before any
 money is spent**; a run that fails (network, model error, missing key) comes
