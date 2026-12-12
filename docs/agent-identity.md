@@ -22,6 +22,31 @@ commit all three files together.
 (vendored at `tests/fixtures/mcp-server.schema.json`, checked by
 `tests/server-schema.test.mjs`).
 
+## The SEP-2127 server card (runtime-generated, not checked in)
+
+One discovery surface is deliberately NOT a checked-in file: the MCP
+Server Card (SEP-2127) and its AI Catalog. Which tools a deployment
+serves — and which payment rails are composed on it — varies per
+instance (Nano door, NEAR door, self-hosted), so `src/server-card.mjs`
+generates the card per request from `server.json` (identity) +
+`listTools()` (tools) + the instance's own public origin and gates, and
+`src/http.mjs` serves it at:
+
+- `GET /mcp/server-card` — the SEP-2127 reserved location,
+  `application/mcp-server-card+json`, with the spec's CORS/cache headers
+  and ETag revalidation
+- `GET /.well-known/mcp/server-card.json` — the same body as
+  `application/json`; SEP-2127 Final moved the card off `.well-known`,
+  but today's scanners (AIScan P2, Cloudflare) still probe this path
+- `GET /.well-known/ai-catalog.json` — the catalog entry pointing at the
+  card (`application/ai-catalog+json`)
+
+The card validates against the SEP-2127 v1 schema; the tool list and
+payment summary ride in its `_meta` extension (SEP-2127 cards do not
+enumerate primitives). When `server.json` is unavailable — e.g. an npm
+install, whose tarball does not carry it — the routes fail closed and do
+not exist. `tests/server-card.test.mjs` covers generation and serving.
+
 ## Honesty constraints baked into the bundle
 
 - **A2A:** the card is a discovery document. The hosted server's live wire

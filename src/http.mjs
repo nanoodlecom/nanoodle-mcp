@@ -17,6 +17,11 @@
  *   GET  /llms.txt       endpoint discovery, written for agents
  *   GET  /robots.txt and /sitemap.xml   public landing-page discovery (Nano, NEAR and MCP surfaces)
  *   GET  /version        { name, version, commit } — short git sha, so a deploy can be matched to main
+ *   GET  /mcp/server-card  SEP-2127 server card, generated per request from server.json +
+ *                        listTools(); the same body answers /.well-known/mcp/server-card.json
+ *                        (the path today's scanners probe) and /.well-known/ai-catalog.json
+ *                        points at the card. All three are absent when server.json is
+ *                        unavailable — see src/server-card.mjs
  *   GET  /graph/:name.json  a served workflow's raw graph JSON, exactly as loaded
  *   GET  /pay/:id        self-contained pay page — QR code, exact amount, live status
  *   GET  /x402/status/:id  quote status JSON; ?wait=1 long-polls up to 25s
@@ -49,6 +54,7 @@ import { nearSitePage, nearWorkflowCopy, BRAND_BASE } from "./near-site.mjs";
 import { nanusdSitePage } from "./nanusd-site.mjs";
 import { nanusdPaymentView } from "./nanusd/gate.mjs";
 import { creatorPage, hostedWorkflowPage } from "./creator-site.mjs";
+import { loadServerIdentity, buildServerCard, buildAiCatalog, discoveryEtag, DISCOVERY_PATHS, SERVER_CARD_WELL_KNOWN_PATH, AI_CATALOG_PATH, MCP_ENDPOINT_PATH } from "./server-card.mjs";
 import { constants, createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { runViewHtml, RUN_VIEW_CSS } from "./run-view.mjs";
 import { createHash } from "node:crypto";
@@ -693,6 +699,10 @@ function payPageHtml(q) {
  * @param {string|null} [opts.commit]  short git sha for initialize serverInfo and GET /version.
  *                                     Omit to read this checkout; null to report commit: null.
  * @param {object|null} [opts.gate]  charge gate (createChargeGate) — null serves free
+ * @param {object|null} [opts.serverIdentity]  server.json identity for the SEP-2127
+ *                                   discovery documents (see src/server-card.mjs). Omit to load
+ *                                   server.json from the repo root; pass null to disable the
+ *                                   discovery routes entirely (they fail closed, not open).
  * @param {string|null} [opts.paymentNote]  how calls are paid when another rail (NEAR) gates them;
  *                                   shown on the landing page and in /llms.txt. No pay page is served for it.
  * @param {object|null} [opts.rates]  NEAR-rail rates service (src/near/rates.mjs): serves GET /rates
@@ -737,6 +747,7 @@ export async function serveHttp({
   marketWebhook = null,
   creators = null,
   maintenance = null,
+  serverIdentity,
   progressMs = 10_000,
   maxStreams = 4096,
   log = (...a) => console.error(...a),
@@ -756,6 +767,33 @@ export async function serveHttp({
     if (!["http:", "https:"].includes(url.protocol) || value !== url.origin) throw new TypeError("Allowed origins must be exact HTTP(S) origins");
     return url.origin;
   })]);
+  // SEP-2127 discovery documents (src/server-card.mjs): identity comes from
+  // server.json — without it the routes fail closed and simply do not exist.
+  // The card body is rebuilt per request from listTools(), so it can never
+  // drift from the tools this instance actually serves; the payment summary
+  // names only the rails composed on THIS instance.
+  const cardIdentity = serverIdentity === undefined ? loadServerIdentity() : serverIdentity;
+  const cardEndpoint = `${publicOrigin}${MCP_ENDPOINT_PATH}`;
+  const cardPayments = {
+    model: gate || nearGate || nanusdGate ? "pay-per-call" : "operator-balance",
+    rails: [
+      ...(gate ? [{ rail: "nano-x402", asset: "Nano (XNO)", status: "live" }] : []),
+      ...(nearGate ? [{ rail: "near", asset: "NEAR", status: "live" }] : []),
+      ...(nearGate && usdc?.enabled ? [{ rail: "near-usdc", asset: "USDC on NEAR", status: "live" }] : []),
+      ...(nanusdGate ? [{ rail: "nanusd", asset: "NanoUSD (NANUSD)", status: "live" }] : []),
+    ],
+    note: "Hosted endpoints charge per call on the rails composed on them. Local stdio mode is BYOK: calls spend from the operator's own NanoGPT API key (NANOGPT_API_KEY).",
+  };
+  const discoveryDoc = (pathname) => {
+    if (!cardIdentity) return null;
+    if (pathname === AI_CATALOG_PATH) {
+      const catalog = buildAiCatalog({ identity: cardIdentity, endpoint: cardEndpoint });
+      return catalog && { body: JSON.stringify(catalog), type: "application/ai-catalog+json" };
+    }
+    const card = buildServerCard({ identity: cardIdentity, version, endpoint: cardEndpoint, tools: listTools(), payments: cardPayments });
+    if (!card) return null;
+    return { body: JSON.stringify(card), type: pathname === SERVER_CARD_WELL_KNOWN_PATH ? "application/json" : "application/mcp-server-card+json" };
+  };
   const dispatch = createDispatcher({ name, version, commit: sha, listTools, refreshCosts, callTool, instructions, log });
   const graphByName = new Map(toolInfo.filter((t) => t.rawText).map((t) => [t.name, t.rawText]));
 
@@ -771,6 +809,24 @@ export async function serveHttp({
     const send = (code, body, type = "application/json") => {
       res.writeHead(code, { "Content-Type": type, "Access-Control-Allow-Origin": "*" });
       res.end(body);
+    };
+    // Discovery documents carry the SEP-2127 header set: permissive CORS
+    // (browser clients read them pre-connection) and an ETag so crawlers
+    // can revalidate cheaply instead of re-reading the body.
+    const sendDiscovery = (doc) => {
+      const etag = discoveryEtag(doc.body);
+      const headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "ETag",
+        "Cache-Control": "public, max-age=3600",
+        ETag: etag,
+      };
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, headers);
+        return res.end();
+      }
+      res.writeHead(200, { ...headers, "Content-Type": doc.type });
+      return res.end(req.method === "HEAD" ? undefined : doc.body);
     };
 
     try {
@@ -792,6 +848,17 @@ export async function serveHttp({
       const hostedMatch = url.pathname.match(/^\/workflows\/(wf_[a-f0-9]{24})(?:\/(mcp|llms.txt))?$/);
       if ((url.pathname === "/mcp" || hostedMatch?.[2] === "mcp" || url.pathname.startsWith("/creators/") || url.pathname.startsWith("/near/pay/")) && req.headers.origin !== undefined && !trustedOrigins.has(req.headers.origin)) {
         return send(403, JSON.stringify({ error: "Origin is not allowed" }));
+      }
+      // Discovery preflight answers with the SEP-2127 header set (notably
+      // If-None-Match, which the generic preflight below does not allow).
+      if (req.method === "OPTIONS" && cardIdentity && DISCOVERY_PATHS.has(url.pathname)) {
+        res.writeHead(204, {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET",
+          "Access-Control-Allow-Headers": "Content-Type, If-None-Match",
+          "Access-Control-Expose-Headers": "ETag",
+        });
+        return res.end();
       }
       if (req.method === "OPTIONS") {
         res.writeHead(204, {
@@ -1033,6 +1100,13 @@ export async function serveHttp({
 
       if (url.pathname === "/version") {
         return send(200, JSON.stringify({ name, version, commit: sha }));
+      }
+
+      // SEP-2127 discovery: server card + AI catalog (src/server-card.mjs).
+      // Absent entirely when no server identity is available (fail closed).
+      if ((req.method === "GET" || req.method === "HEAD") && DISCOVERY_PATHS.has(url.pathname)) {
+        const doc = discoveryDoc(url.pathname);
+        if (doc) return sendDiscovery(doc);
       }
 
       if (nearGate && !gate && url.pathname === "/examples/idea-to-3d-model.json") {
