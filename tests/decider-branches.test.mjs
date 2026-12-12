@@ -63,6 +63,15 @@ test("run_noodle executes and meters only the selected branch", async (t) => {
     assert.equal(path, "/api/v1/chat/completions");
     const id = models[data.model];
     assert(id);
+    if (id !== "n3") {
+      const writer = graph.nodes.find(n => n.id === id);
+      const request = graph.nodes.find(n => n.id === "n1").fields.text;
+      assert(writer.fields.system);
+      assert.deepEqual(data.messages, [
+        { role: "system", content: writer.fields.system },
+        { role: "user", content: request + "\n\nPoint to cover\nn3" },
+      ]);
+    }
     calls.push(id);
     return Response.json({ choices: [{ message: { content: id } }], cost: 0.001 });
   };
