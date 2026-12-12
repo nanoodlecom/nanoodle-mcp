@@ -779,7 +779,7 @@ export async function serveHttp({
     rails: [
       ...(gate ? [{ rail: "nano-x402", asset: "Nano (XNO)", status: "live" }] : []),
       ...(nearGate ? [{ rail: "near", asset: "NEAR", status: "live" }] : []),
-      ...(nearGate && usdc ? [{ rail: "near-usdc", asset: "USDC on NEAR", status: "live" }] : []),
+      ...(nearGate && usdc?.enabled ? [{ rail: "near-usdc", asset: "USDC on NEAR", status: "live" }] : []),
       ...(nanusdGate ? [{ rail: "nanusd", asset: "NanoUSD (NANUSD)", status: "live" }] : []),
     ],
     note: "Hosted endpoints charge per call on the rails composed on them. Local stdio mode is BYOK: calls spend from the operator's own NanoGPT API key (NANOGPT_API_KEY).",

@@ -177,3 +177,13 @@ test("HTTP: without a server identity the discovery routes do not exist", async 
   const preflight = await fetch(base + SERVER_CARD_PATH, { method: "OPTIONS" });
   assert.doesNotMatch(preflight.headers.get("access-control-allow-headers") || "", /If-None-Match/);
 });
+
+test("HTTP: only advertise USDC when the NEAR listener enables it", async (t) => {
+  for (const enabled of [false, true]) {
+    const { base } = await world(t, { nearGate: {}, usdc: { enabled } });
+    const card = await (await fetch(base + SERVER_CARD_PATH)).json();
+    const payments = card._meta[DISCOVERY_META_KEY].payments;
+    assert.equal(payments.model, "pay-per-call");
+    assert.deepEqual(payments.rails.map((r) => r.rail), enabled ? ["near", "near-usdc"] : ["near"]);
+  }
+});
