@@ -5,13 +5,12 @@
     {
       "id": "c-intent",
       "type": "comment",
-      "name": "Idea to short video clip",
+      "name": "Start here",
       "x": 40,
-      "y": -80,
-      "w": 420,
+      "y": -320,
+      "w": 350,
       "fields": {
-        "text": "Idea to short video clip, generalised from \"Neon shrine duel\" in awesome-noodles (github.com/nanoodlecom/awesome-noodles, graphs/neon-shrine-duel.noodle-graph.json, MIT licence) for hires in plain words: the brief is the idea. GLM writes a still prompt, Anima makes the opening frame, GLM writes a motion prompt from the idea, and MiniMax H3 Max animates the frame (480p, 5 s). Changes from the original: the idea is empty (the hire's brief fills it), both system prompts describe any subject instead of an anime fight, and the empty modelOpts and loras fields are removed. Models and settings are unchanged.",
-        "color": "yellow"
+        "text": "Enter one scene in Idea. Compare the opening image with the first frame of the five-second clip. Check the camera motion and subject in the last frame. Adapted from awesome-noodles, neon-shrine-duel (MIT)."
       }
     },
     {
@@ -19,8 +18,8 @@
       "type": "text",
       "name": "Idea",
       "x": 40,
-      "y": 120,
-      "w": 300,
+      "y": 30,
+      "w": 310,
       "fields": {
         "text": ""
       }
@@ -29,9 +28,9 @@
       "id": "n2",
       "type": "llm",
       "name": "Still prompt",
-      "x": 420,
-      "y": 80,
-      "w": 300,
+      "x": 455,
+      "y": 30,
+      "w": 310,
       "fields": {
         "model": "z-ai/glm-5.3-flash",
         "reasoningEffort": "low",
@@ -42,9 +41,9 @@
       "id": "n3",
       "type": "image",
       "name": "Opening frame",
-      "x": 800,
-      "y": 80,
-      "w": 280,
+      "x": 870,
+      "y": 30,
+      "w": 310,
       "fields": {
         "model": "anima/text-to-image",
         "size": "1k",
@@ -55,9 +54,9 @@
       "id": "n4",
       "type": "llm",
       "name": "Motion prompt",
-      "x": 420,
-      "y": 420,
-      "w": 300,
+      "x": 455,
+      "y": 730,
+      "w": 310,
       "fields": {
         "model": "z-ai/glm-5.3-flash",
         "reasoningEffort": "low",
@@ -68,9 +67,9 @@
       "id": "n5",
       "type": "ivideo",
       "name": "Clip",
-      "x": 800,
-      "y": 360,
-      "w": 280,
+      "x": 1285,
+      "y": 30,
+      "w": 310,
       "fields": {
         "model": "minimax/h3-max",
         "prompt": "",
@@ -80,10 +79,60 @@
     }
   ],
   "links": [
-    { "id": "l1", "from": { "node": "n1", "port": "text" }, "to": { "node": "n2", "port": "prompt" } },
-    { "id": "l2", "from": { "node": "n2", "port": "text" }, "to": { "node": "n3", "port": "prompt" } },
-    { "id": "l3", "from": { "node": "n1", "port": "text" }, "to": { "node": "n4", "port": "prompt" } },
-    { "id": "l4", "from": { "node": "n3", "port": "image" }, "to": { "node": "n5", "port": "image" } },
-    { "id": "l5", "from": { "node": "n4", "port": "text" }, "to": { "node": "n5", "port": "prompt" } }
+    {
+      "id": "l1",
+      "from": {
+        "node": "n1",
+        "port": "text"
+      },
+      "to": {
+        "node": "n2",
+        "port": "prompt"
+      }
+    },
+    {
+      "id": "l2",
+      "from": {
+        "node": "n2",
+        "port": "text"
+      },
+      "to": {
+        "node": "n3",
+        "port": "prompt"
+      }
+    },
+    {
+      "id": "l3",
+      "from": {
+        "node": "n1",
+        "port": "text"
+      },
+      "to": {
+        "node": "n4",
+        "port": "prompt"
+      }
+    },
+    {
+      "id": "l4",
+      "from": {
+        "node": "n3",
+        "port": "image"
+      },
+      "to": {
+        "node": "n5",
+        "port": "image"
+      }
+    },
+    {
+      "id": "l5",
+      "from": {
+        "node": "n4",
+        "port": "text"
+      },
+      "to": {
+        "node": "n5",
+        "port": "prompt"
+      }
+    }
   ]
 }
