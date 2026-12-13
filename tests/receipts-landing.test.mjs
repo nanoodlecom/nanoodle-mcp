@@ -94,7 +94,8 @@ test("free-mode landing still shows receipts and skips the payment story", async
   const html = await withServer(false, async (base) => await (await fetch(`${base}/`)).text());
   assert.doesNotMatch(html, /What a call costs/);
   assert.doesNotMatch(html, /deposit/i);
-  const steps = html.indexOf("paste the command");
+  const steps = html.indexOf('<div class="steps">');
+  assert.match(html, /<b>Connect a client<\/b>/);
   const runs = html.indexOf(HEADING);
   const workflows = html.indexOf("Workflows (");
   assert.ok(steps >= 0 && runs > steps && workflows > runs);

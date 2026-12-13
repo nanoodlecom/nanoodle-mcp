@@ -6,6 +6,8 @@
  * Nano: it is a USD-pegged asset on its own network, issued by Nanswap
  * against USDC reserves — a custodial claim, stated up front.
  */
+import { PRODUCT_HEAD, productBar, NANO_SURFACE_CSS } from "./brand.mjs";
+
 export function nanusdSitePage({ publicBase = "https://nanusd.nanoodle.com" } = {}) {
   const origin = String(publicBase).replace(/\/+$/, "");
   return `<!doctype html>
@@ -14,19 +16,31 @@ export function nanusdSitePage({ publicBase = "https://nanusd.nanoodle.com" } = 
 <title>nanoodle — Give your agents new abilities, paid in NanoUSD</title>
 <meta name="description" content="Open-source AI workflows for agents, paid per run in NanoUSD: a feeless, USD-pegged stablecoin on its own Nano-protocol network.">
 <link rel="canonical" href="${origin}/">
-</head><body>
-<header><a href="/">nanoodle</a><nav>
-<a href="https://nanoodle.com">Editor ↗</a>
-<a href="https://nano.nanoodle.com/">Pay in Nano ↗</a>
-<a href="https://near.nanoodle.com/">Pay in NEAR / USDC ↗</a>
-<a href="https://github.com/nanoodlecom/nanoodle-mcp">Source ↗</a>
-</nav></header>
+${PRODUCT_HEAD}
+<link rel="icon" type="image/png" href="/favicon.png">
+<meta name="theme-color" content="#0b0d12">
+<style>
+${NANO_SURFACE_CSS}
+*{box-sizing:border-box}
+body{max-width:66rem;margin:auto;padding:0 clamp(1rem,3.3vw,2rem) 2.5rem;background:var(--bg);color:var(--fg);line-height:1.7}
+main{max-width:44rem;margin:3rem auto}
+h1,h2{line-height:1.14;letter-spacing:-.02em}
+h1{font-size:clamp(2.35rem,5vw,3.6rem);margin:.8rem 0}
+h2{font-size:1.75rem;margin-top:2rem}
+p,li,footer{color:var(--muted)}
+.status{padding:1rem;background:var(--card);border:1px solid var(--nano-color-warning);border-radius:var(--nano-radius-card)}
+.status strong{color:var(--nano-color-warning)}
+.eyebrow,pre{font:.86rem/1.65 var(--nano-font-mono);color:var(--accent-ink)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--edge);background:var(--card);padding:1rem;border-radius:var(--nano-radius-control)}
+footer{border-top:1px solid var(--edge);padding-top:1rem;font-size:.9rem}
+</style></head><body>
+${productBar(null)}
 <main>
-<p>Open-source workflows for agents</p>
+<p class="eyebrow">NanoUSD · Preview</p>
 <h1>Give your agents new abilities.</h1>
-<p>Make images, clips, songs and 3D models. Nanoodle turns AI workflows into tools your agent can discover, pay for and run. On this door, your agent pays in <strong>NanoUSD</strong>.</p>
-<p><strong>Status: in preparation — NanoUSD payments are not live yet.</strong> Nothing on this page can take your NanoUSD today. The quote, settlement and refund logic is built and proven offline; the rail opens only after a live-node check and an explicit launch decision. Today, pay in <a href="https://nano.nanoodle.com/">Nano</a> or <a href="https://near.nanoodle.com/">NEAR / USDC on NEAR</a>.</p>
-<h2>Connect your agent</h2>
+<p>Make images, clips, songs and 3D models. Nanoodle turns AI workflows into tools your agent can discover, pay for and run. This preview shows how an agent would pay in <strong>NanoUSD</strong>.</p>
+<p class="status"><strong>NanoUSD payments are in preparation.</strong> They are not live yet. Nothing on this page can take your NanoUSD today. The quote, settlement and refund logic is built and proven offline; the rail opens only after a live-node check and an explicit launch decision. Today, pay in <a href="https://nano.nanoodle.com/">Nano</a> or <a href="https://near.nanoodle.com/">NEAR / USDC on NEAR</a>.</p>
+<h2>Setup preview</h2>
 <pre>claude mcp add --transport http nanoodle ${origin}/mcp</pre>
 <p>Works with Claude Code, Grok, Cursor and any MCP client.</p>
 <h2>Why NanoUSD?</h2>
@@ -43,6 +57,6 @@ export function nanusdSitePage({ publicBase = "https://nanusd.nanoodle.com" } = 
 <h2>Get NanoUSD</h2>
 <p>Swap on <a href="https://nanswap.com">Nanswap</a>, hold and send it with <a href="https://nanchat.com">NanChat</a>, and inspect transfers on <a href="https://nanexplorer.com/nanusd">Nanexplorer</a>.</p>
 </main>
-<footer><a href="/llms.txt">Agent instructions</a> · <a href="https://nanoodle.com">nanoodle.com</a> · Generation runs through <a href="https://nano-gpt.com">NanoGPT</a></footer>
+<footer><a href="https://branding.nanoodle.com/">Brand guidelines</a> · <a href="https://github.com/nanoodlecom/nanoodle-mcp">Source</a> · <a href="/llms.txt">Agent instructions</a> · <a href="https://nanoodle.com">nanoodle.com</a> · Generation runs through <a href="https://nano-gpt.com">NanoGPT</a></footer>
 </body></html>`;
 }
