@@ -2651,7 +2651,9 @@ test("Nano edge landing publishes crawl metadata, named media links and landing-
   for (const image of images) assert.match(image, /width="[1-9]\d*" height="[1-9]\d*"/);
   assert.match(images[0], /connector\.png" alt=""/);
   const imageLinks = [...html.matchAll(/<a\b([^>]+)>((?:<img\b[^>]*>)+)<\/a>/g)];
-  assert.equal(imageLinks.length, 7);
+  // The home link now contains the text "MCP" beside its two images.
+  assert.equal(imageLinks.length, 6);
+  assert.match(html, /<a class="nano-signature" href="\/" aria-label="nanoodle home">(?:<img\b[^>]*>){2}<span>MCP<\/span><\/a>/);
   for (const link of imageLinks) assert.match(link[1], /aria-label="[^"]+"/);
 
   const csp = response.headers.get("content-security-policy");

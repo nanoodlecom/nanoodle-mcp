@@ -26,3 +26,56 @@ export const NANO_PORT_CSS = `
   .chip.k-model3d{--port:var(--nano-color-model3d-port)}
   .chip[class*="k-"]{background:color-mix(in srgb,var(--port,var(--muted)) 14%,var(--card));color:var(--port,var(--muted))}
 `;
+
+// The bar is additive. Existing versioned token and font URLs stay immutable.
+export const PRODUCT_BAR = "/brand/nanoodle-v1.1.0/product-bar.css";
+export const PRODUCT_HEAD = NANO_BRAND_HEAD + `<link rel="stylesheet" href="${PRODUCT_BAR}">`;
+export const MCP_CARD_ALT = "Nanoodle MCP. Connect your agent to a workflow. Five colored noodles link matching ports.";
+
+export function productBar(active, current = "page", usdc = true) {
+  // The Nano edge rewrites absolute upstream URLs to the Nano origin for
+  // installation commands. Keep the overview a real cross-site link there.
+  const overview = active === "nano" ? "//mcp.nanoodle.com/" : "https://mcp.nanoodle.com/";
+  const link = (id, url, label) => `<a href="${url}"${active === id ? ` aria-current="${current}"` : ""}>${label}</a>`;
+  return `<header class="nano-bar">
+    <a class="nano-signature" href="/" aria-label="nanoodle home">${NANO_CONNECTOR}${NANO_WORDMARK}<span>MCP</span></a>
+    <nav aria-label="Nanoodle">
+      ${link("overview", overview, "Overview")}
+      ${link("nano", "https://nano.nanoodle.com/", "Nano")}
+      ${link("near", "https://near.nanoodle.com/", usdc ? "NEAR + USDC" : "NEAR")}
+      <a href="https://nanoodle.com/">Editor ↗</a>
+    </nav>
+  </header>`;
+}
+
+
+export const MCP_LANDING_CSS = `
+  main:has(>.nano-bar){max-width:66rem;padding:0 clamp(1rem,3.3vw,2rem) 2.5rem}
+  .agent-intro{text-align:center;padding:clamp(2.15rem,5vw,3.5rem) 0 1.85rem}
+  .agent-intro .eyebrow{font:400 .8rem/1.5 var(--nano-font-mono);letter-spacing:.085em;margin:0 0 1rem}
+  .agent-intro h1{font-size:clamp(2.35rem,5.2vw,3.75rem);line-height:1.1;letter-spacing:-.025em;text-wrap:balance}
+  .agent-intro h1 span{color:var(--nano-color-accent-ink)}
+  .agent-intro .sub{font-size:1rem;line-height:1.7;max-width:39rem;margin:1.15rem auto}
+  .agent-intro .hero-links,.agent-intro .intro-actions{display:flex;gap:.65rem;flex-wrap:wrap;justify-content:center;margin:1.45rem 0 0}
+  .agent-intro :is(.hero-links,.intro-actions) a{display:inline-flex;align-items:center;justify-content:center;font:700 .88rem/1.45 var(--nano-font-body);padding:.6rem .9rem;border:1px solid var(--nano-color-control-line);border-radius:var(--nano-radius-control);min-height:var(--nano-control-height);color:var(--fg);background:var(--card);text-decoration:none}
+  .agent-intro :is(.intro-actions,.hero-links) a:first-child,.agent-connect .connect button{border:1px solid var(--accent);color:var(--nano-color-on-accent);background:var(--accent)}
+  .agent-intro :is(.intro-actions,.hero-links) a:hover,.agent-connect .connect button:hover{border-color:var(--accent-ink);filter:brightness(1.12)}
+  .agent-connect{max-width:49rem;margin:0 auto 2.25rem;scroll-margin-top:1rem}
+  .agent-connect .connect-heading{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 1rem;font-size:.875rem}
+  .agent-connect .connect-heading b{font-weight:700}
+  .agent-connect .connect-heading select{font:inherit;color:var(--fg);padding:.45rem .65rem;min-height:var(--nano-control-height);border:1px solid var(--nano-color-control-line);background:var(--bg);border-radius:var(--nano-radius-control)}
+  .agent-connect .connect{margin:.65rem 0 0;display:flex;align-items:center;gap:.65rem;border:1px solid var(--nano-color-control-line);border-radius:var(--nano-radius-card);box-shadow:none;padding:.9rem}
+  .agent-connect .connect pre{font:400 .85rem/1.6 var(--nano-font-mono);min-width:0;color:var(--accent-ink);user-select:all}
+  .agent-connect .connect button{font:750 .875rem/1.35 var(--nano-font-body);border-radius:var(--nano-radius-control);min-height:var(--nano-control-height);padding:.6rem .85rem}
+  .agent-connect .copy-note{margin:.4rem 0 0;text-align:center;font-size:.85rem;color:var(--muted)}
+  .agent-connect .copy-note:empty{margin:0}
+  .agent-connect .form-help{color:var(--muted);font-size:.85rem;line-height:1.65;text-align:center;margin:.7rem 0}
+  @media(max-width:25rem){.agent-connect .connect-heading select{width:100%}}
+  @media(max-width:32rem){
+    .agent-intro .sub{font-size:.94rem}
+    .agent-intro :is(.intro-actions,.hero-links) a{font-size:.83rem;padding:.55rem .65rem}
+    .agent-connect .connect-heading select{flex:auto}
+    .agent-connect .connect{padding:.7rem}
+    .agent-connect .connect pre{font-size:.78rem}
+  }
+`;

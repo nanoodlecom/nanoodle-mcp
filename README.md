@@ -1,6 +1,18 @@
 # nanoodle-mcp
 
-**Build a multi-model media pipeline visually at [nanoodle.com](https://nanoodle.com) — then hand the whole pipeline to your agent as ONE typed tool.**
+**Build a workflow in the [Nanoodle editor](https://nanoodle.com/) and give it to your agent as one tool.**
+
+[See a saved run](https://mcp.nanoodle.com/#workflow) or choose a hosted server.
+Select Claude Code, Grok or the plain URL on its setup page. Connecting is free.
+A paid run starts after payment.
+
+| Pay with | Setup | MCP endpoint |
+| --- | --- | --- |
+| Nano (XNO) | [Nano over x402](https://nano.nanoodle.com/#connect) | `https://nano.nanoodle.com/mcp` |
+| NEAR or USDC on NEAR | [NEAR and USDC](https://near.nanoodle.com/#connect) | `https://near.nanoodle.com/mcp` |
+
+Existing clients using `https://mcp.nanoodle.com/mcp` still use Nano.
+The [MCP home page](https://mcp.nanoodle.com/) compares the options.
 
 > **Skill or MCP?** Running (or designing) a *single* workflow? The
 > [nanoodle skill](https://github.com/nanoodlecom/nanoodle-skill) is one
@@ -81,8 +93,7 @@ rails, with the rate locked at the 1:1 peg so no oracle is involved. Design:
   at FINAL finality. All 13 payment/receipt/refund checks passed. Custom and saved workflows paid in NEAR and USDC also passed automatic
   discovery, execution, same-asset refund and replay;
   [USDC verification](docs/near-payments.md#live-mainnet-verification) includes the
-  payment and refund transactions. The primary endpoint
-  at `mcp.nanoodle.com` continues to default to Nano.
+  payment and refund transactions. Use [Nano](https://nano.nanoodle.com/) for x402.
 - Market: workers poll the live marketplace for five configured listings. Song, Image,
   Character and Clip are publicly visible; the custom-workflow profile is not verified
   published. Owner access is needed to finish that listing. No paid production hire
@@ -218,7 +229,7 @@ grok mcp add nanoodle -e NANOGPT_API_KEY=your-key-here -- npx -y nanoodle-mcp --
 Or, for a remote/serve endpoint (no local process, no API key on your machine):
 
 ```bash
-grok mcp add --transport http noodles https://mcp.nanoodle.com/mcp
+grok mcp add --transport http noodles https://nano.nanoodle.com/mcp
 ```
 
 That writes `[mcp_servers.noodles]` into `~/.grok/config.toml` (or
@@ -226,7 +237,7 @@ That writes `[mcp_servers.noodles]` into `~/.grok/config.toml` (or
 
 ```toml
 [mcp_servers.noodles]
-url = "https://mcp.nanoodle.com/mcp"
+url = "https://nano.nanoodle.com/mcp"
 enabled = true
 ```
 
@@ -287,10 +298,9 @@ Same shape as Cursor/Windsurf, in `claude_desktop_config.json` under
 
 ### ChatGPT
 
-ChatGPT only connects to remote HTTPS MCP servers. The hosted endpoint is
-already live — add `https://mcp.nanoodle.com/mcp` (paid per call in Nano, no
-API key). Local stdio (`npx nanoodle-mcp --graphs …`) stays BYOK and is not
-reachable from ChatGPT.
+For a remote HTTPS connection, add `https://nano.nanoodle.com/mcp` for Nano
+or `https://near.nanoodle.com/mcp` for NEAR and USDC. Use the endpoint URL
+in the connector settings. The local stdio command runs on your computer.
 
 ## ⚠️ This spends real money
 
@@ -1429,10 +1439,20 @@ Honest list — most of these are inherited from the executor:
 No telemetry, no analytics; the API key and wallet secrets are never logged
 and never appear on stdout.
 
+## Hosted page design
+
+The [brand guide](https://branding.nanoodle.com/) covers the editor and the
+hosted workflow pages. The network menu and social card come from kit 1.1.0.
+Keep the existing 1.0.0 font, wordmark and token paths available for cached pages.
+Rebuild just the NEAR site after editing its browser code with
+`npm run build:near-wallet -- --site-only`. Run
+`node --test tests/brand-surfaces.test.mjs` to check the local assets, setup
+URLs, hosted navigation and compatibility with self-hosted commands.
+
 ## Testing
 
-Fully offline — the suite spawns the real server against a canned local
-NanoGPT stub and drives the MCP handshake over stdio:
+The suite drives the real server against a local NanoGPT stub. To skip
+the public preview image check, set `NANOODLE_OFFLINE=1`.
 
 ```bash
 npm test

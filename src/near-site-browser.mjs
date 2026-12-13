@@ -211,8 +211,29 @@ function mount(root) {
     finally { quoting = false; node("studio-quote").disabled = false; }
   });
   const command = () => node("connect-client").value === "url" ? `${config.publicBase}${config.mcpPath || "/mcp"}` : `${node("connect-client").value} mcp add --transport http nanoodle ${config.publicBase}${config.mcpPath || "/mcp"}`;
-  node("connect-client").addEventListener("change", () => { node("connect-command").textContent = command(); });
-  node("connect-copy").addEventListener("click", async () => { try { await navigator.clipboard.writeText(command()); node("connect-copy").textContent = "Copied"; } catch { node("connect-copy").textContent = "Select the command to copy"; } });
+  const copy = node("connect-copy"), note = document.querySelector("#connect .copy-note");
+  let copyTimer;
+  const syncCommand = () => {
+    clearTimeout(copyTimer);
+    node("connect-command").textContent = command();
+    copy.textContent = "Copy";
+    note.textContent = "";
+  };
+  node("connect-client").addEventListener("change", syncCommand);
+  window.addEventListener("pageshow", syncCommand);
+  copy.addEventListener("click", async () => {
+    const text = command();
+    try {
+      await navigator.clipboard.writeText(text);
+      if (command() !== text) return;
+      copy.textContent = "Copied";
+      note.textContent = node("connect-client").value === "url" ? "Endpoint copied." : "Command copied.";
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(syncCommand, 1800);
+    } catch {
+      if (command() === text) note.textContent = "Copy unavailable. Select the text above and copy it manually.";
+    }
+  });
   node("agent-copy")?.addEventListener("click", async () => {
     try { await navigator.clipboard.writeText(node("agent-instructions").textContent); node("agent-copy").textContent = "Copied"; }
     catch { node("agent-copy").textContent = "Select the instructions to copy"; }
