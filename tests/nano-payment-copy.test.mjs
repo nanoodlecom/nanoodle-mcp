@@ -158,6 +158,14 @@ test("Nano QR, waiting, expiry, paid, refund and polling copy stay on Nano while
     assert.match(message.textContent, new RegExp("Select the " + field + " below"));
     assert.equal(copy.elements.get("status").textContent, "", "copy feedback cannot replace payment status");
   }
+  let release;
+  copy.context.navigator.clipboard.writeText = () => new Promise(resolve => { release = resolve; });
+  const slow = copy.elements.get("copy-amount").onclick();
+  copy.context.navigator.clipboard.writeText = async () => {};
+  await copy.elements.get("copy-address").onclick();
+  release();
+  await slow;
+  assert.equal(message.textContent, "Address copied.", "the previous copy cannot replace the newest feedback");
   for (const status of ["paid", "consumed", "expired", "unknown", "refunded"]) {
     const p = page(); assert.equal(p.context.apply(status), true);
     const rendered = [...p.elements.values()].map(x => x.innerHTML + x.textContent).join(" ");

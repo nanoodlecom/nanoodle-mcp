@@ -634,20 +634,27 @@ function payPageHtml(q) {
       <p class="muted" id="expiry"${canPay ? "" : " hidden"}></p>
     </div>
     <script>
-      for (const field of ["address", "amount"]) {
-        const button = document.getElementById("copy-" + field);
-        const value = document.getElementById("quote-" + field);
+      const instructions = document.getElementById("pay-instructions");
+      if (instructions && !instructions.hidden) {
         const note = document.getElementById("copy-note");
-        button.hidden = false;
-        button.onclick = async () => {
-          note.textContent = "";
-          try {
-            await navigator.clipboard.writeText(value.textContent);
-            note.textContent = field === "address" ? "Address copied." : "Amount copied.";
-          } catch {
-            note.textContent = "Copy unavailable. Select the " + field + " below to copy it manually.";
-          }
-        };
+        let attempt = 0;
+        for (const field of ["address", "amount"]) {
+          const button = document.getElementById("copy-" + field);
+          const value = document.getElementById("quote-" + field);
+          button.hidden = false;
+          button.onclick = async () => {
+            const current = ++attempt;
+            note.textContent = "";
+            let feedback;
+            try {
+              await navigator.clipboard.writeText(value.textContent);
+              feedback = field === "address" ? "Address copied." : "Amount copied.";
+            } catch {
+              feedback = "Copy unavailable. Select the " + field + " below to copy it manually.";
+            }
+            if (attempt === current) note.textContent = feedback;
+          };
+        }
       }
       const EXP = Date.parse(${JSON.stringify(q.expiresAt)});
       function tickExpiry(){
