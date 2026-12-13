@@ -302,6 +302,9 @@ const NANO_CHECKOUT_CSS = `
   button:hover{border-color:var(--accent)}
   .qr{width:min(280px,100%)}
   .qr svg{display:block;width:100%;height:auto}
+  .pay-copy{display:flex;flex-wrap:wrap;justify-content:center;gap:.5rem}
+  #copy-note:not(:empty){color:var(--nano-color-accent-ink);display:block;margin-top:.5rem;font-size:.9rem}
+  #quote-address,#quote-amount{user-select:all;-webkit-user-select:all}
 `;
 const NANO_LANDING_STYLES = LANDING_CSS + NANO_SURFACE_CSS + NANO_PORT_CSS + NANO_LANDING_CSS + MCP_LANDING_CSS;
 const NANO_LANDING_CSP = [
@@ -316,9 +319,17 @@ const NANO_LANDING_CSP = [
   "form-action 'none'",
 ].join("; ");
 
-const nanoCheckoutPage = (title, body) => htmlPage(title,
-  `<header class="pay-header"><a href="/">${NANO_CONNECTOR}${NANO_WORDMARK}</a><span>Nano payment</span></header>${body}`,
+const checkoutPage = (title, body, label) => htmlPage(title,
+  `<header class="pay-header"><a href="/">${NANO_CONNECTOR}${NANO_WORDMARK}</a><span>${esc(label)}</span></header>${body}`,
   PAGE_CSS + NANO_SURFACE_CSS + NANO_CHECKOUT_CSS, NANO_BRAND_HEAD);
+
+// Without a quote we cannot establish which asset was used or whether it was paid.
+const missingPaymentPage = () => checkoutPage("Payment link unavailable · nanoodle", `
+  <section class="card">
+    <h1>Unknown or expired payment</h1>
+    <p>If you already paid, keep your receipt and check the original request with your agent.</p>
+    <p>If you haven’t paid, ask your agent for a fresh quote.</p>
+  </section>`, "Payment link");
 
 const htmlPage = (title, body, css = PAGE_CSS, head = "") =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
@@ -605,21 +616,39 @@ function payPageHtml(q) {
   const statusUrl = `/x402/status/${encodeURIComponent(q.id)}?wait=1`;
   const watchUrl = `/x402/watch/${encodeURIComponent(q.id)}`;
   const canPay = q.status === "pending" && !q.checkingPayment;
-  return nanoCheckoutPage(`Pay ${q.amountXno} XNO`, `
+  return checkoutPage(`Pay ${q.amountXno} XNO`, `
     <div class="card center" id="paybox">
       <div id="pay-instructions"${canPay ? "" : " hidden"}>
       <h1>Pay ${esc(q.amountXno)} XNO <span class="muted">(≈$${esc(q.usd.toFixed(q.usd < 0.01 ? 4 : 2))})</span></h1>
       <p class="muted">for one run of <code>${esc(q.tool)}</code> — scan with any Nano wallet</p>
       <a class="qr" href="${esc(q.uri)}" aria-label="Open this quote in your Nano wallet">${qrSvg(q.uri)}</a>
-      <p><button onclick="navigator.clipboard.writeText('${esc(q.address)}')">copy address</button>
-         <button onclick="navigator.clipboard.writeText('${esc(q.amountXno)}')">copy amount</button></p>
+      <div class="pay-copy">
+        <button type="button" id="copy-address" hidden>Copy address</button>
+        <button type="button" id="copy-amount" hidden>Copy amount</button>
+      </div>
+      <span id="copy-note" role="status"></span>
       <p class="muted">Send <strong>exactly ${esc(q.amountXno)} XNO</strong> — the exact amount identifies your payment.<br>
-         Address: <code>${esc(q.address)}</code><br>Amount: <code>${esc(q.amountXno)}</code> XNO (<code>${esc(q.amountRaw)}</code> raw)</p>
+         Address: <code id="quote-address">${esc(q.address)}</code><br>Amount: <code id="quote-amount">${esc(q.amountXno)}</code> XNO (<code>${esc(q.amountRaw)}</code> raw)</p>
       </div>
       <p class="muted" id="status" role="status">${q.checkingHistory ? "Checking Nano payment history for this quote." : q.checkingPayment ? "Recording your Nano transfer. Keep this page open." : "Waiting for payment. Keep this page open while your transfer is confirmed."}</p>
       <p class="muted" id="expiry"${canPay ? "" : " hidden"}></p>
     </div>
     <script>
+      for (const field of ["address", "amount"]) {
+        const button = document.getElementById("copy-" + field);
+        const value = document.getElementById("quote-" + field);
+        const note = document.getElementById("copy-note");
+        button.hidden = false;
+        button.onclick = async () => {
+          note.textContent = "";
+          try {
+            await navigator.clipboard.writeText(value.textContent);
+            note.textContent = field === "address" ? "Address copied." : "Amount copied.";
+          } catch {
+            note.textContent = "Copy unavailable. Select the " + field + " below to copy it manually.";
+          }
+        };
+      }
       const EXP = Date.parse(${JSON.stringify(q.expiresAt)});
       function tickExpiry(){
         const el = document.getElementById("expiry");
@@ -684,7 +713,7 @@ function payPageHtml(q) {
       }
       watch();
     </script>
-  `);
+  `, "Nano payment");
 }
 
 /**
@@ -1148,10 +1177,10 @@ export async function serveHttp({
       if (payMatch && (gate || nearGate)) {
         const id = decodeURIComponent(payMatch[1]);
         const q = id.startsWith("nq_") ? nearGate?.quote(id) : gate?.quote(id);
-        if (!q) return send(404, (id.startsWith("nq_") ? htmlPage : nanoCheckoutPage)("Not found", "<h1>Unknown or expired payment</h1><p class=\"muted\">Ask your agent for a fresh quote.</p>"), "text/html; charset=utf-8");
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("Referrer-Policy", "no-referrer");
         res.setHeader("X-Robots-Tag", "noindex, nofollow");
+        if (!q) return send(404, missingPaymentPage(), "text/html; charset=utf-8");
         return send(200, id.startsWith("nq_") ? nearPayPageHtml(q) : payPageHtml(q), "text/html; charset=utf-8");
       }
 

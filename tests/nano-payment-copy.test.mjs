@@ -123,7 +123,11 @@ test("Nano QR, waiting, expiry, paid, refund and polling copy stay on Nano while
   assert.equal(checkingStatus.done, undefined);
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
   function page() {
-    const elements = new Map(["paybox", "pay-instructions", "status", "expiry"].map(id => [id, { textContent: "", innerHTML: "" }]));
+    const elements = new Map(["paybox", "pay-instructions", "status", "expiry", "copy-note",
+      "copy-address", "copy-amount", "quote-address", "quote-amount"].map(id => [id, { textContent: "", innerHTML: "" }]));
+    for (const id of ["quote-address", "quote-amount"]) {
+      elements.get(id).textContent = html.match(new RegExp('<code id="' + id + '">([^<]+)</code>'))[1];
+    }
     const fetched = [], watched = []; let polls = 0;
     const context = vm.createContext({ document: { getElementById: id => elements.get(id) }, Date,
       setTimeout() {}, EventSource: class { constructor(url) { watched.push(url); } addEventListener() {} close() {} },
@@ -131,6 +135,28 @@ test("Nano QR, waiting, expiry, paid, refund and polling copy stay on Nano while
     });
     for (const script of scripts) vm.runInContext(script, context);
     return { context, elements, fetched, watched };
+  }
+  const copy = page(), writes = [];
+  const message = copy.elements.get("copy-note");
+  assert.match(html, /<span id="copy-note" role="status">/);
+  for (const [field, value] of [["address", quote.address], ["amount", quote.amountXno]]) {
+    const button = copy.elements.get("copy-" + field);
+    assert.equal(button.hidden, false);
+    let finish;
+    copy.context.navigator = { clipboard: { writeText: input => new Promise(resolve => {
+      writes.push(input);
+      finish = resolve;
+    }) } };
+    const operation = button.onclick();
+    assert.equal(writes.at(-1), value);
+    assert.equal(message.textContent, "", "do not claim success while waiting for the clipboard");
+    finish();
+    await operation;
+    assert.equal(message.textContent.toLowerCase(), field + " copied.");
+    copy.context.navigator.clipboard.writeText = async () => { throw Error("denied"); };
+    await button.onclick();
+    assert.match(message.textContent, new RegExp("Select the " + field + " below"));
+    assert.equal(copy.elements.get("status").textContent, "", "copy feedback cannot replace payment status");
   }
   for (const status of ["paid", "consumed", "expired", "unknown", "refunded"]) {
     const p = page(); assert.equal(p.context.apply(status), true);
@@ -177,4 +203,31 @@ test("real Nano gate quote, waiting and expiry MCP messages contain no NEAR or U
   const expired = await wrapped.callTool({ name: "poster", arguments: args });
   assert.match(text(expired), /expired unpaid/);
   for (const response of [quote, pending, expired]) assert.doesNotMatch(JSON.stringify(response), /USDC|\bNEAR\b/);
+});
+
+test("missing Nano and NEAR links share a private, asset-neutral recovery page", async t => {
+  const empty = { quote: () => null };
+  const server = await serveHttp({ host: "127.0.0.1", port: 0, name: "copy-fixture", version: "0",
+    publicBase: "http://fixture.invalid", gate: empty, nearGate: empty, listTools: () => [tool],
+    callTool: async () => { throw Error("tools must not run"); }, log: () => {} });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const pages = [];
+  for (const id of ["nq_not_available", "pay_not_available"]) {
+    const response = await fetch(`${base}/pay/${id}`);
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
+    const html = await response.text();
+    pages.push(html);
+    assert.match(html, /Unknown or expired payment/);
+    assert.match(html, /already paid.*receipt/);
+    assert.match(html, /haven’t paid.*fresh quote/);
+    assert.match(html, /class="pay-header"/);
+    assert.match(html, /fonts\/fonts\.css/);
+    assert.match(html, /tokens\/tokens\.css/);
+    assert.doesNotMatch(html, /\b(?:NEAR|Nano|USDC|XNO)\b|<script|<form|<button|not_available/);
+  }
+  assert.equal(pages[0],pages[1]);
 });
