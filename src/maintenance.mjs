@@ -25,6 +25,7 @@ export function createMaintenanceBarrier({ file = null, ownerUid = 0, now = Date
   }
   const context = new AsyncLocalStorage(), active = new Set(), idleWaiters = new Set();
   let stopping = false, startupCalled = false;
+  let startupFlag = null, reopening = null;
 
   function control() {
     if (file === null) return absent();
@@ -42,6 +43,29 @@ export function createMaintenanceBarrier({ file = null, ownerUid = 0, now = Date
   function admission() {
     const state = control();
     return stopping ? { ...state, accepting: false, code: "service-stopping" } : state;
+  }
+
+  // Only a replacement initialized under a process-bound permit can have
+  // this brief gap between binding its socket and the operator reopening it.
+  // Observe the same flag for all listeners. This never grants admission.
+  function startupReopening() {
+    if (stopping || !startupFlag) return null;
+    if (reopening) return reopening;
+    if (readOperatorJson(file, ownerUid).fingerprint !== startupFlag) {
+      startupFlag = null;
+      return null;
+    }
+    const deadline = performance.now() + 8_000;
+    reopening = (async () => {
+      while (!stopping && performance.now() < deadline) {
+        const current = readOperatorJson(file, ownerUid);
+        if (current.status === "absent") return readOperatorJson(startupFile, ownerUid).status === "absent";
+        if (current.fingerprint !== startupFlag) return false;
+        await new Promise(resolve => setTimeout(resolve, 100).unref());
+      }
+      return false;
+    })().finally(() => { startupFlag = null; reopening = null; });
+    return reopening;
   }
 
   // Synchronous ledger writes finish in the same event-loop turn. They need
@@ -86,6 +110,7 @@ export function createMaintenanceBarrier({ file = null, ownerUid = 0, now = Date
 
   return {
     accepting: () => admission().accepting,
+    startupReopening,
     initializing: () => { const parent = context.getStore(); return !!parent?.startup && active.has(parent) && !parent.closed; },
     async start(execute, { pollMs = 250, timeoutMs = 120_000, onWait = () => {} } = {}) {
       if (startupCalled || typeof execute !== "function" || !Number.isSafeInteger(pollMs) || pollMs < 1 || pollMs > 1000
@@ -112,6 +137,7 @@ export function createMaintenanceBarrier({ file = null, ownerUid = 0, now = Date
               || readOperatorJson(startupFile, ownerUid).fingerprint !== grant.fingerprint
               || after.code !== current.code || ["token", "operation", "revision"].some(key => after[key] !== current[key])) throw new MaintenanceError("MAINTENANCE_STARTUP_UNAVAILABLE", "Startup authorization changed; operator reconciliation is required");
             nanoCheckpoint = grant.nanoCheckpoint ?? null;
+            startupFlag = originalFlag;
             break;
           }
           if (grant.status !== "absent" || performance.now() >= deadline) throw new MaintenanceError("MAINTENANCE_STARTUP_UNAVAILABLE", "Startup needs a valid process-bound operator permit");
