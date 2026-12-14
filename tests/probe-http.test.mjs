@@ -2,6 +2,35 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createProbeFetch } from "../src/probe-http.mjs";
+import { readBoundedText } from "../src/bounded-response.mjs";
+
+test("body budgets count actual bytes and decode split UTF-8 characters", async () => {
+  function split(text) {
+    return new Response(new ReadableStream({
+      start(c) {
+        for (const byte of new TextEncoder().encode(text)) c.enqueue(Uint8Array.of(byte));
+        c.close();
+      },
+    }), { headers: { "Content-Length": "1" } });
+  }
+  assert.equal(await readBoundedText(split("a€"), 4), "a€");
+  await assert.rejects(readBoundedText(split("a€"), 3), /response-too-large/);
+  await assert.rejects(readBoundedText({ text: async () => "a€" }, 3), /response-too-large/);
+});
+
+test("a stalled stream cannot hold its reader hostage in cancel()", { timeout: 2000 }, async () => {
+  let canceled = 0;
+  const response = new Response(new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array(1)); },
+    cancel() { canceled++; return new Promise(() => {}); },
+  }));
+  const controller = new AbortController();
+  const result = readBoundedText(response, 8, controller.signal);
+  setImmediate(() => controller.abort());
+  await assert.rejects(result, { name: "AbortError" });
+  assert.equal(canceled, 1);
+  assert.equal(response.body.locked, false);
+});
 
 test("a probe bounds oversized bodies and cancels their stream", async () => {
   let cancelled = false;

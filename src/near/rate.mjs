@@ -6,6 +6,7 @@
  */
 import { rateFromNearUsd } from "./amount.mjs";
 import { NearError } from "./errors.mjs";
+import { readBoundedText } from "../bounded-response.mjs";
 
 export const COINGECKO_NEAR_URL = "https://api.coingecko.com/api/v3/simple/price?ids=near&vs_currencies=usd&include_last_updated_at=true";
 
@@ -32,9 +33,13 @@ export function createNearUsdRate({
   let inflight = null;
 
   async function fetchRate() {
-    const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`rate source answered HTTP ${res.status}`);
+    const signal = AbortSignal.timeout(timeoutMs);
+    const res = await fetch(url, { headers: { accept: "application/json" }, signal, redirect: "error" });
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {});
+      throw new Error(`rate source answered HTTP ${res.status}`);
+    }
+    const text = await readBoundedText(res, 1024 * 1024, signal);
     const m = text.match(USD_FIELD);
     if (!m) throw new Error("rate source returned no NEAR/USD price");
     const base = rateFromNearUsd(m[1]);
