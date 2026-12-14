@@ -2647,7 +2647,8 @@ test("Nano edge landing publishes crawl metadata, named media links and landing-
   assert.equal(schema["@type"], "WebApplication");
   assert.equal(schema.url, canonical);
   const images = [...html.matchAll(/<img\b[^>]*>/g)].map(match => match[0]);
-  assert.equal(images.length, 9);
+  assert.equal(images.length, 10);
+  assert.match(images[2], /class="route-art"[^>]+\/agent\.svg"[^>]+alt=""/);
   for (const image of images) assert.match(image, /width="[1-9]\d*" height="[1-9]\d*"/);
   assert.match(images[0], /connector\.png" alt=""/);
   const imageLinks = [...html.matchAll(/<a\b([^>]+)>((?:<img\b[^>]*>)+)<\/a>/g)];

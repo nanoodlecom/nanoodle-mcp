@@ -49,7 +49,7 @@ import { WORKFLOW_META_KEY, workflowMessage } from "./workflow-progress.mjs";
 import { nearShowcase } from "./near-showcase.mjs";
 import { creatorDiscovery, endpointDiscovery } from "./discovery.mjs";
 import { isExpiredPayment } from "./near/payment-view.mjs";
-import { NANOODLE_BRAND, NANO_BRAND_HEAD, NANO_CONNECTOR, NANO_WORDMARK, NANO_SURFACE_CSS, NANO_PORT_CSS, PRODUCT_BAR, PRODUCT_HEAD, productBar, MCP_CARD_ALT, MCP_LANDING_CSS } from "./brand.mjs";
+import { NANOODLE_BRAND, NANO_BRAND_HEAD, NANO_CONNECTOR, NANO_WORDMARK, NANO_SURFACE_CSS, NANO_PORT_CSS, PRODUCT_BAR, PRODUCT_HEAD, productBar, IDENTITY, previewTags, routeArt, MCP_LANDING_CSS } from "./brand.mjs";
 import { nearSitePage, nearWorkflowCopy, BRAND_BASE } from "./near-site.mjs";
 import { nanusdSitePage } from "./nanusd-site.mjs";
 import { nanusdPaymentView } from "./nanusd/gate.mjs";
@@ -113,6 +113,13 @@ const ASSETS = {
   "/nano-landing.js": "text/javascript; charset=utf-8",
   "/near-wallet.LICENSE.txt": "text/plain; charset=utf-8",
   [PRODUCT_BAR]: "text/css; charset=utf-8",
+  "/brand/nanoodle-v1.1.0/product-bar.css": "text/css; charset=utf-8",
+  [IDENTITY + "/connector.png"]: "image/png",
+  [IDENTITY + "/nano-social.jpg"]: "image/jpeg",
+  [IDENTITY + "/near-pay-social.jpg"]: "image/jpeg",
+  [IDENTITY + "/creators-social.jpg"]: "image/jpeg",
+  ...Object.fromEntries(["agent", "agent-browser", "publish", "type-text", "type-image", "type-video", "type-audio", "type-model3d", "llm"]
+    .map(name => [IDENTITY + "/" + name + ".svg", "image/svg+xml"])),
   [`${NANOODLE_BRAND}/tokens/tokens.css`]: "text/css; charset=utf-8",
   [`${NANOODLE_BRAND}/fonts/fonts.css`]: "text/css; charset=utf-8",
   [`${NANOODLE_BRAND}/fonts/righteous-latin.woff2`]: "font/woff2",
@@ -467,13 +474,9 @@ function landingHtml({ name, version, listTools, publicBase, charged, canonicalU
     `<meta property="og:title" content="${esc(title)}">` +
     `<meta property="og:description" content="${esc(desc)}">` +
     `<meta property="og:url" content="${esc(canonicalUrl || `${publicBase}/`)}">` +
-    `<meta property="og:image" content="${esc(publicBase)}/og.jpg">` +
-    `<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">` +
-    `<meta property="og:image:alt" content="${esc(MCP_CARD_ALT)}">` +
-    `<meta name="twitter:card" content="summary_large_image">` +
+    previewTags(endpoint, canonicalUrl ? "nano" : "mcp") +
     `<meta name="twitter:title" content="${esc(title)}">` +
     `<meta name="twitter:description" content="${esc(desc)}">` +
-    `<meta name="twitter:image" content="${esc(publicBase)}/og.jpg">` +
     (canonicalUrl ? `<link rel="canonical" href="${esc(canonicalUrl)}"><script type="application/ld+json">${structuredData}</script>` : "");
   return htmlPage(canonicalUrl ? title : name, `
     ${canonicalUrl ? productBar("nano") : `<header class="top">
@@ -481,10 +484,10 @@ function landingHtml({ name, version, listTools, publicBase, charged, canonicalU
       <nav aria-label="Product"><a href="https://nanoodle.com/">Editor</a><a href="https://nanoodle.com/guide/examples/">Examples</a><a href="https://github.com/nanoodlecom/nanoodle-mcp">Source</a></nav>
     </header>`}
     <section class="agent-intro" aria-label="Introduction">
-    <p class="eyebrow">${charged ? "Pay in Nano · XNO over x402" : "public MCP server"}</p>
-    <h1>${near ? `AI workflows, paid in ${charged ? "Nano or NEAR" : "NEAR"}.` : charged ? "Give your agents <span>new abilities.</span>" : "AI media workflows over MCP."}</h1>
-    <p class="sub">${charged ? "Give your agent a prompt and get an image, video, song or 3D model back. Connect over MCP, get a quote and pay per run in Nano." : "Image, video, audio, and text pipelines behind one MCP endpoint."}
-      ${charged || near ? "You can connect without an account or an API key." : "No account, no API key."}</p>
+    ${canonicalUrl ? routeArt("nano") : ""}
+    <p class="eyebrow">${charged ? "Pay per run · XNO over x402" : "public MCP server"}</p>
+    <h1>${near ? `AI workflows, paid in ${charged ? "Nano or NEAR" : "NEAR"}.` : charged ? "Run workflows <span>with Nano.</span>" : "AI media workflows over MCP."}</h1>
+    <p class="sub">${charged ? "Ask your agent for an image, a video, a song or a 3D model. Get a quote before you pay. You can connect without an account or an API key." : "Connect an agent to image, video, audio and text workflows with one MCP endpoint. No account or API key required."}</p>
     ${charged ? `<p class="hero-links"><a href="#connect">Connect your agent ↓</a><a href="https://nanoodle.com/">Build a workflow ↗</a></p>` : ""}
     </section>
     <section id="connect" class="agent-connect" aria-label="Connect your agent">

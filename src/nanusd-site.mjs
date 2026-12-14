@@ -6,15 +6,18 @@
  * Nano: it is a USD-pegged asset on its own network, issued by Nanswap
  * against USDC reserves — a custodial claim, stated up front.
  */
-import { PRODUCT_HEAD, productBar, NANO_SURFACE_CSS } from "./brand.mjs";
+import { PRODUCT_HEAD, productBar, NANO_SURFACE_CSS, previewTags } from "./brand.mjs";
 
 export function nanusdSitePage({ publicBase = "https://nanusd.nanoodle.com" } = {}) {
   const origin = String(publicBase).replace(/\/+$/, "");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nanoodle — Give your agents new abilities, paid in NanoUSD</title>
-<meta name="description" content="Open-source AI workflows for agents, paid per run in NanoUSD: a feeless, USD-pegged stablecoin on its own Nano-protocol network.">
+<title>NanoUSD preview · Nanoodle MCP</title>
+<meta name="description" content="Preview how an agent would use NanoUSD with Nanoodle. NanoUSD payments are in preparation.">
+<meta property="og:title" content="NanoUSD preview · Nanoodle MCP">
+<meta property="og:description" content="Preview how an agent would use NanoUSD with Nanoodle. NanoUSD payments are in preparation.">
+${previewTags(origin,"mcp")}
 <link rel="canonical" href="${origin}/">
 ${PRODUCT_HEAD}
 <link rel="icon" type="image/png" href="/favicon.png">
@@ -26,6 +29,7 @@ body{max-width:66rem;margin:auto;padding:0 clamp(1rem,3.3vw,2rem) 2.5rem;backgro
 main{max-width:44rem;margin:3rem auto}
 h1,h2{line-height:1.14;letter-spacing:-.02em}
 h1{font-size:clamp(2.35rem,5vw,3.6rem);margin:.8rem 0}
+h1 span{color:var(--accent-ink)}
 h2{font-size:1.75rem;margin-top:2rem}
 p,li,footer{color:var(--muted)}
 .status{padding:1rem;background:var(--card);border:1px solid var(--nano-color-warning);border-radius:var(--nano-radius-card)}
@@ -37,7 +41,7 @@ footer{border-top:1px solid var(--edge);padding-top:1rem;font-size:.9rem}
 ${productBar(null)}
 <main>
 <p class="eyebrow">NanoUSD · Preview</p>
-<h1>Give your agents new abilities.</h1>
+<h1>Preview workflows <span>with NanoUSD.</span></h1>
 <p>Make images, clips, songs and 3D models. Nanoodle turns AI workflows into tools your agent can discover, pay for and run. This preview shows how an agent would pay in <strong>NanoUSD</strong>.</p>
 <p class="status"><strong>NanoUSD payments are in preparation.</strong> They are not live yet. Nothing on this page can take your NanoUSD today. The quote, settlement and refund logic is built and proven offline; the rail opens only after a live-node check and an explicit launch decision. Today, pay in <a href="https://nano.nanoodle.com/">Nano</a> or <a href="https://near.nanoodle.com/">NEAR / USDC on NEAR</a>.</p>
 <h2>Setup preview</h2>

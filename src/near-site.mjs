@@ -1,4 +1,4 @@
-import { NANOODLE_BRAND, PRODUCT_HEAD, productBar, NANO_WORDMARK, MCP_CARD_ALT, MCP_LANDING_CSS } from "./brand.mjs";
+import { NANOODLE_BRAND, PRODUCT_HEAD, productBar, NANO_WORDMARK, previewTags, routeArt, MCP_LANDING_CSS } from "./brand.mjs";
 import { runViewHtml, RUN_VIEW_CSS } from "./run-view.mjs";
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 export const BRAND_BASE = "/brand/255labs-v1.1.0";
@@ -41,19 +41,17 @@ export function nearSitePage({ version, publicBase, merchant, network, tools, ca
       `<meta name="description" content="${esc(description)}"><meta name="theme-color" content="#0b0d12">` +
       `<link rel="canonical" href="${esc(publicBase)}/"><meta property="og:type" content="website"><meta property="og:site_name" content="nanoodle">` +
       `<meta property="og:title" content="${esc(title)}"><meta property="og:description" content="${esc(description)}"><meta property="og:url" content="${esc(publicBase)}/">` +
-      `<meta property="og:image" content="${esc(publicBase)}/og.jpg">` +
-      `<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">` +
-      `<meta property="og:image:alt" content="${esc(MCP_CARD_ALT)}">` +
-      `<meta name="twitter:card" content="summary_large_image">` +
+      previewTags(publicBase, usdc?.enabled && publicBase === "https://near.nanoodle.com" ? "near" : "mcp") +
       `<meta name="twitter:title" content="${esc(title)}">` +
       `<meta name="twitter:description" content="${esc(description)}">` +
-      `<meta name="twitter:image" content="${esc(publicBase)}/og.jpg">` +
       `<script type="application/ld+json">${structuredData}</script>`,
     body: `
       ${productBar("near", "page", !!usdc?.enabled)}
-      <section class="agent-intro" aria-labelledby="intro-title"><p class="eyebrow">Pay in ${esc(assets)} · NEAR ${esc(network)}</p>
-        <h1 id="intro-title">Give your agents <span>new abilities.</span></h1>
-        <p class="sub">Give your agent a prompt and get an image, video, song or 3D model back. Connect over MCP, get a quote and pay per run in ${esc(assets)}. You can also try a workflow in this browser.</p>
+      <section class="agent-intro" aria-labelledby="intro-title">
+        ${routeArt("near")}
+        <p class="eyebrow">Pay per run · NEAR ${esc(network)}</p>
+        <h1 id="intro-title">Run workflows <span>with ${esc(assets)}.</span></h1>
+        <p class="sub">Make an image, a video, a song or a 3D model here or with your agent. Get a quote before you pay. Unused funds go back to your wallet.</p>
         <div class="intro-actions"><a class="primary-link" href="#connect">Connect your agent ↓</a><a class="secondary-link" href="#workflows">Browse workflows ↓</a></div>
       </section>
       <section id="connect" class="connect-section agent-connect" aria-label="Connect your agent"><div class="connect-heading"><b>Connect with ${esc(assets)}</b><label for="connect-client" class="sr-only">MCP client</label><select id="connect-client"><option value="claude">Claude Code</option><option value="grok">Grok</option><option value="url">Any MCP client · URL</option></select></div>
