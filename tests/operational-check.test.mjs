@@ -3000,3 +3000,122 @@ test("Nano remote counter variation, missing samples and local regression are di
   assert.deepEqual(regressed.admission, { nano: true, near: true, usdc: true, market: true });
   assert.equal(report(35, "1029", "9205").ok, true, "the next sample starts from the new local counter");
 });
+
+test("an expiring standby report can be replaced once by a new read for exactly the same checkout state", async t => {
+  for (const scenario of ["fresh", "late-expiry", "unchanged-read", "unchanged-file-time", "future", "expired", "failed", "unreadable",
+    "writer", "policy", "configuration", "checkpoint", "confirmed", "balance", "reserved", "liabilities", "quorum", "cooling", "no-identity"]) {
+    let clock = NOW, reads = 0;
+    const f = fixture(({ url, body }) => {
+      assert.notEqual(url.hostname, "standby.example");
+      if (url.hostname === "nano-0.example") return new Response("", { status: 503 });
+      if (scenario === "late-expiry" ? body?.params?.method_name === "ft_metadata" : body?.action === "account_history") {
+        clock = NOW + 5_000;
+      }
+      return null;
+    });
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    const url = "https://standby.example";
+    f.config.nanoStandby = { url, requestsPerMinute: 4 };
+    const funding = f.states["/state/funding-health.json"];
+    funding.process = { pid: 103, uid: 45, bootId: "abcabcab-cabc-abca-bcab-cabcabcabcab", startTicks: "191828" };
+    Object.assign(funding.nanoRpc, { configuredPeers: 3, configuration: rpcPeerSetId([...f.config.nanoRpcUrls, url]),
+      standby: { inUse: true, requestsPerMinute: 4 }, cooldowns: [], lastReadAt: NOW - 25_000,
+      fundingEvidenceExpiresAt: NOW + 5_000 });
+    if (scenario === "no-identity") delete funding.process;
+    const read = f.deps.readJson;
+    f.deps.now = () => clock;
+    f.deps.readJson = path => {
+      if (path !== "/state/funding-health.json") return read(path);
+      if (++reads === 1) return funding;
+      const next = structuredClone(funding), rpc = next.nanoRpc;
+      next.checkedAt = new Date(clock).toISOString();
+      rpc.lastReadAt = clock - 100;
+      rpc.fundingEvidenceExpiresAt = clock + 28_000;
+      if (scenario === "unchanged-read") { rpc.lastReadAt = funding.nanoRpc.lastReadAt; delete rpc.fundingEvidenceExpiresAt; }
+      if (scenario === "unchanged-file-time") { next.checkedAt = funding.checkedAt; rpc.lastReadAt = NOW; }
+      if (scenario === "future") next.checkedAt = new Date(clock + 1).toISOString();
+      if (scenario === "expired") rpc.fundingEvidenceExpiresAt = clock;
+      if (scenario === "failed") Object.assign(next, { ok: false, code: "nano-rpc-standby-budget" });
+      if (scenario === "unreadable") throw Error("private report");
+      if (scenario === "writer") next.process.startTicks = "191829";
+      if (scenario === "policy") next.writerProtection.enforced = false;
+      if (scenario === "configuration") rpc.configuration = "f".repeat(64);
+      if (scenario === "checkpoint") rpc.checkpoint.head.hash = "F".repeat(64);
+      if (scenario === "confirmed") rpc.checkpoint.confirmed.blockCount = "9";
+      if (scenario === "balance") next.balanceRaw = String(BigInt(next.balanceRaw) + 1n);
+      if (scenario === "reserved") next.reservedRaw = "201";
+      if (scenario === "liabilities") next.liabilitiesRaw = "99";
+      if (scenario === "quorum") rpc.readablePeers = 1;
+      if (scenario === "cooling") rpc.cooldowns = [{ peer: 2, until: clock + 5_000 }];
+      return next;
+    };
+    const result = await runOperationalCheck(f.config, f.deps);
+    const ready = ["fresh", "late-expiry"].includes(scenario);
+    assert.equal(reads, scenario === "no-identity" ? 1 : 2, scenario);
+    assert.equal(result.checks.find(c => c.stage === "nano-funding-evidence-freshness").ok, ready, scenario);
+    assert.deepEqual(result.admission, { nano: false, near: ready, usdc: ready, market: ready }, scenario);
+    assert.ok(result.checks.some(c => c.code === "nano-payment-read-standby-unverified"), scenario);
+    assert.doesNotMatch(JSON.stringify(result), /abcabcab|191828|private report|standby\.example/);
+  }
+});
+
+test("merchant probes survive transport failures only on peers proving the selected finalized block", async t => {
+  for (const scenario of ["gateway", "limited", "lost", "token", "not-authorized", "unregistered", "invalid-token", "malformed",
+    "stale-proof", "wrong-height", "wrong-hash", "wrong-network", "all-down"]) {
+    const keyProbe = p => p?.request_type === "view_access_key" && p?.finality === "final";
+    let now = NOW;
+    const f = fixture(({ url, body }) => {
+      if (!url.hostname.startsWith("near-")) return;
+      const first = url.hostname === "near-0.example";
+      const json = result => Response.json({ jsonrpc: "2.0", id: body.id, result });
+      if (!first && scenario === "wrong-network" && body.method === "status") return json({ chain_id: "testnet" });
+      if (body.method !== "query") return;
+      const p = body.params;
+      if (!first && p.block_id === "same-block" && p.request_type === "view_access_key") {
+        if (scenario === "stale-proof") now = NOW + 90_001;
+        if (scenario === "all-down") return new Response("", { status: 503 });
+        if (scenario === "wrong-height" || scenario === "wrong-hash") return json({
+          permission: "FullAccess", nonce: 100, block_height: scenario === "wrong-height" ? 99 : 100,
+          block_hash: scenario === "wrong-hash" ? "different-block" : "same-block",
+        });
+        return;
+      }
+      if (!first) return;
+      if (["token", "unregistered", "invalid-token"].includes(scenario)) {
+        if (p.method_name === "ft_metadata") {
+          if (scenario === "invalid-token") return json({ result: [...Buffer.from('{"symbol":"other"}')] });
+          return new Response("broken proxy", { status: 502 });
+        }
+        if (p.method_name === "storage_balance_of" && p.finality === "final") {
+          if (scenario === "unregistered") return json({ result: [...Buffer.from("null")] });
+          if (scenario === "invalid-token") return new Response("", { status: 502 });
+        }
+        return;
+      }
+      if (!keyProbe(p)) return;
+      if (scenario === "not-authorized") return json({ permission: "FunctionCall" });
+      if (scenario === "malformed") return new Response("not-json");
+      if (scenario === "lost") throw TypeError("connection lost");
+      if (scenario === "limited") return new Response("", { status: 429, headers: { "retry-after": "90" } });
+      return new Response("PRIVATE_HTTP_ERROR", { status: 503 });
+    });
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    f.deps.now = () => now;
+    const report = await runOperationalCheck(f.config, f.deps);
+    const stage = name => report.checks.find(c => c.stage === name);
+    const success = ["gateway", "limited", "lost", "token"].includes(scenario);
+    const tokenError = ["unregistered", "invalid-token"].includes(scenario);
+    assert.equal(stage("near-refund-authority")?.ok, success || tokenError, scenario);
+    assert.equal(report.admission.near, success || tokenError, scenario);
+    assert.equal(report.admission.usdc, success, scenario);
+    if (success) assert.ok(report.checks.some(c => c.stage.endsWith("-peer-0") && c.code === "RPC_HTTP" && !c.domains.length), scenario);
+    if (tokenError) assert.equal(stage("usdc-receive-registration")?.code, scenario === "invalid-token" ? "BAD_TOKEN" : "USDC_NOT_REGISTERED");
+    if (scenario === "not-authorized") assert.equal(stage("near-refund-authority")?.code, "near-refund-key-not-authorized");
+    if (["wrong-hash", "wrong-height"].includes(scenario)) assert.equal(stage("near-refund-authority")?.code, "near-merchant-checkpoint-disagrees");
+    if (scenario === "limited") {
+      const calls = f.calls.filter(call => call.url.hostname === "near-0.example");
+      assert.equal(keyProbe(calls.at(-1).body?.params), true, "no more traffic after the first 429");
+    }
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE_HTTP_ERROR|near-0\.example/);
+  }
+});
