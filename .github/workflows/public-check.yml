@@ -11,6 +11,7 @@ on:
       - scripts/market-check.mjs
       - scripts/atomic-json.mjs
       - src/probe-http.mjs
+      - src/bounded-response.mjs
       - src/public-mcp-check.mjs
       - src/market/fee-guard.mjs
       - src/market/public-availability.mjs

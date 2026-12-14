@@ -70,6 +70,37 @@ import { workflowExample } from "./workflow-examples.mjs";
 import { MEDIA_EXTS } from "./sweep.mjs";
 
 const MAX_BODY = 32 * 1024 * 1024; // media inputs may ride inline as data: URLs
+const DISCOVERY_BYTES = 8192, DISCOVERY_SLOTS = 32;
+const DISCOVERY_METHODS = new Set(["initialize", "notifications/initialized", "ping", "tools/list"]);
+
+// The startup fast path accepts only a small, complete discovery message.
+// Bound work before admission, including a client that never finishes its POST.
+function readStartupDiscovery(req) {
+  return new Promise(resolve => {
+    const chunks = [];
+    let bytes = 0;
+    function finish(message) {
+      clearTimeout(timer);
+      req.off("data", data).off("end", end).off("close", reject).off("error", reject);
+      resolve(message);
+    }
+    function reject() { finish(null); }
+    function data(chunk) {
+      bytes += chunk.length;
+      if (bytes > DISCOVERY_BYTES) return reject();
+      chunks.push(chunk);
+    }
+    function end() {
+      try {
+        const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (msg?.jsonrpc === "2.0" && DISCOVERY_METHODS.has(msg.method)) return finish(msg);
+      } catch { /* Keep the original maintenance response. */ }
+      reject();
+    }
+    const timer = setTimeout(reject, 1_000).unref();
+    req.on("data", data).once("end", end).once("close", reject).once("error", reject);
+  });
+}
 const MARKET_WEBHOOK_MAX_BODY = 256 * 1024; // an Agent Market event: a brief of at most 10,000 characters plus a file list
 const NANO_ORIGIN = "https://nano.nanoodle.com";
 const NANO_LANDING_URL = `${NANO_ORIGIN}/`;
@@ -837,7 +868,7 @@ export async function serveHttp({
   // nothing that scales with the chain. This counter is only a socket backstop.
   let activeStreams = 0;
 
-  const handleRequest = async (req, res) => {
+  const handleRequest = async (req, res, discovery = null) => {
     // Routing needs only the path. An untrusted Host header must not throw
     // before the request's error boundary (or influence URL parsing).
     const send = (code, body, type = "application/json") => {
@@ -966,16 +997,18 @@ export async function serveHttp({
         if (!/^application\/json\b/.test(req.headers["content-type"] || "")) {
           return send(415, JSON.stringify({ error: "Content-Type must be application/json" }));
         }
-        const chunks = [];
-        let len = 0;
-        for await (const c of req) {
-          len += c.length;
-          if (len > MAX_BODY) return send(413, JSON.stringify({ error: "body too large" }));
-          chunks.push(c);
+        let msg = discovery;
+        if (!msg) {
+          const chunks = [];
+          let len = 0;
+          for await (const c of req) {
+            len += c.length;
+            if (len > MAX_BODY) return send(413, JSON.stringify({ error: "body too large" }));
+            chunks.push(c);
+          }
+          try { msg = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+          catch { return send(400, JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })); }
         }
-        let msg;
-        try { msg = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-        catch { return send(400, JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })); }
 
         /*
          * tools/call from an SSE-capable client streams: heartbeats every
@@ -1347,6 +1380,7 @@ export async function serveHttp({
   };
 
   const readOnlyResponses = new Set();
+  let waitingForStartup = 0;
   const server = http.createServer((req, res) => {
     if (["GET", "HEAD"].includes(req.method)) {
       readOnlyResponses.add(res);
@@ -1371,11 +1405,29 @@ export async function serveHttp({
         const finish = () => { res.off("finish", finish); res.off("close", finish); resolve(); };
         res.once("finish", finish); res.once("close", finish);
       });
-      result = maintenance.run(async () => {
+      const serve = discovery => maintenance.run(async () => {
         // A disconnected caller does not finish paid work; an ended response
         // may still be backpressured. Wait for both the handler and socket flush.
-        try { await handleRequest(req, res); } catch (error) { fail(error); }
+        try { await handleRequest(req, res, discovery); } catch (error) { fail(error); }
         await flushed;
+      });
+      result = serve().catch(async error => {
+        // The rejected admission ran no handler. Never queue a tool call or
+        // bypass a pause. Even discovery must obtain normal admission later.
+        if (!(error instanceof MaintenanceError) || error.code !== "SERVICE_DRAINING" || !error.executionNotStarted
+            || req.url !== "/mcp" || waitingForStartup >= DISCOVERY_SLOTS || res.destroyed
+            || !/^application\/json\b/.test(req.headers["content-type"] || "")
+            || Number(req.headers["content-length"]) > DISCOVERY_BYTES
+            || (req.headers.origin !== undefined && !trustedOrigins.has(req.headers.origin))) throw error;
+        const opening = maintenance.startupReopening?.();
+        if (!opening) throw error;
+        waitingForStartup++;
+        try {
+          const msg = await readStartupDiscovery(req);
+          if (!msg || !await opening) throw error;
+          if (res.destroyed || res.writableEnded) return;
+          return serve(msg);
+        } finally { waitingForStartup--; }
       });
     } else result = handleRequest(req, res);
     result.catch(fail);

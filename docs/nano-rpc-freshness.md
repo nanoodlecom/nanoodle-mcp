@@ -63,7 +63,10 @@ Each endpoint must expose the confirmed mainnet genesis block and modern
 `account_info` fields, including current and confirmed frontier, height, balance,
 representative and `confirmed_receivable`. Network identity expires after
 30 seconds and is rechecked. Read requests, including their bodies, have a
-2.5-second limit per request; configured shorter RPC limits still apply.
+2.5-second limit per request, with shorter configured limits still in effect.
+The wallet stops reading after 4 MiB of decoded data. A failed account
+transport sets the peer aside for five seconds and requires a new genesis
+proof. A damaged response after publication goes through outcome recovery.
 
 HTTP 429 and numeric or string 429 errors inside HTTP 200 responses put that
 peer into cooldown. The read guard honors JSON `retry_after` seconds and HTTP
@@ -90,6 +93,10 @@ heads. A local published chain can continue while its confirmations arrive.
 An unavailable quorum pauses new spending rather than treating an outage as an
 empty account. This is a freshness check over trusted RPCs, not a Byzantine
 consensus protocol or a guarantee when all configured nodes are frozen together.
+
+When a verified watcher has only expired quotes left, it polls at most once
+every 20 seconds for late deposits. A new quote starts a scan immediately.
+Outstanding refunds and history backfills keep their own retry schedules.
 
 Receivable scans request confirmed sends only. A short complete pending page
 must agree with that peer's atomic confirmed pending total. History scans expose
@@ -128,6 +135,11 @@ the runtime report. A peer already beyond that height proves the checkpoint
 with a confirmed historical block whose contents hash to the expected ID.
 The monitor needs two witnesses in a multi-node configuration. It can use a
 fresh standby-assisted checkpoint alongside one matching direct observation.
+If the proof expires during the check, the monitor can read the local report
+once more. A new observation must advance the wallet read and report times,
+match the process, checkpoint, RPC policy and financial state, and pass all
+ordinary funding checks. This leaves the original expiry intact. Nano payment
+readiness still needs direct confirmation of the receivable and history reads.
 
 For a standby on a separate provider, set both `NANO_RPC_STANDBY_URL` and
 `NANO_RPC_STANDBY_REQUESTS_PER_MINUTE`. Use two to seven primary peers and a

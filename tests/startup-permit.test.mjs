@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { serveHttp } from '../src/http.mjs';
 import { once } from 'node:events';
 import { deriveAddress, derivePublicKey, deriveSecretKey } from 'nanocurrency';
 import { createMaintenanceBarrier, maintenanceConfig } from '../src/maintenance.mjs';
@@ -316,4 +317,126 @@ test('the hosted CLI recovers a recorded refund once and refuses stale Nano peer
     assert.equal(lstatSync(handoff).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(readFileSync(handoff)), { v: 1, request, process: identity, checkpoint: floor });
   }
+});
+
+async function startupListener(w, barrier, hooks = {}) {
+  const server = await serveHttp({ port: 0, name: 'handoff-test', version: '1', commit: 'abc1234',
+    listTools: () => [{ name: 'test' }], callTool: () => assert.fail('A tool was dispatched while paused'),
+    maintenance: barrier, ...hooks });
+  w.cleanup.push(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const url = 'http://127.0.0.1:' + server.address().port + '/mcp';
+  const post = (msg, opts = {}) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: typeof msg === 'string' ? msg : JSON.stringify(msg), ...opts });
+  return { post, server };
+}
+
+const bootMessage = (method, id = 5, params = {}) => ({ jsonrpc: '2.0', id, method, params });
+
+test('replacement listeners can wait for explicit reopening on discovery without ever admitting a paused tool', { timeout: 5000 }, async t => {
+  const w = fixture(t); w.put();
+  const barrier = w.barrier();
+  await barrier.start(async () => {});
+  let listed = 0, toolCalls = 0, settled = 0, attempted = 0;
+  const wait = barrier.startupReopening;
+  barrier.startupReopening = () => { attempted++; return wait(); };
+  const hooks = { listTools: () => { listed++; return [{ name: 'test' }]; }, callTool: () => { toolCalls++; } };
+  const first = await startupListener(w, barrier, hooks);
+  const second = await startupListener(w, barrier, hooks);
+  const calls = [
+    first.post(bootMessage('initialize', 1)), second.post(bootMessage('tools/list', 2)), first.post(bootMessage('ping', 3)),
+    second.post({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  ].map(call => call.then(r => { settled++; return r; }));
+  while (attempted < 4) await delay(5);
+  assert.equal(barrier.accepting(), false);
+  assert.equal(barrier.snapshot().activeOperations, 0, 'no startup scope borrowed and no active operation delaying the operator');
+  assert.equal(wait(), wait(), 'all listeners share a single deadline');
+  for (const input of [bootMessage('tools/call', 4, { name: 'run_noodle' }), bootMessage('tools/call', 5, { name: 'price_noodle' }),
+    bootMessage('unknown'), [bootMessage('initialize')], 'not JSON', bootMessage('initialize', 6, { pad: 'z'.repeat(8192) }),
+    '{"jsonrpc":"2.0","method":"initialize","method":"tools/call","id":7}']) {
+    const response = await first.post(input);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.executionNotStarted, true);
+  }
+  const crossOrigin = await first.post(bootMessage('initialize'), { headers: { origin: 'https://elsewhere.test', 'Content-Type': 'application/json' } });
+  assert.equal(crossOrigin.status, 503);
+  rmSync(w.startupFile);
+  await delay(125);
+  assert.equal(settled, 0, 'removing only the permit must not open admission');
+  assert.equal(listed, 0);
+  assert.equal(toolCalls, 0);
+  rmSync(w.file);
+  const responses = await Promise.all(calls);
+  assert.deepEqual(responses.map(r => r.status), [200, 200, 200, 202]);
+  assert.equal((await responses[0].json()).result.serverInfo.name, 'handoff-test');
+  assert.deepEqual((await responses[1].json()).result.tools, [{ name: 'test' }]);
+  assert.equal((await responses[2].json()).id, 3);
+  assert.equal(listed, 1);
+  assert.equal(toolCalls, 0);
+  json(w.file, request);
+  assert.equal((await first.post(bootMessage('initialize'))).status, 503, 'a later pause is not a startup');
+});
+
+test('a changed operator flag, shutdown or disconnected client cannot obtain discovery through the wait', { timeout: 5000 }, async t => {
+  for (const scenario of ['flag', 'stop', 'disconnect', 'admission-reclosed']) {
+    const w = fixture(t); w.put();
+    const barrier = w.barrier();
+    await barrier.start(async () => {});
+    let listed = 0;
+    const started = deferred(), wait = barrier.startupReopening;
+    barrier.startupReopening = () => {
+      const pending = wait();
+      started.resolve();
+      if (scenario === 'admission-reclosed') return pending.then(open => { json(w.file, request); return open; });
+      return pending;
+    };
+    const { post } = await startupListener(w, barrier, { listTools: () => { listed++; return []; } });
+    const controller = new AbortController();
+    const call = post(bootMessage('tools/list'), { signal: controller.signal });
+    await started.promise;
+    if (scenario === 'flag') json(w.file, { ...request, token: 'd'.repeat(32) });
+    if (scenario === 'stop') barrier.close();
+    if (scenario === 'disconnect') {
+      controller.abort();
+      await assert.rejects(call, { name: 'AbortError' });
+      await delay(25);
+    }
+    if (['disconnect', 'admission-reclosed'].includes(scenario)) {
+      rmSync(w.startupFile);
+      rmSync(w.file);
+    }
+    if (scenario === 'disconnect') await delay(200);
+    else assert.equal((await call).status, 503, scenario);
+    assert.equal(listed, 0);
+    assert.equal(barrier.snapshot().activeOperations, 0);
+  }
+});
+
+test('discovery waiting is bounded per listener and a stalled or oversized body releases its slot', { timeout: 6000 }, async t => {
+  const w = fixture(t); w.put();
+  const barrier = w.barrier();
+  await barrier.start(async () => {});
+  const wait = barrier.startupReopening;
+  let waiting = 0;
+  barrier.startupReopening = () => { waiting++; return wait(); };
+  const { server, post } = await startupListener(w, barrier);
+  const slow = (piece) => {
+    const req = httpRequest({ hostname: '127.0.0.1', port: server.address().port, path: '/mcp', method: 'POST',
+      headers: { 'Content-Type': 'application/json' } });
+    const response = once(req, 'response');
+    req.write(piece);
+    return response.then(([res]) => { res.resume(); req.destroy(); return res.statusCode; });
+  };
+  assert.equal(await slow('x'.repeat(8193)), 503);
+  assert.equal(await slow('{"jsonrpc":'), 503);
+  waiting = 0;
+  const clients = Array.from({ length: 32 }, (_, i) => post(bootMessage('ping', i)));
+  while (waiting < clients.length) await delay(5);
+  assert.equal((await post(bootMessage('ping', 33))).status, 503);
+  assert.equal(barrier.snapshot().activeOperations, 0);
+  rmSync(w.startupFile); rmSync(w.file);
+  const answers = await Promise.all(clients.map(async result => (await (await result).json()).id));
+  assert.deepEqual(answers, clients.map((_, i) => i));
 });

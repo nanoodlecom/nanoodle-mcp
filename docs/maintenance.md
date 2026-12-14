@@ -35,9 +35,20 @@ Synchronous ledger intents use `assertAdmitted()`.
 
 HTTP POSTs stay registered through both their actual handler lifetime and the
 response's finish/close event. Disconnecting does not cancel a workflow. An ended
-but backpressured result is still in flight. New POSTs receive HTTP 503 with a
-same-payment-ID retry instruction. Read-only status GETs remain available during
-a pause and their streams can close during shutdown after paid responses finish.
+but backpressured result is still in flight. During a pause, new tool calls
+receive HTTP 503 with instructions to reuse the original payment ID. Read-only
+status GETs remain available and their streams can close during shutdown after
+paid responses finish.
+
+A replacement process can bind its listeners just before the operator finishes
+checking the new release. After a process-bound startup permit, both listeners
+share one eight-second window for small discovery messages posted to `/mcp`.
+Only `initialize`, `notifications/initialized`, `ping` and `tools/list` can wait.
+Each listener allows 32 waiting requests and up to one second to receive an
+8 KiB body. Waiting runs no handler. The operator must remove the permit and
+pause flag, then the server checks admission again before dispatch. A replaced
+flag, shutdown or timeout keeps the request closed. Ordinary drains have no
+waiting window.
 
 The Nano wallet counts queued publications and funded runs through reservation
 release. Its gate tracks scans, websocket observations, settlement callbacks and
