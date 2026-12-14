@@ -498,7 +498,8 @@ On each **PAYMENT REQUIRED** quote the tools/call **hangs up** with `payUrl`,
    quote. One `status` event per state change; when payment lands the stream
    **closes** with `done: true` and a `next` field for phase 3. (The pay page
    uses the same stream; poll `GET /x402/status/<id>?wait=1` as a fallback.)
-   Detection is RPC polling or push via `--nano-ws` — about a second.
+   The watcher receives push confirmations via `--nano-ws` when configured
+   and also polls for deposits. Allow several seconds for RPC confirmation.
 3. **Results.** ONLY after the watch closes paid: re-call the tool with the same
    arguments plus `_payment_id`. That `tools/call` is the **results stream** —
    it runs the workflow (progress heartbeats on a streaming transport) and
@@ -686,13 +687,16 @@ configured payment rail.
 
 ### Payment detection
 
-Polling `receivable` on your Nano RPC node (1s while quotes are pending) is
-the always-on default. Add `--nano-ws wss://…` to subscribe to a Nano node
-websocket for push detection — settlement is then effectively instant and
-polling relaxes to a safety net. Public websockets exist (e.g.
-`wss://nanoslo.0x.no/websocket` worked at the time of writing); your own node
-is the dependable option. Either way the poller also checks `account_history`,
-so payments pocketed by a concurrently-running wallet are still found.
+The watcher polls `receivable` and `account_history` so it can also find
+payments already pocketed by another wallet. The default interval is one
+second. When verified reads are enabled, the watcher polls quickly for the
+first and last 20 seconds of a pending quote. Between those windows it
+normally waits five seconds after a successful scan.
+
+Use `--nano-ws wss://…` with a trusted Nano node for push confirmations.
+Polling continues while the socket connects and between notifications. The
+watcher reconnects after a failed subscription or a service restart with
+pending quotes. A missed notification can still be resolved by polling.
 
 ### Payments ledger
 

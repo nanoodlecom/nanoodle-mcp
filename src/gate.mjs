@@ -39,7 +39,6 @@ import { rawToXno, authorAddress } from "./wallet.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { fmtDur, formatCostUsd, ParamsError } from "./tools.mjs";
 import { observedQuoteHighWater } from "./cost-sidecar.mjs";
-import { redactUrl } from "./redact.mjs";
 import { runFundingBudget } from "./run-funding.mjs";
 import { nanoFundingCoverage, nanoFundingLiabilities, nanoQuoteClaim } from "./funding-liabilities.mjs";
 import { syncPrivateStateParentSync } from "./private-state.mjs";
@@ -52,6 +51,7 @@ import { readBoundedText } from "./bounded-response.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
+const FAST_WATCH_MS = 20_000;
 export { LIVE_RATE_MAX_AGE_MS } from "./market-rates.mjs";
 const QUOTE_READ_PROOF_TTL_MS = 30_000;
 const QUOTE_READ_RETRY_MS = 5_000;
@@ -1146,6 +1146,24 @@ export function createChargeGate({
   let scanFails = 0;
   let scanning = null, stopped = false;
 
+  // A verified scan normally makes three calls per peer. Leave capacity
+  // for funding reads in the middle of a quote, without slowing settlement,
+  // retries, or the first and last seconds. watchNow() wakes new quotes.
+  function verifiedPollFloor() {
+    if (!verifyPaymentReads || historyScan.backfill || restoredStateNeedsWrite || persistenceFailed
+        || owed.some(o => !o.held)) return 0;
+    const t = now();
+    let interval = 20_000; // only late deposits remain
+    for (const q of quotes.values()) {
+      if (q.depositPending) return 0;
+      if (q.unpublished || statusOf(q) !== "pending") continue;
+      const remaining = q.expiresAt - t;
+      if (scanFails || t - q.createdAt < FAST_WATCH_MS || remaining <= FAST_WATCH_MS) return 0;
+      interval = Math.min(interval, 5_000, remaining - FAST_WATCH_MS);
+    }
+    return interval;
+  }
+
   function tick() {
     // tick() nulls `timer` and then awaits, so for the whole duration of a scan
     // every ensureWatching() call sees no timer and starts ANOTHER scan on top
@@ -1155,6 +1173,12 @@ export function createChargeGate({
     if (scanning) return scanning;
     if (stopped) return Promise.resolve();
     timer = null;
+    // Startup may have restored quotes under a maintenance permit. Use
+    // the regular poll loop to reconnect after admission reopens.
+    if (wsUrl && !ws && anyPending()) connectWs();
+    // A completed backfill can end behind a brand-new receipt. Fetch the
+    // current head on the usual next tick before slowing down.
+    const continuingHistory = !!historyScan.backfill;
     scanning = (maintenance ? maintenance.run(scan, "background") : scan()).then(
       () => { scanFails = 0; },
       (e) => {
@@ -1170,15 +1194,8 @@ export function createChargeGate({
     ).then(() => {
       scanning = null;
       if (stopped || !anyWatchable()) return;
-      // With a live websocket the poll is only a safety net — relax it.
-      let delay = wsConnected ? Math.max(pollMs, 5000) : pollMs;
-      // After expiry, keep detecting late deposits for the full hour. A
-      // verified scan makes several requests per node, so leave room for
-      // active work. A fresh quote interrupts this timer via watchNow().
-      if (verifyPaymentReads && !anyPending() && !historyScan.backfill && !restoredStateNeedsWrite
-          && !persistenceFailed && !owed.some(o => !o.held) && ![...quotes.values()].some(q => q.depositPending)) {
-        delay = Math.max(delay, 20_000);
-      }
+      // A live websocket leaves polling as a safety net.
+      let delay = Math.max(pollMs, wsConnected ? 5_000 : 0, continuingHistory ? 0 : verifiedPollFloor());
       // Only back off the tick when a scan actually failed. Owed-only ticks keep
       // the base cadence on purpose: with the RPC skipped above they are a local
       // array check costing nothing, so there is no reason to slow the retry.
@@ -1209,43 +1226,61 @@ export function createChargeGate({
     ensureWatching();
   }
 
-  let ws = null;
+  let ws = null, openingTimer = null, reconnectAt = 0;
   let wsEverFailed = false;
+  function disconnectWs(socket) {
+    if (socket !== ws) return; // closing an old socket must not evict its replacement
+    ws = null;
+    clearTimeout(openingTimer);
+    if (wsConnected && !stopped) log("Nano websocket disconnected — falling back to polling");
+    wsConnected = false;
+    reconnectAt = monotonicNow() + 10_000;
+    try { socket.close(); } catch { /* already closed */ }
+  }
+
   function connectWs() {
-    if (stopped || (maintenance && !maintenance.accepting()) || !wsUrl || ws) return;
+    if (stopped || !wsUrl || ws || monotonicNow() < reconnectAt || (maintenance && !maintenance.accepting())) return;
     if (typeof WebSocket === "undefined") {
       if (!wsEverFailed) { wsEverFailed = true; log("--nano-ws ignored: no global WebSocket (needs Node ≥ 21)"); }
       return;
     }
-    const wsSafe = redactUrl(wsUrl); // ws URLs carry an api_key — never log it raw
-    try { ws = new WebSocket(wsUrl); } catch (e) { log(`websocket ${wsSafe} failed to open: ${e.message}`); return; }
-    ws.onopen = () => {
+    let socket;
+    try { socket = new WebSocket(wsUrl); }
+    catch {
+      // URL and transport errors can contain provider credentials.
+      reconnectAt = monotonicNow() + 10_000;
+      log("Nano websocket failed to open — falling back to polling");
+      return;
+    }
+    ws = socket;
+    openingTimer = setTimeout(() => disconnectWs(socket), 10_000);
+    openingTimer.unref?.();
+    socket.onclose = socket.onerror = () => disconnectWs(socket);
+    socket.onopen = () => {
+      if (ws !== socket || wsConnected) return;
+      if (stopped || (maintenance && !maintenance.accepting())) return disconnectWs(socket);
+      clearTimeout(openingTimer);
+      try { socket.send(JSON.stringify({ action: "subscribe", topic: "confirmation", options: { accounts: [address] } })); }
+      catch { disconnectWs(socket); return; }
       wsConnected = true;
-      log(`websocket connected: ${wsSafe} — payment detection is push-based`);
-      ws.send(JSON.stringify({ action: "subscribe", topic: "confirmation", options: { accounts: [address] } }));
+      log("Nano websocket connected — payment detection is push-based");
     };
-    ws.onmessage = (ev) => {
+    socket.onmessage = ev => {
+      if (ws !== socket || !wsConnected || stopped || typeof ev.data !== "string" || ev.data.length > 64 * 1024) return;
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
-      if (m && m.topic === "confirmation" && m.message) {
-        const blk = m.message.block || {};
-        if (blk.subtype === "send" && blk.link_as_account === address) {
-          const observe = async () => {
-            matchAmount(m.message.amount, { source: blk.account, hash: m.message.hash, via: "websocket" });
-            await commitDeposits();
-          };
-          (maintenance ? maintenance.run(observe, "background") : observe()).catch(error => {
-            if (error.code !== "SERVICE_DRAINING") log("Websocket payment observation needs retry through polling");
-          });
-        }
-      }
-    };
-    ws.onclose = ws.onerror = () => {
-      if (wsConnected) log(`websocket ${wsSafe} disconnected — falling back to polling`);
-      wsConnected = false;
-      ws = null;
-      // reconnect lazily next time something needs watching
-      if (anyPending()) setTimeout(connectWs, 10_000).unref?.();
+      const message = m?.message, block = message?.block;
+      // Ignore malformed notifications. The independent RPC poll continues.
+      if (m?.topic !== "confirmation" || block?.subtype !== "send" || block.link_as_account !== address
+          || typeof block.account !== "string" || !checkAddress(block.account) || !isNanoHistoryHash(message.hash)
+          || typeof message.amount !== "string" || !/^[1-9]\d{0,38}$/.test(message.amount) || BigInt(message.amount) >= 2n ** 128n) return;
+      const observe = async () => {
+        matchAmount(message.amount, { source: block.account, hash: message.hash, via: "websocket" });
+        await commitDeposits();
+      };
+      (maintenance ? maintenance.run(observe, "background") : observe()).catch(error => {
+        if (error.code !== "SERVICE_DRAINING") log("Websocket payment observation needs retry through polling");
+      });
     };
   }
 
@@ -1813,7 +1848,7 @@ export function createChargeGate({
   gate.stop = async () => {
     stopped = true;
     if (timer) { clearTimeout(timer); timer = null; }
-    ws?.close();
+    if (ws) disconnectWs(ws);
     await scanning;
     await saveChain;
   };
