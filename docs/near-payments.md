@@ -1030,9 +1030,13 @@ also present a hash directly. No node, external indexer or websocket is needed.
   that is a block behind.
 - A refund broadcast moves on only when the request was refused. The signed bytes are the
   same everywhere, so a second submission is the same transaction, never a second refund.
-- An endpoint that failed rests for 30 seconds and is then tried first again.
-- Every endpoint must report the configured network before it is used. One on another
-  network is dropped: a testnet node can never vouch for a mainnet payment.
+- The pool prefers healthy endpoints for 30 seconds after an ordinary transport
+  failure. Rate limits exclude the peer for at least that interval, including
+  when all peers are unavailable. The pool honors longer retry hints up to 30
+  days. The client limits each decoded RPC response to 8 MiB.
+- Every endpoint must report the configured network before it is used. A missing
+  network ID requires a new preflight. A different network disqualifies the
+  endpoint for the lifetime of the pool.
 
 Free public endpoints are enough for light traffic: a paid call is a handful of
 requests (look up the payment and its block, then sign and send the refund). They rate-limit by IP address, so a busy server should use
