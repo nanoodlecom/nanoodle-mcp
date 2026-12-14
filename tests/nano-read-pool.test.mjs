@@ -816,3 +816,51 @@ test("the read-only API cannot sign, publish, generate work or switch account sc
   assert.equal(w.calls.length, 0);
   assert.throws(() => createNanoReadPool({ bases: ["same", "same"], account: ACCOUNT, rpc: () => {} }), /Duplicate/);
 });
+
+test("a failed account transport rests briefly, then must prove the network again", async () => {
+  const w = world();
+  const peer = w.peers[0];
+  const attempts = () => w.calls.filter(call => call.base === peer.base).map(call => call.action);
+  peer.errorAction = "account_info";
+  peer.error = Object.assign(Error("gateway failed"), { transient: true });
+  await w.pool.read(info);
+  assert.equal(w.pool.status().readablePeers, 2);
+  assert.equal(w.pool.status().networkPeers, 2);
+  assert.deepEqual(w.pool.status().cooldowns, [], "transport failures are not persistent 429s");
+  assert.deepEqual(await w.pool.publishBases(), ["1", "2"]);
+  assert.ok(w.pool.isCooling(peer.base));
+  delete peer.error;
+  w.tick(4_999);
+  await w.pool.read(info);
+  assert.deepEqual(attempts(), ["block_info", "account_info"]);
+  w.tick(1);
+  await w.pool.read(info);
+  assert.deepEqual(attempts(), ["block_info", "account_info", "block_info", "account_info"]);
+  assert.equal(w.pool.status().readablePeers, 3);
+});
+
+test("a broken block lookup cannot turn one peer's missing answer into proof of absence", async () => {
+  const w = world(2);
+  await w.pool.read(info);
+  w.peers[0].blocks[SEND] = Object.assign(Error("broken response"), { transient: true });
+  await assert.rejects(w.pool.block({ action: "block_info", hash: SEND }), { code: "NANO_RPC_BLOCK_UNCERTAIN" });
+  assert.equal(w.pool.status().readablePeers, 1);
+  await assert.rejects(w.pool.block({ action: "block_info", hash: SEND }), { code: "NANO_RPC_NETWORK_QUORUM" });
+  await assert.rejects(w.pool.read(info), { code: "NANO_RPC_NETWORK_QUORUM" });
+  w.tick(5_000);
+  delete w.peers[0].blocks[SEND];
+  await assert.rejects(w.pool.block({ action: "block_info", hash: SEND }), { authoritative: true });
+});
+
+test("standby budget errors distinguish a possible smaller receivable scan from a futile retry", async () => {
+  for (const budget of [3, 4]) {
+    const w = world(2, budget);
+    w.peers[1].down = true;
+    if (budget === 4) await w.pool.read(receivable);
+    const before = w.calls.length;
+    await assert.rejects(w.pool.readPaymentWindow({ existingPayments: true }),
+      e => e.code === "NANO_RPC_STANDBY_BUDGET" && Boolean(e.receivableUnavailable) === (budget === 4));
+    assert.equal(w.calls.slice(before).filter(c => c.base === w.peers[2].base).length, 0);
+    if (budget === 3) assert.deepEqual(await w.pool.read(receivable), { blocks: "" });
+  }
+});

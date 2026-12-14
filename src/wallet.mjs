@@ -41,6 +41,7 @@ import { createRunFunding, FundingError } from "./run-funding.mjs";
 import { createNanoReadPool, parseNanoRpcUrls } from "./nano-read-pool.mjs";
 import { createNanoCheckpointStore } from "./nano-checkpoint-store.mjs";
 import { rpcRetryAfterMs } from "./rpc-backoff.mjs";
+import { readBoundedText } from "./bounded-response.mjs";
 import { readOperatorJson } from "./operator-file.mjs";
 
 export const DEFAULT_NANO_RPC = "https://rpc.nano.to";
@@ -167,17 +168,21 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, workUrl
     assertWriter();
     if (body.action === "process") beforePublish?.();
     let r, text;
+    const deadline = signal || AbortSignal.timeout(rpcTimeoutMs);
     try {
       r = await fetch(base, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify(body),
-        signal: signal || AbortSignal.timeout(rpcTimeoutMs),
+        signal: deadline,
         redirect: "error",
       });
-      text = await r.text(); // The same deadline covers a body that never finishes.
-    } catch (e) {
-      throw Object.assign(new Error(`Nano RPC ${redactUrl(base)} unreachable (action ${body.action})`), { ambiguous: true });
+      text = await readBoundedText(r, 4 * 1024 * 1024, deadline);
+    } catch {
+      // Refusal headers are usable even if the proxy never finishes its body.
+      if (r?.status === 429) text = "";
+      else throw Object.assign(new Error(`Nano RPC ${redactUrl(base)} unreachable (action ${body.action})`),
+        { ambiguous: true, transient: true });
     }
     let json = null;
     try { json = JSON.parse(text); } catch { /* handled below */ }
@@ -187,7 +192,7 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, workUrl
         e.rejected = e.rateLimited = true; // throttled: request never reached the node
         e.retryAfterMs = rpcRetryAfterMs({ body: json?.retry_after, header: r.headers?.get?.("retry-after"), now: now() });
       }
-      else if (r.status >= 500 || r.ok) e.ambiguous = true;
+      else if (r.status >= 500 || r.status === 408 || r.ok) e.ambiguous = e.transient = true;
       throw e;
     }
     if (json.error) {

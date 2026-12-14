@@ -217,7 +217,7 @@ function hostFetch(hosts) {
     calls.push(`${host} ${req.method}`);
     const a = await hosts[host](req);
     const text = a.text ?? JSON.stringify({ jsonrpc: "2.0", id: req.id, ...a.body });
-    return new Response(text, { status: a.status ?? 200 });
+    return new Response(text, { status: a.status ?? 200, headers: a.headers });
   };
   return { fetch, calls };
 }
@@ -300,13 +300,17 @@ test("configured archives recover exact, finalized historical transactions and b
 });
 
 test("archive endpoints receive no broadcasts, access-key reads or latest-block requests", async () => {
+  let at = 1_000;
   const { fetch, calls } = hostFetch({
     "regular.test": req => req.method === "status" ? ok()(req) : limited(),
     "archive.test": () => { assert.fail("operation should stay in the primary pool"); },
   });
-  const pool = createNearRpcPool({ urls: "https://regular.test", archiveUrls: "https://archive.test", chainId: "mainnet", fetch });
+  const pool = createNearRpcPool({ urls: "https://regular.test", archiveUrls: "https://archive.test", chainId: "mainnet", fetch,
+    now: () => at });
   await assert.rejects(pool.sendTx("AAAA"), { code: "RPC_HTTP" });
+  at += 30_000;
   await assert.rejects(pool.viewAccessKey({ accountId: "mcp.near", publicKey: "ed25519:key" }), { code: "RPC_HTTP" });
+  at += 30_000;
   await assert.rejects(pool.block({ finality: "final" }), { code: "RPC_HTTP" });
   assert.deepEqual(calls, ["regular.test status", "regular.test send_tx", "regular.test status", "regular.test query",
     "regular.test status", "regular.test block"]);
@@ -409,7 +413,7 @@ test("pool: when every endpoint fails, the last transport error surfaces", async
   const { fetch } = hostFetch({ "a.test": limited, "b.test": () => ({ status: 503, text: "down" }) });
   const rpc = createNearRpcPool({ urls: "https://a.test,https://b.test", chainId: "mainnet", fetch });
   await assert.rejects(rpc.status(), (e) => e.code === "RPC_HTTP" && e.data.status === 503);
-  // both resting: still tried, in order, rather than refusing outright
+  // The ordinary 503 is retryable while the throttled peer is excluded.
   await assert.rejects(rpc.status(), { code: "RPC_HTTP" });
 });
 
@@ -658,4 +662,115 @@ test("pool: a paced request rechecks agreement at dispatch after waiting for a s
   send.resolve();
   await checked;
   assert.ok(!f.calls.includes("b.test query"));
+});
+
+test("a missing chain ID is a recoverable preflight failure, a different network stays quarantined", async () => {
+  for (const id of [undefined, null, "", 1, "testnet"]) {
+    let chain_id = id, at = 1000;
+    const f = hostFetch({ "a.test": req => req.method === "status" ? { body: { result: { chain_id } } } : ok()(req) });
+    const pool = createNearRpcPool({ urls: "https://a.test", chainId: "mainnet", fetch: f.fetch, now: () => at });
+    const wrong = id === "testnet";
+    await assert.rejects(pool.sendTx("AAAA"), { code: wrong ? "RPC_WRONG_NETWORK" : "RPC_BAD_RESPONSE" });
+    assert.deepEqual(f.calls, ["a.test status"]);
+    chain_id = "mainnet";
+    at += 30_000;
+    if (wrong) {
+      await assert.rejects(pool.sendTx("AAAA"), { code: "RPC_WRONG_NETWORK" });
+      assert.deepEqual(f.calls, ["a.test status"]);
+    } else {
+      await pool.sendTx("AAAA");
+      assert.deepEqual(f.calls, ["a.test status", "a.test status", "a.test send_tx"]);
+    }
+  }
+});
+
+test("rate limits honor the longer header or body deadline, even with no other healthy peer", async () => {
+  for (const mode of ["date", "seconds", "json", "no-hint"]) {
+    let at = 1_800_000_000_000, refuse = true;
+    const delay = mode === "no-hint" ? 30_000 : 90_000;
+    const f = hostFetch({ "a.test": req => {
+      if (!refuse) return ok()(req);
+      if (mode === "no-hint") return limited();
+      if (mode === "json") return { body: { error: { code: -429, data: { retry_after: 90 } } }, headers: { "retry-after": "40" } };
+      return { ...limited(), headers: { "retry-after": mode === "date" ? new Date(at + delay).toUTCString() : "90" } };
+    } });
+    const pool = createNearRpcPool({ urls: "https://a.test", archiveUrls: "https://archive.test",
+      chainId: "mainnet", fetch: f.fetch, now: () => at });
+    await assert.rejects(pool.status(), e => e.code === "RPC_HTTP" && e.data.status === 429);
+    at += delay - 1;
+    refuse = false;
+    await assert.rejects(pool.sendTx("AAAA"), e => e.code === "RPC_HTTP" && e.data.status === 429 && e.data.retryAfterMs === 1);
+    assert.deepEqual(f.calls, ["a.test status"]);
+    at++;
+    await pool.viewAccessKey({});
+    assert.deepEqual(f.calls, ["a.test status", "a.test status", "a.test query"]);
+  }
+});
+
+test("an older successful response cannot clear a newer rate limit", { timeout: 2000 }, async () => {
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const f = hostFetch({ "a.test": async req => {
+    if (req.method !== "block") return limited();
+    started.resolve();
+    await resume.promise;
+    return ok()(req);
+  } });
+  const pool = createNearRpcPool({ urls: "https://a.test", now: () => 1000, fetch: f.fetch });
+  const read = pool.block({ finality: "final" });
+  await started.promise;
+  await assert.rejects(pool.status(), { code: "RPC_HTTP" });
+  resume.resolve();
+  await read;
+  await assert.rejects(pool.status(), e => e.data.status === 429);
+  assert.deepEqual(f.calls, ["a.test block", "a.test status"]);
+});
+
+test("a rate limit arriving during pacing stops a queued submission before dispatch", async () => {
+  const gate = Promise.withResolvers();
+  const f = hostFetch({ "a.test": limited });
+  const pool = createNearRpcPool({ urls: "https://a.test", minIntervalMs: 10, now: () => 1000, fetch: f.fetch,
+    pause: () => gate.promise });
+  const first = pool.status();
+  const queued = pool.sendTx("AAAA");
+  await assert.rejects(first, { code: "RPC_HTTP" });
+  gate.resolve();
+  await assert.rejects(queued, e => e.data.status === 429);
+  assert.deepEqual(f.calls, ["a.test status"]);
+});
+
+test("oversized or interrupted replies fail over for reads and leave ambiguous submissions to hash recovery", async () => {
+  for (const broken of ["oversized", "dropped"]) {
+    for (const write of [false, true]) {
+      const calls = [];
+      const fetch = async (url, init) => {
+        const req = JSON.parse(init.body);
+        calls.push(new URL(url).host + " " + req.method);
+        if (calls.length > 1) return Response.json({ id: req.id, result: { ok: true } });
+        return new Response(new ReadableStream({ start(c) {
+          if (broken === "oversized") c.enqueue(new Uint8Array(8 * 1024 * 1024 + 1));
+          else c.error(Error("truncated body"));
+        } }));
+      };
+      const pool = createNearRpcPool({ urls: ["https://a.test", "https://b.test"], fetch });
+      if (write) {
+        await assert.rejects(pool.sendTx("AAAA"), { code: "RPC_BAD_RESPONSE" });
+        assert.deepEqual(calls, ["a.test send_tx"]);
+      } else {
+        assert.deepEqual(await pool.status(), { ok: true });
+        assert.deepEqual(calls, ["a.test status", "b.test status"]);
+      }
+    }
+  }
+});
+
+test("a 429 response that breaks mid-body still supplies its retry deadline", async () => {
+  let calls = 0;
+  const pool = createNearRpcPool({ urls: "https://a.test", now: () => 1000, fetch: async () => {
+    calls++;
+    return new Response(new ReadableStream({ start(c) { c.error(Error("lost")); } }),
+      { status: 429, headers: { "retry-after": "90" } });
+  } });
+  for (let i = 0; i < 2; i++) await assert.rejects(pool.status(), e =>
+    e.code === "RPC_HTTP" && e.data.status === 429 && e.data.retryAfterMs === 90_000);
+  assert.equal(calls, 1);
 });

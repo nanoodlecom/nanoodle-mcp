@@ -3950,3 +3950,86 @@ for (const [kind, makeLink] of [["symlink", symlink], ["hardlink", link]]) test(
   assert.equal(await readFile(target, "utf8"), "KEEP PRIVATE STATE");
   assert.deepEqual(gate.persistenceStatus(), { enabled: true, ok: false, pendingWrites: 0 });
 });
+
+test("the x402 probe cancels failed and oversized bodies without following redirects", async () => {
+  for (const status of [502, 429, 402]) {
+    let cancelled = 0, calls = 0;
+    const fetch = async (_url, opts) => {
+      assert.equal(opts.redirect, "error");
+      assert.ok(opts.signal instanceof AbortSignal);
+      calls++;
+      return new Response(new ReadableStream({
+        start(c) { c.enqueue(new Uint8Array(1024 * 1024 + 1)); },
+        cancel() { cancelled++; },
+      }), { status });
+    };
+    await assert.rejects(probeX402Pair({ fetch, url: "https://test.example" }),
+      status === 402 ? /response-too-large/ : /expected 402/);
+    assert.equal(calls, 1);
+    assert.equal(cancelled, 1);
+  }
+});
+
+test("verified late-only scans leave room for providers and a fresh quote interrupts the slow timer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const chain = fakeChain(), registry = fakeRegistry(), head = "A".repeat(64);
+  let now = 2_000_000, scans = 0;
+  chain.ops.checkpoint = () => ({ confirmed: { hash: head, blockCount: "1" } });
+  chain.ops.readPaymentWindow = async ({ existingPayments }) => {
+    if (existingPayments) scans++;
+    return { receivable: { blocks: chain.state.receivable }, history: { account: GATE_ADDR, previous: null, history: [
+      { hash: head, type: "open", height: "1", confirmed: true, account: PAYER, amount: "1" },
+    ] } };
+  };
+  const gate = makeGate(chain, { registry, now: () => now, monotonicNow: () => now, pollMs: 1_000, verifyPaymentReads: true });
+  t.after(() => gate.stop());
+  const { callTool } = gate.wrapRegistry(registry);
+  const quote = async Text => argOf(await callTool({ name: "poster", arguments: { Text } }));
+  const advance = async ms => { now += ms; t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  const old = await quote("old");
+  await advance(0);
+  const first = scans;
+  await advance(1_000);
+  assert.equal(scans, first + 1, "pending quotes keep their active cadence");
+  await advance(16 * 60_000);
+  assert.equal(gate.quote(old.paymentId).status, "expired");
+  const expired = scans;
+  await advance(19_999);
+  assert.equal(scans, expired);
+  await advance(1);
+  assert.equal(scans, expired + 1);
+  const fresh = await quote("fresh");
+  await advance(0);
+  assert.equal(scans, expired + 2);
+  assert.equal(gate.quote(fresh.paymentId).status, "pending");
+  chain.state.receivable["D".repeat(64)] = { amount: old.amountRaw, source: PAYER };
+  await advance(1_000);
+  assert.equal(scans, expired + 3);
+  assert.deepEqual(chain.state.transfers, [{ to: PAYER, amountRaw: old.amountRaw, describe: "refunded" }]);
+});
+
+test("an exhausted standby skips unproductive retries without treating the missed scan as a payment proof", async t => {
+  const chain = fakeChain(), registry = fakeRegistry(), head = "A".repeat(64);
+  let attempted = 0, fallback = 0;
+  chain.ops.checkpoint = () => ({ confirmed: { hash: head, blockCount: "1" } });
+  chain.ops.readPaymentWindow = async ({ existingPayments }) => {
+    if (existingPayments) {
+      attempted++;
+      throw Object.assign(Error("standby exhausted"), { code: "NANO_RPC_STANDBY_BUDGET", receivableUnavailable: true });
+    }
+    return { receivable: { blocks: "" }, history: { account: GATE_ADDR, previous: null, history: [
+      { hash: head, type: "open", height: "1", confirmed: true, account: PAYER, amount: "1" },
+    ] } };
+  };
+  chain.ops.rpc = () => { fallback++; throw Error("should not run"); };
+  const gate = makeGate(chain, { registry, pollMs: 5, verifyPaymentReads: true });
+  t.after(() => gate.stop());
+  const { callTool } = gate.wrapRegistry(registry);
+  const request = Text => callTool({ name: "poster", arguments: { Text } });
+  const initial = argOf(await request("first"));
+  await until("a failed watcher scan", () => attempted > 0);
+  await new Promise(setImmediate);
+  assert.equal((await request("second")).isError, true);
+  assert.equal(gate.quote(initial.paymentId).status, "pending");
+  assert.equal(fallback, 0);
+});

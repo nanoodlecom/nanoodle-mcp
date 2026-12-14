@@ -200,7 +200,11 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
   const historyRefused = new Map();
   const expired = (at, ttl) => now() < at || now() - at >= ttl;
   const cooling = base => (cooldowns.get(base)?.until ?? 0) > now();
-  const requestBlocked = base => cooling(base) || historyRefused.has(base);
+  // A hung account read must not remain a healthy endpoint just because
+  // its last genesis lookup succeeded. Require a new proof after a short
+  // pause, separate from the longer, persisted provider rate limits.
+  const unavailable = base => networks.get(base)?.ok === false && !expired(networks.get(base).at, 5_000);
+  const requestBlocked = base => cooling(base) || historyRefused.has(base) || unavailable(base);
   const hasProof = base => !cooling(base) && networks.get(base)?.ok && !expired(networks.get(base).at, networkTtlMs);
   const availableProof = base => !historyRefused.has(base) && hasProof(base);
   const hasStandbyQuorum = () => readPeers >= minimum && availableProof(standbyUrl) && preferred.some(availableProof);
@@ -220,8 +224,11 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
     }
     return rpc(body, base);
   }
-  function rateLimit(base, error) {
-    if (error?.rateLimited !== true) return;
+  function recordFailure(base, error) {
+    if (error?.rateLimited !== true) {
+      if (error?.transient === true) networks.set(base, { ok: false, at: now() });
+      return;
+    }
     const prior = cooldowns.get(base);
     const failures = Math.min((prior?.failures || 0) + 1, 5);
     const fallback = Math.min(300_000, 30_000 * 2 ** (failures - 1));
@@ -232,9 +239,9 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
   async function proveNetwork(base) {
     if (requestBlocked(base)) return;
     const prior = networks.get(base);
-    if (prior && !expired(prior.at, prior.ok ? networkTtlMs : 5_000)) return;
+    if (prior?.ok && !expired(prior.at, networkTtlMs)) return;
     try { checkNanoGenesis(await readRpc({ action: "block_info", hash: NANO_GENESIS, json_block: "true" }, base)); networks.set(base, { ok: true, at: now() }); }
-    catch (error) { rateLimit(base, error); networks.set(base, { ok: false, at: now() }); }
+    catch (error) { recordFailure(base, error); networks.set(base, { ok: false, at: now() }); }
   }
   async function networkBases() {
     if (inflightNetwork) return inflightNetwork;
@@ -258,7 +265,11 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         if (existingPayments && standby.requestsPerMinute >= NANO_COLD_STANDBY_SCAN_REQUESTS) {
           paymentWindowPriorityUntil = at + 2 * NANO_STANDBY_BUDGET_MS;
         }
-        throw standbyBudgetExhausted();
+        // If even receivable + account_info cannot fit, an immediate
+        // fallback would only repeat the whole primary fan-out.
+        const error = standbyBudgetExhausted();
+        if (!standbyBudgetAvailable(at, 2 + Number(!proved))) error.receivableUnavailable = true;
+        throw error;
       }
       if (!proved) await proveNetwork(standbyUrl);
       return hasProof(standbyUrl) ? read() : null;
@@ -320,7 +331,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
       try {
         const historic = await readRpc({ action: "block_info", hash: anchor.hash, json_block: "true" }, row.base);
         return matchesNanoConfirmedBlock(historic, { account, anchor, hashBlock }) ? row : null;
-      } catch (error) { rateLimit(row.base, error); return null; }
+      } catch (error) { recordFailure(row.base, error); return null; }
     }))).filter(row => row && hasProof(row.base));
     if (witnesses.length < required) throw unprovenCheckpoint();
     return witnesses;
@@ -399,7 +410,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         // An older in-flight success cannot erase a newer concurrent refusal.
         if (cooldowns.get(base) === priorCooldown) cooldowns.delete(base);
         return { ...row, data, history };
-      } catch (error) { rateLimit(base, error); errors.push(error); }
+      } catch (error) { recordFailure(base, error); errors.push(error); }
       return null;
     }
     function result(best, candidates, required) {
@@ -520,7 +531,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
     return true;
   }
   function status() {
-    const availableReads = ownedPrimary ? Math.min(readPeers, lastReadBases.filter(availableProof).length) : readPeers;
+    const availableReads = Math.min(readPeers, lastReadBases.filter(availableProof).length);
     return { enforced: true, configuredPeers: allBases.length, minimumPeers: ownedPrimaryInUse ? 1 : minimum,
       readablePeers: standbyInUse && !hasStandbyQuorum() ? 0 : availableReads,
       networkPeers: bases.filter(availableProof).length + Number(standbyInUse && hasStandbyQuorum()), lastReadAt,
@@ -551,7 +562,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         // A refusal of the later history request cools the endpoint for
         // future reads without discarding its already verified receivables.
         for (const { base, error } of historyRefusals) {
-          rateLimit(base, error);
+          recordFailure(base, error);
           const pending = historyRefused.get(base) - 1;
           if (pending) historyRefused.set(base, pending);
           else historyRefused.delete(base);
@@ -584,7 +595,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
           if (yes(data.confirmed) && block.type === "state" && canonical(block.account) === account && raw(data.height) < 1n) throw fail("NANO_RPC_BAD_BLOCK");
           found.push({ data, block });
           if (cooldowns.get(base) === priorCooldown) cooldowns.delete(base);
-        } catch (e) { rateLimit(base, e); if (e.authoritative && /block not found|unknown block/i.test(e.message)) missing.push(e); }
+        } catch (e) { recordFailure(base, e); if (e.authoritative && /block not found|unknown block/i.test(e.message)) missing.push(e); }
       }
       let eligible;
       if (ownedPrimary) {

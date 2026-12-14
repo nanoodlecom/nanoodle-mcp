@@ -24,6 +24,8 @@ import { NearError } from "./errors.mjs";
 import { assertFreshBlock, assertFreshStatus, assertFreshTime, MAX_CLOCK_SKEW_MS, nearBlockIdentity } from "./freshness.mjs";
 import { isNearAccountId } from "./account.mjs";
 import { base58Decode } from "./base58.mjs";
+import { readBoundedText } from "../bounded-response.mjs";
+import { rpcRetryAfterMs } from "../rpc-backoff.mjs";
 
 export function parseRpcJson(text) {
   return JSON.parse(text, (key, value, ctx) => {
@@ -72,7 +74,7 @@ export function requireNearReceiptTransaction(result) {
 const isAnchoredAccountChanges = (method, params) => method === "EXPERIMENTAL_changes"
   && params?.changes_type === "account_changes" && typeof params.block_id === "string" && Array.isArray(params.account_ids);
 
-export function createNearRpc({ url, fetch = globalThis.fetch, timeoutMs = 10_000 } = {}) {
+export function createNearRpc({ url, fetch = globalThis.fetch, timeoutMs = 10_000, now = Date.now } = {}) {
   if (typeof url !== "string" || !/^https?:\/\//.test(url)) throw new TypeError("createNearRpc needs an http(s) url");
   if (typeof fetch !== "function") throw new TypeError("createNearRpc needs a fetch function");
   let seq = 0;
@@ -80,6 +82,7 @@ export function createNearRpc({ url, fetch = globalThis.fetch, timeoutMs = 10_00
   async function call(method, params, { timeoutMs: perCall } = {}) {
     const id = `nanoodle-${++seq}`;
     const ms = perCall ?? timeoutMs;
+    const signal = AbortSignal.timeout(ms);
     let res;
     let text;
     try {
@@ -87,15 +90,18 @@ export function createNearRpc({ url, fetch = globalThis.fetch, timeoutMs = 10_00
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-        signal: AbortSignal.timeout(ms),
+        signal,
         redirect: "error",
       });
-      text = await res.text();
+      text = await readBoundedText(res, 8 * 1024 * 1024, signal);
     } catch (cause) {
-      if (cause?.name === "TimeoutError" || cause?.name === "AbortError") {
+      if (res?.status === 429) text = "";
+      else if (cause?.name === "TimeoutError" || cause?.name === "AbortError") {
         throw new NearError("RPC_TIMEOUT", `NEAR RPC ${method} timed out after ${ms} ms`, { cause });
-      }
-      throw new NearError("RPC_HTTP", `NEAR RPC ${method} request failed`, { cause });
+      } else if (res) {
+        // An interrupted or oversized answer after submission is ambiguous.
+        throw new NearError("RPC_BAD_RESPONSE", `NEAR RPC ${method} response could not be read`, { cause });
+      } else throw new NearError("RPC_HTTP", `NEAR RPC ${method} request failed`, { cause });
     }
     let body = null;
     try {
@@ -107,7 +113,9 @@ export function createNearRpc({ url, fetch = globalThis.fetch, timeoutMs = 10_00
     // Public RPCs rate-limit with HTTP 429 and/or a JSON-RPC error with code -429.
     // Either way it is a transport condition ("ask again, or ask another node"), not an answer.
     if (res.status === 429 || envelope?.error?.code === -429) {
-      throw new NearError("RPC_HTTP", `NEAR RPC ${method} was rate limited`, { data: { status: 429 } });
+      const retryAfterMs = rpcRetryAfterMs({ header: res.headers?.get?.("retry-after"),
+        body: envelope?.error?.data?.retry_after ?? envelope?.retry_after, now: now() });
+      throw new NearError("RPC_HTTP", `NEAR RPC ${method} was rate limited`, { data: { status: 429, retryAfterMs } });
     }
     if (!res.ok) {
       if (envelope?.error && envelope.id === id) throw rpcError(envelope.error);
@@ -205,7 +213,8 @@ function isTransactionHistoryRead(method, params) {
  *    every endpoint, so a second submission is the same transaction, never a
  *    second transfer; a timeout is left to the caller, which resolves it by hash.
  *  - An endpoint that failed rests for `cooldownMs`, then is tried again in its
- *    place, so a dead first entry does not slow every call.
+ *    place, so a dead first entry does not slow every call. A rate limit
+ *    excludes the endpoint even if its peers also fail, honoring Retry-After.
  *  - With `chainId`, an endpoint's network is rechecked every `recheckMs`.
  *    One on another network is dropped for good: a testnet node must
  *    never vouch for a mainnet payment.
@@ -224,22 +233,37 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
   if (!Number.isSafeInteger(recheckMs) || recheckMs < 0 || recheckMs > 60_000) throw new TypeError("recheckMs must be between 0 and 60000");
   if (maxHeadAgeMs !== null && (!Number.isSafeInteger(maxHeadAgeMs) || maxHeadAgeMs <= 0)) throw new TypeError("maxHeadAgeMs must be a positive integer or null");
   if (!Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0) throw new TypeError("maxClockSkewMs must be a nonnegative integer");
-  const endpoint = (url, archiveOnly) => ({ url, archiveOnly, client: createNearRpc({ url, fetch, timeoutMs }),
-    checkedAt: null, headAt: null, checking: null, finalAnchor: null, finalChecking: null, wrongChain: false, downUntil: 0 });
+  if (!Number.isSafeInteger(cooldownMs) || cooldownMs < 0) throw new TypeError("cooldownMs must be a nonnegative integer");
+  const endpoint = (url, archiveOnly) => ({ url, archiveOnly, client: createNearRpc({ url, fetch, timeoutMs, now }),
+    checkedAt: null, headAt: null, checking: null, finalAnchor: null, finalChecking: null, wrongChain: false, downUntil: 0, limitedUntil: 0 });
   const primaryPeers = list.map(url => endpoint(url, false));
   const archivePeers = archive.map(url => endpoint(url, true));
   const host = (url) => { try { return new URL(url).host; } catch { return "rpc"; } };
   let nextStart = 0;
   let latestFinal = null;
   const freshness = () => ({ now: now(), maxHeadAgeMs, maxClockSkewMs });
+  function limited(until) {
+    return new NearError("RPC_HTTP", "NEAR RPC rate limit is still in effect",
+      { data: { status: 429, retryAfterMs: Math.max(0, until - now()) } });
+  }
   async function request(ep, method, params, opts, beforeDispatch) {
     if (minIntervalMs) {
       const at = Math.max(now(), nextStart), delay = at - now();
       nextStart = at + minIntervalMs; // reserve before awaiting: concurrent callers share the budget
       if (delay > 0) await pause(delay);
     }
+    // A sibling request can report the endpoint while this one is queued.
+    if (ep.wrongChain) throw new NearError("RPC_WRONG_NETWORK", "NEAR RPC changed network");
+    if (ep.limitedUntil > now()) throw limited(ep.limitedUntil);
     beforeDispatch?.();
-    return ep.client.call(method, params, opts);
+    try {
+      return await ep.client.call(method, params, opts);
+    } catch (error) {
+      if (error?.code === "RPC_HTTP" && error.data?.status === 429) {
+        ep.limitedUntil = Math.max(ep.limitedUntil, now() + Math.max(cooldownMs, error.data.retryAfterMs ?? 0));
+      }
+      throw error;
+    }
   }
 
   function markWrong(ep, got) {
@@ -248,6 +272,9 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
   }
 
   function checkStatus(ep, status) {
+    if (chainId && (typeof status?.chain_id !== "string" || !status.chain_id.trim())) {
+      throw new NearError("RPC_BAD_RESPONSE", "NEAR RPC status omitted its network");
+    }
     if (chainId && status.chain_id !== chainId) {
       markWrong(ep, status.chain_id);
       throw new NearError("RPC_WRONG_NETWORK", "NEAR RPC changed network");
@@ -308,8 +335,10 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
     const usable = (history ? [...primaryPeers, ...archivePeers] : primaryPeers).filter(ep => !ep.wrongChain);
     const archiveAvailable = lookup && usable.some(ep => ep.archiveOnly);
     const t = now();
-    const order = [...usable.filter(ep => ep.downUntil <= t), ...usable.filter(ep => ep.downUntil > t)];
-    if (!order.length) throw new NearError("RPC_WRONG_NETWORK", `no NEAR RPC endpoint is on ${chainId}`);
+    if (!usable.length) throw new NearError("RPC_WRONG_NETWORK", `no NEAR RPC endpoint is on ${chainId}`);
+    const ready = usable.filter(ep => ep.limitedUntil <= t);
+    if (!ready.length) throw limited(Math.min(...usable.map(ep => ep.limitedUntil)));
+    const order = [...ready.filter(ep => ep.downUntil <= t), ...ready.filter(ep => ep.downUntil > t)];
     let lastErr = null;
     for (const ep of order) {
       if (ep.wrongChain) continue;
@@ -351,7 +380,7 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
             ep.finalAnchor = latestFinal;
           }
         }
-        ep.downUntil = 0;
+        if (ep.downUntil <= t) ep.downUntil = 0;
         return result;
       } catch (e) {
         if (e?.code === "RPC_WRONG_NETWORK" && ep.wrongChain) continue;
@@ -372,7 +401,7 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
         const status = e?.data?.status;
         const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? ` ${status}` : "";
         if (ep.downUntil <= now() && order.length > 1) log(`NEAR RPC ${host(ep.url)} failed (${e.code}${httpStatus}); trying the next endpoint`);
-        ep.downUntil = now() + cooldownMs;
+        ep.downUntil = Math.max(ep.downUntil, now() + cooldownMs);
       }
     }
     if (lastErr) throw lastErr;

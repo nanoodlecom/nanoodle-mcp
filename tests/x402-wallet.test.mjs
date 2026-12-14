@@ -1765,3 +1765,59 @@ test("the actual funded service acknowledges the operator token only after its p
   const exited = new Promise(resolve => w.child.once("exit", (code, signal) => resolve({ code, signal })));
   w.child.kill("SIGTERM"); assert.deepEqual(await exited, { code: 0, signal: null }, w.stderr());
 });
+
+test("the verified wallet routes around a hung, oversized or failed account endpoint until it requalifies", async () => {
+  for (const failure of ["oversized", "stall", "gateway", "refusal"]) {
+    const mock = fakeRpc();
+    let at = 1_000, broken = true, attempts = 0, canceled = false;
+    const wallet = createNanoWallet({ secretKey: SECRET, rpcUrl: "https://unstable,https://b,https://c", verifyRpcReads: true,
+      protectTransfers: true, requireFunding: true, rpcTimeoutMs: 100, now: () => at,
+      fetch: async (url, init) => {
+        if (url === "https://unstable" && JSON.parse(init.body).action === "account_info") {
+          attempts++;
+          if (broken) {
+            if (failure === "gateway") return new Response("bad gateway", { status: 502 });
+            return new Response(new ReadableStream({
+              start(c) { c.enqueue(new Uint8Array(failure === "stall" ? 1 : 4 * 1024 * 1024 + 1)); },
+              cancel() { canceled = true; },
+            }), failure === "refusal" ? { status: 429, headers: { "retry-after": "90" } } : {});
+          }
+        }
+        return mock.fetch(url, init);
+      } });
+    const keepAlive = setTimeout(() => {}, 5_000);
+    let report;
+    try { report = await wallet.ops.fundingReport(); }
+    finally { clearTimeout(keepAlive); }
+    assert.equal(report.nanoRpc.networkPeers, 2, failure);
+    assert.equal(report.nanoRpc.readablePeers, 2, failure);
+    assert.deepEqual(report.nanoRpc.cooldowns, failure === "refusal" ? [{ peer: 0, until: 91_000 }] : []);
+    if (failure !== "gateway") assert.equal(canceled, true, failure);
+    broken = false;
+    await wallet.ops.rpc({ action: "account_info", account: ADDRESS });
+    assert.equal(attempts, 1);
+    at += failure === "refusal" ? 90_000 : 5_000;
+    await wallet.ops.rpc({ action: "account_info", account: ADDRESS });
+    assert.equal(attempts, 2);
+    assert.equal(mock.state.processed.length, 0);
+  }
+});
+
+test("an oversized response to a Nano publish is settled by frontier without resubmitting", async () => {
+  let sent, publishes = 0, cancelled = false;
+  const mock = fakeRpc({
+    process: body => {
+      publishes++;
+      sent = body.block;
+      return new Response(new ReadableStream({
+        start(c) { c.enqueue(new Uint8Array(4 * 1024 * 1024 + 1)); },
+        cancel() { cancelled = true; },
+      }));
+    },
+    account_info: (_b, _s, reply) => reply({ frontier: sent ? hashBlock(sent) : FRONTIER, balance: BALANCE, representative: ADDRESS }),
+  });
+  const wallet = createNanoWallet({ secretKey: SECRET, rpcUrl: "https://primary,https://other", fetch: mock.fetch });
+  await wallet.payment(invoice());
+  assert.equal(publishes, 1);
+  assert.equal(cancelled, true);
+});

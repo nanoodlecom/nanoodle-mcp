@@ -17,7 +17,7 @@ import { paymentLiabilities, nearLiquidityChecks, nanoLiquidityCheck, paidNearRu
   marketRunFunding, recentPaidWorkflowFailures } from "../src/operational-state.mjs";
 import { findUnrecordedNanoPayments, nanoWatchDemand, NANO_SCAN_GRACE_MS } from "../src/operational-nano-watch.mjs";
 import { completeAnchoredNanoHistory, NANO_HISTORY_PAGE, NANO_RECEIVABLE_COUNT } from "../src/nano-payment-history.mjs";
-import { base58Encode, base58Decode, createNearRpc, loadNearSigner, checkUsdcMerchant, parseNearToYocto, USDC_CONTRACTS } from "../src/near/index.mjs";
+import { base58Encode, base58Decode, createNearRpcPool, loadNearSigner, checkUsdcMerchant, parseNearToYocto, USDC_CONTRACTS } from "../src/near/index.mjs";
 import { readNearPaymentReceipts, readNearReceiptTransaction } from "../src/near/watch.mjs";
 import { hasUnverifiedNearPaymentClaim, SETTLED_NEAR_QUOTE_RETENTION_MS } from "../src/near/ledger.mjs";
 import { assertFreshBlock, nearBlockIdentity } from "../src/near/freshness.mjs";
@@ -491,7 +491,8 @@ export async function runOperationalCheck(config, deps = {}) {
     return Object.fromEntries(["near", "usdc"].map(asset => [asset, heldNearQuoteAmounts(quotes, asset, checkedAt, RETAIN_NEAR_QUOTE_MS, { coveredThroughMs })]));
   }, ["near", "usdc"]);
   let mediaRetentionMs;
-  const runtimeFunding = await check("runtime-funding", async () => {
+  function readRuntimeFunding(initial) {
+    let cooldowns = [];
     const value = read(join(config.outDir, "funding-health.json"));
     need(value?.v === 1, "funding-report-missing");
     const observedAt = now(), checkedAt = Date.parse(value.checkedAt), age = observedAt - checkedAt;
@@ -500,13 +501,14 @@ export async function runOperationalCheck(config, deps = {}) {
         && (rpc.cooldowns !== undefined || rpc.configuration !== undefined)) {
       need(rpc.configuration === rpcPeerSetId(peerUrls), "nano-peer-configuration-mismatch");
       try {
-        nanoCooldowns = selectRpcCooldowns(rpc.cooldowns, peerUrls.length, Math.min(checkedAt, observedAt))
+        cooldowns = selectRpcCooldowns(rpc.cooldowns, peerUrls.length, Math.min(checkedAt, observedAt))
           .filter(item => item.until > observedAt);
+        if (initial) nanoCooldowns = cooldowns;
       }
       catch { need(false, "nano-cooldown-observation-invalid"); }
     }
     need(Number.isFinite(age) && age < FUNDING_REPORT_MAX_AGE_MS && age >= -30_000, "funding-report-stale");
-    mediaRetentionMs = value.mediaRetentionMs;
+    if (initial) mediaRetentionMs = value.mediaRetentionMs;
     if (value.ok === false && Object.hasOwn(value, "code")) throw new CheckError(fundingReportFailure(value.code));
     need(value.protectTransfers === true && (providerUsesWallet ? value.enforced === true : value.creatorReservations === true),
       "funding-not-enforced");
@@ -543,16 +545,46 @@ export async function runOperationalCheck(config, deps = {}) {
       const { inUse, requestsPerMinute, coldPaymentScanRequests: reportedCost } = rpc.standby ?? {};
       need(typeof inUse === "boolean" && requestsPerMinute === config.nanoStandby.requestsPerMinute
         && (reportedCost === undefined || reportedCost === NANO_COLD_STANDBY_SCAN_REQUESTS)
-        && (!inUse || (rpc.readablePeers === 2 && !nanoCooldowns.some(item => item.peer === peerUrls.length - 1))), "nano-standby-observation-invalid");
+        && (!inUse || (rpc.readablePeers === 2 && !cooldowns.some(item => item.peer === peerUrls.length - 1))), "nano-standby-observation-invalid");
       if (reportedCost !== undefined) coldPaymentScanRequests = reportedCost;
-      if (inUse) standbyCheckpoint = checkpoint.confirmed;
+      if (initial && inUse) standbyCheckpoint = checkpoint.confirmed;
     }
     const pause = selectFundingPause(value.pause, Math.min(now(), checkedAt));
     const expiresAt = Math.min(checkedAt + FUNDING_REPORT_MAX_AGE_MS, rpc.lastReadAt + FUNDING_REPORT_MAX_AGE_MS,
       rpc.fundingEvidenceExpiresAt ?? Infinity);
-    return { availableRaw, expiresAt, checkpoint, coldPaymentScanRequests, trustOwnedPrimary: rpc.ownedPrimaryInUse !== undefined,
+    // Bind an optional later observation to all inputs used by the rest of
+    // this pass. This private data must never reach the public status file.
+    const binding = structuredClone({ process: value.process, checkpoint, configuration: rpc.configuration,
+      owned: rpc.ownedPrimaryInUse, standby: rpc.standby, cooldowns, minimum, limit, mediaRetentionMs: value.mediaRetentionMs,
+      balance: value.balanceRaw, liabilities: value.liabilitiesRaw, reserved: value.reservedRaw,
+      activeRuns: value.activeRuns, oldestStartedAt: value.oldestStartedAt });
+    return { availableRaw, expiresAt, checkedAt, lastReadAt: rpc.lastReadAt, binding,
+      checkpoint, coldPaymentScanRequests, trustOwnedPrimary: rpc.ownedPrimaryInUse !== undefined,
       fundingPause: pause?.recoveredAt != null ? pause : null };
-  });
+  }
+  let runtimeFunding = await check("runtime-funding", () => readRuntimeFunding(true));
+  let refreshedFunding = false;
+  function freshFunding(at) {
+    if (!runtimeFunding) return false;
+    if (at < runtimeFunding.expiresAt) return true;
+    if (refreshedFunding) return false;
+    refreshedFunding = true;
+    // Other probes can outlast the original proof. Re-read the local file
+    // once, without using a standby request or extending an old chain read.
+    // A different writer, checkpoint, policy or reservation needs a new pass.
+    const { process: writer, configuration } = runtimeFunding.binding;
+    if (!Number.isSafeInteger(writer?.pid) || writer.pid < 1 || !Number.isSafeInteger(writer.uid) || writer.uid < 0
+        || !/^[1-9]\d*$/.test(writer.startTicks) || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(writer.bootId)
+        || !configuration) return false;
+    try {
+      const next = readRuntimeFunding(false);
+      if (next.checkedAt <= runtimeFunding.checkedAt || next.checkedAt > at
+          || next.lastReadAt <= runtimeFunding.lastReadAt || next.lastReadAt > next.checkedAt
+          || next.expiresAt <= at || !isDeepStrictEqual(runtimeFunding.binding, next.binding)) return false;
+      runtimeFunding = next;
+      return true;
+    } catch { return false; }
+  }
   if (state && mediaRetentionMs !== undefined) await check("retained-paid-media", () => {
     need(Number.isFinite(mediaRetentionMs) && mediaRetentionMs >= 0, "paid-media-retention-invalid");
     const bases = [config.site, config.nanoSite].map(site => site.replace(/\/+$/, "") + "/out/");
@@ -609,14 +641,17 @@ export async function runOperationalCheck(config, deps = {}) {
     let observation;
     await check(`nano-node-${index}`, async () => {
       need(!nanoCooldowns.some(item => item.peer === index), "nano-rpc-rate-limited");
-      checkNanoGenesis(await nanoRpc(url, { action: "block_info", hash: NANO_GENESIS, json_block: "true" }));
-      const info = await nanoRpc(url, { action: "account_info", account: config.nanoAddress, representative: "true", include_confirmed: "true", receivable: "true" });
+      // Share a deadline across the whole peer proof, including its body.
+      const deadline = AbortSignal.timeout(config.timeoutMs || 12_000);
+      const rpc = body => nanoRpc(url, body, deadline);
+      checkNanoGenesis(await rpc({ action: "block_info", hash: NANO_GENESIS, json_block: "true" }));
+      const info = await rpc({ action: "account_info", account: config.nanoAddress, representative: "true", include_confirmed: "true", receivable: "true" });
       const view = nanoAccountView(info, checkAddress);
       // Keep a valid account observation for detecting a conflicting view
       // even if this peer cannot prove the earlier block.
       observation = { info, peer: index, view, witnessed: false };
       if (nanoAnchor && view.confirmedHeight > nanoAnchorHeight) {
-        const block = await nanoRpc(url, { action: "block_info", hash: nanoAnchor.hash, json_block: "true" });
+        const block = await rpc({ action: "block_info", hash: nanoAnchor.hash, json_block: "true" });
         need(matchesNanoConfirmedBlock(block, { account: config.nanoAddress, anchor: nanoAnchor, hashBlock }),
           "nano-confirmed-checkpoint-unverified");
       }
@@ -769,7 +804,9 @@ export async function runOperationalCheck(config, deps = {}) {
       "nano-confirmed-payment-unrecorded");
   }, ["nano"]);
   const nearNodes = (await Promise.all(config.nearRpcUrls.map((url, index) => check(`near-node-${index}`, async () => {
-    const rpc = createNearRpc({ url, fetch: request, timeoutMs: config.timeoutMs || 12_000 });
+    // Keep peers independent for comparison and honor a refusal throughout
+    // this check, even if a later stage tries the same peer.
+    const rpc = createNearRpcPool({ urls: [url], fetch: request, timeoutMs: config.timeoutMs || 12_000, now });
     const status = await rpc.status();
     need(status.chain_id === config.network, "near-wrong-network");
     need(status.sync_info?.syncing === false, "near-node-syncing");
@@ -1019,11 +1056,11 @@ export async function runOperationalCheck(config, deps = {}) {
   if (runtimeFunding && rates) await check("nano-unreserved-liquidity", () => {
     // The runtime already accounts for live reservations and liabilities. The
     // on-disk accounting above remains independent so neither counts them twice.
-    need(now() < runtimeFunding.expiresAt, "nano-read-guard-stale");
+    need(freshFunding(now()), "nano-read-guard-stale");
     const minimumUsd = parseUsdNano(providerReserveUsd), rateUsd = parseUsdNano(rates.xnoUsd);
     need(runtimeFunding.availableRaw * rateUsd >= minimumUsd * RAW_PER_XNO, "nano-pool-insufficient-after-reservations");
   }, []);
-  const hasCapitalEvidence = () => state && nano && (rates || !providerUsesWallet) && runtimeFunding && now() < runtimeFunding.expiresAt;
+  const hasCapitalEvidence = () => state && nano && (rates || !providerUsesWallet) && freshFunding(now());
   function hasCapital(requiredRaw, market = null) {
     if (runtimeFunding.availableRaw < requiredRaw + (market?.waitingRaw ?? 0n)) return false;
     const liabilities = { ...state.liabilities, nanoRaw: state.liabilities.nanoRaw + requiredRaw,
@@ -1131,12 +1168,43 @@ export async function runOperationalCheck(config, deps = {}) {
       const funding = await readNearTransferFunding({ rpc: near.rpc, network: config.network, accountId, publicKey, amountYocto, now });
       need(funding.sufficient, "near-canary-payer-insufficient");
     }, []);
+    // Retry only the individual read that lost its transport. A returned
+    // permission, token metadata or registration is always authoritative.
+    // Replacements must have passed the network/overlap tests above and must
+    // answer at the chosen finalized block, even if their own head was lower.
+    async function merchantQuery(method, params) {
+      need(method === "query" && params.finality === "final", "probe-action-forbidden");
+      const { finality, ...query } = params;
+      const stage = params.request_type === "view_access_key" ? "access-key"
+        : params.method_name === "ft_metadata" ? "token-metadata" : "token-registration";
+      let last;
+      for (const peer of [near, ...nearNodes.filter(node => node !== near)]) {
+        try {
+          if (peer === near) return await peer.rpc.call(method, params);
+          assertFreshBlock(near.block, { now: now() });
+          const result = await peer.rpc.call(method, { ...query, block_id: near.identity.hash });
+          assertFreshBlock(near.block, { now: now() });
+          need(result.block_hash === near.identity.hash && result.block_height === near.identity.height,
+            "near-merchant-checkpoint-disagrees");
+          return result;
+        } catch (error) {
+          const status = error?.data?.status;
+          if (error?.code !== "RPC_TIMEOUT" && !(error?.code === "RPC_HTTP"
+            && (status == null || status === 408 || status === 429 || status >= 500))) throw error;
+          last = error;
+          checks.push({ stage: `near-${stage}-peer-${peer.index}`, ok: false, code: safeCode(error), domains: [] });
+        }
+      }
+      throw last;
+    }
     await check("near-refund-authority", async () => {
-      const key = await near.rpc.viewAccessKey({ accountId: config.merchant, publicKey: config.nearPublicKey });
+      const key = await merchantQuery("query", { request_type: "view_access_key", finality: "final",
+        account_id: config.merchant, public_key: config.nearPublicKey });
       need(key.permission === "FullAccess", "near-refund-key-not-authorized");
     }, ["near", "usdc"]);
     const tokenContract = USDC_CONTRACTS[config.network];
-    await check("usdc-receive-registration", () => checkUsdcMerchant({ rpc: near.rpc, network: config.network, merchantId: config.merchant }), ["usdc"]);
+    await check("usdc-receive-registration", () => checkUsdcMerchant({ rpc: { call: merchantQuery },
+      network: config.network, merchantId: config.merchant }), ["usdc"]);
     const readFunding = (node, finalizedBlock) => readNearFunding({
       rpc: node.rpc, network: config.network, accountId: config.merchant, publicKey: config.nearPublicKey,
       tokenContract, optionalTokenBalance: true, finalizedBlock, now,
@@ -1397,7 +1465,7 @@ export async function runOperationalCheck(config, deps = {}) {
   }
   const finishedAt = now();
   if (runtimeFunding) await check("nano-funding-evidence-freshness", () => {
-    need(runtimeFunding.expiresAt > finishedAt, "nano-read-guard-stale");
+    need(freshFunding(finishedAt), "nano-read-guard-stale");
   });
   return finishOperationalReport(config.stateDir, checks.sort((a, b) => a.stage.localeCompare(b.stage)), finishedAt,
     { fundingPause: runtimeFunding?.fundingPause, nearBackfilling: watcherHealth?.backfilling, nanoLedgerSync,

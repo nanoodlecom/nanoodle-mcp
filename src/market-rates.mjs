@@ -1,6 +1,7 @@
 import { parseUsdNano } from "./usd.mjs";
 import { readOperatorJson } from "./operator-file.mjs";
 import { writePrivateStateSync } from "./private-state.mjs";
+import { readBoundedText } from "./bounded-response.mjs";
 
 export const COINGECKO_RATES_URL = "https://api.coingecko.com/api/v3/simple/price?ids=near,nano&vs_currencies=usd&include_last_updated_at=true";
 const KRAKEN_TRADES = "https://api.kraken.com/0/public/Trades";
@@ -95,10 +96,14 @@ function marketRate(price, timestampSeconds, source) {
 }
 
 async function readMarket(fetch, url, timeoutMs) {
+  const signal = AbortSignal.timeout(timeoutMs);
   const response = await fetch(url, { headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
-  if (!response.ok) throw new Error(`market feed answered HTTP ${response.status}`);
-  return JSON.parse(await response.text(), (key, value, context) =>
+    signal, redirect: "error" });
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {});
+    throw new Error(`market feed answered HTTP ${response.status}`);
+  }
+  return JSON.parse(await readBoundedText(response, 1024 * 1024, signal), (key, value, context) =>
     (key === "usd" || key === "price") && typeof value === "number" ? context?.source ?? value : value);
 }
 

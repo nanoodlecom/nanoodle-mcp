@@ -48,6 +48,7 @@ import { isNanoHistoryHash, isNanoHistoryHeight, NANO_LATE_WATCH_MS, NANO_PAYMEN
   checkedAnchoredNanoHistory, nanoHistoryKind, nanoQuoteNeedsHistory, readNanoPaymentHistory } from "./nano-payment-history.mjs";
 import { gateNanoTransferClaims, nanoGateTransferId } from "./nano-transfer-journal.mjs";
 import { NANO_STANDBY_BUDGET_MS } from "./nano-read-pool.mjs";
+import { readBoundedText } from "./bounded-response.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
@@ -133,21 +134,23 @@ const ORACLE_MODELS = ["glm-5.2", "glm-5.3"];
  * payments at. Returns that exact pair { usdNano, raw }. The probe invoice is
  * never paid; it expires on their side. The signal bounds the probe request.
  */
-export async function probeX402Pair({ fetch, url, signal }) {
+export async function probeX402Pair({ fetch, url, signal = AbortSignal.timeout(8_000) }) {
   let r;
   for (const model of ORACLE_MODELS) {
     r = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-x402": "true" },
       body: JSON.stringify({ model, max_tokens: 256, messages: [{ role: "user", content: "x402 rate probe" }] }),
-      ...(signal ? { signal } : {}),
+      signal, redirect: "error",
     });
     // A retired model may reject the request before the provider issues a quote.
+    if (r.status === 402) break;
+    r.body?.cancel().catch(() => {});
     if (![400, 404, 410].includes(r.status)) break;
-    await r.body?.cancel();
   }
   if (r.status !== 402) throw new Error(`expected 402 from x402 probe, got HTTP ${r.status}`);
-  const body = await r.json();
+  const body = r.body === undefined && !r.text ? await r.json()
+    : JSON.parse(await readBoundedText(r, 1024 * 1024, signal));
   // Extract the pair straight off the wire, before anything Number()s it —
   // amountUsd is a decimal string in the payload and we keep it exact.
   const pay = body && body.payment;
@@ -961,7 +964,7 @@ export function createChargeGate({
       } catch (error) {
         // Keep finding already-issued payments when the standby has enough
         // budget to corroborate receivables but cannot also read history.
-        if (!existingPayments || error?.code !== "NANO_RPC_STANDBY_BUDGET") throw error;
+        if (!existingPayments || error?.code !== "NANO_RPC_STANDBY_BUDGET" || error.receivableUnavailable) throw error;
       }
     }
     const receivable = await ops.rpc({ action: "receivable", account: address, count: String(RECEIVABLE_COUNT), threshold: "1",
@@ -1169,6 +1172,13 @@ export function createChargeGate({
       if (stopped || !anyWatchable()) return;
       // With a live websocket the poll is only a safety net — relax it.
       let delay = wsConnected ? Math.max(pollMs, 5000) : pollMs;
+      // After expiry, keep detecting late deposits for the full hour. A
+      // verified scan makes several requests per node, so leave room for
+      // active work. A fresh quote interrupts this timer via watchNow().
+      if (verifyPaymentReads && !anyPending() && !historyScan.backfill && !restoredStateNeedsWrite
+          && !persistenceFailed && !owed.some(o => !o.held) && ![...quotes.values()].some(q => q.depositPending)) {
+        delay = Math.max(delay, 20_000);
+      }
       // Only back off the tick when a scan actually failed. Owed-only ticks keep
       // the base cadence on purpose: with the RPC skipped above they are a local
       // array check costing nothing, so there is no reason to slow the retry.
