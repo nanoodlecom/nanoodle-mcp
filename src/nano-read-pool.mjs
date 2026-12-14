@@ -265,7 +265,11 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         if (existingPayments && standby.requestsPerMinute >= NANO_COLD_STANDBY_SCAN_REQUESTS) {
           paymentWindowPriorityUntil = at + 2 * NANO_STANDBY_BUDGET_MS;
         }
-        throw standbyBudgetExhausted();
+        // If even receivable + account_info cannot fit, an immediate
+        // fallback would only repeat the whole primary fan-out.
+        const error = standbyBudgetExhausted();
+        if (!standbyBudgetAvailable(at, 2 + Number(!proved))) error.receivableUnavailable = true;
+        throw error;
       }
       if (!proved) await proveNetwork(standbyUrl);
       return hasProof(standbyUrl) ? read() : null;

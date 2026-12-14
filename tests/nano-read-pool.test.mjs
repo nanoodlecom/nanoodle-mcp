@@ -851,3 +851,16 @@ test("a broken block lookup cannot turn one peer's missing answer into proof of 
   delete w.peers[0].blocks[SEND];
   await assert.rejects(w.pool.block({ action: "block_info", hash: SEND }), { authoritative: true });
 });
+
+test("standby budget errors distinguish a possible smaller receivable scan from a futile retry", async () => {
+  for (const budget of [3, 4]) {
+    const w = world(2, budget);
+    w.peers[1].down = true;
+    if (budget === 4) await w.pool.read(receivable);
+    const before = w.calls.length;
+    await assert.rejects(w.pool.readPaymentWindow({ existingPayments: true }),
+      e => e.code === "NANO_RPC_STANDBY_BUDGET" && Boolean(e.receivableUnavailable) === (budget === 4));
+    assert.equal(w.calls.slice(before).filter(c => c.base === w.peers[2].base).length, 0);
+    if (budget === 3) assert.deepEqual(await w.pool.read(receivable), { blocks: "" });
+  }
+});

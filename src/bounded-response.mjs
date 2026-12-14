@@ -14,7 +14,7 @@ export async function readBoundedBody(response, maxBytes, signal) {
       signal?.throwIfAborted();
       if (done) return bytes.subarray(0, length);
       const needed = length + value.byteLength;
-      if (needed > maxBytes) throw new RangeError("response-too-large");
+      if (needed > maxBytes) throw new RangeError("probe-response-too-large");
       // Bound allocation even for millions of tiny chunks.
       if (needed > bytes.length) {
         const next = new Uint8Array(Math.min(maxBytes, Math.max(needed, bytes.length * 2)));
@@ -38,7 +38,7 @@ export async function readBoundedText(response, maxBytes, signal) {
   if (response.body === undefined) {
     const text = await response.text();
     signal?.throwIfAborted();
-    if (Buffer.byteLength(text) > maxBytes) throw new RangeError("response-too-large");
+    if (Buffer.byteLength(text) > maxBytes) throw new RangeError("probe-response-too-large");
     return text;
   }
   return new TextDecoder().decode(await readBoundedBody(response, maxBytes, signal));
