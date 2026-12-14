@@ -864,3 +864,41 @@ test("standby budget errors distinguish a possible smaller receivable scan from 
     if (budget === 3) assert.deepEqual(await w.pool.read(receivable), { blocks: "" });
   }
 });
+
+test("starting a new verified scan near the proof deadline refreshes both primaries without spending standby quota", async () => {
+  const w = world(2, 4);
+  const history = { account: ACCOUNT, previous: OTHER, history: [
+    { hash: w.peers[0].info.confirmed_frontier, type: "state", subtype: "epoch", confirmed: "true", height: "10", previous: OTHER },
+  ] };
+  await w.pool.read(info);
+  w.tick(29_500);
+  w.calls.length = 0;
+  w.peers[0].historyRead = () => { w.tick(800); return history; };
+  w.peers[1].history = history;
+  const result = await w.pool.readPaymentWindow({ existingPayments: true });
+  assert.deepEqual(result.history, history);
+  assert.equal(w.pool.status().readablePeers, 2);
+  assert.equal(w.calls.filter(c => c.action === "block_info").length, 2);
+  assert.equal(w.calls.some(c => c.base === w.peers[2].base), false);
+});
+
+test("renewing primary proofs shares the lookup and never extends trust on a refusal or an expired scan", async () => {
+  const w = world(2);
+  await w.pool.read(info);
+  w.tick(29_000);
+  w.calls.length = 0;
+  w.peers[0].network = false;
+  const failed = await Promise.allSettled([w.pool.readFundingInfo(), w.pool.read(info)]);
+  for (const item of failed) {
+    assert.equal(item.status, "rejected");
+    assert.equal(item.reason.code, "NANO_RPC_NETWORK_QUORUM");
+  }
+  assert.equal(w.calls.filter(c => c.action === "block_info").length, 2);
+  assert.equal(w.calls.some(c => c.action === "account_info"), false);
+  w.peers[0].network = true;
+  w.tick(5_001);
+  await w.pool.read(info);
+  w.peers[0].accountRead = () => { w.tick(30_000); return w.peers[0].info; };
+  await assert.rejects(w.pool.read(info), { code: "NANO_RPC_READ_QUORUM" });
+  assert.equal(w.pool.status().readablePeers, 0);
+});

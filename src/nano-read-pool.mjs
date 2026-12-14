@@ -14,6 +14,7 @@ const HASH = /^[A-F0-9]{64}$/i, U128 = (1n << 128n) - 1n;
 const MAX_CONFIRMED_HEIGHT_LAG = 2n;
 export const NANO_STANDBY_BUDGET_MS = 60_000;
 export const NANO_FUNDING_EVIDENCE_MS = 30_000;
+export const NANO_READ_TIMEOUT_MS = 2_500;
 const fail = (code, message = "Nano RPC peers cannot provide a consistent current account view") => Object.assign(Error(message), { code });
 const unprovenCheckpoint = () => fail("NANO_RPC_CHECKPOINT_UNPROVEN", "Nano startup checkpoint lacks two confirmed peer views");
 const conflictingCheckpoint = () => fail("NANO_RPC_CHECKPOINT_CONFLICT", "Nano peers disagree with the startup checkpoint or latest confirmed head");
@@ -236,10 +237,14 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
     cooldowns.set(base, { until: Math.max(prior?.until ?? 0, now() + Math.max(fallback, hint)), failures });
     networks.set(base, { ok: false, at: now() });
   }
+  // A payment scan reads receivables, account info and history in sequence.
+  // Leave time for those calls before starting a new read. Do not extend the
+  // actual deadline or spend the standby's fixed request budget early.
+  const renewPrimaryAfter = networkTtlMs - Math.min(networkTtlMs / 3, 3 * NANO_READ_TIMEOUT_MS);
   async function proveNetwork(base) {
     if (requestBlocked(base)) return;
     const prior = networks.get(base);
-    if (prior?.ok && !expired(prior.at, networkTtlMs)) return;
+    if (prior?.ok && !expired(prior.at, base === standbyUrl ? networkTtlMs : renewPrimaryAfter)) return;
     try { checkNanoGenesis(await readRpc({ action: "block_info", hash: NANO_GENESIS, json_block: "true" }, base)); networks.set(base, { ok: true, at: now() }); }
     catch (error) { recordFailure(base, error); networks.set(base, { ok: false, at: now() }); }
   }

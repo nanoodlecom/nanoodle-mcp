@@ -32,6 +32,7 @@ const reportFailureCodes = new Set([
 ]);
 export const fundingReportFailure = code => reportFailureCodes.has(code) ? code : "funding-state-unavailable";
 export const FUNDING_REPORT_MAX_AGE_MS = 60_000;
+export const FUNDING_REPORT_INTERVAL_MS = 5_000;
 
 export function selectFundingPause(pause, now) {
   const { lastFailedAt, recoveredAt, code } = pause ?? {};
@@ -45,7 +46,7 @@ export function selectFundingPause(pause, now) {
 /** Private telemetry, never financial authority. Snapshot only reads chain and
  * live reservation state; this timer signs nothing and runs no models/work. */
 export async function startFundingReport({ outDir, snapshot, sources, rpcStatus = null, writerProtection = null,
-  durableState = null, mediaRetentionMs, intervalMs = 5_000, now = Date.now, monotonicNow = () => performance.now(), log = () => {} }) {
+  durableState = null, mediaRetentionMs, intervalMs = FUNDING_REPORT_INTERVAL_MS, now = Date.now, monotonicNow = () => performance.now(), log = () => {} }) {
   const runTimeoutMs = hostedRunTimeout();
   const identity = maintenanceProcessIdentity();
   const file = join(outDir, "funding-health.json"), temporary = file + ".tmp";

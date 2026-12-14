@@ -114,7 +114,7 @@ function fakeRegistry({ author = null, onCall } = {}) {
 }
 
 function makeGate(chain, { usd = 0.05, registry, now, monotonicNow, waitMs = 300, pollMs = 10, usage,
-  xnoUsd = 1.0, fetch, stateFile, fundRun, canQuote, canFundQuote, verifyPaymentReads, maintenance } = {}) {
+  xnoUsd = 1.0, fetch, stateFile, fundRun, canQuote, canFundQuote, verifyPaymentReads, maintenance, wsUrl, log } = {}) {
   const gate = createChargeGate({
     address: GATE_ADDR,
     ops: chain.ops,
@@ -128,7 +128,7 @@ function makeGate(chain, { usd = 0.05, registry, now, monotonicNow, waitMs = 300
     now, monotonicNow,
     fetch,
     stateFile,
-    fundRun, canQuote, canFundQuote, verifyPaymentReads, maintenance,
+    fundRun, canQuote, canFundQuote, verifyPaymentReads, maintenance, wsUrl, log,
   });
   return gate;
 }
@@ -3970,7 +3970,7 @@ test("the x402 probe cancels failed and oversized bodies without following redir
   }
 });
 
-test("verified late-only scans leave room for providers and a fresh quote interrupts the slow timer", async t => {
+function verifiedWatcher(t) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const chain = fakeChain(), registry = fakeRegistry(), head = "A".repeat(64);
   let now = 2_000_000, scans = 0;
@@ -3986,26 +3986,73 @@ test("verified late-only scans leave room for providers and a fresh quote interr
   const { callTool } = gate.wrapRegistry(registry);
   const quote = async Text => argOf(await callTool({ name: "poster", arguments: { Text } }));
   const advance = async ms => { now += ms; t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  return { gate, chain, quote, advance, get count() { return scans; } };
+}
+
+test("verified late-only scans leave room for providers and a fresh quote interrupts the slow timer", async t => {
+  const w = verifiedWatcher(t);
+  const { gate, chain, quote, advance } = w;
   const old = await quote("old");
   await advance(0);
-  const first = scans;
+  const first = w.count;
   await advance(1_000);
-  assert.equal(scans, first + 1, "pending quotes keep their active cadence");
+  assert.equal(w.count, first + 1, "pending quotes keep their active cadence");
   await advance(16 * 60_000);
   assert.equal(gate.quote(old.paymentId).status, "expired");
-  const expired = scans;
+  const expired = w.count;
   await advance(19_999);
-  assert.equal(scans, expired);
+  assert.equal(w.count, expired);
   await advance(1);
-  assert.equal(scans, expired + 1);
+  assert.equal(w.count, expired + 1);
   const fresh = await quote("fresh");
   await advance(0);
-  assert.equal(scans, expired + 2);
+  assert.equal(w.count, expired + 2);
   assert.equal(gate.quote(fresh.paymentId).status, "pending");
   chain.state.receivable["D".repeat(64)] = { amount: old.amountRaw, source: PAYER };
   await advance(1_000);
-  assert.equal(scans, expired + 3);
+  assert.equal(w.count, expired + 3);
   assert.deepEqual(chain.state.transfers, [{ to: PAYER, amountRaw: old.amountRaw, describe: "refunded" }]);
+});
+
+test("verified polls stay quick at both ends of a quote and make fewer scans in between", async t => {
+  const w = verifiedWatcher(t);
+  const original = await w.quote("steady");
+  await w.advance(0);
+  const start = w.count;
+  for (let i = 0; i < 20; i++) await w.advance(1_000);
+  assert.equal(w.count, start + 20);
+  for (let i = 0; i < 172; i++) {
+    const before = w.count;
+    await w.advance(4_999);
+    assert.equal(w.count, before);
+    await w.advance(1);
+    assert.equal(w.count, before + 1);
+  }
+  assert.equal(w.count, start + 192);
+  for (let i = 0; i < 19; i++) await w.advance(1_000);
+  assert.equal(w.count, start + 211);
+  w.chain.state.receivable["B".repeat(64)] = { amount: original.amountRaw, source: PAYER };
+  await w.advance(1_000);
+  assert.equal(w.gate.quote(original.paymentId).status, "paid");
+  assert.equal(w.count, start + 212);
+});
+
+test("verified polls catch a mid-quote deposit and a new quote interrupts the slower watch", async t => {
+  const w = verifiedWatcher(t);
+  const old = await w.quote("first");
+  await w.advance(0);
+  await w.advance(21_000);
+  const before = w.count;
+  await w.advance(4_999);
+  assert.equal(w.count, before);
+  w.chain.state.receivable["B".repeat(64)] = { amount: old.amountRaw, source: PAYER };
+  const fresh = await w.quote("second");
+  await w.advance(0);
+  assert.equal(w.count, before + 1);
+  assert.equal(w.gate.quote(old.paymentId).status, "paid");
+  assert.equal(w.gate.quote(fresh.paymentId).status, "pending");
+  await w.advance(1_000);
+  assert.equal(w.count, before + 2, "new quote brings back immediate scans");
 });
 
 test("an exhausted standby skips unproductive retries without treating the missed scan as a payment proof", async t => {
@@ -4032,4 +4079,97 @@ test("an exhausted standby skips unproductive retries without treating the misse
   assert.equal((await request("second")).isError, true);
   assert.equal(gate.quote(initial.paymentId).status, "pending");
   assert.equal(fallback, 0);
+});
+
+function mockPaymentSockets(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+  const sockets = [], logs = [];
+  let ms = 0;
+  class Socket {
+    constructor() { sockets.push(this); }
+    send(text) { this.sent = JSON.parse(text); }
+    close() { this.closed = true; }
+    confirm(quote, overrides = {}) {
+      this.onmessage({ data: JSON.stringify({ topic: "confirmation", message: {
+        amount: quote.amountRaw, hash: "A".repeat(64),
+        block: { subtype: "send", account: PAYER, link_as_account: GATE_ADDR }, ...overrides,
+      } }) });
+    }
+  }
+  Object.defineProperty(globalThis, "WebSocket", { value: Socket, configurable: true });
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, "WebSocket", saved);
+    else delete globalThis.WebSocket;
+  });
+  const opts = { wsUrl: "wss://push.test/?api_key=private-fixture", log: line => logs.push(line),
+    pollMs: 1_000, monotonicNow: () => ms };
+  const advance = async n => { ms += n; t.mock.timers.tick(n); await new Promise(setImmediate); };
+  return { opts, sockets, logs, advance };
+}
+
+test("Nano websocket starts for restored quotes after the operator reopens, without a new customer", async t => {
+  const w = await gateMaintenance(t);
+  const dir = await mkdtemp(join(tmpdir(), "nano-push-restart-")), stateFile = join(dir, "gate.json");
+  const registry = fakeRegistry(), chain = fakeChain();
+  let gate = makeGate(chain, { registry, stateFile });
+  t.after(async () => { await gate.stop(); await rm(dir, { recursive: true }); });
+  const quote = argOf(await gate.wrapRegistry(registry).callTool({ name: "poster", arguments: { Text: "restored" } }));
+  await gate.stop();
+  await w.pause();
+  const { opts, sockets, advance } = mockPaymentSockets(t);
+  gate = makeGate(chain, { registry, stateFile, maintenance: w.maintenance, ...opts });
+  await advance(0);
+  await advance(1_000);
+  assert.equal(sockets.length, 0);
+  await w.unpause();
+  await advance(1_000);
+  assert.equal(sockets.length, 1);
+  sockets[0].onopen();
+  assert.deepEqual(sockets[0].sent.options.accounts, [GATE_ADDR]);
+  assert.equal(gate.quote(quote.paymentId).status, "pending");
+});
+
+test("Nano websocket times out, handles failed subscriptions and ignores stale callbacks and incomplete confirmations", async t => {
+  const { opts, sockets, logs, advance } = mockPaymentSockets(t);
+  const registry = fakeRegistry(), chain = fakeChain(), events = [];
+  const gate = makeGate(chain, { registry, ...opts, usage: event => events.push(event) });
+  t.after(() => gate.stop());
+  const quote = argOf(await gate.wrapRegistry(registry).callTool({ name: "poster", arguments: { Text: "push" } }));
+  await advance(0);
+  const [stalled] = sockets;
+  await advance(10_000);
+  assert.equal(stalled.closed, true);
+  await advance(9_000);
+  assert.equal(sockets.length, 1);
+  await advance(1_000);
+  const broken = sockets[1];
+  broken.send = () => { throw Error("subscription error private-fixture"); };
+  broken.onopen();
+  assert.equal(broken.closed, true);
+  await advance(10_000);
+  assert.equal(sockets.length, 3);
+  const live = sockets[2];
+  live.onopen();
+  stalled.onopen();
+  broken.onclose();
+  stalled.confirm(quote);
+  live.onmessage({ data: "{" });
+  live.confirm(quote, { hash: "invalid" });
+  live.confirm(quote, { amount: [quote.amountRaw] });
+  live.confirm(quote, { block: { subtype: "send", link_as_account: GATE_ADDR } });
+  await advance(10_000);
+  assert.equal(sockets.length, 3);
+  assert.equal(gate.quote(quote.paymentId).status, "pending");
+  live.confirm(quote);
+  live.confirm(quote);
+  await advance(0);
+  assert.equal(gate.quote(quote.paymentId).status, "paid");
+  assert.deepEqual(events, ["quote", "paid"]);
+  assert.doesNotMatch(logs.join(" "), /private-fixture/);
+  await gate.stop();
+  assert.equal(live.closed, true);
+  live.onerror();
+  await advance(60_000);
+  assert.equal(sockets.length, 3);
 });

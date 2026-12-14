@@ -38,7 +38,7 @@ import {
 export { computeWork, createBlock, deriveAddress, derivePublicKey, hashBlock };
 import { redactUrl } from "./redact.mjs";
 import { createRunFunding, FundingError } from "./run-funding.mjs";
-import { createNanoReadPool, parseNanoRpcUrls } from "./nano-read-pool.mjs";
+import { createNanoReadPool, NANO_READ_TIMEOUT_MS, parseNanoRpcUrls } from "./nano-read-pool.mjs";
 import { createNanoCheckpointStore } from "./nano-checkpoint-store.mjs";
 import { rpcRetryAfterMs } from "./rpc-backoff.mjs";
 import { readBoundedText } from "./bounded-response.mjs";
@@ -228,7 +228,7 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, workUrl
       if (restartFloors.length) verifiedFloor = checkpoint;
       else checkpointStore.save(checkpoint);
     } : null,
-    rpc: (body, base) => rpcOnce(body, base, { signal: AbortSignal.timeout(Math.min(rpcTimeoutMs, 2500)) }),
+    rpc: (body, base) => rpcOnce(body, base, { signal: AbortSignal.timeout(Math.min(rpcTimeoutMs, NANO_READ_TIMEOUT_MS)) }),
   }) : null;
 
   async function qualifyRestartFloor() {

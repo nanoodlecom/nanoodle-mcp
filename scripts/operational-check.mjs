@@ -6,6 +6,7 @@ import { readFileSync, mkdirSync, mkdtempSync, chmodSync, lstatSync, statfsSync,
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
 import { createHash } from "node:crypto";
 import { PrivateStateDurabilityError, syncPrivateStateParentSync, writePrivateStateSync } from "../src/private-state.mjs";
 import { hostname } from "node:os";
@@ -39,10 +40,10 @@ import { marketNeedUsd } from "../src/market/runner.mjs";
 import { computePrice, priceSavedWorkflow } from "../src/tools.mjs";
 import { DEFAULT_HOSTED_RUN_MS } from "../src/hosted-run.mjs";
 import { MEDIA_EXTS } from "../src/sweep.mjs";
-import { NANO_COLD_STANDBY_SCAN_REQUESTS, NANO_LEGACY_COLD_STANDBY_SCAN_REQUESTS, NANO_FUNDING_EVIDENCE_MS, NANO_GENESIS, checkNanoGenesis, matchesNanoConfirmedBlock, nanoAccountView, nanoStandbyConfig,
+import { NANO_READ_TIMEOUT_MS, NANO_COLD_STANDBY_SCAN_REQUESTS, NANO_LEGACY_COLD_STANDBY_SCAN_REQUESTS, NANO_FUNDING_EVIDENCE_MS, NANO_GENESIS, checkNanoGenesis, matchesNanoConfirmedBlock, nanoAccountView, nanoStandbyConfig,
   qualifyNanoAccountViews, checkedReceivable, assertDistinctNanoRpcPeers, nanoOwnedPrimary, parseNanoRpcUrls } from "../src/nano-read-pool.mjs";
 import { selectNanoCheckpoint } from "../src/nano-checkpoint.mjs";
-import { FUNDING_REPORT_MAX_AGE_MS, fundingReportFailure, selectFundingPause } from "../src/funding-report.mjs";
+import { FUNDING_REPORT_INTERVAL_MS, FUNDING_REPORT_MAX_AGE_MS, fundingReportFailure, selectFundingPause } from "../src/funding-report.mjs";
 import { nearFundingNeed, nearRefundClaims, nearRefundFinalHeight, readNearFunding, readNearTransferFunding } from "../src/near/funding.mjs";
 import { RAW_PER_XNO, parseSpreadBps, spreadPair } from "../src/near/rates.mjs";
 import { exactUsd } from "../src/custom-workflow.mjs";
@@ -318,6 +319,28 @@ export function finishOperationalReport(stateDir, checks, now = Date.now(), {
   // The separate alert user needs to read it, without access to app secrets.
   chmodSync(latest, 0o644);
   return report;
+}
+
+// A five-minute check can start during a single rejected standby read.
+// Give the wallet one refresh cycle before sampling any ledgers. This sample
+// only controls timing. The full check always reads and validates live state,
+// including the pause history, and never grants a checkout lease.
+export async function runScheduledOperationalCheck(config, deps = {}) {
+  if (config.nanoStandby) {
+    try {
+      const first = (deps.readJson || readJson)(join(config.outDir, "funding-health.json"));
+      const at = (deps.now || Date.now)(), checkedAt = Date.parse(first.checkedAt);
+      const pause = selectFundingPause(first.pause, at);
+      const left = FUNDING_REPORT_INTERVAL_MS + NANO_READ_TIMEOUT_MS - (at - checkedAt);
+      if (first.v === 1 && first.ok === false && first.code === "nano-rpc-standby-budget"
+          && pause?.code === first.code && pause.lastFailedAt === checkedAt && pause.recoveredAt === null
+          && checkedAt <= at && left > 0
+          && first.nanoRpc?.configuration === rpcPeerSetId([...config.nanoRpcUrls, config.nanoStandby.url])) {
+        await (deps.delay || sleep)(left);
+      }
+    } catch { /* Missing or malformed state goes directly to the authoritative checks. */ }
+  }
+  return runOperationalCheck(config, deps);
 }
 
 export async function runOperationalCheck(config, deps = {}) {
@@ -1502,7 +1525,7 @@ if (import.meta.main) {
   try {
     const config = await productionConfig();
     await waitForRecentAppStart(config);
-    report = await runOperationalCheck(config);
+    report = await runScheduledOperationalCheck(config);
   }
   catch {
     report = finishOperationalReport(process.env.OPERATIONAL_CHECK_STATE_DIR || "/var/lib/nanoodle-operational-check",

@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { hashBlock } from "nanocurrency";
-import { runOperationalCheck, finishOperationalReport, isMarketWorkerAlive } from "../scripts/operational-check.mjs";
+import { runOperationalCheck, runScheduledOperationalCheck, finishOperationalReport, isMarketWorkerAlive } from "../scripts/operational-check.mjs";
 import { deliverAlerts, EMBER, failureEvent } from "../scripts/near-alert.mjs";
 import { NANO_GENESIS_HASH, NANO_GENESIS_REPLY, nanoAccountInfo } from "./fixtures/nano-protocol.mjs";
 import { nearProtocol } from "./fixtures/near-fees.mjs";
@@ -3117,5 +3117,48 @@ test("merchant probes survive transport failures only on peers proving the selec
       assert.equal(keyProbe(calls.at(-1).body?.params), true, "no more traffic after the first 429");
     }
     assert.doesNotMatch(JSON.stringify(report), /PRIVATE_HTTP_ERROR|near-0\.example/);
+  }
+});
+
+test("the scheduled check samples all state after one recent standby pause and still reports any ongoing failure", async t => {
+  for (const mode of ["recovered", "ongoing", "underfunded", "lost-peer", "stale", "storage", "policy", "unknown-pause"]) {
+    const f = fixture();
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    const url = "https://standby.example";
+    f.config.nanoStandby = { url, requestsPerMinute: 4 };
+    const path = "/state/funding-health.json";
+    const live = f.states[path], configuration = rpcPeerSetId([...f.config.nanoRpcUrls, url]);
+    const lastFailedAt = NOW - (mode === "stale" ? 10_000 : 2_000);
+    const code = mode === "storage" ? "funding-storage-unavailable" : "nano-rpc-standby-budget";
+    const pause = { code, lastFailedAt, recoveredAt: null };
+    const failed = { v: 1, ok: false, checkedAt: new Date(lastFailedAt).toISOString(), code,
+      nanoRpc: { configuration: mode === "policy" ? "f".repeat(64) : configuration, configuredPeers: 3, cooldowns: [] },
+      ...(mode === "unknown-pause" ? {} : { pause }) };
+    Object.assign(live.nanoRpc, { configuration, configuredPeers: 3, cooldowns: [],
+      standby: { inUse: false, requestsPerMinute: 4, coldPaymentScanRequests: 4 } });
+    f.states[path] = failed;
+    const delays = [];
+    let clock = NOW;
+    f.deps.now = () => clock;
+    f.deps.delay = async ms => {
+      assert.equal(f.calls.length, 0);
+      delays.push(ms);
+      clock += ms;
+      if (mode === "ongoing") return;
+      f.states[path] = live;
+      live.checkedAt = new Date(clock).toISOString();
+      live.nanoRpc.lastReadAt = clock;
+      live.pause = { ...pause, recoveredAt: clock };
+      if (mode === "underfunded") live.balanceRaw = "0";
+      if (mode === "lost-peer") live.nanoRpc.readablePeers = 1;
+    };
+    const report = await runScheduledOperationalCheck(f.config, f.deps);
+    assert.deepEqual(delays, ["stale", "storage", "policy", "unknown-pause"].includes(mode) ? [] : [5_500], mode);
+    const ready = mode === "recovered";
+    assert.deepEqual(report.admission, { nano: ready, near: ready, usdc: ready, market: ready }, mode);
+    if (ready) assert.deepEqual(report.fundingPause, { ...pause, recoveredAt: clock });
+    else assert.equal(report.fundingPause, undefined);
+    assert.ok(!f.calls.some(c => c.url.hostname === "standby.example"));
+    assert.doesNotMatch(JSON.stringify(report), /standby\.example/);
   }
 });

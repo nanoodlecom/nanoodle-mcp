@@ -62,8 +62,12 @@ create a second vote. Distinct URLs still require independently operated nodes.
 Each endpoint must expose the confirmed mainnet genesis block and modern
 `account_info` fields, including current and confirmed frontier, height, balance,
 representative and `confirmed_receivable`. Network identity expires after
-30 seconds and is rechecked. Read requests, including their bodies, have a
-2.5-second limit per request, with shorter configured limits still in effect.
+30 seconds. Each read, including its response body, has a 2.5-second limit
+or the configured timeout, whichever is shorter. A primary peer renews its
+network proof before a read with 7.5 seconds or less left on that proof.
+This allows time to read receivables, account information and history in
+sequence. A failed renewal excludes that peer. The original expiry still
+applies to in-flight reads. Standby requests keep their existing budget.
 The wallet stops reading after 4 MiB of decoded data. A failed account
 transport sets the peer aside for five seconds and requires a new genesis
 proof. A damaged response after publication goes through outcome recovery.
@@ -94,9 +98,12 @@ An unavailable quorum pauses new spending rather than treating an outage as an
 empty account. This is a freshness check over trusted RPCs, not a Byzantine
 consensus protocol or a guarantee when all configured nodes are frozen together.
 
-When a verified watcher has only expired quotes left, it polls at most once
-every 20 seconds for late deposits. A new quote starts a scan immediately.
-Outstanding refunds and history backfills keep their own retry schedules.
+A new quote starts a scan immediately. The verified watcher keeps its usual
+poll interval for the first and last 20 seconds of each pending quote.
+Between those windows it waits five seconds between successful scans, or
+longer if configured. With only expired quotes it waits at least 20 seconds
+between scans for late deposits. Outstanding refunds, history backfills and
+failed scans keep their own retry schedules.
 
 Receivable scans request confirmed sends only. A short complete pending page
 must agree with that peer's atomic confirmed pending total. History scans expose
@@ -120,6 +127,13 @@ health fail and pause new quotes. The existing five-minute readiness monitor
 checks runtime enforcement as well as each peer's mainnet identity and confirmed
 account view. It performs no inference, work generation, signing or publication.
 No endpoint URLs or credentials are included in that report.
+
+When a scheduled check starts during a newly reported standby budget pause,
+it allows one funding refresh before sampling the ledgers. The wait ends
+7.5 seconds after the failed observation. The service keeps its normal
+admission rules throughout. The monitor then performs the complete check
+against current state. A recovered pause remains in the report and alert
+history. An ongoing pause still closes all affected lanes.
 
 Private funding telemetry additionally selects a configuration digest and
 cooldown peer indices/deadlines. The monitor verifies that the digest matches its
