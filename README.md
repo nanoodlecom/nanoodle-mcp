@@ -1442,8 +1442,17 @@ and never appear on stdout.
 ## Hosted page design
 
 The [brand guide](https://branding.nanoodle.com/) covers the editor and the
-hosted workflow pages. The network menu and social card come from kit 1.1.0.
-Keep the existing 1.0.0 font, wordmark and token paths available for cached pages.
+hosted workflow pages. Use kit 1.2.0 for the network menu, connector,
+media symbols and illustrations. Keep the older 1.0.0 fonts, wordmark
+and tokens and the 1.1.0 menu available for cached pages.
+
+Nano, NEAR with USDC, and Creators each have a matching social card.
+Use the generic `/og.jpg` on self-hosted servers and when USDC is disabled.
+The illustration and all six workflow symbols load from the server’s own
+`assets/brand/nanoodle-v1.2.0/` directory. A label stays readable even
+if an icon fails to load.
+
+
 Rebuild just the NEAR site after editing its browser code with
 `npm run build:near-wallet -- --site-only`. Run
 `node --test tests/brand-surfaces.test.mjs` to check the local assets, setup

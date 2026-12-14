@@ -1,7 +1,8 @@
 export const NANOODLE_BRAND = "/brand/nanoodle-v1.0.0";
+export const IDENTITY = "/brand/nanoodle-v1.2.0";
 export const NANO_BRAND_HEAD =
   `<link rel="stylesheet" href="${NANOODLE_BRAND}/tokens/tokens.css"><link rel="stylesheet" href="${NANOODLE_BRAND}/fonts/fonts.css">`;
-export const NANO_CONNECTOR = `<img src="${NANOODLE_BRAND}/assets/connector.png" alt="" width="26" height="26">`;
+export const NANO_CONNECTOR = `<img src="${IDENTITY}/connector.png" alt="" width="26" height="26">`;
 export const NANO_WORDMARK = `<img class="product-wordmark" src="${NANOODLE_BRAND}/assets/wordmark-gradient.svg" width="8727" height="1517" alt="nanoodle">`;
 export const NANO_SURFACE_CSS = `
   :root {
@@ -24,13 +25,42 @@ export const NANO_PORT_CSS = `
   .chip.k-video{--port:var(--nano-color-video-port)}
   .chip.k-audio{--port:var(--nano-color-audio-port)}
   .chip.k-model3d{--port:var(--nano-color-model3d-port)}
-  .chip[class*="k-"]{background:color-mix(in srgb,var(--port,var(--muted)) 14%,var(--card));color:var(--port,var(--muted))}
+  .chip[class*="k-"]{display:inline-flex;align-items:center;gap:.38em;max-width:100%;white-space:normal;overflow-wrap:anywhere;background:color-mix(in srgb,var(--port,var(--muted)) 11%,var(--card));color:var(--fg)}
+  .chip.k-text{--symbol:url("${IDENTITY}/type-text.svg")}
+  .chip.k-llm{--symbol:url("${IDENTITY}/llm.svg")}
+  .chip.k-image{--symbol:url("${IDENTITY}/type-image.svg")}
+  .chip.k-video{--symbol:url("${IDENTITY}/type-video.svg")}
+  .chip.k-audio{--symbol:url("${IDENTITY}/type-audio.svg")}
+  .chip.k-model3d{--symbol:url("${IDENTITY}/type-model3d.svg")}
+  .chip:is(.k-text,.k-image,.k-audio,.k-video,.k-model3d,.k-llm)::before{content:"";width:1.25em;height:1.25em;background:var(--symbol) center/contain no-repeat;flex:none}
 `;
 
 // The bar is additive. Existing versioned token and font URLs stay immutable.
-export const PRODUCT_BAR = "/brand/nanoodle-v1.1.0/product-bar.css";
+export const PRODUCT_BAR = IDENTITY + "/product-bar.css";
 export const PRODUCT_HEAD = NANO_BRAND_HEAD + `<link rel="stylesheet" href="${PRODUCT_BAR}">`;
-export const MCP_CARD_ALT = "Nanoodle MCP. Connect your agent to a workflow. Five colored noodles link matching ports.";
+
+// Keep the generic card for custom deployments and for networks that have
+// different payment options. Each public destination has one descriptive card.
+const shareCards = {
+  mcp: ["/og.jpg", "Nanoodle MCP. Connect your agent. Five noodles weave between inputs and media symbols."],
+  nano: [IDENTITY + "/nano-social.jpg", "Nanoodle MCP. Run workflows with Nano. A terminal connects to five media types."],
+  near: [IDENTITY + "/near-pay-social.jpg", "Nanoodle MCP. Run workflows with NEAR or USDC. An agent and a browser connect to five media types."],
+  creators: [IDENTITY + "/creators-social.jpg", "Nanoodle Creators. Host a workflow. Share a link. One workflow connects to a browser and an agent."],
+};
+const esc = value => String(value).replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+
+export function previewTags(origin, key) {
+  const [path, alt] = shareCards[key];
+  const url = esc(origin + path);
+  return `<meta property="og:image" content="${url}"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">` +
+    `<meta property="og:image:alt" content="${esc(alt)}"><meta name="twitter:card" content="summary_large_image">` +
+    `<meta name="twitter:image" content="${url}"><meta name="twitter:image:alt" content="${esc(alt)}">`;
+}
+
+export function routeArt(key) {
+  const [name, width, height] = {nano:["agent",600,420], near:["agent-browser",600,420], creators:["publish",574,400]}[key];
+  return `<img class="route-art" src="${IDENTITY}/${name}.svg" width="${width}" height="${height}" alt="">`;
+}
 
 export function productBar(active, current = "page", usdc = true) {
   // The Nano edge rewrites absolute upstream URLs to the Nano origin for
@@ -52,6 +82,14 @@ export function productBar(active, current = "page", usdc = true) {
 export const MCP_LANDING_CSS = `
   main:has(>.nano-bar){max-width:66rem;padding:0 clamp(1rem,3.3vw,2rem) 2.5rem}
   .agent-intro{text-align:center;padding:clamp(2.15rem,5vw,3.5rem) 0 1.85rem}
+  .agent-intro:has(.route-art){display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);align-items:center;column-gap:clamp(1rem,4vw,3rem);padding:clamp(2.25rem,5vw,4rem) 0}
+  .agent-intro .route-art{grid-column:2;grid-row:1 / span 4;place-self:center;width:100%;height:auto}
+  .agent-intro:has(.route-art) :is(.eyebrow,h1,.sub){text-align:left;margin-inline:0}
+  .agent-intro:has(.route-art) .sub{margin-bottom:0;text-wrap:pretty}
+  .agent-intro:has(.route-art) :is(.hero-links,.intro-actions){justify-content:flex-start}
+  .agent-intro:has(.route-art) h1 span{display:block;text-wrap:balance}
+  .agent-intro:has(.route-art) h1{font-size:clamp(2.3rem,5.05vw,3.45rem);text-wrap:wrap}
+  .agent-intro:has(.route-art) + .agent-connect{max-width:none}
   .agent-intro .eyebrow{font:400 .8rem/1.5 var(--nano-font-mono);letter-spacing:.085em;margin:0 0 1rem}
   .agent-intro h1{font-size:clamp(2.35rem,5.2vw,3.75rem);line-height:1.1;letter-spacing:-.025em;text-wrap:balance}
   .agent-intro h1 span{color:var(--nano-color-accent-ink)}
@@ -70,6 +108,16 @@ export const MCP_LANDING_CSS = `
   .agent-connect .copy-note{margin:.4rem 0 0;text-align:center;font-size:.85rem;color:var(--muted)}
   .agent-connect .copy-note:empty{margin:0}
   .agent-connect .form-help{color:var(--muted);font-size:.85rem;line-height:1.65;text-align:center;margin:.7rem 0}
+  @media(max-width:48rem){
+    .agent-intro:has(.route-art){grid-template-columns:minmax(0,1fr) 28%;column-gap:.6rem;padding:1.65rem 0 2rem}
+    .agent-intro .route-art{grid-row:2}
+    .agent-intro:has(.route-art) :is(.eyebrow,.sub,.hero-links,.intro-actions){grid-column:1 / -1}
+    .agent-intro:has(.route-art) h1{font-size:clamp(1.78rem,6.6vw,2.85rem)}
+    .agent-intro:has(.route-art) #intro-title{font-size:clamp(1.52rem,6.15vw,2.85rem)}
+    .agent-intro:has(.route-art) .eyebrow{font-size:.75rem;letter-spacing:.055em;margin-bottom:.75rem}
+    .agent-intro:has(.route-art) .sub{margin-top:.9rem}
+    .agent-intro:has(.route-art) :is(.intro-actions,.hero-links){margin-top:1rem}
+  }
   @media(max-width:25rem){.agent-connect .connect-heading select{width:100%}}
   @media(max-width:32rem){
     .agent-intro .sub{font-size:.94rem}
