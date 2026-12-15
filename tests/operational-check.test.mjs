@@ -1564,6 +1564,39 @@ test("owned Nano ledger telemetry distinguishes missing blocks from delayed conf
   }
 });
 
+test("the read reserve only proves checkout alongside a matching current primary with full history", async t => {
+  for (const fault of ["none", "missing-primary", "invalid-history", "limited", "conflict", "pending"]) {
+    const f = fixture(({ url, body }) => {
+      if (url.hostname === "nano-0.example" || (url.hostname === "nano-1.example" && fault === "missing-primary")) {
+        return new Response(null, { status: 503 });
+      }
+      if (url.hostname === "nano-2.example") {
+        if (fault === "invalid-history" && body.action === "account_history") return Response.json({ history: [] });
+        if (fault === "conflict" && body.action === "account_info") return Response.json(nanoAccountInfo({ frontier: "B".repeat(64) }));
+        if (fault === "pending" && body.action === "account_info") return Response.json(nanoAccountInfo({
+          frontier: "A".repeat(64), balance: "10000000000000000000000000000000", pending: "1" }));
+      }
+      return null;
+    });
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    const reserve = "https://nano-2.example/rpc?key=PRIVATE_RESERVE", url = "https://standby.example";
+    f.config.nanoReserve = reserve;
+    f.config.nanoStandby = { url, requestsPerMinute: 4 };
+    Object.assign(f.states["/state/funding-health.json"].nanoRpc, { configuredPeers: 4,
+      configuration: rpcPeerSetId([...f.config.nanoRpcUrls, reserve, url]),
+      standby: { inUse: fault === "missing-primary", requestsPerMinute: 4, coldPaymentScanRequests: 4 },
+      cooldowns: fault === "limited" ? [{ peer: 2, until: NOW + 60_000 }] : [] });
+    const report = await runOperationalCheck(f.config, f.deps);
+    assert.equal(report.admission.nano, fault === "none", fault);
+    assert.equal(report.checks.find(c => c.stage === "nano-fallback-payment-reads").ok, fault === "none", fault);
+    if (fault === "none") assert.equal(report.nanoPaymentReadPeers, 2);
+    if (fault === "limited") assert.ok(f.calls.every(c => c.url.hostname !== "nano-2.example"));
+    if (fault === "missing-primary") assert.equal(report.admission.near, false);
+    assert.ok(f.calls.every(c => c.url.hostname !== "standby.example"));
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE_RESERVE|nano-2\.example/);
+  }
+});
+
 test("a runtime standby is recognized only with a fresh matching primary and without another standby request", async () => {
   for (const failure of [null, "matching-with-lagging-peer", "reused-funding", "expired-funding", "expired-during-check",
     "mismatch", "inactive", "digest", "quota", "initializing", "cooling"]) {

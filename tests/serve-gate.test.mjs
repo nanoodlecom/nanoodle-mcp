@@ -901,6 +901,23 @@ test("already-pocketed payments are found via account_history", async () => {
   assert.ok(!res.isError, JSON.stringify(res.content));
 });
 
+test("a rejected Nano quote logs only the allowlisted payment-read reason", async t => {
+  for (const code of ["NANO_RPC_STANDBY_BUDGET", "PRIVATE_RPC_DETAIL"]) {
+    const chain = fakeChain(), registry = fakeRegistry(), logs = [];
+    chain.ops.checkpoint = () => ({ confirmed: { hash: "A".repeat(64), blockCount: "1" } });
+    chain.ops.readPaymentWindow = async () => { throw Object.assign(Error("PRIVATE_RPC_BODY"), { code }); };
+    const gate = makeGate(chain, { registry, verifyPaymentReads: true, log: line => logs.push(line) });
+    t.after(() => gate.stop());
+    const result = await gate.wrapRegistry(registry).callTool({ name: "poster", arguments: { Text: "quote" } });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /Nothing was quoted or charged/);
+    const reason = code === "NANO_RPC_STANDBY_BUDGET" ? "nano-rpc-standby-budget" : "unverified";
+    assert.ok(logs.some(line => line.includes(`could not verify the payment reads (${reason})`)));
+    assert.doesNotMatch(JSON.stringify([logs, result]), /PRIVATE_RPC/);
+    assert.equal(chain.state.transfers.length, 0);
+  }
+});
+
 test("guarded Nano quotes share a read-only proof and stay unpublished until both reads recover", async t => {
   const chain = fakeChain(), registry = fakeRegistry();
   const dir = await mkdtemp(join(tmpdir(), "nano-quote-readiness-")), file = join(dir, "gate-state.json");

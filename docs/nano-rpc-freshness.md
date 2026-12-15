@@ -155,6 +155,30 @@ match the process, checkpoint, RPC policy and financial state, and pass all
 ordinary funding checks. This leaves the original expiry intact. Nano payment
 readiness still needs direct confirmation of the receivable and history reads.
 
+For an additional read-only provider, set `NANO_RPC_READ_RESERVE_URL` on
+both the hosted wallet and its readiness monitor. Use an independently
+operated HTTPS endpoint on a different hostname from every primary and
+the metered standby. Move it out of `NANO_RPC_URL` if already listed. Keep
+at least two ordinary endpoints and at most eight endpoints in total.
+Leave the setting unset to disable the reserve.
+
+The wallet tries the reserve when only one eligible primary can prove
+the account or payment window. It can also corroborate a block lookup.
+The reserve must prove mainnet and match the primary's entire account
+view. Payment detection needs both confirmed receivables and anchored
+history. A disagreement stops the read. When the reserve is unavailable
+the metered standby can still corroborate a primary within its budget.
+Neither read-only provider receives proof-of-work or publication requests.
+They cannot form a pair without a primary.
+
+The five-minute monitor independently probes the reserve, including its
+payment window. Allow for these requests and for repeated payment scans
+during an outage when choosing a provider. The reserve observes provider
+cooldowns. Adding it to an otherwise unchanged configuration preserves
+existing cooldown deadlines, including the standby's. The private report
+indexes the reserve after the primaries and before the metered standby.
+Checkout refusals log a fixed reason such as `nano-rpc-standby-budget`.
+
 For a standby on a separate provider, set both `NANO_RPC_STANDBY_URL` and
 `NANO_RPC_STANDBY_REQUESTS_PER_MINUTE`. Use two to seven primary peers and a
 standby on a different hostname. Set the budget from the provider's spare quota

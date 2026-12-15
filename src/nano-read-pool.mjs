@@ -23,7 +23,7 @@ const hash = value => typeof value === "string" && HASH.test(value) && !/^0+$/.t
 const raw = value => { if (typeof value !== "string" || !/^\d{1,39}$/.test(value) || BigInt(value) > U128) throw fail("NANO_RPC_BAD_VIEW"); return BigInt(value); };
 const yes = value => value === true || value === "true";
 const canonical = account => String(account || "").replace(/^xrb_/, "nano_");
-const sameAccountView = (a, b) => Object.keys(a).every(key => a[key] === b[key]);
+export const sameAccountView = (a, b) => Object.keys(a).every(key => a[key] === b[key]);
 
 export function parseNanoRpcUrls(value) {
   return value.split(",").map(url => url.trim().replace(/\/+$/, "")).filter(Boolean);
@@ -60,6 +60,24 @@ export function nanoOwnedPrimary(bases, enabled) {
     throw new TypeError("An owned Nano primary must use a Tailscale IPv4 address");
   }
   return bases[0];
+}
+
+// Optional, on-demand read witness. Keep it outside the normal fan-out:
+// probing a daily-quota provider on every scan exhausts it before an outage.
+export function nanoReserveConfig(bases, url) {
+  if (url === undefined) return null;
+  const base = String(url).trim().replace(/\/+$/, "");
+  const endpoint = URL.parse(base);
+  if (bases.length < 2 || bases.length >= 8 || endpoint?.protocol !== "https:"
+      || endpoint.username || endpoint.password || endpoint.hash || base.includes(",")) {
+    throw new TypeError("Nano read reserve requires a separate HTTPS endpoint and two to seven primary peers");
+  }
+  const host = address => address.hostname.replace(/\.$/, "");
+  for (const base of bases) {
+    const primary = URL.parse(base);
+    if (!primary || host(primary) === host(endpoint)) throw new TypeError("Nano read reserve must use a different hostname from all primary peers");
+  }
+  return base;
 }
 
 export function nanoStandbyConfig(bases, { url, requestsPerMinute } = {}) {
@@ -173,24 +191,30 @@ export function checkedHistory(value, checkAddress) {
 
 /** Read-only account ordering, shared by hosted wallet paths. No PoW, signing,
  * publication, inference or balance aggregation across different snapshots. */
-export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBlock, standby: standbyOptions, trustOwnedPrimary = false,
+export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBlock, standby: standbyOptions, reserveUrl, trustOwnedPrimary = false,
   persistConfirmed = null, previousFundingReport = null, now = Date.now, monotonicNow = () => performance.now(), networkTtlMs = 30_000 }) {
   assertDistinctNanoRpcPeers(bases);
   const ownedPrimary = nanoOwnedPrimary(bases, trustOwnedPrimary);
   const fallbackBases = ownedPrimary ? bases.slice(1) : bases;
   if (typeof checkAddress !== "function" || typeof hashBlock !== "function") throw new TypeError("Nano read pool needs wallet-owned address and hash validators");
-  const standby = nanoStandbyConfig(bases, standbyOptions), standbyUrl = standby?.url;
-  const allBases = standby ? [...bases, standbyUrl] : bases;
+  const reserve = nanoReserveConfig(bases, reserveUrl);
+  const direct = reserve ? [...bases, reserve] : bases;
+  const standby = nanoStandbyConfig(direct, standbyOptions), standbyUrl = standby?.url;
+  const allBases = standby ? [...direct, standbyUrl] : direct;
   const minimum = Math.min(2, bases.length), networks = new Map(), cooldowns = new Map(), laggingPeers = new Set();
   const configuration = rpcPeerSetId(allBases);
   const observedAt = Date.parse(previousFundingReport?.checkedAt);
   const priorRpc = previousFundingReport?.nanoRpc;
   const startedAt = now();
+  // Enabling the reserve inserts one peer before the metered standby. Preserve
+  // throttles only when the previous ordered configuration is known exactly.
+  const priorBases = reserve && priorRpc?.configuredPeers === allBases.length - 1
+    ? allBases.filter(base => base !== reserve) : allBases;
   if (previousFundingReport?.v === 1 && Number.isFinite(observedAt) && observedAt <= startedAt
-      && priorRpc?.configuration === configuration && priorRpc.configuredPeers === allBases.length) {
+      && priorRpc?.configuration === rpcPeerSetId(priorBases) && priorRpc.configuredPeers === priorBases.length) {
     try {
-      const saved = selectRpcCooldowns(priorRpc.cooldowns, allBases.length, observedAt);
-      for (const { peer, until } of saved) if (until > startedAt) cooldowns.set(allBases[peer], { until, failures: 1 });
+      const saved = selectRpcCooldowns(priorRpc.cooldowns, priorBases.length, observedAt);
+      for (const { peer, until } of saved) if (until > startedAt) cooldowns.set(priorBases[peer], { until, failures: 1 });
     } catch { /* Unusable advisory data confers no authority on any peer. */ }
   }
   let high = null, final = null, blocked = false, lastReadAt = null, readPeers = 0, preferred = [], inflightNetwork = null;
@@ -256,6 +280,12 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
     })().finally(() => { inflightNetwork = null; });
     return inflightNetwork;
   }
+  // Share only the network proof. Each caller still has to validate its own
+  // current account, receivables, and anchored history.
+  let reserveProof = null;
+  function proveReserve() {
+    return reserveProof ??= proveNetwork(reserve).finally(() => { reserveProof = null; });
+  }
   function withStandbyReads(requests, read, { existingPayments = false, background = false } = {}) {
     // A concurrent checkpoint or block lookup must not spend the account_info
     // request needed to validate a receivable or history page already in flight.
@@ -310,7 +340,8 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
     lastReadBases = rows.map(row => row.base);
     ownedPrimaryInUse = ownedPrimary !== null && best.base === ownedPrimary;
     standbyInUse = rows.some(r => r.base === standbyUrl);
-    preferred = rows.filter(r => r.base !== standbyUrl && r.view.height === v.height && r.view.pending === v.pending).map(r => r.base);
+    preferred = rows.filter(r => r.base !== standbyUrl && r.base !== reserve
+      && r.view.height === v.height && r.view.pending === v.pending).map(r => r.base);
     standbyAccountEvidence = standbyInUse ? { base: preferred[0], view: v, monotonicAt: monotonicNow() } : null;
     return best;
   }
@@ -383,7 +414,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         let data = body.action === "account_info" ? null : await readRpc({ ...body, ...(body.action === "receivable" ? { include_only_confirmed: "true" } : {}) }, base);
         const info = await readRpc(infoRequest(), base), view = nanoAccountView(info, checkAddress);
         const row = { base, info, view };
-        if (base !== standbyUrl && base !== ownedPrimary) primaryViews.push(row);
+        if (base !== standbyUrl && base !== reserve && base !== ownedPrimary) primaryViews.push(row);
         if (body.action === "receivable") data = checkedReceivable(data, body, view, checkAddress);
         // The standby has a fixed RPC budget for a cold scan.
         const historyProof = { rpc: base === standbyUrl ? null : request => readRpc(request, base), checkAddress, hashBlock };
@@ -442,7 +473,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
       errors.length = 0;
     }
     const eligible = await networkBases();
-    if (eligible.length < minimum && (!standby || eligible.length !== 1)) {
+    if (eligible.length < minimum && ((!standby && !reserve) || eligible.length !== 1)) {
       readPeers = 0; throw ownedError ?? fail("NANO_RPC_NETWORK_QUORUM");
     }
     const replies = (await Promise.all(eligible.map(readPeer))).filter(row => row && hasProof(row.base));
@@ -474,13 +505,13 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
       const verified = floor ? await anchoredRows(valid, floor) : valid;
       return result(select(verified), verified, minimum);
     }
-    // An account quorum can still lack payment history. In that case try
-    // the standby alongside the one current peer that proved a full window.
-    const paymentPeers = paymentWindow && standby && rows.length >= minimum
+    // An account quorum can still lack payment history. Pair a read-only
+    // witness with the one current primary that proved the full window.
+    const paymentPeers = paymentWindow && (standby || reserve) && rows.length >= minimum
       ? rows.filter(row => row.history && row.view.confirmedHeight === latestConfirmed?.confirmedHeight) : [];
     const replacingHistoryPeer = paymentPeers.length === 1;
     const standbyPrimary = rows.length === 1 ? rows[0] : replacingHistoryPeer ? paymentPeers[0] : null;
-    if (standbyPrimary && standby && !blocked) {
+    if (standbyPrimary && (standby || reserve) && !blocked) {
       const { base, view: primary } = standbyPrimary;
       // An invalid history or receivable response does not erase a valid,
       // competing account view the primary returned during that request.
@@ -498,20 +529,30 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
           return reused;
         }
       }
-      const readRequests = paymentWindow ? NANO_COLD_STANDBY_SCAN_REQUESTS - 1 : body.action === "account_info" ? 1 : 2;
-      const floor = anchor ?? (ownedPrimary ? currentAnchor(primary.confirmedHeight) : null);
-      const historicWitness = floor !== null && primary.confirmedHeight > BigInt(floor.blockCount);
-      const confirmed = await withStandbyReads(readRequests + Number(historicWitness), async () => {
-        if (!hasProof(base)) return null;
-        const other = await readPeer(standbyUrl);
-        if (!other || !hasProof(standbyUrl) || !hasProof(base)) return null;
+      async function corroborate(witness) {
+        if (!hasProof(base) || !hasProof(witness)) return null;
+        const other = await readPeer(witness);
+        if (!other || !hasProof(witness) || !hasProof(base)) return null;
         if (!sameAccountView(primary, other.view)) {
           if (replacingHistoryPeer) return null;
           readPeers = 0; throw fail("NANO_RPC_STANDBY_DISAGREES");
         }
-        if (replacingHistoryPeer && !other.history) return null;
+        // Try the metered standby when the reserve could confirm the
+        // account but could not corroborate the primary's history page.
+        if (!other.history && (replacingHistoryPeer || (witness === reserve && standby && standbyPrimary.history))) return null;
         return finish([standbyPrimary, other]);
-      }, { existingPayments, background }).catch(error => {
+      }
+      if (reserve) {
+        await proveReserve();
+        const confirmed = await corroborate(reserve);
+        if (confirmed) return confirmed;
+      }
+      if (!standby) return finish(rows);
+      const readRequests = paymentWindow ? NANO_COLD_STANDBY_SCAN_REQUESTS - 1 : body.action === "account_info" ? 1 : 2;
+      const floor = anchor ?? (ownedPrimary ? currentAnchor(primary.confirmedHeight) : null);
+      const historicWitness = floor !== null && primary.confirmedHeight > BigInt(floor.blockCount);
+      const confirmed = await withStandbyReads(readRequests + Number(historicWitness),
+        () => corroborate(standbyUrl), { existingPayments, background }).catch(error => {
         if (!replacingHistoryPeer || error?.code !== "NANO_RPC_STANDBY_BUDGET") throw error;
         return null; // The original account quorum can still prove receivables.
       });
@@ -539,7 +580,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
     const availableReads = Math.min(readPeers, lastReadBases.filter(availableProof).length);
     return { enforced: true, configuredPeers: allBases.length, minimumPeers: ownedPrimaryInUse ? 1 : minimum,
       readablePeers: standbyInUse && !hasStandbyQuorum() ? 0 : availableReads,
-      networkPeers: bases.filter(availableProof).length + Number(standbyInUse && hasStandbyQuorum()), lastReadAt,
+      networkPeers: direct.filter(availableProof).length + Number(standbyInUse && hasStandbyQuorum()), lastReadAt,
       configuration, cooldowns: allBases.flatMap((base, peer) => cooling(base) ? [{ peer, until: cooldowns.get(base).until }] : []),
       ...(ownedPrimary && { ownedPrimaryInUse }),
       ...(standby && { standby: { inUse: standbyInUse && hasStandbyQuorum(), requestsPerMinute: standby.requestsPerMinute,
@@ -583,7 +624,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         throw error;
       }
     },
-    isCooling: base => bases.includes(base) && requestBlocked(base),
+    isCooling: base => direct.includes(base) && requestBlocked(base),
     async block(body) {
       if (body.action !== "block_info" || !hash(body.hash)) throw fail("NANO_RPC_READ_ACTION");
       const found = [], missing = [];
@@ -617,7 +658,11 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
       if (!eligible) {
         const primary = await networkBases();
         eligible = primary;
-        if (primary.length === 1 && standby) {
+        if (primary.length === 1 && reserve) {
+          await proveReserve();
+          if (availableProof(reserve) && availableProof(primary[0])) eligible = [...primary, reserve];
+        }
+        if (eligible.length === 1 && standby) {
           // With both network proofs still fresh, a positive confirmation
           // already meets policy. Absence still needs the standby.
           const lookedUpPrimary = hasProof(standbyUrl);
@@ -667,7 +712,7 @@ export function createNanoReadPool({ bases, rpc, account, checkAddress, hashBloc
         if (!hasStandbyQuorum() || !validated.length) throw fail("NANO_RPC_NETWORK_QUORUM");
         return validated;
       }
-      if (ownedPrimary) {
+      if (ownedPrimary || lastReadBases.includes(reserve)) {
         if (readPeers < minimum || lastReadBases.filter(availableProof).length < minimum || !validated.length) {
           throw fail("NANO_RPC_NETWORK_QUORUM");
         }
