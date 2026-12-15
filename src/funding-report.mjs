@@ -30,6 +30,7 @@ const reportFailureCodes = new Set([
   "funding-storage-unavailable", "funding-report-stale", "nano-read-guard-unhealthy",
   ...readFailureCodes.values(),
 ]);
+export const nanoReadFailureCode = error => readFailureCodes.get(error?.code);
 export const fundingReportFailure = code => reportFailureCodes.has(code) ? code : "funding-state-unavailable";
 export const FUNDING_REPORT_MAX_AGE_MS = 60_000;
 export const FUNDING_REPORT_INTERVAL_MS = 5_000;
@@ -130,7 +131,7 @@ export async function startFundingReport({ outDir, snapshot, sources, rpcStatus 
           report.writerProtection = { enforced: true, requiredState: proof.requiredState };
         }
       } catch (error) {
-        report = { ok: false, code: fundingReportFailure(readFailureCodes.get(error?.code)) };
+        report = { ok: false, code: fundingReportFailure(nanoReadFailureCode(error)) };
         try {
           const rpc = rpcStatus?.();
           if (rpc && typeof rpc.configuration === "string" && /^[a-f0-9]{64}$/.test(rpc.configuration)) {

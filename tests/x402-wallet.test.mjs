@@ -368,6 +368,38 @@ test("guarded funded payments use the corroborated primary and leave the standby
   assert.doesNotMatch(JSON.stringify(state), /SYNTHETIC|standby\.example/);
 });
 
+test("a read reserve verifies a full checkout window but never gets work or a signed block", async () => {
+  const primary = "https://primary.example", throttled = "https://throttled.example";
+  const reserve = "https://reserve.example/rpc?key=PRIVATE_RESERVE", standby = "https://standby.example";
+  assert.throws(() => createNanoWallet({ secretKey: SECRET, rpcReserveUrl: reserve }), /requires verified reads/);
+  const mock = fakeRpc({ account_history: (body, state, reply) => reply(hostedWalletHistory(body, state, new Map())) });
+  const calls = [];
+  const wallet = createNanoWallet({ secretKey: SECRET, rpcUrl: [throttled, primary].join(","),
+    rpcReserveUrl: reserve, rpcStandby: { url: standby, requestsPerMinute: 4 }, verifyRpcReads: true,
+    requireFunding: true, protectTransfers: true, localWork: false,
+    fetch: async (url, init) => {
+      const { action } = JSON.parse(init.body);
+      calls.push({ action, url });
+      if (url === throttled) return new Response("", { status: 429, headers: { "retry-after": "3600" } });
+      return mock.fetch(url, init);
+    } });
+  const report = await wallet.ops.fundingReport();
+  assert.equal(report.nanoRpc.readablePeers, 2);
+  assert.equal(report.nanoRpc.standby.inUse, false);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_RESERVE|reserve\.example/);
+  const window = await wallet.ops.readPaymentWindow();
+  assert.equal(window.history.history[0].hash, FRONTIER);
+  assert.equal(mock.state.processed.length, 0);
+  await wallet.ops.withFunding({ id: "reserve-payment", maxUsd: 0.01, maxRaw: BigInt(AMOUNT) }, () => wallet.payment(invoice()));
+  assert.equal(calls.filter(call => call.url === throttled).length, 1);
+  assert.ok(calls.some(call => call.url === reserve && call.action === "account_history"));
+  assert.ok(calls.every(call => call.url !== standby));
+  assert.ok(calls.some(call => call.action === "work_generate"));
+  assert.deepEqual(calls.filter(call => call.action === "process"), [{ action: "process", url: primary }]);
+  assert.ok(calls.filter(call => call.action === "work_generate").every(call => call.url === primary));
+  assert.equal(BigInt(mock.state.balance), BigInt(BALANCE) - BigInt(AMOUNT));
+});
+
 test("an already funded run or journaled refund can pocket its deposit and send within four standby reads", async () => {
   for (const operation of ["run", "refund"]) {
     const primary = "https://owned.example", offline = "https://offline.example", standby = "https://standby.example";

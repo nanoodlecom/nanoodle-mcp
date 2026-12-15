@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createBlock, checkAddress, hashBlock } from "nanocurrency";
-import { createNanoReadPool, nanoOwnedPrimary, nanoStandbyConfig, NANO_COLD_STANDBY_SCAN_REQUESTS } from "../src/nano-read-pool.mjs";
+import { createNanoReadPool, nanoOwnedPrimary, nanoStandbyConfig, nanoReserveConfig, NANO_COLD_STANDBY_SCAN_REQUESTS } from "../src/nano-read-pool.mjs";
 import { rpcPeerSetId } from "../src/rpc-backoff.mjs";
 import { NANO_GENESIS_HASH, NANO_GENESIS_REPLY, nanoAccountInfo } from "./fixtures/nano-protocol.mjs";
 
@@ -10,16 +10,16 @@ const ACCOUNT = NANO_GENESIS_REPLY.contents.account, PAYER = "nano_3i1aq1cchnmbn
 const SEND = "A".repeat(64), OTHER = "C".repeat(64);
 const absent = () => Object.assign(Error("Block not found"), { authoritative: true });
 const pending = amount => ({ blocks: { [SEND]: { amount: String(amount), source: PAYER } } });
-function world(count = 3, requestsPerMinute = 0, account = ACCOUNT, persistConfirmed = null, previousFundingReport = null, trustOwnedPrimary = false) {
+function world(count = 3, requestsPerMinute = 0, account = ACCOUNT, persistConfirmed = null, previousFundingReport = null, trustOwnedPrimary = false, reserve = false) {
   let at = 1_000, elapsed = 0;
-  const peers = Array.from({ length: count + Number(requestsPerMinute > 0) }, (_, index) => ({
-    base: index === 0 && trustOwnedPrimary ? "http://100.100.0.1:7077" : requestsPerMinute ? `https://peer-${index}.example` : String(index),
+  const peers = Array.from({ length: count + Number(requestsPerMinute > 0) + Number(reserve) }, (_, index) => ({
+    base: index === 0 && trustOwnedPrimary ? "http://100.100.0.1:7077" : requestsPerMinute || reserve ? `https://peer-${index}.example` : String(index),
     info: nanoAccountInfo(), receivable: { blocks: "" }, history: { history: [] }, blocks: {}, network: true,
   }));
   const calls = [];
   const standby = requestsPerMinute ? { url: peers[count].base, requestsPerMinute } : undefined;
   const pool = createNanoReadPool({ bases: peers.slice(0, count).map(p => p.base), account, checkAddress, hashBlock, standby, persistConfirmed,
-    now: () => at, monotonicNow: () => elapsed, previousFundingReport, trustOwnedPrimary,
+    now: () => at, monotonicNow: () => elapsed, previousFundingReport, trustOwnedPrimary, reserveUrl: reserve ? peers.at(-1).base : undefined,
     rpc: async (body, base) => {
       calls.push({ action: body.action, base });
       const p = peers.find(p => p.base === base);
@@ -901,4 +901,133 @@ test("renewing primary proofs shares the lookup and never extends trust on a ref
   w.peers[0].accountRead = () => { w.tick(30_000); return w.peers[0].info; };
   await assert.rejects(w.pool.read(info), { code: "NANO_RPC_READ_QUORUM" });
   assert.equal(w.pool.status().readablePeers, 0);
+});
+
+function outage({ reserve = true, previous = null, budget = 4 } = {}) {
+  const saved = [];
+  const w = world(4, budget, ACCOUNT, x => saved.push(x), previous, false, reserve);
+  const [home, first, second, primary] = w.peers;
+  home.network = false;
+  first.error = second.error = Object.assign(Error("429"), { rateLimited: true, retryAfterMs: 3600_000 });
+  const head = primary.info.confirmed_frontier;
+  for (const peer of w.peers) {
+    peer.history = { account: ACCOUNT, previous: OTHER, history: [
+      { hash: head, type: "state", subtype: "epoch", confirmed: "true", height: "10", previous: OTHER },
+    ] };
+  }
+  return { ...w, saved, home, first, second, primary, standby: budget ? w.peers[4] : null,
+    reserve: reserve ? w.peers.at(-1) : null, actions: peer => w.calls.filter(c => c.base === peer.base).map(c => c.action) };
+}
+
+test("a read reserve requires a separate secure origin and an ordinary fallback pair", () => {
+  const bases = ["https://primary.example", "https://second.example"];
+  assert.equal(nanoReserveConfig(bases), null);
+  assert.equal(nanoReserveConfig(bases, " https://witness.example/ "), "https://witness.example");
+  for (const url of ["", "http://witness.example", "junk", "https://PRIMARY.EXAMPLE.:443/path",
+    "https://user:PRIVATE@witness.example", "https://witness.example/#tag", "https://a.example,https://b.example"]) {
+    assert.throws(() => nanoReserveConfig(bases, url), e => e instanceof TypeError && !e.message.includes("PRIVATE"));
+  }
+  assert.throws(() => nanoReserveConfig(bases.slice(1), "https://witness.example"));
+  assert.throws(() => createNanoReadPool({ bases, checkAddress, hashBlock, reserveUrl: "https://witness.example",
+    standby: { url: "https://witness.example/backup", requestsPerMinute: 4 } }), /different hostname/);
+});
+
+test("funding checks cannot starve payment detection during a stalled node and two rate limits", async () => {
+  const baseline = outage({ reserve: false });
+  await baseline.pool.readFundingInfo();
+  await assert.rejects(baseline.pool.readPaymentWindow(), { code: "NANO_RPC_STANDBY_BUDGET" });
+
+  const w = outage();
+  for (let i = 0; i < 36; i++) {
+    if (i === 12) {
+      w.home.network = true;
+      w.home.info = nanoAccountInfo({ height: 2, frontier: OTHER });
+    }
+    const { nanoRpc } = await w.pool.readFundingInfo();
+    assert.equal(nanoRpc.configuredPeers, 6);
+    assert.equal(nanoRpc.readablePeers, 2);
+    assert.equal(nanoRpc.minimumPeers, 2);
+    assert.equal(nanoRpc.standby.inUse, false);
+    const result = await w.pool.readPaymentWindow({ existingPayments: i % 2 === 0 });
+    assert.equal(result.history.history[0].hash, w.primary.info.frontier);
+    assert.deepEqual(await w.pool.publishBases(), [w.primary.base]);
+    w.tick(5_000);
+  }
+  assert.deepEqual(w.actions(w.standby), []);
+  assert.equal(w.actions(w.reserve).filter(a => a === "account_history").length, 36);
+  assert.equal(w.actions(w.first).length, 1);
+  assert.equal(w.actions(w.second).length, 1);
+  assert.ok(w.saved.every(c => c.confirmed.blockCount === "10"));
+  w.home.info = w.primary.info;
+  w.calls.splice(0);
+  assert.ok((await w.pool.readPaymentWindow()).history);
+  assert.deepEqual(w.actions(w.reserve), [], "stop using the reserve as soon as regular peers catch up");
+  assert.deepEqual(w.actions(w.standby), []);
+});
+
+test("a cold reserve corroborates an anchored restart and never receives a publication", async () => {
+  const w = outage({ budget: 0 });
+  const head = { hash: w.primary.info.frontier, blockCount: "10" };
+  await w.pool.verifyCheckpoint({ v: 1, networkGenesis: NANO_GENESIS_HASH, account: ACCOUNT, confirmed: head, head });
+  assert.deepEqual(w.saved[0].confirmed, head);
+  assert.deepEqual(await w.pool.publishBases(), [w.primary.base]);
+  await assert.rejects(w.pool.block({ action: "block_info", hash: SEND }), e => e.authoritative);
+  assert.ok(w.actions(w.reserve).includes("block_info"));
+  w.tick(30_001);
+  await assert.rejects(w.pool.publishBases(), { code: "NANO_RPC_NETWORK_QUORUM" });
+  w.primary.network = false;
+  w.primary.down = true;
+  await assert.rejects(w.pool.read(info));
+});
+
+test("a reserve and a standby cannot replace every primary or hide account disagreements", async () => {
+  const none = outage();
+  none.primary.network = false;
+  await assert.rejects(none.pool.read(info), { code: "NANO_RPC_NETWORK_QUORUM" });
+  assert.deepEqual(none.actions(none.reserve), []);
+  assert.deepEqual(none.actions(none.standby), []);
+  for (const difference of [{ balance: "101" }, { frontier: OTHER }, { pending: "1" }, { height: 9 }]) {
+    const w = outage();
+    w.reserve.info = nanoAccountInfo(difference);
+    await assert.rejects(w.pool.read(info), { code: "NANO_RPC_STANDBY_DISAGREES" });
+    assert.deepEqual(w.saved, []);
+    assert.equal(w.pool.status().readablePeers, 0);
+    assert.deepEqual(w.actions(w.standby), []);
+  }
+  const w = outage();
+  w.home.network = true;
+  w.home.info = nanoAccountInfo({ frontier: OTHER });
+  await assert.rejects(w.pool.read(info), { code: "NANO_RPC_CONFLICT" });
+  assert.deepEqual(w.actions(w.reserve), []);
+});
+
+test("reserve throttling, invalid history and mainnet loss still need a complete payment proof", async () => {
+  for (const fault of ["throttle", "history", "network"]) {
+    const w = outage();
+    if (fault === "throttle") w.reserve.error = w.first.error;
+    if (fault === "history") w.reserve.history = { history: [] };
+    if (fault === "network") w.reserve.network = false;
+    assert.ok((await w.pool.readPaymentWindow()).history, fault);
+    assert.deepEqual(w.actions(w.standby), ["block_info", "receivable", "account_info", "account_history"]);
+    assert.equal(w.pool.status().standby.inUse, true);
+    assert.deepEqual(await w.pool.publishBases(), [w.primary.base]);
+    await assert.rejects(w.pool.readPaymentWindow(), { code: "NANO_RPC_STANDBY_BUDGET" });
+    assert.equal(w.actions(w.standby).length, 4);
+    if (fault === "throttle") assert.equal(w.actions(w.reserve).length, 1);
+  }
+});
+
+test("enabling a reserve retains existing primary and standby cooldowns by proven peer order", async () => {
+  const old = outage({ reserve: false });
+  old.standby.error = old.first.error;
+  await assert.rejects(old.pool.read(info));
+  const previous = { v: 1, checkedAt: new Date(1_000).toISOString(), nanoRpc: old.pool.status() };
+  const w = outage({ previous });
+  assert.ok((await w.pool.readPaymentWindow()).history);
+  assert.deepEqual(w.actions(w.first), []);
+  assert.deepEqual(w.actions(w.second), []);
+  assert.deepEqual(w.pool.status().cooldowns.map(c => c.peer), [1, 2, 5]);
+  assert.ok(w.actions(w.reserve).length);
+  assert.equal(outage({ previous: { ...previous, nanoRpc: { ...previous.nanoRpc, configuration: "0".repeat(64) } } })
+    .pool.status().cooldowns.length, 0);
 });

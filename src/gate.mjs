@@ -47,6 +47,7 @@ import { isNanoHistoryHash, isNanoHistoryHeight, NANO_LATE_WATCH_MS, NANO_PAYMEN
   checkedAnchoredNanoHistory, nanoHistoryKind, nanoQuoteNeedsHistory, readNanoPaymentHistory } from "./nano-payment-history.mjs";
 import { gateNanoTransferClaims, nanoGateTransferId } from "./nano-transfer-journal.mjs";
 import { NANO_STANDBY_BUDGET_MS } from "./nano-read-pool.mjs";
+import { nanoReadFailureCode } from "./funding-report.mjs";
 import { readBoundedText } from "./bounded-response.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
 
@@ -1008,9 +1009,10 @@ export function createChargeGate({
         const { history } = await readPaymentWindow();
         if (!history) await readLatestHistory();
         recordPaymentRead(true, sequence);
-      } catch {
+      } catch (error) {
         recordPaymentRead(false, sequence);
-        log("Nano checkout could not verify the payment reads");
+        // Log only a fixed code. RPC errors can contain endpoints or bodies.
+        log(`Nano checkout could not verify the payment reads (${nanoReadFailureCode(error) ?? "unverified"})`);
       }
     })().finally(() => { quoteReadInFlight = null; });
     await quoteReadInFlight;

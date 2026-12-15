@@ -40,8 +40,8 @@ import { marketNeedUsd } from "../src/market/runner.mjs";
 import { computePrice, priceSavedWorkflow } from "../src/tools.mjs";
 import { DEFAULT_HOSTED_RUN_MS } from "../src/hosted-run.mjs";
 import { MEDIA_EXTS } from "../src/sweep.mjs";
-import { NANO_READ_TIMEOUT_MS, NANO_COLD_STANDBY_SCAN_REQUESTS, NANO_LEGACY_COLD_STANDBY_SCAN_REQUESTS, NANO_FUNDING_EVIDENCE_MS, NANO_GENESIS, checkNanoGenesis, matchesNanoConfirmedBlock, nanoAccountView, nanoStandbyConfig,
-  qualifyNanoAccountViews, checkedReceivable, assertDistinctNanoRpcPeers, nanoOwnedPrimary, parseNanoRpcUrls } from "../src/nano-read-pool.mjs";
+import { NANO_READ_TIMEOUT_MS, NANO_COLD_STANDBY_SCAN_REQUESTS, NANO_LEGACY_COLD_STANDBY_SCAN_REQUESTS, NANO_FUNDING_EVIDENCE_MS, NANO_GENESIS, checkNanoGenesis, matchesNanoConfirmedBlock, nanoAccountView, nanoStandbyConfig, nanoReserveConfig,
+  qualifyNanoAccountViews, sameAccountView, checkedReceivable, assertDistinctNanoRpcPeers, nanoOwnedPrimary, parseNanoRpcUrls } from "../src/nano-read-pool.mjs";
 import { selectNanoCheckpoint } from "../src/nano-checkpoint.mjs";
 import { FUNDING_REPORT_INTERVAL_MS, FUNDING_REPORT_MAX_AGE_MS, fundingReportFailure, selectFundingPause } from "../src/funding-report.mjs";
 import { nearFundingNeed, nearRefundClaims, nearRefundFinalHeight, readNearFunding, readNearTransferFunding } from "../src/near/funding.mjs";
@@ -171,9 +171,14 @@ function nanoCementationProgress(current, prior, now) {
     ...(growing && { code: "nano-ledger-confirmations-falling-behind" }) };
 }
 
-function currentNanoPaymentPeers(rows) {
+const directNanoUrls = ({ nanoRpcUrls, nanoReserve }) => nanoReserve ? [...nanoRpcUrls, nanoReserve] : nanoRpcUrls;
+
+function currentNanoPaymentPeers(rows, reservePeer) {
   const { current, latestConfirmed } = qualifyNanoAccountViews(rows);
-  return current.filter(row => row.paymentReads && row.view.confirmedHeight === latestConfirmed.confirmedHeight);
+  const ready = current.filter(row => row.paymentReads && row.view.confirmedHeight === latestConfirmed.confirmedHeight);
+  // The reserve can only corroborate an ordinary peer's exact account view.
+  return ready.filter(row => row.peer !== reservePeer ||
+    ready.some(primary => primary.peer !== reservePeer && sameAccountView(primary.view, row.view)));
 }
 
 async function readDiscoveryStep(step, read) {
@@ -335,7 +340,7 @@ export async function runScheduledOperationalCheck(config, deps = {}) {
       if (first.v === 1 && first.ok === false && first.code === "nano-rpc-standby-budget"
           && pause?.code === first.code && pause.lastFailedAt === checkedAt && pause.recoveredAt === null
           && checkedAt <= at && left > 0
-          && first.nanoRpc?.configuration === rpcPeerSetId([...config.nanoRpcUrls, config.nanoStandby.url])) {
+          && first.nanoRpc?.configuration === rpcPeerSetId([...directNanoUrls(config), config.nanoStandby.url])) {
         await (deps.delay || sleep)(left);
       }
     } catch { /* Missing or malformed state goes directly to the authoritative checks. */ }
@@ -352,7 +357,9 @@ export async function runOperationalCheck(config, deps = {}) {
   const marketUsesWallet = providerUsesWallet && !config.marketProviderKeyFile;
   const providerReserveUsd = config.providerReserveUsd || (providerUsesWallet ? "2" : "0");
   const checks = [];
-  const peerUrls = config.nanoStandby ? [...config.nanoRpcUrls, config.nanoStandby.url] : config.nanoRpcUrls;
+  const directUrls = directNanoUrls(config);
+  const reservePeer = config.nanoReserve ? config.nanoRpcUrls.length : null;
+  const peerUrls = config.nanoStandby ? [...directUrls, config.nanoStandby.url] : directUrls;
   let ownedPrimary;
   let nanoCooldowns = [];
   let standbyCheckpoint = null;
@@ -660,7 +667,7 @@ export async function runOperationalCheck(config, deps = {}) {
   const useOwnedPrimary = runtimeFunding?.trustOwnedPrimary === true;
   const nanoAnchor = runtimeFunding?.checkpoint.confirmed;
   const nanoAnchorHeight = nanoAnchor ? BigInt(nanoAnchor.blockCount) : null;
-  const nanoNodes = (await Promise.all((nanoRpcConfig ? config.nanoRpcUrls : []).map(async (url, index) => {
+  const nanoNodes = (await Promise.all((nanoRpcConfig ? directUrls : []).map(async (url, index) => {
     let observation;
     await check(`nano-node-${index}`, async () => {
       need(!nanoCooldowns.some(item => item.peer === index), "nano-rpc-rate-limited");
@@ -723,6 +730,14 @@ export async function runOperationalCheck(config, deps = {}) {
     }
     const witnesses = current.filter(row => row.witnessed);
     const currentWitnesses = witnesses.filter(({ view }) => view.confirmedHeight === latestConfirmed.confirmedHeight);
+    if (reservePeer !== null) {
+      const primary = currentWitnesses.filter(row => row.peer !== reservePeer);
+      need(primary.length, "nano-read-quorum-unavailable");
+      if (primary.length < minimum && !standbyMatches) {
+        need(currentWitnesses.some(row => row.peer === reservePeer && sameAccountView(primary[0].view, row.view)),
+          "nano-reserve-view-unverified");
+      }
+    }
     const [newest] = currentWitnesses;
     const confirmedWitnesses = useOwnedPrimary ? currentWitnesses : witnesses;
     need(newest && confirmedWitnesses.length + Number(Boolean(standbyMatches)) >= minimum, "nano-confirmed-checkpoint-unverified");
@@ -738,7 +753,7 @@ export async function runOperationalCheck(config, deps = {}) {
     const account = config.nanoAddress, head = selected.view.confirmedFrontier;
     let view;
     const paymentReads = await check(`nano-payment-read-peer-${index}`, async () => {
-      const url = config.nanoRpcUrls[index];
+      const url = directUrls[index];
       const deadline = AbortSignal.timeout(config.timeoutMs || 12_000);
       const rpc = body => nanoRpc(url, body, deadline);
       const receivableRequest = { action: "receivable", account, count: String(NANO_RECEIVABLE_COUNT), threshold: "1",
@@ -771,18 +786,18 @@ export async function runOperationalCheck(config, deps = {}) {
   const activePaymentPeers = await check("nano-payment-read-quorum", () => {
     need(nano, "nano-payment-read-anchor-unavailable");
     if (ownedPayment) return [ownedPayment];
-    const ready = currentNanoPaymentPeers(fallbackPaymentViews);
+    const ready = currentNanoPaymentPeers(fallbackPaymentViews, reservePeer);
     const standbyMatches = ready.length === 1 && standbyCheckpoint?.hash === ready[0].view.confirmedFrontier
       && standbyCheckpoint.blockCount === ready[0].view.confirmedHeight.toString();
     need(ready.length >= Math.min(2, config.nanoRpcUrls.length),
       standbyMatches ? "nano-payment-read-standby-unverified" : "nano-payment-read-quorum-unavailable");
     return ready;
   }, ["nano"]);
-  const fallbackPaymentReads = config.nanoRpcUrls.length >= 3 && await check("nano-fallback-payment-reads", () => {
+  const fallbackPaymentReads = directUrls.length >= 3 && await check("nano-fallback-payment-reads", () => {
     need(nano, "nano-fallback-payment-read-anchor-unavailable");
     // A fallback pair must cover the newest observed confirmed head, even
     // when only the first peer reported it or its own history read failed.
-    const ready = useOwnedPrimary ? currentNanoPaymentPeers(fallbackPaymentViews) : activePaymentPeers;
+    const ready = useOwnedPrimary ? currentNanoPaymentPeers(fallbackPaymentViews, reservePeer) : activePaymentPeers;
     need(ready?.filter(row => row.peer !== 0).length >= 2, "nano-fallback-payment-read-quorum-unavailable");
     return true;
   }, []);
@@ -809,7 +824,7 @@ export async function runOperationalCheck(config, deps = {}) {
       let failure;
       for (const index of nano.peers) {
         try {
-          return await findUnrecordedNanoPayments({ rpc: body => nanoRpc(config.nanoRpcUrls[index], body), matchesSend, checkAddress,
+          return await findUnrecordedNanoPayments({ rpc: body => nanoRpc(directUrls[index], body), matchesSend, checkAddress,
             account: config.nanoAddress, head: nano.view.confirmedFrontier, height: nano.view.confirmedHeight, ledger, waiting, now: at });
         } catch (error) {
           if (error.code === "NANO_PAYMENT_OBSERVATION_LIMIT") throw error;
@@ -1504,14 +1519,16 @@ async function productionConfig(env = process.env) {
   const canaryPayer = payer ? { accountId: payer, maxNear: env.CHECK_MAX_NEAR || DEFAULT_CHECK_MAX_NEAR,
     publicKey: env.CHECK_PAYER_PUBLIC_KEY || (/^[a-f0-9]{64}$/.test(payer) ? "ed25519:" + base58Encode(Buffer.from(payer, "hex")) : null) } : null;
   const nanoRpcUrls = parseNanoRpcUrls(env.NANO_RPC_URL);
-  const nanoStandby = nanoStandbyConfig(nanoRpcUrls, { url: env.NANO_RPC_STANDBY_URL, requestsPerMinute: env.NANO_RPC_STANDBY_REQUESTS_PER_MINUTE });
+  const nanoReserve = nanoReserveConfig(nanoRpcUrls, env.NANO_RPC_READ_RESERVE_URL);
+  const nanoStandby = nanoStandbyConfig(directNanoUrls({ nanoRpcUrls, nanoReserve }),
+    { url: env.NANO_RPC_STANDBY_URL, requestsPerMinute: env.NANO_RPC_STANDBY_REQUESTS_PER_MINUTE });
   return { stateDir: env.OPERATIONAL_CHECK_STATE_DIR || "/var/lib/nanoodle-operational-check", invocationId: env.INVOCATION_ID,
     backupExportReport: env.OPERATIONAL_BACKUP_EXPORT_REPORT, backupCopyReport: env.OPERATIONAL_BACKUP_COPY_REPORT,
     nearDiscoveryReport: env.OPERATIONAL_NEAR_DISCOVERY_REPORT,
     outDir: "/srv/nanoodle-mcp/out",
     marketStateDir: env.MARKET_STATE_DIR, merchant, network: env.NEAR_NETWORK, canaryPayer,
     nanoAddress: deriveAddress(derivePublicKey(secret), { useNanoPrefix: true }), nearPublicKey: signer.publicKey,
-    nanoRpcUrls, nanoStandby, trustOwnedPrimary: env.NANO_RPC_TRUST_OWNED_PRIMARY === "1",
+    nanoRpcUrls, nanoReserve, nanoStandby, trustOwnedPrimary: env.NANO_RPC_TRUST_OWNED_PRIMARY === "1",
     nanoLedgerTelemetry: env.OPERATIONAL_NANO_LEDGER_TELEMETRY === "1",
     nearRpcUrls: env.NEAR_RPC_URL.split(",").map(s => s.trim()),
     site: env.NEAR_PUBLIC_URL || "https://near.nanoodle.com", nanoSite: env.NANO_PUBLIC_URL || "https://mcp.nanoodle.com", marketUrl: env.MARKET_BASE_URL || "https://market.near.ai",
