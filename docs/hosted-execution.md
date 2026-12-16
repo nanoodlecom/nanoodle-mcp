@@ -27,6 +27,19 @@ never replace it merely because a model deadline expired. A provider may finish
 an already accepted job after local cancellation. Its costs remain the
 operator's, subject to the run's prepayment budget.
 
+A failed run's finished outputs can be written afterwards. When the engine ran
+and the call then failed (the engine threw, this deadline struck, or writing
+the outputs failed after the engine returned), the registry's error carries the
+engine's run record and a `salvage` function. Salvage reads with the run's own
+transport: the same caller-media rule and priced-request guard, and only
+reads, so it never sends a provider request. It takes the deadline of the
+scope it is called in. Inside the scope that timed out it writes nothing. A
+fresh `withHostedRun` scope, opened outside any other, gives it a deadline of
+its own. Outside any scope it has none. Its files are named like any output
+and are never removed by the call's failure cleanup; the `--out-ttl` sweep
+removes them. No rail calls salvage yet, so a failed run is still refunded
+and answered on every rail exactly as described below, with no partial output.
+
 The existing failure path refunds a direct customer's hosted deposit. Replaying
 that failed payment returns the stored outcome without paying another provider
 invoice. Market failures follow the existing decline/refund process. No timeout

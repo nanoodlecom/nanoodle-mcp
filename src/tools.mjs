@@ -29,7 +29,7 @@ import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSide
 import { createWorkflowProgress } from "./workflow-progress.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
-import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES } from "nanoodle";
+import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, withPricedPromptCaps } from "./custom-workflow.mjs";
 import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck } from "./custom-workflow.mjs";
 import { estUsd, exactUsd } from "./custom-workflow.mjs";
@@ -1068,6 +1068,48 @@ function* resultPorts(wf, result) {
 }
 
 /**
+ * Save one media output under `outDir` and return the content blocks that
+ * point at it. Locally (stdio) that is the file path; when `publicBase` is set
+ * (--serve, remote callers can't read our disk) the file gets an unguessable
+ * name, is referenced by its /out/ URL, and a small image also rides inline so
+ * it renders right in the caller's terminal. The path goes on `list` before a
+ * byte is written, so whoever owns the list can also remove a partial file.
+ * The name and extension are the ones the --out-ttl sweep removes (sweep.mjs).
+ */
+async function saveArtifact(value, key, prefix, outDir, list, publicBase) {
+  await mkdir(outDir, { recursive: true });
+  // bytes() before naming: for hosted media the mime is only known after the fetch
+  const bytes = await value.bytes(hostedRunOptions());
+  const safeKey = key.replace(/[^\w.-]+/g, "_");
+  const ext = extForMedia(bytes, value.mime);
+  const stamp = `${Date.now()}-${++saveSeq}` + (publicBase ? `-${randomBytes(6).toString("hex")}` : "");
+  const suffix = `-${stamp}.${ext}`;
+  // Both stem parts are ASCII. Leave space for the full collision suffix and extension.
+  const stem = `${prefix}-${safeKey}`.slice(0, MAX_ARTIFACT_NAME_BYTES - suffix.length);
+  const path = resolve(outDir, `${stem}${suffix}`);
+  const { signal } = hostedRunOptions();
+  // Take ownership before writing so rollback can also remove a partial
+  // file. Exclusive creation preserves an existing result on a collision.
+  const artifact = await open(path, "wx");
+  list.push(path);
+  try {
+    await artifact.writeFile(bytes, { signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    await artifact.close();
+  }
+  if (!publicBase) return [{ type: "text", text: `${key}: saved ${path}` }];
+  const blocks = [{ type: "text", text: `${key}: ${publicBase}/out/${basename(path)}` }];
+  const mime = /^image\//.test(value.mime || "") ? value.mime : EXT_MIME[ext];
+  if (mime && bytes.length <= INLINE_IMAGE_MAX) {
+    blocks.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: mime });
+  }
+  return blocks;
+}
+
+/**
  * Turn a completed run into MCP tool-result content: media saved to disk, text
  * inline, cost line. Locally (stdio) media is referenced by file path; when
  * `publicBase` is set (--serve, remote callers can't read our disk) the file
@@ -1102,38 +1144,7 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
       continue;
     }
     if (value instanceof MediaRef) {
-      await mkdir(outDir, { recursive: true });
-      // bytes() before naming: for hosted media the mime is only known after the fetch
-      const bytes = await value.bytes(hostedRunOptions());
-      const safeKey = o.key.replace(/[^\w.-]+/g, "_");
-      const ext = extForMedia(bytes, value.mime);
-      const stamp = `${Date.now()}-${++saveSeq}` + (publicBase ? `-${randomBytes(6).toString("hex")}` : "");
-      const suffix = `-${stamp}.${ext}`;
-      // Both stem parts are ASCII. Leave space for the full collision suffix and extension.
-      const stem = `${prefix}-${safeKey}`.slice(0, MAX_ARTIFACT_NAME_BYTES - suffix.length);
-      const path = resolve(outDir, `${stem}${suffix}`);
-      const { signal } = hostedRunOptions();
-      // Take ownership before writing so rollback can also remove a partial
-      // file. Exclusive creation preserves an existing result on a collision.
-      const artifact = await open(path, "wx");
-      artifacts.push(path);
-      try {
-        await artifact.writeFile(bytes, { signal });
-      } catch (error) {
-        signal?.throwIfAborted();
-        throw error;
-      } finally {
-        await artifact.close();
-      }
-      if (publicBase) {
-        content.push({ type: "text", text: `${o.key}: ${publicBase}/out/${basename(path)}` });
-        const mime = /^image\//.test(value.mime || "") ? value.mime : EXT_MIME[ext];
-        if (mime && bytes.length <= INLINE_IMAGE_MAX) {
-          content.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: mime });
-        }
-      } else {
-        content.push({ type: "text", text: `${o.key}: saved ${path}` });
-      }
+      content.push(...await saveArtifact(value, o.key, prefix, outDir, artifacts, publicBase));
     } else {
       content.push({ type: "text", text: String(value) });
       textOutput = true;
@@ -1150,6 +1161,100 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   // Every serving layer strips BOTH before replying to an MCP client.
   // costExact rides along so the gate can label a lower-bound total as one instead of as the actual cost
   return { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
+}
+
+/**
+ * The fetch a failed run's outputs are read again with (emitPartial): the
+ * run's own fetch, held to reading. Salvage downloads only what the run
+ * already produced. Every billed provider request is a POST (guardPricedRequests,
+ * nanoGptBackupFetch), so a request that sends anything is refused before it
+ * leaves the server: salvage can never start or pay for model work.
+ */
+export function readOnlyFetch(fetch) {
+  return async (input, init = {}) => {
+    const method = String(init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      throw Object.assign(new Error(`a failed run's outputs are only read again, never sent: this ${method} request was not made`),
+        { code: "SALVAGE_READ_ONLY" });
+    }
+    return fetch(input, init);
+  };
+}
+
+/**
+ * A failed run's finished outputs, written for its caller (callTool's
+ * salvage). The engine's run record (`result`, from RunError.result, or the
+ * whole result when the deadline or emitResult failed after the engine
+ * returned) says which nodes finished; this writes them the way emitResult
+ * would have:
+ *   - every finished sink first, with emitResult's labels;
+ *   - with `deliver: "all"`, then the finished paid steps (engine network
+ *     nodes that are not sinks), the first output of each, labelled
+ *     `partial: <node name>`. A hosted recipe keeps its steps private, so a
+ *     rail that salvages one should ask for "sinks" only.
+ * `wf` names the sinks (the Workflow emitResult would be given) and `ran` is
+ * the Workflow that ran: its graph holds the nodes `result` describes, and its
+ * client's fetch is the one the run fetched with, so the same rules hold (a
+ * caller's media URL from a public address only, the priced-request guard,
+ * the backup key), held to reading (readOnlyFetch). Downloads take the
+ * deadline of the scope this is called in: none outside a hosted scope, and
+ * none at all in one that has closed or timed out (every output then fails).
+ *
+ * The files it writes are listed in its own `files`, never on the list
+ * callTool's discardResult removes, so the failure cleanup never deletes
+ * them; their names and extensions are the ones the --out-ttl sweep removes.
+ * A node is kept whole or not at all: one whose output cannot be read or
+ * written is reported in `failed`, the files it had written are removed, and
+ * the other nodes are still written. Nothing is thrown for a node; nothing
+ * is charged or refunded here.
+ * @returns {Promise<{ content: Array, delivered: Set<string>, failed: Set<string>, files: string[] }>}
+ */
+async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notices = [], deliver = "sinks", log = () => {} }) {
+  if (deliver !== "sinks" && deliver !== "all") throw new TypeError(`salvage deliver must be "sinks" or "all", not ${JSON.stringify(deliver)}`);
+  const read = readOnlyFetch(ran.client.fetch);
+  const again = (value) => (value instanceof MediaRef ? new MediaRef(value.url, { fetch: read, mime: value.mime || undefined }) : value);
+  const items = [];
+  for (const o of resultPorts(wf, result)) {
+    if (o.value !== undefined) items.push({ nodeId: o.nodeId, key: o.key, value: again(o.value), partial: false });
+  }
+  if (deliver === "all") {
+    const sinks = new Set(wf.outputs.map((o) => o.nodeId));
+    for (const n of ran.graph.nodes) {
+      if (!n || sinks.has(n.id) || !NODE_TYPES[n.type]?.network) continue;
+      const rec = result.nodes && result.nodes[n.id];
+      if (!rec || !(rec.status === "done" || (rec.status === "gated" && rec.out))) continue;
+      const port = (NODE_TYPES[n.type].outputs || [])[0];
+      const raw = port && rec.out ? rec.out[port.name] : undefined;
+      if (raw == null) continue;
+      const media = port.type !== "text" && typeof raw === "string" && raw !== "";
+      items.push({ nodeId: n.id, key: `partial: ${displayName(n)}`, value: media ? new MediaRef(raw, { fetch: read }) : raw, partial: true });
+    }
+  }
+  const byNode = Map.groupBy(items, (item) => item.nodeId);
+  const content = notices.map((text) => ({ type: "text", text }));
+  const delivered = new Set(), failed = new Set(), files = [];
+  for (const [nodeId, group] of byNode) {
+    const blocks = [], written = [];
+    try {
+      for (const { key, value, partial } of group) {
+        hostedRunOptions(); // throws once the scope this is called in has closed or timed out
+        if (value instanceof MediaRef) blocks.push(...await saveArtifact(value, key, prefix, outDir, written, publicBase));
+        else blocks.push({ type: "text", text: partial ? `${key}: ${String(value)}` : String(value) });
+      }
+    } catch (e) {
+      await Promise.allSettled(written.map(async (path) => {
+        try { await unlink(path); }
+        catch (err) { if (err.code !== "ENOENT") log(`cannot remove partial output ${basename(path)}: ${err.message}`); }
+      }));
+      failed.add(nodeId);
+      log(`cannot keep the output of node ${nodeId} of a failed run: ${String(e?.message || e)}`);
+      continue;
+    }
+    content.push(...blocks);
+    files.push(...written);
+    delivered.add(nodeId);
+  }
+  return { content, delivered, failed, files };
 }
 
 /**
@@ -1945,10 +2050,31 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         ...(remote && { remote: true, checkGraph: checkCallerGraphs }) });
     },
 
-    /** tools/call handler. Throws ParamsError for malformed params; other errors mean the run failed. */
+    /**
+     * tools/call handler. Throws ParamsError for malformed params; other errors mean the run failed.
+     *
+     * When the engine ran and the call then failed (the engine threw, the hosted
+     * deadline struck, or writing the outputs failed after it returned, here or in
+     * an enclosing scope this call's result was deferred to), the error also
+     * carries, as non-enumerable properties a caller that ignores them never sees:
+     *   - `runResult`: the engine's run record (every node's status, output, cost);
+     *   - `salvage({ deliver })`: writes the run's finished outputs (emitPartial)
+     *     and resolves to `{ content, delivered, failed, files }`. It reads with the
+     *     run's own fetch and this call's caller-media rule, never sends a request,
+     *     and takes the deadline of the scope it is called in (a paid rail calls it
+     *     in a fresh withHostedRun). Each call writes its own copies, so one that
+     *     failed (a scope that had closed) can be tried again.
+     * The failure itself is unchanged: the same error, and this call's own outputs
+     * are still discarded before it is thrown. Only salvage's files stay, for the
+     * --out-ttl sweep. A failure before the engine ran carries neither.
+     */
     async callTool(params, ctx = null) {
       let progress, runResult;
+      // What ran (runWorkflow): the Workflow, the one emitResult names the sinks from, and the artifact prefix.
+      let ran = null;
       const artifacts = [];
+      // Over HTTP, the media URLs this call's caller passes (resolveInputs); salvage reads under the same rule.
+      const mediaUrls = new Map();
       const discardResult = async error => {
         await Promise.allSettled(artifacts.map(async path => {
           try { await unlink(path); }
@@ -1956,7 +2082,24 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         }));
         progress?.finish(runResult, error);
       };
-      const runWorkflow = async (wf, inputs) => {
+      const salvageFor = (result, { wf, sinks, prefix }, notices) => (opts) => {
+        const write = () => emitPartial(sinks, wf, result, prefix, outDir, { publicBase, notices, deliver: opts?.deliver ?? "sinks", log });
+        return remote ? callerMediaUrls.run(mediaUrls, write) : write();
+      };
+      // The first call to reach an error describes it: a nested call never replaces what an inner one attached.
+      // Never throws, so the failure a caller sees is the one it saw before.
+      const attachSalvage = error => {
+        if (!runResult || !ran || error === null || typeof error !== "object") return;
+        try {
+          if (!Object.isExtensible(error) || Object.hasOwn(error, "salvage") || Object.hasOwn(error, "runResult")) return;
+          Object.defineProperties(error, {
+            runResult: { value: runResult, enumerable: false, writable: true, configurable: true },
+            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || [])]), enumerable: false, writable: true, configurable: true },
+          });
+        } catch { /* an error object that refuses new properties is thrown as it is */ }
+      };
+      const runWorkflow = async (wf, inputs, { sinks = wf, prefix }) => {
+        ran = { wf, sinks, prefix };
         try {
           // A negative or non-finite per-call price cannot lower the total that settles a paid run.
           runResult = await guardCostReports(wf).run(inputs, hostedRunOptions({ onProgress: progress.onProgress }));
@@ -1981,7 +2124,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             progress = runNotices(wf, ctx);
             // Only a server that repairs damaged links (stdio) runs one; it says so, as its price_noodle does.
             if (recovered) progress.notices.push(REPAIRED_LINK_NOTICE);
-            const result = await runWorkflow(wf, inputs);
+            const result = await runWorkflow(wf, inputs, { prefix: RUN_NOODLE_NAME });
             return emitResult(wf, result, RUN_NOODLE_NAME, outDir, { artifacts, publicBase, notices: progress.notices });
           }
           if (params.name === PRICE_NOODLE_NAME) return priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote, checked: checkCallerGraphs });
@@ -2087,7 +2230,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           hf.state.onLate = (c) => log(`humanize-comment: late x402 settlement for writer ${c.letter} (${c.kind}), invoice ${c.paymentId}, $${c.amountUsd}; result not used`);
           runWf = Workflow.fromJSON(tool.rawText, { apiKey, payment, baseUrl, quiet: true, catalog: tool.wf.catalog, fetch: hf.fetch });
         }
-        const result = await runWorkflow(runWf, inputs);
+        const result = await runWorkflow(runWf, inputs, { sinks: tool.wf, prefix: tool.name });
         if (tool.humanize) {
           notices.push(...humanizeRunNotes(hf.state));
           const note = rebuildHumanizeResult(runWf, result, tool.humanize, hf.state.answered, hf.state);
@@ -2108,14 +2251,16 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       };
       try {
         // Over HTTP, the media URLs this call's caller passes are collected here (resolveInputs).
-        const call = remote ? () => callerMediaUrls.run(new Map(), execute) : execute;
+        const call = remote ? () => callerMediaUrls.run(mediaUrls, execute) : execute;
         const output = await (executionLimit === null ? call() : withHostedRun(call, executionLimit));
         if (progress) {
           const finish = () => progress.finish(runResult);
-          if (!deferHostedResult(finish, discardResult)) finish();
+          // An enclosing scope that fails later rolls this result back: its error gets the salvage too.
+          if (!deferHostedResult(finish, error => { attachSalvage(error); return discardResult(error); })) finish();
         }
         return output;
       } catch (error) {
+        attachSalvage(error);
         await discardResult(error);
         throw error;
       }
