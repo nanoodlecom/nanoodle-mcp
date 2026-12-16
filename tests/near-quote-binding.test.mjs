@@ -35,7 +35,7 @@ const PAYER = "payer.testnet";
 const INPUTS = { Idea: "a lighthouse at dawn" };
 
 // A real collision of the 16-hex argsHash quotes used to store, found by the
-// audit (harness/quote-verify/collision.json, 37 minutes of CPU): a $0.01 graph
+// audit in 37 minutes of CPU: a $0.01 graph
 // and a $1.99 graph that differ only in the text of a comment node.
 const COLLISION = { legacy: "b41b849d852da71e", cheapText: "5a9cbce9fea5238b", priceyText: "97f3d3f9fc7e1739" };
 const CHAT_CATALOGS = { chat: [

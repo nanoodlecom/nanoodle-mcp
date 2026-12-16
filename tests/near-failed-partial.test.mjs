@@ -8,8 +8,8 @@
  * refunded in full. These tests drive the real gate, registry, ledger and
  * refunder against the fake NEAR chain and an in-process NanoGPT stand-in
  * that bills per call (api_key mode) or per x402 invoice (wallet mode). The
- * audit's repros (harness/settlement s10 and s6, the intake failafter video,
- * critic W1 S8) are here as regressions, with the operator's net worked out
+ * audit's failure cases (settlement, a video that fails after it is billed,
+ * and the write-order case) are here as regressions, with the operator's net worked out
  * by hand. Offline: no network, no real keys, no funds.
  */
 import { test, before, after } from "node:test";

@@ -5,7 +5,7 @@
  * better: o200k (the gpt-4o family) encodes a 115-byte line of "//" and 112 hyphens
  * in 2 tokens. Wired into a tts model billed per character, 1,500 tokens became
  * 86,249 billed characters against the 6,000 priced: a $0.72 quote, a $10.35 bill
- * (fix verification v5, harness/fixverify-pricing/v5/pricing-verify/v5-llm-tts-bytes.mjs).
+ * (found during fix verification).
  *
  * Through the real NEAR gate, with API-key and with Nano wallet (x402) funding: the
  * run trims a generated prompt to the characters priced, with a notice, and any
@@ -179,7 +179,7 @@ for (const wallet of [false, true]) {
   // The engine sends a model id without its surrounding spaces, but looked up the tts
   // model's character limit by the id as written: the spaced id was quoted, found no
   // limit to trim to, and its long prompt was refused mid-run (audit 2026-12-14,
-  // final verification, harness/final-recheck/money/variants-tts.mjs V7).
+  // final verification).
   test(`${mode}: a tts model id written with surrounding spaces is quoted and run as the id the engine sends`, async () => {
     const run = await world({ wallet });
     nano.setReply("dashes");
@@ -216,7 +216,7 @@ for (const wallet of [false, true]) {
 // The engine trims by model, not by node, so the shared limit is the larger node's; the smaller node's
 // English (about 4.5 characters a token against the 4 priced) came out longer than its own price, took
 // the larger node's limit, and the larger node was then refused mid-run (audit 2026-12-14, final
-// verification: harness/final-money/s1b-two-tts.mjs, harness/final-honest/e2e/run-twovoice.mjs).
+// verification).
 const voice = (id, maxTokens, prompt) => ({ id, type: "llm", name: `Writer ${id}`, fields: { model: CHAT.id, maxTokens, prompt } });
 const speak = (id, name) => ({ id, type: "tts", name, fields: { model: QWEN.id } });
 const twoVoices = (small, large) => ({ v: 1,

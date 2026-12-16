@@ -7,7 +7,7 @@
  * graph-argument reader walked every input name one by one and copied them, a
  * paid gate copied and hashed every top-level argument name, and the size check
  * serialized whatever a graph held: a second client's tools/list waited 18 s
- * behind one price_noodle on a free listener (harness/residuals/before-bin.out).
+ * behind one price_noodle on a free listener.
  * Now:
  *   - more than MAX_LOAD_INPUTS input names are refused before any is read, on
  *     every listener that answers strangers (a stdio server's own operator is
