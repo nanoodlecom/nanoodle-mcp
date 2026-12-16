@@ -4,7 +4,7 @@
 // Throwaway values only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { envFileEntry, envFileLines, envFileHasEntry, envFileWord } from "../src/env-file.mjs";
+import { envFileEntry, envFileLastEntry, envFileLines, envFileHasEntry, envFileWord } from "../src/env-file.mjs";
 
 /** Every line end the reader honours: LF, CRLF, a lone CR, and the other characters that end a line. */
 const ENDS = [["LF", "\n"], ["CRLF", "\r\n"], ["CR", "\r"], ["VT", "\v"], ["FF", "\f"], ["NEL", "\u0085"], ["LS", " "], ["PS", " "]];
@@ -70,4 +70,18 @@ test("a byte-order mark at the start of the file does not hide the entry on its 
   // rather than read wrongly.
   assert.equal(envFileWord(`${BOM}${BOM}NEAR_USDC=1`, "NEAR_USDC"), undefined);
   assert.equal(envFileWord(`A=1\n${BOM}NEAR_USDC=1`, "NEAR_USDC"), undefined);
+});
+
+test("envFileLastEntry (how NANOODLE_CUSTOM_RAILS is read): the last entry wins, an empty one included, under every line end; none is undefined (S10)", () => {
+  for (const [label, end] of ENDS) {
+    // A line appended to turn the switch off does, after one that turned it on.
+    assert.equal(envFileLastEntry(`NANOODLE_CUSTOM_RAILS=nano${end}NANOGPT_API_KEY=${SECRET}${end}NANOODLE_CUSTOM_RAILS=${end}`, "NANOODLE_CUSTOM_RAILS"), "", label);
+    assert.equal(envFileLastEntry(`NANOODLE_CUSTOM_RAILS=${end}NANOODLE_CUSTOM_RAILS="nano"${end}`, "NANOODLE_CUSTOM_RAILS"), "nano", label);
+    assert.equal(envFileLastEntry(`NANOODLE_CUSTOM_RAILS=""${end}`, "NANOODLE_CUSTOM_RAILS"), "", label);
+    // An empty last entry never takes the next line as its value.
+    assert.equal(envFileLastEntry(`NANOODLE_CUSTOM_RAILS=${end}NANOGPT_API_KEY=${SECRET}`, "NANOODLE_CUSTOM_RAILS"), "", label);
+  }
+  assert.equal(envFileLastEntry(`NANOGPT_API_KEY=${SECRET}\n`, "NANOODLE_CUSTOM_RAILS"), undefined);
+  // envFileEntry keeps its rule (the first entry with a value), for every other name.
+  assert.equal(envFileEntry("NANOODLE_CUSTOM_RAILS=nano\nNANOODLE_CUSTOM_RAILS=\n", "NANOODLE_CUSTOM_RAILS"), "nano");
 });

@@ -13,7 +13,13 @@ owed-send journal every refund, change and author payout goes through.
 
 Unset (the default), nothing about the Nano rail changes: its tool list,
 answers, files and sends are what they were. Saved tools keep their deposit
-terms with the setting on too.
+terms with the setting on too, and their quotes read as before; in wallet mode
+one thing about them differs with the setting on: a send from an address the
+wallet paid a model provider's invoice to in the last day is the provider's
+refund, so it never pays a quote, a saved tool's included (see [the provider's
+refunds](#in-wallet-mode-the-providers-refunds-are-the-operators)). A server
+without the Nano rail (stdio, a free `--serve` listener, NEAR alone) ignores
+`NANOODLE_CUSTOM_RAILS`, whatever its value, and says so once at startup.
 
 ## The terms
 
@@ -27,11 +33,13 @@ terms with the setting on too.
   sent comes back. `price_noodle` gives the same figures before any quote. The
   quote's `x402.amountUsd` is what the amount is worth at the locked rate (a
   little more than the cap, `price.maxUsd`, because of the tag).
-- **The amount is the payment's identity.** A transfer of any other amount, or a
-  second transfer, does not pay the quote and is not returned automatically
-  (the operator can return it by hand); a transfer less than 10^-8 XNO over the
-  amount pays it and that extra is kept. The quote says so. This is how every
-  Nano quote has always been matched; it is stated for custom quotes.
+- **The amount is the payment's identity.** One rule, which the quote states:
+  send exactly the amount, in one transfer. Less than 10^-8 XNO over it still
+  pays it, and that extra is kept; any other amount, or a second transfer, is
+  not this payment and is not returned automatically (the operator can return
+  it by hand), and an amount off by even 10^-8 XNO may pay another caller's
+  quote instead. This is how every Nano quote has always been matched; it is
+  stated for custom quotes.
 - **A success** is charged the model cost the run actually used (the meter's
   figure, step by step) plus a 20% service fee, never more than the quote's
   most. The rest of what was sent comes back as change right after the run.
@@ -79,13 +87,39 @@ from its Nano wallet, which is also the address callers pay. NanoGPT sends an
 invoice's unused amount back to the wallet that paid it. Those sends are never a
 caller's payment: the wallet reports every address it pays an invoice to (the
 provider may give each invoice its own), the gate keeps each for a day after it
-was last paid (the newest 512 also in `gate-state.json` as `providerSources`, so
-a refund that lands after a restart is known too), and a send from one of them
-never pays a quote, never names a quote's payer, and is never sent back as a
-late payment, whatever amount it lands on. The log names each such send. This
-relies on the provider refunding from the address it was paid to; a refund from
-another account is not recognized. A server with a NanoGPT key pays no
-invoices, so it keeps none.
+was last paid, at most 4,096, and a send from one of them never pays a quote,
+never names a quote's payer, and is never sent back as a late payment, whatever
+amount it lands on. The log names each such send. "Last paid" is to within an
+hour: the wallet reports an address again when it pays it an hour or more after
+it last reported it, so a provider paid at one address all day is never
+forgotten (before, each address was reported once per process, and a server
+that ran more than a day stopped recognizing it). Every address still within
+its day is written to `gate-state.json` with the time it was last paid
+(`providerSources`, the addresses, oldest first; `providerSourcesAt`, the times
+in the same order) as soon as that time changes, so a refund that lands after a
+restart is known for the rest of that day and no longer: a restart does not
+start the day again. A file
+written by the previous release (addresses only, the newest 512) is still read;
+its addresses count their day from the restart. That release reads a newer
+file's newest 512 addresses and ignores the times.
+
+This holds only while `NANOODLE_CUSTOM_RAILS=nano` is set, and then for every
+quote on the rail, a saved tool's too (the one difference saved tools see with
+the setting on). With the setting off, the file's addresses are not read, and
+the next write leaves them out: a provider's send is matched as it was before
+the setting existed. A server with a NanoGPT key pays no invoices, so it keeps
+none.
+
+This relies on the provider refunding from the address it was paid to. A refund
+from an account the wallet never paid is not recognized, and could pay a quote
+whose amount it happens to match. If you know the accounts your provider
+refunds from, name them in `NANOODLE_PROVIDER_REFUND_SOURCES` (Nano addresses,
+separated by commas, at most 64; read with `NANOODLE_CUSTOM_RAILS=nano` and
+`--charge-usd` only): a send from one never pays a custom quote either, for as
+long as it is configured. They are configuration, never written to
+`gate-state.json`. Whether NanoGPT ever refunds from another account has not
+been probed against the live service; until it is, this list is the operator's
+safeguard.
 
 ## What is kept
 
@@ -116,9 +150,11 @@ Restores:
 
 To stop selling custom workflows for Nano, unset `NANOODLE_CUSTOM_RAILS` and
 restart: new quotes stop; a quote already paid is refunded in full at its run
-deadline, never run. With `--env-file`, an entry left empty there
-(`NANOODLE_CUSTOM_RAILS=`) turns it off even when the environment sets it: the
-file wins. The startup lines say what `run_noodle` is sold for. Before running a release without this setting over the
+deadline, never run. With `--env-file`, the file wins over the environment and
+its **last** `NANOODLE_CUSTOM_RAILS` entry is the one read, an empty one
+included: appending `NANOODLE_CUSTOM_RAILS=` turns it off, even after a
+`NANOODLE_CUSTOM_RAILS=nano` line and when the environment sets it. The startup
+lines say what `run_noodle` is sold for. Before running a release without this setting over the
 same `--out` directory, run
 
 ```bash
@@ -150,3 +186,7 @@ on it.
 `run_noodle`, `price_noodle` and `noodle_guide` stay NEAR's by default: a call
 with no `_pay_with` goes where it always went. `"_pay_with": "nano"` quotes it in
 Nano, and a `pay_` payment id resumes a Nano quote; an `nq_` id stays NEAR's.
+An `nq_` id sent with `"_pay_with": "nano"` is refused before either gate sees
+it, and the refusal names the NEAR quote: keep its id and arguments, drop
+`_pay_with`, and retry; if it was paid and is not started by its run deadline,
+its whole deposit is refunded on NEAR automatically. Nothing is consumed.

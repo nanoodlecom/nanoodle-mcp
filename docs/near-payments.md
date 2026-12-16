@@ -585,8 +585,10 @@ The built-in tools (`sfw_check`, `humanize-comment`) are not offered in
 NEAR mode.
 
 `run_noodle` and `price_noodle` are also available in the free stdio and HTTP modes, where
-`graph` works too. The Nano (XNO) charge mode is unchanged: it still withdraws `run_noodle`,
-and it also withdraws `price_noodle` and `noodle_guide`.
+`graph` works too. The Nano (XNO) charge mode withdraws `run_noodle`, `price_noodle` and
+`noodle_guide` by default. With `NANOODLE_CUSTOM_RAILS=nano` it offers all three and sells
+caller-composed workflows for Nano through the same sale core
+([nano-custom-workflows.md](nano-custom-workflows.md)).
 
 Payment arguments, used on the paying call only:
 

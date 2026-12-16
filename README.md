@@ -455,6 +455,51 @@ listener on `127.0.0.1` that only your own service calls; the server prints a
 warning at startup. Local paths and short links stay refused, and media
 inputs are checked as above, either way.
 
+A free listener's `run_noodle` goes through the same sale core a paid server
+uses, with nothing to pay: the checks above decide what runs, as before, and
+no quote, settlement or ledger is made or written. The run sends the graph
+**bound** the way a paid server binds it, so the limits sent are the ones
+written into the graph. What a caller of a free listener sees change:
+
+- an `llm` step that names no `maxTokens`, or leaves it empty, is sent the
+  model's default output limit, 2,000 tokens or the model's own maximum if
+  lower (before, it was sent no limit), whether or not the catalog lists the
+  model;
+- where the model catalog gives them: a video step with no duration or
+  resolution is sent the model's defaults, and a duration outside the model's
+  range is moved into it; a music step with no duration is sent 30 seconds,
+  and one outside the model's range is moved into it;
+- a model id written with spaces around it is now matched to its catalog
+  entry, so the catalog's defaults and limits above apply to it too (it was
+  already sent without the spaces);
+- a `maxTokens` above 9,007,199,254,740,991 is refused before any model work;
+  before, it was sent as written (or, past what a number can hold, not at
+  all). With `--allow-unsafe-graphs`, which lets values past the safety check,
+  a `maxTokens` that is not a whole number from 1 up is refused too; before,
+  it was sent as written (`-5`), cut to a whole number (`1.5` and `true` were
+  sent as 1) or not sent at all (`0`, a word). A listener without that flag
+  already refused those in its safety check;
+- a run that fails after some of its steps finished returns what they
+  produced, then the error that was the whole answer before (see below).
+
+A step's own `timeoutMs` and `onError` stay the caller's to set: the paid
+intake that refuses them applies only where a deposit is quoted. A run whose
+graph already names its limits answers exactly as before.
+
+**A failed run returns what finished.** On stdio and on a free listener, a
+`run_noodle` that fails after some of its steps finished answers with a first
+line that says so, every finished step's output (a step that is not a final
+output is labelled `partial: <name>`), and then the run's error, unchanged. A
+saved tool returns only its finished final outputs, never its other steps'.
+Media at a web address is fetched again only when one of the run's model steps
+produced it: a caller's own media, an address written into the graph and an
+output whose download already failed are left out, so a failure caused by one
+of them answers as quickly as before. When nothing finished, the answer is the
+error alone. Nothing is
+charged on either: a free listener's model provider is its operator's, and a
+stdio user's is their own. stdio is otherwise unchanged: it reads local files,
+follows short links and sends the graph as written.
+
 Callers connect with one command — no key, no signup:
 
 ```bash
@@ -1354,7 +1399,8 @@ should send from its key.
 | `--near-max-deposit-usd <n>` | | `2` | Refuse any call whose deposit would exceed this. |
 | | `NEAR_USDC` | off | Set `1` to accept Circle USDC after contract metadata and merchant storage checks. Refunds use the same asset and signing queue. |
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origins allowed on the NEAR listener, for compatibility hostnames. |
-| | `NANOODLE_CUSTOM_RAILS` (also `--env-file`, which wins) | none | Set `nano` to sell custom workflows (`run_noodle`, with `price_noodle` and `noodle_guide`) for Nano too, on exact-1 terms whatever `NANOODLE_SALE_TERMS` says; needs `--charge-usd`. Unset, nothing about the Nano rail changes. An entry left empty in `--env-file` (`NANOODLE_CUSTOM_RAILS=`) turns it off over the environment. Any other value stops the server at startup. Before going back to a release without it, unset it, restart, and run `node scripts/rollback-check.mjs --nano --out <out>` until it exits 0. See [Custom workflows paid in Nano](docs/nano-custom-workflows.md). |
+| | `NANOODLE_CUSTOM_RAILS` (also `--env-file`, which wins) | none | Set `nano` to sell custom workflows (`run_noodle`, with `price_noodle` and `noodle_guide`) for Nano too, on exact-1 terms whatever `NANOODLE_SALE_TERMS` says; needs `--charge-usd`. Unset, nothing about the Nano rail changes. In `--env-file` the **last** entry wins, an empty one included: `NANOODLE_CUSTOM_RAILS=` on a line after `NANOODLE_CUSTOM_RAILS=nano` turns it off, over the environment too. On a server with the Nano rail any other value stops the server at startup; a server without it (stdio, a free `--serve` listener, NEAR alone) ignores the setting, whatever its value, and says so once. Before going back to a release without it, unset it, restart, and run `node scripts/rollback-check.mjs --nano --out <out>` until it exits 0. See [Custom workflows paid in Nano](docs/nano-custom-workflows.md). |
+| | `NANOODLE_PROVIDER_REFUND_SOURCES` (also `--env-file`, last entry wins) | none | With `NANOODLE_CUSTOM_RAILS=nano` and `--charge-usd`: Nano accounts, separated by commas, that you know the model provider sends refunds from. A send from one never pays a custom quote, though the wallet never paid it (the wallet's own payees are known without this). At most 64; anything that is not a Nano address stops the server at startup, without repeating it. Ignored, and said so, without the flag. See [the provider's refunds](docs/nano-custom-workflows.md#in-wallet-mode-the-providers-refunds-are-the-operators). |
 | | `NANOODLE_SALE_TERMS` (also `--env-file`, which wins) | `deposit-1` | Terms of new NEAR/USDC quotes: `deposit-1` (a failed run is refunded in full) or `exact-1` (charged the model cost actually used plus 20%; a run that fails after some steps ran is charged only those steps' model cost, with no fee, and returns what they produced; a hosted workflow or saved tool returns only its finished outputs, and is refunded in full when none of them holds a model step's work). Each quote keeps its own terms. Any other value stops the server at startup. Before going back to an older release, run `node scripts/rollback-check.mjs --out <out>` (add `--target post-fixes` for a release that already has this release's payment fixes) until it exits 0; a missing ledger is exit 2, not a pass. See [Sale terms](docs/near-payments.md#sale-terms-nanoodle_sale_terms). |
 
 NanoGPT is still paid by your API key or Nano wallet, exactly as in the other
@@ -1381,7 +1427,8 @@ Each call is paid in Nano by default, exactly as with `--charge-usd` alone. A sa
 the NEAR gate also sells says so in its description and takes `"_pay_with": "near"` for a
 NEAR quote; `run_noodle`, `price_noodle` and `noodle_guide` are NEAR-side tools (with
 `NANOODLE_CUSTOM_RAILS=nano` they stay NEAR's by default, and `"_pay_with": "nano"` quotes
-them in Nano instead). A Nano
+them in Nano instead; a NEAR quote's `nq_` id with `"_pay_with": "nano"` is refused, naming
+that NEAR quote, which stays payable and is refunded at its run deadline if paid and not run). A Nano
 payment id starts with `pay_`, a NEAR one with `nq_`, and the server routes the paying
 call by it. The two rails keep separate state and ledgers (`usage.jsonl` and
 `near-usage.jsonl`). `npm run simulate:dual` shows it offline: a tool quoted in Nano, the

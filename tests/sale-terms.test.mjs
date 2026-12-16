@@ -386,14 +386,14 @@ test("failed_partial words when the charge is capped: the steps' sum, what the c
   ];
   // Not capped: as before.
   assert.equal(partialStepsWords(steps),
-    "You pay only the model cost of the steps that ran, with no service fee: \"Outline\" $0.0000313; \"Essay\" $0.27333. \"Polish\" was stopped at this quote's limit before its request was sent, so it costs you nothing.");
+    "The model cost of the steps that ran: \"Outline\" $0.0000313; \"Essay\" $0.27333. \"Polish\" was stopped at this quote's limit before its request was sent, so it costs you nothing.");
   assert.equal(partialStepsWords(steps, { capped: null }), partialStepsWords(steps));
   // Capped: the figures add up to more than the charge, and the sentence says what is paid of them.
   assert.equal(partialStepsWords(steps, { capped: { modelUsd: "0.2733613", chargedUsd: "0.07260828" } }),
-    "The model cost of the steps that ran, with no service fee: \"Outline\" $0.0000313; \"Essay\" $0.27333; together $0.2733613, of which you pay only $0.07260828, the most this quote allows. \"Polish\" was stopped at this quote's limit before its request was sent, so it costs you nothing.");
+    "The model cost of the steps that ran: \"Outline\" $0.0000313; \"Essay\" $0.27333; together $0.2733613, of which you pay only $0.07260828, the most this quote allows. \"Polish\" was stopped at this quote's limit before its request was sent, so it costs you nothing.");
   // One paid step needs no sum; a record whose rate cannot be read has no dollar figure for the charge.
   assert.equal(partialStepsWords(steps.slice(1, 2), { capped: { modelUsd: "0.27333", chargedUsd: null } }),
-    "The model cost of the steps that ran, with no service fee: \"Essay\" $0.27333, of which you pay only the most this quote allows.");
+    "The model cost of the steps that ran: \"Essay\" $0.27333, of which you pay only the most this quote allows.");
   // The limit line, capped: what is paid, named as the most this quote allows, and the model cost beside it.
   assert.equal(limitWords({ step: "\"Polish\"", limitUsd: "0.07260828", paidUsd: "0.07260828", modelUsd: "0.2733613" }),
     "We stopped this run before \"Polish\" because its model costs reached this quote's limit of $0.07260828. Our estimate was too low; that is on us. You pay $0.07260828, the most this quote allows (the steps that ran cost $0.2733613 in models), with no service fee, and you receive what they produced. A new quote prices the rest.");
@@ -407,7 +407,7 @@ test("failed_partial words when the charge is capped: the steps' sum, what the c
 test("a step whose payment this server's wallet could not send is said to cost nothing because of this server, not the provider (S4 repair 2)", async () => {
   const { partialStepsWords } = await import("../src/sale/words.mjs");
   const words = partialStepsWords([{ label: "\"Essay\"", usd: "0.0000162", basis: "r" }, { label: "\"Critic\"", usd: "0", basis: "w", code: "x402" }]);
-  assert.equal(words, "You pay only the model cost of the steps that ran, with no service fee: \"Essay\" $0.0000162. \"Critic\" could not be paid for by this server, so it costs you nothing.");
+  assert.equal(words, "The model cost of the steps that ran: \"Essay\" $0.0000162. \"Critic\" could not be paid for by this server, so it costs you nothing.");
   assert.doesNotMatch(words, /failed at the provider/);
   // No invoice of its own left the wallet, for another reason: as before.
   assert.match(partialStepsWords([{ label: "\"Critic\"", usd: "0", basis: "w", code: "timeout" }]), /"Critic" was never paid for, so it costs you nothing\./);

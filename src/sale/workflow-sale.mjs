@@ -90,6 +90,13 @@
 //   answer(record)          the stored outcome (a replay)
 //   note(text)              an operator log line about this sale
 //
+// A free --serve listener sells nothing, but its callers' run_noodle goes
+// through the same prepare and run with UNPAID_PORT (rail "none", below): the
+// same check and binding as a paid graph's, no record, no money, and a failed
+// run gives back its finished outputs (src/sale/salvage.mjs). stdio does not
+// come here: its user is the operator, so local files and short links stay,
+// and it takes only the salvage.
+//
 // Persisted status and outcome names are the NEAR ledger's (pending, paid,
 // running, settled, failed, rejected, expired; succeeded, run_failed,
 // failed_partial, interrupted, abandoned, ...). A rail with other names maps
@@ -97,15 +104,19 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { NODE_TYPES } from "nanoodle";
-import { hashArgs } from "../gate.mjs";
+// Nothing this module loads statically reaches nanocurrency (GPL-3.0): a free listener runs its
+// callers' workflows through it, and a run paid by the operator's own API key must never load that
+// code (tests/gpl-boundary.test.mjs). The call digest is its own module for that; a paid sale's
+// author address is checked with the Nano wallet's rule, loaded when a paid call is prepared.
+import { hashArgs } from "../args-hash.mjs";
 import { parseUsdNano } from "../usd.mjs";
 import {
   DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, readGraphArgs, assertGraphSafe, priceGraph, refusalsForQuote,
-  exactUsd, MODEL_ID_FIELDS, pricedLines,
+  exactUsd, MODEL_ID_FIELDS, pricedLines, bindPaidGraph, limitRefusals,
 } from "../custom-workflow.mjs";
 import { providerPaymentFailure } from "../tools.mjs";
-import { authorAddress } from "../wallet.mjs";
-import { withHostedRun, withFreshHostedRun } from "../hosted-run.mjs";
+import { withHostedRun } from "../hosted-run.mjs";
+import { salvageOutputs, timedOut, release, unpaidFailure, withUnpaidSalvage } from "./salvage.mjs";
 import {
   TERMS, legacyCapAtomic, legacyQuoteMoney, settleLegacy, saleEstimate, exactRefusals, capNanoOf, usdOfNano, compactItems,
   priceRose, settleExact, nanoOfAtomic, atomicOfNano,
@@ -114,7 +125,7 @@ import { meterRun, callsPerStep, BASIS } from "./meter.mjs";
 import { createSpendMeter, reportedNano } from "../provider-costs.mjs";
 import {
   runFailedWords, runningWords, CHECK_REFUSED, INTERRUPTED, abandonedWords, partialFailedWords, limitWords, limitRefundWords, stepLabel,
-  withCause,
+  withCause, rateMovedDetails,
 } from "./words.mjs";
 import { urlOrigins } from "../redact.mjs";
 
@@ -151,6 +162,37 @@ export function refusedResult(refusals) {
 
 /** Every sale runs through run_noodle with the bound graph, saved tools too. */
 export const RUN_NOODLE = "run_noodle";
+
+/**
+ * The no-payment port (design 2.4, rail "none"; stage S10): what a free --serve
+ * listener passes to run() for a caller's run_noodle. It has no record and
+ * moves no money: run() checks and binds the call (prepare `unpaid`), runs the
+ * bound graph, and gives back every finished step's output when it fails
+ * (`deliver` "all": the graph is the caller's own). Pass it as it is; run()
+ * knows it by identity.
+ */
+export const UNPAID_PORT = Object.freeze({ rail: "none", pricing: "free", deliver: "all" });
+
+/**
+ * A free --serve listener's tools/call handler (stage S10; bin/nanoodle-mcp.mjs).
+ * A caller's run_noodle goes through the sale core with UNPAID_PORT: the check
+ * this listener has always applied, binding, no quote, no settlement, nothing
+ * written, and a failed run returns its finished outputs. Saved tools,
+ * price_noodle and noodle_guide stay on the registry's own path, unchanged but
+ * for the salvage (a saved tool returns only its final outputs). Neither answer
+ * carries the side-cars a paid rail settles from.
+ * @param {object} registry  loadTools() for an HTTP listener (`remote`)
+ */
+export function unpaidCallTool(registry) {
+  const sale = createWorkflowSale({
+    // A free listener's sale is run_noodle only; it never prices a saved tool.
+    catalogsFor: async () => { throw new TypeError("a free listener prices no saved tool"); },
+  });
+  const registryCall = withUnpaidSalvage((params, ctx) => registry.callTool(params, ctx).then(({ costUsd, costExact, textOutput, ...r }) => r));
+  return (params, ctx) => (params != null && typeof params === "object" && !Array.isArray(params) && params.name === RUN_NOODLE
+    ? sale.run(null, { registry, name: RUN_NOODLE, args: params.arguments }, UNPAID_PORT, ctx)
+    : registryCall(params, ctx));
+}
 
 /** A paid server decodes share links offline; it never follows one to another server. */
 export const refuseLinkFetch = async () => {
@@ -318,6 +360,9 @@ function checkedRecord(port, patch, updated) {
   return updated;
 }
 
+/** The Nano wallet module (its author-address rule), loaded by the first paid call prepared; never by a free listener. */
+let walletModule = null;
+
 /** A whole positive number of a record's integer string, or null. */
 const positiveInt = (v) => (typeof v === "string" && /^[1-9][0-9]{0,59}$/.test(v) ? BigInt(v) : null);
 
@@ -373,9 +418,6 @@ function settleMetered(view, prepared, res, { debited = null, requestsSent = nul
   return { ...s, nodes: meter.nodes, estimateNano: view.estimateNano, overrun: meter.meteredNano > view.estimateNano, exact,
     reportedUsd: typeof res.costUsd === "number" && Number.isFinite(res.costUsd) ? res.costUsd : null };
 }
-
-/** How long a failed run's outputs may take to be saved, in a scope of their own (design 4.1). */
-const SALVAGE_MS = 60_000;
 
 /** A step of the run's graph as these sentences name it: the name the run's progress view gives it (workflow-progress.mjs). */
 function stepOf(graph, nodeId) {
@@ -461,29 +503,6 @@ function fedByModel(graph, runResult) {
   };
 }
 
-/** This server's time limit stopped the run (hosted-run.mjs), read from the error's codes and the run record's, never its text. */
-function timedOut(e, runResult) {
-  const TIMEOUT = "HOSTED_RUN_TIMEOUT";
-  if (Array.isArray(runResult?.errors) && runResult.errors.some((r) => r?.code === TIMEOUT)) return true;
-  for (let x = e, depth = 0; x && typeof x === "object" && depth < 5; x = x.cause, depth++) {
-    if (x.code === TIMEOUT) return true;
-  }
-  return false;
-}
-
-/**
- * A failed run's error holds the engine's run record and its outputs, for the
- * settlement (tools.mjs callTool: non-enumerable runResult and salvage). Once
- * the sale is settled they are dropped, so the outputs are not kept in memory
- * by whatever still holds the error.
- */
-function release(e) {
-  if (!e || typeof e !== "object") return;
-  for (const k of ["runResult", "salvage"]) {
-    try { if (Object.hasOwn(e, k)) e[k] = undefined; } catch { /* a frozen error keeps them */ }
-  }
-}
-
 /**
  * @param {object} opts
  * @param {object} [opts.limits] DEFAULT_LIMITS-shaped caps for a paid graph
@@ -506,8 +525,40 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * `argsHash` binds a payment id to these arguments; `boundGraphHash` binds
    * it to the exact call that was priced (the bound graph and its inputs).
    * Throws GraphArgsError / ParamsError / GraphRefusedError.
+   *
+   * `unpaid` (stage S10): a free listener's run_noodle (rail "none"), which
+   * nobody pays for. Its call is checked exactly as that listener has always
+   * checked a caller's graph: by the registry, which on an HTTP listener reads
+   * no local file and follows no short link, and applies the paid servers'
+   * safety rules under RUN_CHECK_LIMITS (or, with --allow-unsafe-graphs, only
+   * the load cap) and the caller-media rule (tools.mjs prepareRunNoodle).
+   * Nothing about money applies: no deposit cap, no price refusal, no paid
+   * intake (a step's own timeoutMs or onError is the caller's to set), and the
+   * catalogs are best-effort, as before. What it does take from a sale is
+   * binding (bindPaidGraph): the run sends exactly the limits written into the
+   * graph, so an llm with no maxTokens is sent the catalog's default output
+   * limit (at most 2,000 tokens) instead of none, and a video or music step
+   * its default or clamped duration. A maxTokens that cannot be sent as a
+   * whole-number limit is refused (the run would send none); a model priced
+   * only by a live quote still runs, as nothing is quoted. Returns only
+   * { run, catalogDefaults }: the bound call to run, and what binding wrote.
    */
-  async function prepare({ registry, name, args, tool }, { defaults = null, paid = false, terms = TERMS.LEGACY } = {}) {
+  async function prepare({ registry, name, args, tool }, { defaults = null, paid = false, terms = TERMS.LEGACY, unpaid = false } = {}) {
+    if (unpaid) {
+      if (name !== RUN_NOODLE) throw new TypeError("an unpaid sale runs only run_noodle");
+      const prep = await registry.prepareRunNoodle(args, { allowShortLinks: false });
+      const bound = bindPaidGraph(prep.workflowGraph, prep.catalogs);
+      const unsendable = bound.refusals.filter((r) => r.code === "BAD_FIELD");
+      if (unsendable.length) {
+        // A free listener holds no node count against its callers: list as many as the check's own
+        // refusals list, and count the rest (custom-workflow.mjs limitRefusals).
+        const e = new GraphRefusedError(limitRefusals(unsendable));
+        e.message = `this server runs a workflow only with limits it can send: ${e.message}`;
+        throw e;
+      }
+      return { run: { name: RUN_NOODLE, arguments: { graph: bound.graph, inputs: prep.callerInputs } },
+        catalogDefaults: catalogDefaultsOf(prep.workflowGraph, bound.graph) };
+    }
     if (terms !== TERMS.LEGACY && terms !== TERMS.EXACT) throw new TypeError(`unknown sale terms ${terms}`);
     const exact = terms === TERMS.EXACT;
     let graph, inputs, catalogs, metadata;
@@ -548,7 +599,8 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     }
     // The run executes exactly the priced graph, through run_noodle, for saved tools too.
     let author;
-    try { author = authorAddress(metadata); } catch (e) { throw new GraphArgsError(e.message); }
+    walletModule ??= await import("../wallet.mjs");
+    try { author = walletModule.authorAddress(metadata); } catch (e) { throw new GraphArgsError(e.message); }
     const run = { name: RUN_NOODLE, arguments: { graph: pricing.boundGraph, inputs } };
     return { pricing, author, run, catalogDefaults: catalogDefaultsOf(graph, pricing.boundGraph),
       argsHash: hashArgs(name, args), boundGraphHash: hashArgs(RUN_NOODLE, run.arguments),
@@ -592,6 +644,8 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * the retryable answer with the record left paid.
    */
   async function run(record, call, port, ctx) {
+    // A free listener's run (the no-payment port): no record, nothing below about money.
+    if (port === UNPAID_PORT) return runUnpaid(call, ctx);
     const { registry, name, tool } = call;
     const view = port.read(record);
     // A rail that names no terms sells on the terms every record had before exact-1.
@@ -677,7 +731,8 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
             // Every provider request must fit what this graph was priced for (guardPricedRequests).
             pricedRequests: prepared.pricing.requestLimits || [],
             workflow(state) { port.progress?.workflow?.(state); ctx?.workflow?.(state); },
-            ...(exact && { keepRunResult: true, requestsSent: sent, ...(spend && { spend }) }),
+            // Exact-1: the result's cost line states the model cost as precisely as the receipt (tools.mjs emitResult).
+            ...(exact && { keepRunResult: true, exactCost: true, requestsSent: sent, ...(spend && { spend }) }),
           });
         } finally {
           // The wallet invoices this run drew, and those its budget refused, read inside its
@@ -741,6 +796,32 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     port.progress?.clear?.();
     if (!resultRef || body.content.some(part => part?.type !== "text")) port.remember(body);
     return finish(record, port, body);
+  }
+
+  /**
+   * run() with the no-payment port (stage S10): a free --serve listener's
+   * run_noodle. Nobody pays, so there is no record, quote, settlement, ledger
+   * or write; the operator's model provider is paid by the operator. The call
+   * is checked and bound by prepare (`unpaid`), and the bound graph runs
+   * through the registry as any run does, under the registry's own time limit
+   * and caller-media rule (`boundRun` lets the registry's second check of the
+   * graph allow for what binding wrote into it). A refusal is thrown as this
+   * listener has always thrown it. A run that fails after some steps finished
+   * returns what they produced, then its error (salvage.mjs unpaidFailure);
+   * otherwise the error is thrown as before. A run that succeeds answers what
+   * the registry answered, without the side-cars a paid rail settles from.
+   */
+  async function runUnpaid(call, ctx) {
+    const prepared = await prepare(call, { unpaid: true });
+    let res;
+    try {
+      res = await call.registry.callTool(prepared.run, { ...ctx, boundRun: true });
+    } catch (e) {
+      const answer = await unpaidFailure(e, { deliver: UNPAID_PORT.deliver });
+      if (answer) return answer;
+      throw e;
+    }
+    return strip(res);
   }
 
   /**
@@ -868,11 +949,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     // operator's saved tool) keeps it private: only its finished outputs, never its other steps'
     // (an intermediate step's output can reveal a hidden prompt).
     const sinksOnly = view.deliver === "sinks";
-    let salvaged = null;
-    if (typeof e.salvage === "function") {
-      try { await withFreshHostedRun(async () => { salvaged = await e.salvage({ deliver: sinksOnly ? "sinks" : "all" }); }, SALVAGE_MS); }
-      catch { /* what was saved before the deadline is kept */ }
-    }
+    const salvaged = await salvageOutputs(e, { deliver: sinksOnly ? "sinks" : "all" });
     // A finished step whose output could not be saved costs nothing; with no salvage at all, none was saved.
     const finished = Object.entries(rr.nodes && typeof rr.nodes === "object" ? rr.nodes : {})
       .filter(([, rec]) => rec && (rec.status === "done" || rec.status === "gated")).map(([id]) => String(id));
@@ -951,8 +1028,13 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     // operator log keeps the provider's payment id.
     const providerPayment = providerPaymentFailure(e);
     if (providerPayment) port.note(providerPayment.operatorNote);
-    const msg = callerDetails(port, providerPayment ? providerPayment.details : String((e && e.message) || e),
-      sinksOnly ? { runResult: rr, graph, timedOut: timedOut(e, rr), limitStep: m.limitHit ? label(m.limitHit.nodeId) ?? "" : null } : null);
+    // A stop the XNO price made: the step's own error (its payment did not complete) reads as the
+    // provider's failure, so the caller reads what happened; the operator log keeps the error.
+    const rateStop = m.limitHit && rateOnly;
+    if (rateStop) port.note(`failure details, shown to the caller as the XNO price fall that stopped it: ${String((e && e.message) || e).slice(0, 500)}`);
+    const msg = rateStop ? rateMovedDetails(label(m.limitHit.nodeId))
+      : callerDetails(port, providerPayment ? providerPayment.details : String((e && e.message) || e),
+        sinksOnly ? { runResult: rr, graph, timedOut: timedOut(e, rr), limitStep: m.limitHit ? label(m.limitHit.nodeId) ?? "" : null } : null);
     const body = { content, details: `Details: ${msg}` };
     port.remember(body);
     return { answer: await finish(record, port, body) };

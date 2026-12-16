@@ -9,7 +9,8 @@
  * Routing, in order:
  *   1. a tool only the composition gate offers (run_noodle, price_noodle, noodle_guide) → composition,
  *      unless the Nano gate sells it too (NANOODLE_CUSTOM_RAILS=nano, its `customTools`) and the
- *      call says "_pay_with": "nano" or resumes a "pay_" quote                         → Nano
+ *      call says "_pay_with": "nano" or resumes a "pay_" quote                         → Nano;
+ *      "_pay_with": "nano" with the composition gate's quote id is refused, naming that quote
  *   2. _payment_id starting with the composition gate's prefix ("nq_" / "uq_")          → composition
  *   3. _payment_id starting "pay_"                                                      → Nano
  *   4. no _payment_id and "_pay_with" naming the composition rail                       → composition
@@ -31,6 +32,9 @@ const SECOND_ROUTES = {
     prefixes: ["nq_"],
     claimFields: ["_payment_tx", "_payment_sender"],
     assetWord: (v) => (v === "usdc" ? "USDC" : "NEAR"),
+    // What a quote this rail issued is, and what happens to it if it is paid and never run (near-gate.mjs runDeadline).
+    quoteWord: "NEAR / USDC",
+    unrunWord: " If it is paid and not started by its run deadline, its whole deposit is refunded automatically on NEAR.",
     sentence: ' It can also be paid in NEAR: add "_pay_with": "near" for a NEAR quote, send the exact amount in one transfer, ' +
       "then call again with the same arguments plus _payment_id, _payment_tx and _payment_sender.",
     // NEAR validates the asset selector itself, so it travels with the call.
@@ -44,6 +48,8 @@ const SECOND_ROUTES = {
     prefixes: ["uq_"],
     claimFields: [],
     assetWord: () => "NanoUSD",
+    quoteWord: "NanoUSD",
+    unrunWord: "",
     sentence: ' It can also be paid in NanoUSD: add "_pay_with": "nanusd" for a NanoUSD quote, send the exact amount in one transfer, ' +
       "then call again with the same arguments plus _payment_id.",
     passSelector: false,
@@ -101,6 +107,12 @@ export function createRailRouter({ nano, near = null, nanusd = null }) {
       // Sold on both rails: Nano only when the call names it or resumes a Nano quote, so a call
       // with no selector keeps going where it always went.
       if (nanoCustom.has(name) && (payWith === "nano" || nanoQuote)) {
+        // A NEAR (or NanoUSD) quote's id with "_pay_with": "nano": the Nano gate has no such quote and
+        // would answer as if the call were new. Say whose quote it is and that it stays payable there.
+        if (!nanoQuote && typeof pid === "string" && second.prefixes.some((p) => pid.startsWith(p))) {
+          return { refusal: `payment id ${pid.slice(0, 80)} is a ${second.quoteWord} quote, not a Nano (XNO) one. Keep the same _payment_id and ` +
+            `original workflow arguments; remove _pay_with, then retry.${second.unrunWord} Nothing was consumed.` };
+        }
         if ((payWith !== undefined && payWith !== "nano") || hasClaimFields) {
           const remove = ["_pay_with", ...CLAIM_FIELDS].join(", ").replace(/, ([^,]*)$/, " and $1");
           return { refusal: nanoQuote

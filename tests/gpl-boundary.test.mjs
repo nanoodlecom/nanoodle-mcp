@@ -107,6 +107,20 @@ test("the BYOK startup path never statically imports the GPL dependency", () => 
   );
 });
 
+test("the free paths' sale core (no-payment port, salvage) never statically imports the GPL dependency", () => {
+  // A free --serve listener paid by an API key runs callers' graphs through the sale core
+  // (stage S10), and stdio uses its salvage: neither may load Nano code. The core reaches
+  // wallet.mjs (the author's payout address, paid sales only) with await import().
+  for (const entry of ["src/sale/workflow-sale.mjs", "src/sale/salvage.mjs", "src/sale/words.mjs", "src/sale/terms.mjs", "src/near/amount.mjs"]) {
+    const { files, packages } = staticGraph(entry);
+    assert.ok(files.size >= 2, `${entry}: the walk found nothing — it is broken, not clean`);
+    assert.ok(!packages.has("nanocurrency"), `${entry} can reach nanocurrency (GPL-3.0) through static imports`);
+    for (const gpl of ["gate.mjs", "wallet.mjs"]) {
+      assert.ok(![...files].some((f) => relative(join(root, "src"), f) === gpl), `${entry} statically imports src/${gpl}`);
+    }
+  }
+});
+
 test("only the two x402 modules import nanocurrency", () => {
   // src/ is enumerated from disk: a new module that imports nanocurrency is caught
   // even when nothing else references it, and a rename gives this assertion, not ENOENT.

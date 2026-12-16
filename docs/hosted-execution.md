@@ -39,8 +39,21 @@ its own. Outside any scope it has none. Its files are named like any output
 and are never removed by the call's failure cleanup; the `--out-ttl` sweep
 removes them.
 
-Only exact-1 sales (`NANOODLE_SALE_TERMS=exact-1`, on NEAR and USDC, and custom
-graphs sold for Nano with `NANOODLE_CUSTOM_RAILS=nano`) call
+Runs nobody pays for call it too: stdio and a free `--serve` listener give a
+failed run's finished outputs back before its error (src/sale/salvage.mjs
+`unpaidFailure`). Their salvage reads no address a second time on the caller's
+behalf: media at a web address is read only when a finished model step of the
+run produced it, never the caller's own media URL or an address written into
+the graph, and never an output whose download this call already failed. So a
+caller's address that answers with an error or never answers is dialled once,
+by the run, and the failure comes back within the run's own limit. A paid
+sale's salvage reads every finished output again in its fresh scope. Whoever
+calls it, a step whose output salvage cannot keep is logged on one short line
+that names the step (a caller's step id escaped and cut short) and the error's
+code, never the error's text, which can hold a caller's URL.
+
+Among sales, only exact-1 sales (`NANOODLE_SALE_TERMS=exact-1`, on NEAR and
+USDC, and custom graphs sold for Nano with `NANOODLE_CUSTOM_RAILS=nano`) call
 salvage, when a paid run fails after billable steps ran
 (src/sale/workflow-sale.mjs). A caller's own `run_noodle` graph gets the output
 of every finished step. A workflow whose recipe is not the caller's, a

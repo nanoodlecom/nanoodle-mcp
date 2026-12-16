@@ -29,7 +29,8 @@
  */
 import { NANOGPT_API_ORIGIN } from "./nanogpt-origin.mjs";
 import { createMarketRateReader, marketRateFresh, marketRateTimestamp, RAW_PER_XNO } from "./market-rates.mjs";
-import { randomBytes, randomInt, createHash } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
+import { hashArgs, argsMatch } from "./args-hash.mjs";
 import { readFileSync, constants } from "node:fs";
 import { open, rename, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -200,15 +201,24 @@ const PAID_RUN_WINDOW_MS = QUOTE_TTL_MS;
 const SALE_SWEEP_RETRY_MS = 30_000;
 /** A refund of everything paid, by the outcome that ended the sale (REFUND_REASONS). */
 const SALE_REFUND_REASON = { abandoned: "abandoned", interrupted: "interrupted" };
-/** A sale's first line as it may be written to disk: only these fixed sentences (as this rail says them, everythingSentWords); any other is replaced by SALE_FAILED_KEPT. */
-const SALE_FIXED_WORDS = new Set([...Object.values(RUN_FAILED), INTERRUPTED].flatMap((w) => [w, everythingSentWords(w)]));
+/**
+ * A sale's first line as it may be written to disk: only these fixed sentences (as this rail says
+ * them, everythingSentWords); any other is replaced by SALE_FAILED_KEPT. Built on first use, not
+ * when this module loads: src/sale/words.mjs can be a process's first import, and the modules it
+ * loads may reach this one before words.mjs has finished loading.
+ */
+let saleFixedWords = null;
+const saleFixedWord = (w) => (saleFixedWords ??= new Set([...Object.values(RUN_FAILED), INTERRUPTED].flatMap((x) => [x, everythingSentWords(x)]))).has(w);
 const SALE_FAILED_KEPT = "The run did not complete, so nothing is charged and everything you sent is being returned. You can try again with a new quote.";
 /**
  * A custom quote's word on sends the watcher does not match to it (pre-existing for every Nano
- * quote, said for custom ones): a payment is recognized by its amount, to the grain (1e-8 XNO).
+ * quote, said for custom ones), as one rule: a payment is recognized by its amount, to the grain
+ * (1e-8 XNO), so the amount is the quote's only reference, and an amount one grain off is another
+ * quote's. Such a send is not returned automatically (the owner's open question).
  */
-const STRAY_SEND_WORDS = "Send it in one transfer: a transfer of any other amount, or a second transfer, does not pay this quote and is not " +
-  "returned automatically (contact the operator to recover it), and a transfer less than 0.00000001 XNO over the amount pays it and that extra is kept.";
+const STRAY_SEND_WORDS = "Send exactly this amount, in one transfer: less than 0.00000001 XNO over it still pays it, and that extra is kept; " +
+  "any other amount, or a second transfer, is not this payment. Such a send is not returned automatically (contact the operator to recover it), " +
+  "and an amount off by even 0.00000001 XNO may pay another caller's quote instead.";
 /** A run_noodle quote with no sale record (one an older release rewrote): never run, everything paid comes back. */
 const SALE_UNSUPPORTED = "This quote's terms were not kept, so the workflow did not run and nothing was charged. Everything you sent is being returned. Request a new quote to run it.";
 
@@ -220,13 +230,49 @@ const SALE_UNSUPPORTED = "This quote's terms were not kept, so the workflow did 
  * refund to the operator and never a caller's payment, whatever quote's amount
  * it lands on. NanoGPT may give each invoice its own address, so each is kept
  * for a day after it was last paid (a refund comes within minutes), at most
- * PROVIDER_SOURCES_MAX in memory; the newest PROVIDER_SOURCES_KEPT are written
- * to the state file (`providerSources`, addresses only) so a refund that
- * arrives after a restart is still known, and count from the restart.
+ * PROVIDER_SOURCES_MAX. "Last paid" is as the wallet told it: the wallet tells
+ * an address again when it pays it an hour or more after it last did, so the
+ * time kept is at most an hour behind the address's latest invoice and an
+ * address paid all day is never forgotten. All of them are written to the
+ * state file, each with
+ * when it was last paid (`providerSources`, the addresses, oldest first, as
+ * before; `providerSourcesAt`, the times in the same order), so a refund that
+ * arrives after a restart is still known, for the rest of its day and no
+ * longer. A file written before the times were kept (addresses only) counts
+ * its addresses' day from the restart. A release that reads only the
+ * addresses (stage S6) reads the newest 512 and ignores the times.
+ * Only while the rail sells custom graphs: with NANOODLE_CUSTOM_RAILS off, a
+ * file's addresses are not read (nor written again), so a provider's refund is
+ * matched as it was before the flag existed.
+ * The operator may also name provider refund addresses the wallet never paid
+ * (createChargeGate providerRefundSources, NANOODLE_PROVIDER_REFUND_SOURCES):
+ * those hold for as long as they are configured, and are never written.
  */
 const PROVIDER_SOURCE_MS = 24 * 60 * 60 * 1000;
 const PROVIDER_SOURCES_MAX = 4096;
-const PROVIDER_SOURCES_KEPT = 512;
+/** The most accounts NANOODLE_PROVIDER_REFUND_SOURCES may name. */
+const PROVIDER_REFUND_SOURCES_MAX = 64;
+
+/**
+ * NANOODLE_PROVIDER_REFUND_SOURCES: the Nano accounts the operator knows the
+ * model provider refunds from, separated by commas or spaces (none: unset or
+ * empty). A send from one of them never pays a custom quote. Anything that is
+ * not a Nano address is refused, by position, so a pasted secret is never
+ * repeated in the log.
+ * @returns {string[]}
+ */
+export function providerRefundSourcesSetting(value) {
+  if (value == null) return [];
+  const names = String(value).split(/[\s,]+/).filter(Boolean);
+  if (names.length > PROVIDER_REFUND_SOURCES_MAX) {
+    throw new TypeError(`NANOODLE_PROVIDER_REFUND_SOURCES names ${names.length} accounts; at most ${PROVIDER_REFUND_SOURCES_MAX}`);
+  }
+  const bad = names.findIndex((a) => !checkAddress(a));
+  if (bad !== -1) {
+    throw new TypeError(`NANOODLE_PROVIDER_REFUND_SOURCES must be Nano addresses (nano_...) separated by commas; entry ${bad + 1} is not one, and is not repeated here`);
+  }
+  return [...new Set(names.map(accountKey))];
+}
 /** A Nano account as one string whichever prefix a node wrote it with. */
 const accountKey = (a) => (typeof a === "string" ? a.replace(/^xrb_/, "nano_") : null);
 
@@ -245,45 +291,9 @@ const CUSTOM_BUSY = "This server is holding too many open custom-workflow quotes
 const CUSTOM_CLIENT_AT_LIMIT = "This server is busy, and your address already holds too many unpaid quotes. Pay one of them or try again later. Nothing was quoted or charged.";
 const CUSTOM_REQUESTS_FROM_CLIENT = "This server is handling too many quote requests from your address at once. Wait for them to finish, then try again. Nothing was quoted or charged.";
 
-/**
- * Canonical text of a call's arguments: object keys sorted. `strict` also
- * spells out what JSON cannot carry (undefined, NaN, ±Infinity, -0; JSON.parse
- * reads 1e999 as Infinity), so those never read the same as null or 0.
- * Quotes stored before the full digest were hashed without `strict`.
- */
-function canonicalArgs(v, strict) {
-  if (strict && typeof v === "number" && (!Number.isFinite(v) || Object.is(v, -0))) return Object.is(v, -0) ? "-0" : String(v);
-  if (strict && v === undefined) return "undefined";
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return "[" + v.map((x) => canonicalArgs(x, strict)).join(",") + "]";
-  return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + canonicalArgs(v[k], strict)).join(",") + "}";
-}
-
-/**
- * Deterministic hash of (tool, arguments) — a payment id is bound to exactly this call.
- * The full SHA-256 (64 hex characters): a truncated hash let a precomputed
- * colliding pair run one call on another call's payment.
- */
-export function hashArgs(name, args) {
-  return createHash("sha256").update(name + "\n" + canonicalArgs(args, true)).digest("hex");
-}
-
-/** Quotes issued before the full digest stored its first 16 hex characters. */
-const LEGACY_ARGS_HASH = /^[0-9a-f]{16}$/;
-
-/**
- * Whether a quote's stored argsHash names this call. A full digest must match
- * exactly. A 16-hex value is a quote stored by an earlier release; it is
- * compared as it was then, so a quote still open across the upgrade can be
- * paid and run. New quotes never store one.
- */
-export function argsMatch(stored, name, args) {
-  if (typeof stored !== "string") return false;
-  if (LEGACY_ARGS_HASH.test(stored)) {
-    return createHash("sha256").update(name + "\n" + canonicalArgs(args, false)).digest("hex").slice(0, 16) === stored;
-  }
-  return stored === hashArgs(name, args);
-}
+// The call digest (hashArgs, argsMatch) lives in src/args-hash.mjs, away from this GPL-loading
+// module, so the sale core can use it on a free listener; re-exported here for every rail.
+export { hashArgs, argsMatch } from "./args-hash.mjs";
 
 /**
  * A restored quote's custom sale record has the shape a custom quote writes.
@@ -349,6 +359,10 @@ function settlementReceipt(q, journaled = false) {
  * @param {number} [opts.maxCustomQuotesPerClient]  unpaid custom quotes one client (ctx.client, see
  *                                        src/near/quote-capacity.mjs nearQuoteClient) may hold once the
  *                                        server is busy (default 20; 0 turns per-client limits off)
+ * @param {string[]} [opts.providerRefundSources]  Nano accounts the operator knows the model provider
+ *                                        refunds from (NANOODLE_PROVIDER_REFUND_SOURCES): a send from one
+ *                                        never pays a quote (as for the addresses the wallet paid, above
+ *                                        PROVIDER_SOURCE_MS). Read only with customWorkflows.
  */
 export function createChargeGate({
   address,
@@ -385,6 +399,7 @@ export function createChargeGate({
   maxOpenCustomQuotes = MAX_OPEN_NEAR_QUOTES,
   maxHeldCustomQuotes = MAX_HELD_CUSTOM_QUOTES,
   maxCustomQuotesPerClient = MAX_OPEN_NEAR_QUOTES_PER_CLIENT,
+  providerRefundSources = [],
 }) {
   const executionLimit = hostedRunTimeout(runTimeoutMs);
   if (typeof customWorkflows !== "boolean") throw new TypeError("customWorkflows must be a boolean");
@@ -402,6 +417,9 @@ export function createChargeGate({
     throw new TypeError("verifying Nano payment reads requires a wallet checkpoint");
   }
   if (maintenance !== null && (typeof maintenance.run !== "function" || typeof maintenance.accepting !== "function" || typeof maintenance.assertAdmitted !== "function")) throw new TypeError("maintenance must provide operation admission and accounting");
+  if (!Array.isArray(providerRefundSources) || !providerRefundSources.every((a) => typeof a === "string" && checkAddress(a))) {
+    throw new TypeError("provider refund sources must be Nano addresses (nano_...)");
+  }
 
   /** @type {Map<string, object>} paymentId → quote */
   const quotes = new Map();
@@ -409,6 +427,8 @@ export function createChargeGate({
   const saleTimers = new Map();
   /** Model providers' refund addresses → when the wallet last paid one (PROVIDER_SOURCE_MS); block hashes of their sends already logged. */
   const providerSources = new Map();
+  /** The operator's own list of the provider's refund accounts (providerRefundSources): as long as configured. */
+  const configuredProviderSources = new Set(customWorkflows ? providerRefundSources.map(accountKey) : []);
   const providerRefundsLogged = new Set();
   const refundsNeedingReview = new Set();
   const interruptedRuns = new Set();
@@ -791,8 +811,12 @@ export function createChargeGate({
           createdAt: o.createdAt, tries: o.tries, held: o.held === true,
           ...(o.journaled && { journaled: true, prepared: o.prepared, nextAttemptAt: Number.isFinite(o.at) ? o.at : null }),
         })),
-        // Only once a provider was paid while this rail sold custom graphs; older releases ignore it.
-        ...(providerSources.size > 0 && { providerSources: [...providerSources.keys()].slice(-PROVIDER_SOURCES_KEPT) }),
+        // Only once a provider was paid while this rail sold custom graphs; older releases ignore them.
+        // Every address still within its day, with when it was last paid (oldest first).
+        ...(dropOldProviderSources() > 0 && {
+          providerSources: [...providerSources.keys()],
+          providerSourcesAt: [...providerSources.values()],
+        }),
       });
       const parent = dirname(stateFile);
       await mkdir(parent, { recursive: true });
@@ -837,8 +861,26 @@ export function createChargeGate({
       historyScan = readNanoPaymentHistory(data.historyScan);
       if (data.providerSources != null) {
         if (!Array.isArray(data.providerSources)) throw new Error("invalid provider refund addresses in gate state");
-        const at = now();
-        for (const a of data.providerSources.slice(-PROVIDER_SOURCES_KEPT)) if (checkAddress(a ?? "")) providerSources.set(accountKey(a), at);
+        // Read only while this rail sells custom graphs (see PROVIDER_SOURCE_MS). Each address keeps
+        // when it was last paid; one written without (an older file) counts from now.
+        if (customWorkflows) {
+          const t = now(), times = Array.isArray(data.providerSourcesAt) && data.providerSourcesAt.length === data.providerSources.length
+            ? data.providerSourcesAt : null;
+          const sources = data.providerSources.slice(-PROVIDER_SOURCES_MAX), offset = data.providerSources.length - sources.length;
+          sources.forEach((a, i) => {
+            if (!checkAddress(a ?? "")) return;
+            const at = times?.[offset + i], key = accountKey(a);
+            // The wallet may already have reported paying it in this process (its payees replay
+            // when the gate is made): the later of the two times holds.
+            const read = Number.isSafeInteger(at) && at >= 0 && at <= t ? at : t;
+            providerSources.set(key, Math.max(read, providerSources.get(key) ?? -Infinity));
+          });
+          // Oldest first, as noteProviderPayee keeps them, whatever order the file had.
+          const sorted = [...providerSources].sort((x, y) => x[1] - y[1]);
+          providerSources.clear();
+          for (const [k, at] of sorted) providerSources.set(k, at);
+          dropOldProviderSources();
+        }
       }
       // A pre-v2 file predates content stripping: its results may be full tool
       // output (text included) and its errors may be free-text upstream messages
@@ -1002,8 +1044,12 @@ export function createChargeGate({
 
   /**
    * The wallet paid a model provider's invoice to `address` (ops.providerPayees): for a day from
-   * now a send from it is that provider's refund (matchAmount). Written to the state file with the
-   * next write, which a new one asks for when `persistNow` (writes queued together are one).
+   * now a send from it is that provider's refund (matchAmount). The wallet tells an address again
+   * when it pays it an hour or more after it last told it (src/provider-payees.mjs), so the time
+   * kept moves with the provider's latest invoices. With `persistNow`, a new address or a new time
+   * is written at once (writes queued together are one), so a restart before any other write still
+   * knows it until a day after that time; the wallet's own replay of what it already told waits for
+   * the next write.
    */
   function noteProviderPayee(address, persistNow = true) {
     if (!checkAddress(address ?? "")) return;
@@ -1012,17 +1058,20 @@ export function createChargeGate({
     providerSources.delete(key); // newest last
     providerSources.set(key, now());
     dropOldProviderSources();
-    if (!known && persistNow) persist();
+    if (persistNow) persist();
   }
+  /** Forgets addresses past their day, and the oldest beyond PROVIDER_SOURCES_MAX; returns how many are left. */
   function dropOldProviderSources() {
     const t = now();
     for (const [key, at] of providerSources) {
       if (providerSources.size <= PROVIDER_SOURCES_MAX && t - at <= PROVIDER_SOURCE_MS) break;
       providerSources.delete(key);
     }
+    return providerSources.size;
   }
-  /** Whether `source` sent a model provider's refund to this wallet (noteProviderPayee). */
+  /** Whether `source` sent a model provider's refund to this wallet (noteProviderPayee, or the operator's list). */
   function providerRefund(source) {
+    if (configuredProviderSources.size > 0 && configuredProviderSources.has(accountKey(source))) return true;
     if (providerSources.size === 0) return false;
     dropOldProviderSources();
     return providerSources.has(accountKey(source));
@@ -1745,7 +1794,7 @@ export function createChargeGate({
   function saleFailed(q, { outcome, error, notStarted = false, absorbed = null, at = now() }) {
     queueRefund(q, SALE_REFUND_REASON[outcome] ?? "run_failed");
     q.error = error;
-    const fixed = SALE_FIXED_WORDS.has(error);
+    const fixed = saleFixedWord(error);
     q.errorPersist = outcome === "abandoned" || outcome === "interrupted" || error === SALE_UNSUPPORTED ? error
       : `${fixed ? error : SALE_FAILED_KEPT}\n\nDetails: (error details not retained across restarts)`;
     q.completedAt ??= at;
@@ -1798,7 +1847,8 @@ export function createChargeGate({
   function saleSteps(q) {
     const r = q.settleReceipt;
     if (r?.kind !== "failed_partial") return [];
-    return partialStepsOf(r.nodes, { names: q.saleStepNames ?? new Map(), limitNodeId: r.limitHit?.nodeId ?? null });
+    return partialStepsOf(r.nodes, { names: q.saleStepNames ?? new Map(), limitNodeId: r.limitHit?.nodeId ?? null,
+      limitRate: r.limitHit?.rateMoved === true });
   }
 
   /**
@@ -1817,6 +1867,9 @@ export function createChargeGate({
       + (above ? ` ${partialOverrunWords({ modelUsd: r.meteredUsd, estimateUsd, chargedUsd: capped ? chargedUsd : null, capped: r.capped === true })}` : "");
   }
 
+  /** " (sent in block <hash>)" once a sale's send has gone out (transferReceipts), else nothing. */
+  const sentBlock = (receipt) => (typeof receipt?.hash === "string" && /^[0-9A-Fa-f]{64}$/.test(receipt.hash) ? ` (sent in block ${receipt.hash})` : "");
+
   function saleReceipt(q) {
     const r = q.settleReceipt;
     const paid = BigInt(q.amountRaw), charged = BigInt(r.chargedRaw), cost = BigInt(r.costRaw), change = BigInt(r.change);
@@ -1834,16 +1887,16 @@ export function createChargeGate({
           chargedUsd: usdOfNano(nanoOfAtomic(charged, { usdNano: q.pair.usdNano, atomic: q.pair.raw })), capped: r.capped });
       }
     }
+    // One tense with the reply's first line ("is being returned"); a transfer already sent names its block.
     const back = change === 0n ? "Nothing was left to return."
-      : q.transferReceipts?.change ? `${exactXno(change)} was returned to ${q.source}.`
-        : q.source ? `${exactXno(change)} is being returned to ${q.source}.`
+      : q.source ? `${exactXno(change)} is being returned to ${q.source}${sentBlock(q.transferReceipts?.change)}.`
           : `${exactXno(change)} is held until the paying account is known; contact the operator.`;
     return `${sent} ${charge} ${back}`;
   }
 
   function saleRefundLine(q) {
     const amount = exactXno(q.amountRaw);
-    if (q.transferReceipts?.refund) return `Refund: all ${amount} you sent was returned to ${q.transferReceipts.refund.to ?? q.source}.`;
+    if (q.transferReceipts?.refund) return `Refund: all ${amount} you sent is being returned to ${q.transferReceipts.refund.to ?? q.source}${sentBlock(q.transferReceipts.refund)}.`;
     if (q.refundOwed) return `Refund: all ${amount} you sent is being returned to ${q.source}. Contact the operator if it does not arrive.`;
     return `Refund: the ${amount} you sent could not be returned because the paying account is unknown. Contact the operator to be made whole.`;
   }
@@ -2719,6 +2772,9 @@ export function createChargeGate({
   // refunds to this wallet: learn the provider's addresses as the wallet pays them (matchAmount).
   // Those the wallet already paid in this process are written with the next write.
   let stopProviderPayees = null;
+  if (configuredProviderSources.size > 0) {
+    log(`sends from the ${configuredProviderSources.size} model-provider refund account(s) the operator named (NANOODLE_PROVIDER_REFUND_SOURCES) never pay a quote`);
+  }
   if (customWorkflows && typeof ops.providerPayees === "function") {
     let replaying = true;
     stopProviderPayees = ops.providerPayees((a) => noteProviderPayee(a, !replaying));

@@ -9,8 +9,10 @@
  * 3_640_000_000 nano-dollars.
  */
 import { randomInt as cryptoRandomInt } from "node:crypto";
-import { parseUsdNano } from "../gate.mjs";
-import { knownUsd } from "../usd.mjs";
+// From usd.mjs itself, not through the Nano gate module that re-exports it: this module is
+// loaded by the sale core (src/sale/terms.mjs), which a server that never touches Nano runs too,
+// and an import of gate.mjs here made src/sale/words.mjs fail to load as a process's first module.
+import { knownUsd, parseUsdNano } from "../usd.mjs";
 import { NearError } from "./errors.mjs";
 
 export const YOCTO_PER_NEAR = 10n ** 24n;

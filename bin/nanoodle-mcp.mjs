@@ -48,7 +48,8 @@ import { serveMcp } from "../src/server.mjs";
 import { serveHttp } from "../src/http.mjs";
 import { redactUrl } from "../src/redact.mjs";
 // Every reader of --env-file: a value ends at its line's end (CR, LF, CRLF), and only spaces and tabs pad the "=".
-import { envFileEntry, envFileWord, envFileHasEntry, envFileLines } from "../src/env-file.mjs";
+import { envFileEntry, envFileLastEntry, envFileWord, envFileHasEntry } from "../src/env-file.mjs";
+import { withUnpaidSalvage } from "../src/sale/salvage.mjs";
 import { startSweeper } from "../src/sweep.mjs";
 import { acquireWriterLocks, canonicalStatePath } from "../src/process-lock.mjs";
 import { createMaintenanceBarrier, maintenanceConfig } from "../src/maintenance.mjs";
@@ -421,6 +422,8 @@ async function main() {
   let saleTermsText = process.env.NANOODLE_SALE_TERMS;
   // The rails besides NEAR that sell custom graphs (run_noodle): the environment, or --env-file, which wins.
   let customRailsText = process.env.NANOODLE_CUSTOM_RAILS;
+  // The model provider's refund accounts the operator names (custom graphs sold for Nano only).
+  let providerSourcesText = process.env.NANOODLE_PROVIDER_REFUND_SOURCES;
   let envText = null;
   if (envFile) {
     try { envText = await readFile(envFile, "utf8"); }
@@ -440,11 +443,12 @@ async function main() {
     if (nearSpreadFlag == null) nearSpreadText = entry("NEAR_SWAP_SPREAD_BPS") ?? nearSpreadText;
     if (nearMode && nearUsdText != null) positive("--near-usd (NEAR_USD)", nearUsdText);
     saleTermsText = entry("NANOODLE_SALE_TERMS") ?? saleTermsText;
-    // The file wins here when it says nothing too: an entry left empty (NANOODLE_CUSTOM_RAILS=) turns
-    // custom graphs off for Nano even when the environment sets them, so the file alone can turn the
-    // flag off (envFileEntry reads an empty entry as none, which would leave the environment's).
-    customRailsText = entry("NANOODLE_CUSTOM_RAILS")
-      ?? (envFileLines(envText).some((line) => /^NANOODLE_CUSTOM_RAILS[ \t]*=[ \t]*(?:""[ \t]*)?$/.test(line)) ? "" : customRailsText);
+    // The file's LAST entry wins, an empty one included: `NANOODLE_CUSTOM_RAILS=` turns custom graphs
+    // off for Nano even when the environment, or an earlier line of the file, turns them on, so a
+    // file edited by appending a line means what its last line says (envFileEntry would read the
+    // first entry with a value, and an empty one as none).
+    customRailsText = envFileLastEntry(envText, "NANOODLE_CUSTOM_RAILS") ?? customRailsText;
+    providerSourcesText = envFileLastEntry(envText, "NANOODLE_PROVIDER_REFUND_SOURCES") ?? providerSourcesText;
     if (!fileKey && !fileBackupKey && entry("NANO_SEED") === undefined && entry("NANO_PRIVATE_KEY") === undefined && !(nearMode && envFileHasEntry(envText, "NEAR_PRIVATE_KEY"))) {
       console.error(`--env-file: no NanoGPT API key or wallet credential entry in ${envFile}`);
       process.exit(1);
@@ -466,15 +470,32 @@ async function main() {
   }
   // NANOODLE_CUSTOM_RAILS=nano (src/sale/terms.mjs customRailsSetting): the Nano rail sells custom
   // graphs too, through the same sale core as NEAR. Unset, nothing about the Nano rail changes.
-  // A value that names no rail stops the server here, as a bad NANOODLE_SALE_TERMS does.
+  // A value that names no rail stops a server with the Nano rail here, as a bad NANOODLE_SALE_TERMS
+  // does. Any other server (stdio, a free --serve listener, NEAR alone) has no Nano rail for it to
+  // change: it says once that the setting is ignored, and starts, whatever the value.
   let customRails = new Set();
   if (customRailsText != null && customRailsText !== "") {
-    const { customRailsSetting } = await import("../src/sale/terms.mjs");
-    try { customRails = customRailsSetting(customRailsText); }
-    catch (e) { console.error("nanoodle-mcp: " + e.message); process.exit(1); }
-    if (chargeUsd == null) console.error("nanoodle-mcp: NANOODLE_CUSTOM_RAILS=nano has no effect without the Nano rail (--charge-usd)");
+    if (chargeUsd == null) {
+      console.error("nanoodle-mcp: NANOODLE_CUSTOM_RAILS is ignored: it applies only to the Nano rail (--charge-usd)");
+    } else {
+      const { customRailsSetting } = await import("../src/sale/terms.mjs");
+      try { customRails = customRailsSetting(customRailsText); }
+      catch (e) { console.error("nanoodle-mcp: " + e.message); process.exit(1); }
+    }
   }
   const nanoSellsCustom = customRails.has("nano") && chargeUsd != null;
+  // NANOODLE_PROVIDER_REFUND_SOURCES (gate.mjs providerRefundSourcesSetting): read only where the Nano
+  // rail sells custom graphs, where a provider's refund could land on a quote's amount.
+  let providerRefundSources = [];
+  if (providerSourcesText != null && providerSourcesText.trim() !== "") {
+    if (!nanoSellsCustom) {
+      console.error("nanoodle-mcp: NANOODLE_PROVIDER_REFUND_SOURCES is ignored: it applies only with NANOODLE_CUSTOM_RAILS=nano and --charge-usd");
+    } else {
+      const { providerRefundSourcesSetting } = await loadGateMod();
+      try { providerRefundSources = providerRefundSourcesSetting(providerSourcesText); }
+      catch (e) { console.error("nanoodle-mcp: " + e.message); process.exit(1); }
+    }
+  }
 
   const resolvedOut = resolve(outDir || "./nanoodle-out");
   const maintenance = serveSpec === null ? null : createMaintenanceBarrier(maintenanceConfig());
@@ -740,8 +761,11 @@ async function main() {
         version: pkg.version,
         listTools: () => registry.listTools(),
         refreshCosts: registry.refreshCosts,
-        // strip the gate-facing sidecars (costUsd, costExact, textOutput) — stdio clients get pure MCP content
-        callTool: (params, ctx) => registry.callTool(params, ctx).then(({ costUsd, costExact, textOutput, ...r }) => r),
+        // strip the gate-facing sidecars (costUsd, costExact, textOutput) — stdio clients get pure MCP content.
+        // stdio stays on the registry's own path (its user is the operator: local files and short links
+        // work), and takes only the salvage: a run that fails after some steps finished returns their
+        // outputs, then the error (src/sale/salvage.mjs; a saved tool returns only its final outputs).
+        callTool: withUnpaidSalvage((params, ctx) => registry.callTool(params, ctx).then(({ costUsd, costExact, textOutput, ...r }) => r)),
       });
       // A run's observed cost lands in the tool's description — tell the client to re-list.
       registry.onToolsChanged = () => srv.notify("notifications/tools/list_changed");
@@ -849,7 +873,7 @@ async function main() {
         // Custom graphs for Nano (NANOODLE_CUSTOM_RAILS=nano): priced from the registry's catalogs; the
         // wallet's invoices are the meter's evidence when it pays the model provider.
         ...(nanoSellsCustom && {
-          customWorkflows: true, catalogBase,
+          customWorkflows: true, catalogBase, providerRefundSources,
           fundDebited: !apiKey ? wallet.ops.fundingDebited ?? null : null,
           fundOverBudget: !apiKey ? wallet.ops.fundingOverBudget ?? null : null,
           // A step refused only because the XNO price fell since the quote: said as that, not as our estimate.
@@ -905,7 +929,13 @@ async function main() {
       // payments ledger, and we deliberately don't log run telemetry either
       // (which tool ran, or upstream error text that can quote user content).
       // Strip the gate-facing sidecars (costUsd, costExact, textOutput) so HTTP clients get pure MCP.
-      callTool = (params, ctx) => registry.callTool(params, ctx).then(({ costUsd, costExact, textOutput, ...r }) => r);
+      // A caller's run_noodle goes through the sale core with the no-payment port (stage S10): the
+      // same check this listener always applied (or none with --allow-unsafe-graphs), binding, no
+      // quote, no settlement, nothing written; a failed run returns its finished outputs. Saved tools
+      // stay on the registry's path and take only the salvage (their final outputs). The core loads
+      // no Nano code, so a key-paid listener still never runs it (tests/gpl-boundary.test.mjs).
+      const { unpaidCallTool } = await import("../src/sale/workflow-sale.mjs");
+      callTool = unpaidCallTool(registry);
     }
 
     // Filled in when the Agent Market worker has started (below); until then the route answers 503.

@@ -45,6 +45,27 @@ export function envFileEntry(text, name, { prefixed = false } = {}) {
 }
 
 /**
+ * A switch's NAME=value entry, read as a file that is edited by appending is
+ * meant: the LAST entry for `name` wins, an empty one included. So
+ * `NAME=nano` followed later by `NAME=` turns the switch off, where
+ * envFileEntry would keep reading "nano". The value is read as envFileEntry
+ * reads it (on its own line, quotes and surrounding spaces removed); "" for an
+ * empty last entry, undefined when the file has none.
+ * @param {string} text
+ * @param {string} name  a fixed variable name
+ * @returns {string|undefined}
+ */
+export function envFileLastEntry(text, name) {
+  const entry = new RegExp(`^${name}[ \\t]*=[ \\t]*"?([^"]*)"?`);
+  let value;
+  for (const line of envFileLines(text)) {
+    const m = entry.exec(line);
+    if (m) value = m[1].trim();
+  }
+  return value;
+}
+
+/**
  * The first word of a NAME=value entry, in either kind of quotes, indented or
  * after `export ` too (how NEAR_USDC is read); the first entry with a word
  * wins, so an empty `NAME=` is no entry. undefined when there is none.

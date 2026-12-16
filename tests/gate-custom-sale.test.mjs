@@ -25,6 +25,7 @@ import { loadTools, computePrice } from "../src/tools.mjs";
 import { createChargeGate } from "../src/gate.mjs";
 import { createRailRouter } from "../src/rail-router.mjs";
 import { createRunFunding } from "../src/run-funding.mjs";
+import { createProviderPayees } from "../src/provider-payees.mjs";
 import { nanoFundingCoverage } from "../src/funding-liabilities.mjs";
 import { pricedLines } from "../src/custom-workflow.mjs";
 import { chargeOf, capNanoOf, saleEstimate, usdOfNano, customRailsSetting, TERMS } from "../src/sale/terms.mjs";
@@ -132,7 +133,8 @@ async function world({ custom = true, wallet = false, dir = null, clock = { at: 
   const baseUrl = `https://custom-sale-${++worlds}.example`;
   const chain = ledger ?? { receivable: {}, transfers: [] };
   let pool = null, payment;
-  const payees = new Set(), payeeListeners = new Set();
+  // The wallet's own rule for telling the gate the provider addresses it pays (src/provider-payees.mjs), on the gate's clock.
+  const payees = createProviderPayees({ now: () => clock.at });
   if (wallet) {
     let tail = Promise.resolve();
     const serial = (fn) => { const p = tail.then(fn); tail = p.catch(() => {}); return p; };
@@ -142,7 +144,7 @@ async function world({ custom = true, wallet = false, dir = null, clock = { at: 
       const scope = pool.capture();
       return serial(() => {
         pool.authorize(scope, invoice, BAL);
-        if (!payees.has(invoice.payTo)) { payees.add(invoice.payTo); for (const l of payeeListeners) l(invoice.payTo); }
+        payees.note(invoice.payTo);
         up.s.sent.add(invoice.paymentId);
         up.s.billed.push({ kind: "invoice", usd: up.s.invoices.get(invoice.paymentId)?.usd ?? null });
       });
@@ -167,7 +169,7 @@ async function world({ custom = true, wallet = false, dir = null, clock = { at: 
       },
       transferOnce: async (to, amountRaw, { describe }) => { const h = hash(); chain.transfers.push({ to, amountRaw: String(amountRaw), describe, hash: h }); return h; },
       pocket: async () => {},
-      ...(wallet && { providerPayees: (l) => { payeeListeners.add(l); for (const a of payees) l(a); return () => payeeListeners.delete(l); } }),
+      ...(wallet && { providerPayees: (l) => payees.subscribe(l) }),
     },
     usd: 0.05, xnoUsd: XNO_USD, publicBase: "http://pay.test", pollMs: 10, waitMs: 300,
     stateFile: join(out, "gate-state.json"), now: () => clock.at,
@@ -182,6 +184,8 @@ async function world({ custom = true, wallet = false, dir = null, clock = { at: 
   const wrapped = gate.wrapRegistry(registry);
   const state = async () => JSON.parse(await readFile(join(out, "gate-state.json"), "utf8"));
   return { gate, wrapped, callTool: wrapped.callTool, out, chain, clock, logs, events, state,
+    /** The wallet pays a provider invoice to `a` with no run around it (it tells the gate as src/wallet.mjs does). */
+    tellPayee: (a) => payees.note(a),
     /** The same out dir and ledger in a new process (the restart path). */
     restart: (o = {}) => world({ custom, wallet, dir: out, clock, ledger: chain, tools, gateOpts, ...o }) };
 }
@@ -268,6 +272,9 @@ test("a custom graph: quote at E + 20% in XNO plus a tag, paid by amount, run, c
       assert.equal(BigInt(receipt.chargedRaw) + BigInt(receipt.changeRaw), amount);
       assert.equal(BigInt(receipt.feeRaw), chargedAtomic - costAtomic);
       assert.match(text(res), /plus the 20% service fee/);
+      // The result's cost line states the model cost as the receipt does, not rounded to $0.0004 beside it (S10 9.4).
+      assert.ok(text(res).includes("the model cost this run used, $0.00041 ("), text(res).slice(-900));
+      assert.deepEqual(res.content.filter((c) => c.type === "text" && c.text.startsWith("cost: ")).map((c) => c.text), ["cost: $0.00041"]);
       assert.equal(up.s.billed.length - billed0, 1, "one model call");
       const rec = await saved(w, x.paymentId);
       assert.deepEqual([rec.settled, rec.settleReceipt.kind, rec.settleReceipt.change, rec.sale.outcome, rec.result], [true, "success", change.toString(), "succeeded", null]);
@@ -312,8 +319,10 @@ test("a failure after a billable step: failed_partial, charged that step's model
       assert.match(body, /Charged [\d.]+ XNO: the model cost of the steps that ran, \$0\.32, with no service fee\./);
       assert.ok(body.indexOf(REPLY) < body.indexOf("Receipt: you sent"), "outputs first, the receipt last");
       // Design 4.6, as NEAR says it: what each step costs and why, before the receipt, and the estimate's error.
-      const steps = 'You pay only the model cost of the steps that ran, with no service fee: "Essay" $0.32. "Critic" was refused by the provider, so it costs you nothing.';
+      // The first line says the caller pays only the model cost with no service fee; the breakdown only lists it (S10 9.1).
+      const steps = 'The model cost of the steps that ran: "Essay" $0.32. "Critic" was refused by the provider, so it costs you nothing.';
       assert.ok(body.includes(steps), body.slice(0, 2000));
+      assert.equal(body.split("You pay only the model cost of the steps that ran").length, 2, "said once");
       assert.match(body, /The steps that ran cost \$0\.32 in models, more than the \$[\d.]+ we quoted as the most this graph's models can cost\. That is our estimate's error/);
       assert.ok(body.indexOf(REPLY) < body.indexOf(steps) && body.indexOf(steps) < body.indexOf("Receipt: you sent"));
       const receipt = res.structuredContent.receipt;
@@ -346,7 +355,7 @@ test("a failure after a billable step: failed_partial, charged that step's model
         assert.match(text(later), /^This run failed after some steps ran\. What they produced was not retained across a server restart/);
         assert.match(text(later), /with no service fee/);
         // The steps are still explained; their names were the caller's text and were not kept.
-        assert.ok(text(later).includes("You pay only the model cost of the steps that ran, with no service fee: step a $0.32. Step b was refused by the provider, so it costs you nothing."), text(later).slice(0, 1500));
+        assert.ok(text(later).includes("The model cost of the steps that ran: step a $0.32. Step b was refused by the provider, so it costs you nothing."), text(later).slice(0, 1500));
         assert.equal(up.s.chatRuns, runs);
         assert.equal(n.chain.transfers.length, 1);
       } finally { await n.gate.stop(); }
@@ -368,7 +377,7 @@ test("a failed_partial step that reported no price is charged at the most it can
     const nodes = res.structuredContent.receipt.nodes;
     assert.equal(nodes.length, 2);
     assert.deepEqual([nodes[0].nodeId, nodes[0].name, nodes[0].basis], ["a", "Essay", "bound"]);
-    assert.ok(body.includes(`You pay only the model cost of the steps that ran, with no service fee: "Essay" reported no price, so it is charged at the most it can cost, $${nodes[0].usd}. "Critic" was refused by the provider, so it costs you nothing.`),
+    assert.ok(body.includes(`The model cost of the steps that ran: "Essay" reported no price, so it is charged at the most it can cost, $${nodes[0].usd}. "Critic" was refused by the provider, so it costs you nothing.`),
       body.slice(0, 2000));
     assert.doesNotMatch(body, /our estimate's error/, "a bound step is within the estimate");
   } finally { await w.gate.stop(); await rm(w.out, { recursive: true, force: true }); }
@@ -397,6 +406,13 @@ test("wallet mode: a step stopped because the XNO price fell after the quote is 
     const body = text(res);
     assert.match(body, /^We stopped this run before "Polish": the XNO this server pays its models with fell in price after your quote, so the XNO the quote set aside for this run's models could no longer pay for that step, and it was not run\. That is on us, not on what you were quoted\. You pay only the model cost of the steps that finished, \$0\.00041, with no service fee/, body.slice(0, 800));
     assert.doesNotMatch(body, /Our estimate was too low/);
+    // The details and the breakdown say the same (S10 9.2): not "its payment to the model provider did
+    // not complete" (a provider failure) or "stopped at this quote's limit" (the limit was not reached).
+    assert.ok(body.includes('Details: "Polish" was not run: its price fitted this quote in dollars, but the XNO set aside for this ' +
+      "run's models no longer covered it after the XNO price fell, so it was never paid for or sent."), body.slice(0, 1500));
+    assert.ok(body.includes('"Polish" was not run, because the XNO this server pays its models with fell in price after your quote, so it costs you nothing.'), body.slice(0, 1500));
+    assert.doesNotMatch(body, /payment to the model provider did not complete|stopped at this quote's limit/);
+    assert.ok(w.logs.some((l) => l.includes("shown to the caller as the XNO price fall that stopped it")), "the operator log keeps the step's own error");
     const rec = await saved(w, x.paymentId);
     assert.deepEqual([rec.settleReceipt.kind, rec.settleReceipt.limitHit], ["failed_partial", { nodeId: "b", rateMoved: true }]);
     const signals = recentNanoExactSaleSignals({ nano: await w.state() }, T0 + 1000);
@@ -419,8 +435,9 @@ test("a custom quote states its run deadline, what other amounts come to, and wh
     const body = text(q), x = q.structuredContent.x402;
     assert.ok(body.includes("This quote expires in about 15 minutes (2026-12-15T12:15:00.000Z). Once paid, it must be started by 2026-12-15T12:30:00.000Z: " +
       "if it is not, it does not run and everything you sent is refunded automatically."), body.slice(-900));
-    assert.ok(body.includes("Send it in one transfer: a transfer of any other amount, or a second transfer, does not pay this quote and is not returned " +
-      "automatically (contact the operator to recover it), and a transfer less than 0.00000001 XNO over the amount pays it and that extra is kept."));
+    assert.ok(body.includes("Send exactly this amount, in one transfer: less than 0.00000001 XNO over it still pays it, and that extra is kept; " +
+      "any other amount, or a second transfer, is not this payment. Such a send is not returned automatically (contact the operator to recover it), " +
+      "and an amount off by even 0.00000001 XNO may pay another caller's quote instead."), body.slice(-900));
     // The amount is the cap plus the tag: worth a little more than the cap, at the locked $0.5.
     assert.equal(x.amountUsd, Number(BigInt(x.amountRaw) / 10n ** 21n) * 0.5 / 1e9);
     assert.ok(x.amountUsd > Number(q.structuredContent.price.maxUsd));
@@ -515,6 +532,208 @@ test("wallet mode: a provider that gives each invoice its own address: each one'
   }
 });
 
+/** A well-formed Nano address for public key `i` (checksummed; nothing holds its key). */
+const fakeAccount = (i) => deriveAddress(i.toString(16).padStart(64, "0"), { useNanoPrefix: true });
+
+test("wallet mode: each provider refund address is written with when it was last paid; a restart keeps that time, not its own; an S6 file still reads; the flag off reads none", async () => {
+  const clock = { at: T0 };
+  const addr = (i) => deriveAddress(derivePublicKey(deriveSecretKey("8".repeat(64), i)), { useNanoPrefix: true });
+  up.s.payTo = (n) => addr(n);
+  const w = await world({ wallet: true, clock });
+  const restarted = [];
+  try {
+    const first = up.s.seq + 1;
+    const x = await pay(w, await quote(w, ARGS));
+    assert.equal((await run(w, { ...ARGS, _payment_id: x.paymentId })).isError, undefined);
+    let s = await w.state();
+    // `providerSources` stays the list of addresses (what an S6 release reads), `providerSourcesAt` beside it.
+    assert.deepEqual([s.providerSources, s.providerSourcesAt], [[addr(first)], [T0]]);
+
+    // 23 hours later the server restarts: the address keeps T0, so an hour after that it is no longer
+    // the provider's. Before, a restart stamped every address with its own time and kept it a day more.
+    clock.at = T0 + 23 * 60 * 60_000;
+    await w.gate.stop();
+    const n = await w.restart();
+    restarted.push(n);
+    const q = await quote(n, ARGS);
+    n.chain.receivable[hash()] = { amount: q.structuredContent.x402.amountRaw, source: addr(first) };
+    assert.equal(await n.gate.waitForPayment(q.structuredContent.x402.paymentId, 300), "pending", "within its day: the provider's refund");
+    assert.deepEqual((await n.state()).providerSourcesAt, [T0], "the restart did not restamp it");
+    clock.at = T0 + 24 * 60 * 60_000 + 60_000;
+    const q2 = await quote(n, ARGS);
+    n.chain.receivable[hash()] = { amount: q2.structuredContent.x402.amountRaw, source: addr(first) };
+    assert.equal(await n.gate.waitForPayment(q2.structuredContent.x402.paymentId, 300), "paid", "past its day: a payment like any other");
+    s = await n.state();
+    assert.deepEqual([s.providerSources, s.providerSourcesAt], [undefined, undefined], "an address past its day is not written");
+    await n.gate.stop();
+
+    // An S6 file (addresses only, no times): each counts its day from the restart, as it did there.
+    const file = JSON.parse(await readFile(join(w.out, "gate-state.json"), "utf8"));
+    await writeFile(join(w.out, "gate-state.json"), JSON.stringify({ ...file, providerSources: [fakeAccount(7)] }));
+    clock.at = T0 + 30 * 60 * 60_000;
+    const n2 = await w.restart();
+    restarted.push(n2);
+    const q3 = await quote(n2, ARGS);
+    n2.chain.receivable[hash()] = { amount: q3.structuredContent.x402.amountRaw, source: fakeAccount(7) };
+    assert.equal(await n2.gate.waitForPayment(q3.structuredContent.x402.paymentId, 300), "pending");
+    s = await n2.state();
+    assert.deepEqual([s.providerSources, s.providerSourcesAt], [[fakeAccount(7)], [T0 + 30 * 60 * 60_000]]);
+    await n2.gate.stop();
+
+    // The flag off: the file's addresses are not read, so a send from one is matched as it was before
+    // the flag existed (here, on a saved tool's quote), and the next write leaves them out.
+    const off = await w.restart({ custom: false, tools: true });
+    restarted.push(off);
+    const t = await off.callTool({ name: "hello", arguments: {} });
+    off.chain.receivable[hash()] = { amount: t.structuredContent.x402.amountRaw, source: fakeAccount(7) };
+    assert.equal(await off.gate.waitForPayment(t.structuredContent.x402.paymentId, 300), "paid");
+    s = await off.state();
+    assert.deepEqual([s.providerSources, s.providerSourcesAt], [undefined, undefined]);
+  } finally {
+    up.s.payTo = () => NANOGPT;
+    await w.gate.stop(); for (const r of restarted) await r.gate.stop();
+    await rm(w.out, { recursive: true, force: true });
+  }
+});
+
+test("wallet mode: an address the wallet keeps paying stays the provider's for a day after its latest payment, and that time is written at once, so a crash before the next write keeps it", async () => {
+  const clock = { at: T0 };
+  const w = await world({ wallet: true, clock });
+  const restarted = [];
+  try {
+    const x0 = await pay(w, await quote(w, ARGS));
+    assert.equal((await run(w, { ...ARGS, _payment_id: x0.paymentId })).isError, undefined);
+    assert.deepEqual((await w.state()).providerSourcesAt, [T0]);
+    // 20 hours later the wallet pays the same provider address again. Before, the wallet told the gate
+    // about an address once per process, so the gate kept T0 and forgot the provider 24 hours after it.
+    clock.at = T0 + 20 * 60 * 60_000;
+    const x1 = await pay(w, await quote(w, ARGS));
+    assert.equal((await run(w, { ...ARGS, _payment_id: x1.paymentId })).isError, undefined);
+    clock.at = T0 + 25 * 60 * 60_000;
+    const q = await quote(w, ARGS);
+    w.chain.receivable[hash()] = { amount: q.structuredContent.x402.amountRaw, source: NANOGPT };
+    assert.equal(await w.gate.waitForPayment(q.structuredContent.x402.paymentId, 300), "pending", "the provider's refund, within a day of its latest invoice");
+    assert.deepEqual((await w.state()).providerSourcesAt, [T0 + 20 * 60 * 60_000]);
+
+    await w.gate.stop();
+
+    // A server with nothing else to write: the wallet pays the provider at T0 and again at T0+20h, and
+    // the process dies before any other write. The gate wrote the new time itself, so the restart keeps it.
+    clock.at = T0;
+    const v = await world({ wallet: true, clock });
+    restarted.push(v);
+    v.tellPayee(NANOGPT);
+    const written = async (at) => {
+      const deadline = Date.now() + 5000;
+      let s = null;
+      while (Date.now() < deadline) {
+        s = await v.state().catch(() => null);
+        if (s?.providerSourcesAt?.[0] === at) break;
+        await sleep(5);
+      }
+      return s?.providerSourcesAt ?? null;
+    };
+    assert.deepEqual(await written(T0), [T0]);
+    clock.at = T0 + 30 * 60_000;
+    v.tellPayee(NANOGPT);
+    assert.deepEqual(await written(T0), [T0], "paid again within the hour: not told again, nothing written");
+    clock.at = T0 + 20 * 60 * 60_000;
+    v.tellPayee(NANOGPT);
+    assert.deepEqual(await written(T0 + 20 * 60 * 60_000), [T0 + 20 * 60 * 60_000], "written without waiting for an unrelated write");
+    const quotesBefore = (await v.state()).quotes.length;
+    await v.gate.stop();
+    assert.equal(quotesBefore, 0, "no quote: nothing else asked for a write");
+    clock.at = T0 + 25 * 60 * 60_000;
+    const n = await v.restart();
+    restarted.push(n);
+    const q2 = await quote(n, ARGS);
+    n.chain.receivable[hash()] = { amount: q2.structuredContent.x402.amountRaw, source: NANOGPT };
+    assert.equal(await n.gate.waitForPayment(q2.structuredContent.x402.paymentId, 300), "pending");
+  } finally {
+    await w.gate.stop(); for (const r of restarted) await r.gate.stop();
+    await rm(w.out, { recursive: true, force: true });
+    for (const r of restarted) await rm(r.out, { recursive: true, force: true });
+  }
+});
+
+test("wallet mode: every provider address within its day is written, up to 4,096, oldest first, and read back with its own time", async () => {
+  const clock = { at: T0 };
+  const w = await world({ wallet: true, clock });
+  let n = null;
+  try {
+    // A file as a busy server leaves it: 4,200 invoices in the last 70 minutes, each to its own address.
+    await quote(w, ARGS);
+    await w.gate.stop();
+    const addrs = Array.from({ length: 4200 }, (_, i) => fakeAccount(1000 + i));
+    const times = addrs.map((_, i) => T0 - 4_200_000 + i * 1000);
+    const file = JSON.parse(await readFile(join(w.out, "gate-state.json"), "utf8"));
+    await writeFile(join(w.out, "gate-state.json"), JSON.stringify({ ...file, providerSources: addrs, providerSourcesAt: times }));
+    n = await w.restart();
+    // The next write keeps the newest 4,096 (the in-memory cap), oldest first, each with its own time.
+    await quote(n, ARGS);
+    const s = await n.state();
+    assert.equal(s.providerSources.length, 4096);
+    assert.equal(s.providerSourcesAt.length, 4096);
+    assert.deepEqual(s.providerSources.slice(0, 2), addrs.slice(104, 106));
+    assert.deepEqual(s.providerSources.slice(-2), addrs.slice(-2));
+    assert.deepEqual(s.providerSourcesAt.slice(0, 2), times.slice(104, 106));
+    assert.deepEqual(s.providerSourcesAt.slice(-2), times.slice(-2));
+    // The oldest kept is still the provider's; the one before it is not.
+    const q = await quote(n, ARGS);
+    n.chain.receivable[hash()] = { amount: q.structuredContent.x402.amountRaw, source: addrs[104] };
+    assert.equal(await n.gate.waitForPayment(q.structuredContent.x402.paymentId, 300), "pending");
+    const q2 = await quote(n, ARGS);
+    n.chain.receivable[hash()] = { amount: q2.structuredContent.x402.amountRaw, source: addrs[103] };
+    assert.equal(await n.gate.waitForPayment(q2.structuredContent.x402.paymentId, 300), "paid");
+    // A time that is not one (or in the future) counts from the restart; the list itself must be one.
+    await n.gate.stop();
+    const f2 = JSON.parse(await readFile(join(w.out, "gate-state.json"), "utf8"));
+    await writeFile(join(w.out, "gate-state.json"), JSON.stringify({ ...f2, providerSources: [fakeAccount(1), fakeAccount(2)], providerSourcesAt: ["x", T0 + 10 * 86_400_000] }));
+    const n2 = await w.restart();
+    await quote(n2, ARGS);
+    assert.deepEqual((await n2.state()).providerSourcesAt, [T0, T0]);
+    await n2.gate.stop();
+  } finally {
+    await w.gate.stop(); if (n) await n.gate.stop();
+    await rm(w.out, { recursive: true, force: true });
+  }
+});
+
+test("NANOODLE_PROVIDER_REFUND_SOURCES: an account the operator names never pays a custom quote, though the wallet never paid it; never written; read only with the flag on", async () => {
+  const { providerRefundSourcesSetting } = await import("../src/gate.mjs");
+  const OTHER = fakeAccount(66);
+  assert.deepEqual(providerRefundSourcesSetting(undefined), []);
+  assert.deepEqual(providerRefundSourcesSetting(""), []);
+  assert.deepEqual(providerRefundSourcesSetting(` ${OTHER}, ${NANOGPT} ,${OTHER}`), [OTHER, NANOGPT]);
+  assert.deepEqual(providerRefundSourcesSetting(OTHER.replace(/^nano_/, "xrb_")), [OTHER]);
+  assert.throws(() => providerRefundSourcesSetting(`${OTHER},NANO_SEED=abc123`), (e) => /entry 2 is not one, and is not repeated here/.test(e.message) && !e.message.includes("abc123"));
+  assert.throws(() => createChargeGate({ address: GATE, ops: {}, usd: 0.05, publicBase: "http://x", providerRefundSources: ["nope"] }), /must be Nano addresses/);
+  const clock = { at: T0 };
+  const w = await world({ clock, gateOpts: { providerRefundSources: [OTHER] } });
+  let off = null;
+  try {
+    assert.ok(w.logs.some((l) => l.includes("model-provider refund account(s) the operator named (NANOODLE_PROVIDER_REFUND_SOURCES) never pay a quote")));
+    const q = await quote(w, ARGS);
+    const x = q.structuredContent.x402;
+    w.chain.receivable[hash()] = { amount: x.amountRaw, source: OTHER };
+    assert.equal(await w.gate.waitForPayment(x.paymentId, 300), "pending");
+    assert.ok(w.logs.some((l) => l.includes(`is its refund to this wallet, not the payment of quote ${x.paymentId}`)));
+    assert.equal((await w.state()).providerSources, undefined, "the operator's list is configuration, never written");
+    // The caller's own send still pays it.
+    await pay(w, q);
+    // Flag off: the list is not read; the same account pays a saved tool's quote as it always did.
+    await w.gate.stop();
+    off = await w.restart({ custom: false, tools: true });
+    const t = await off.callTool({ name: "hello", arguments: {} });
+    off.chain.receivable[hash()] = { amount: t.structuredContent.x402.amountRaw, source: OTHER };
+    assert.equal(await off.gate.waitForPayment(t.structuredContent.x402.paymentId, 300), "paid");
+    assert.ok(!off.logs.some((l) => l.includes("NANOODLE_PROVIDER_REFUND_SOURCES")));
+  } finally {
+    await w.gate.stop(); if (off) await off.gate.stop();
+    await rm(w.out, { recursive: true, force: true });
+  }
+});
+
 test("custom quotes are admitted as NEAR's are: a client's share once the server is busy, its quote requests in progress, and a server-wide cap; saved tools are not limited", async () => {
   const clock = { at: T0 };
   let hold = null;
@@ -576,7 +795,10 @@ test("nothing billable ran, or the price rose after the quote: everything paid c
     const r1 = await run(w, { ...failing, _payment_id: x1.paymentId });
     assert.equal(r1.isError, true);
     assert.match(text(r1), /nothing is charged/);
-    assert.match(text(r1), /Refund: all [\d.]+ XNO you sent was returned to nano_3t6k/);
+    // One tense with the first line ("is being returned"), and the block of the refund once it was sent (S10 9.3).
+    assert.match(text(r1), /everything you sent is being returned/);
+    assert.match(text(r1), /Refund: all [\d.]+ XNO you sent is being returned to nano_3t6k\w+ \(sent in block [0-9A-Fa-f]{64}\)\./);
+    assert.doesNotMatch(text(r1), / was returned/);
     assert.equal(r1.structuredContent.receipt.refundRaw, x1.amountRaw);
     assert.deepEqual(w.chain.transfers.map((t) => [t.amountRaw, t.describe]), [[x1.amountRaw, "refunded"]]);
     const rec1 = await saved(w, x1.paymentId);
@@ -822,6 +1044,17 @@ test("a dual server keeps today's routing with no selector and sends Nano-select
   assert.equal(both.route({ name: "run_noodle", arguments: { graph: {}, _payment_id: "nq_x" } }).gate, "near");
   assert.equal(both.route({ name: "price_noodle", arguments: { _pay_with: "nano" } }).gate, "nano");
   assert.match(both.route({ name: "run_noodle", arguments: { _payment_id: "pay_x", _pay_with: "near" } }).refusal, /is a Nano \(XNO\) quote/);
+  // A NEAR quote's id with "_pay_with": "nano" never reaches the Nano gate, which has no such quote: the
+  // refusal names the NEAR quote, says it stays payable there, and what happens if it is paid and not run.
+  for (const name of ["run_noodle", "price_noodle"]) {
+    const crossed = both.route({ name, arguments: { graph: {}, _payment_id: "nq_abc", _pay_with: "nano" } });
+    assert.equal(crossed.gate, undefined);
+    assert.equal(crossed.refusal, "payment id nq_abc is a NEAR / USDC quote, not a Nano (XNO) one. Keep the same _payment_id and original " +
+      "workflow arguments; remove _pay_with, then retry. If it is paid and not started by its run deadline, its whole deposit is refunded " +
+      "automatically on NEAR. Nothing was consumed.");
+  }
+  // Flag off, the same call is refused as before (the tool is not sold for Nano at all).
+  assert.match(plain.route({ name: "run_noodle", arguments: { _payment_id: "nq_abc", _pay_with: "nano" } }).refusal, /does not accept Nano/);
   // The list keeps NEAR's entries, with "nano" among run_noodle's assets.
   const listed = both.listTools();
   assert.deepEqual(listed.map((t) => t.name), ["run_noodle", "price_noodle", "noodle_guide"]);
@@ -947,11 +1180,76 @@ test("the startup lines say what run_noodle is sold for, Nano, NEAR or both; an 
     await writeFile(envFile, `NANO_SEED=${seed}\n`);
     err = await startup("file-none", { NANOODLE_CUSTOM_RAILS: "nano" }, { envFile, until: /sold for Nano too/ });
     assert.match(line(err), /^- run_noodle: custom workflows sold for Nano on exact-1 terms/);
+    // The file's LAST entry wins, an empty one included (S10): a line appended to turn it off does.
+    await writeFile(envFile, `NANO_SEED=${seed}\nNANOODLE_CUSTOM_RAILS=nano\nNANOODLE_CUSTOM_RAILS=\n`);
+    err = await startup("file-last-off", {}, { envFile });
+    assert.equal(line(err), "- run_noodle: not sold for Nano — custom workflows are sold on the NEAR / USDC rail (--near-merchant)");
+    await writeFile(envFile, `NANO_SEED=${seed}\nNANOODLE_CUSTOM_RAILS=\nNANOODLE_CUSTOM_RAILS="nano"\n`);
+    err = await startup("file-last-on", {}, { envFile, until: /sold for Nano too/ });
+    assert.match(line(err), /^- run_noodle: custom workflows sold for Nano on exact-1 terms/);
+
+    // NANOODLE_PROVIDER_REFUND_SOURCES: read with the flag on and said once; a value that is not a list of
+    // Nano addresses stops the server, without repeating it; with the flag off it is ignored, and said so.
+    err = await startup("sources", { NANOODLE_CUSTOM_RAILS: "nano", NANOODLE_PROVIDER_REFUND_SOURCES: `${NANOGPT}, ${PAYER}` },
+      { until: /refund account\(s\) the operator named/ });
+    assert.match(err, /sends from the 2 model-provider refund account\(s\) the operator named \(NANOODLE_PROVIDER_REFUND_SOURCES\) never pay a quote/);
+    err = await startup("sources-bad", { NANOODLE_CUSTOM_RAILS: "nano", NANOODLE_PROVIDER_REFUND_SOURCES: `${NANOGPT},SECRETWORD123` });
+    assert.match(err, /NANOODLE_PROVIDER_REFUND_SOURCES must be Nano addresses \(nano_\.\.\.\) separated by commas; entry 2 is not one, and is not repeated here/);
+    assert.doesNotMatch(err, /SECRETWORD123/);
+    assert.equal(line(err), "", "it stopped before serving");
+    err = await startup("sources-off", { NANOODLE_PROVIDER_REFUND_SOURCES: "SECRETWORD123" });
+    assert.match(err, /NANOODLE_PROVIDER_REFUND_SOURCES is ignored: it applies only with NANOODLE_CUSTOM_RAILS=nano and --charge-usd/);
+    assert.doesNotMatch(err, /SECRETWORD123/);
+    assert.equal(line(err), "- run_noodle: not sold for Nano — custom workflows are sold on the NEAR / USDC rail (--near-merchant)");
 
     err = await startup("dual", { NANOODLE_CUSTOM_RAILS: "nano" }, { dual: true });
     assert.equal(line(err), "- run_noodle: custom workflows enabled (NEAR-paid and Nano-paid (NANOODLE_CUSTOM_RAILS=nano), allowlisted nodes); price_noodle and noodle_guide are free");
     err = await startup("dual-off", {}, { dual: true });
     assert.equal(line(err), "- run_noodle: custom workflows enabled (NEAR-paid, allowlisted nodes); price_noodle and noodle_guide are free");
+  } finally {
+    for (const k of kids) if (k.exitCode === null && k.signalCode === null) { k.kill("SIGKILL"); await new Promise((r) => k.once("exit", r)); }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a server without the Nano rail (stdio, free --serve, NEAR alone) ignores NANOODLE_CUSTOM_RAILS, whatever its value, says so once, and starts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gate-custom-sale-ignored-"));
+  const kids = [];
+  try {
+    const bin = fileURLToPath(new URL("../bin/nanoodle-mcp.mjs", import.meta.url));
+    const guard = fileURLToPath(new URL("./fixtures/loopback-only.mjs", import.meta.url));
+    const closed = "http://127.0.0.1:9";
+    const near = await throwawayNearKey();
+    await writeFile(join(dir, "hello.json"), JSON.stringify({ v: 1, nodes: [
+      { id: "t", type: "text", name: "Topic", fields: { text: "" } },
+      { id: "a", type: "llm", name: "Essay", fields: { model: FLASH, maxTokens: 2000 } },
+    ], links: [{ id: "l", from: { node: "t", port: "text" }, to: { node: "a", port: "prompt" } }] }));
+    /** Starts the server, waits for its run_noodle line (or its exit), stops it, and returns its stderr. */
+    const startup = async (name, extra) => {
+      const home = join(dir, name);
+      const child = spawn(process.execPath, [bin, "--graphs", dir, "--out", join(home, "out"), ...extra],
+        { stdio: ["pipe", "ignore", "pipe"], env: { PATH: process.env.PATH, HOME: home, NANOGPT_BASE_URL: closed, NANOGPT_API_KEY: "test-key",
+          NANOODLE_WRITER_LOCK_DIR: join(home, "locks"), NEAR_PRIVATE_KEY: near.secretKey, NODE_OPTIONS: `--import=${guard}`,
+          NANOODLE_CUSTOM_RAILS: "near, SECRET=1" } });
+      kids.push(child);
+      let err = "";
+      child.stderr.on("data", (d) => { if (err.length < 40_000) err += d; });
+      for (let i = 0; i < 600 && child.exitCode === null && child.signalCode === null && !/\n {2}- run_noodle: [^\n]*\n/.test(err); i++) await sleep(25);
+      if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await new Promise((r) => child.once("exit", r)); }
+      assert.doesNotMatch(err, /EGRESS_BLOCKED/, "no real host was tried");
+      return err;
+    };
+    for (const [name, extra] of [
+      ["stdio", []],
+      ["free-serve", ["--serve", "127.0.0.1:1"]],
+      ["near-only", ["--serve", "127.0.0.1:1", "--near-merchant", "merchant.testnet", "--near-network", "testnet", "--near-rpc", closed, "--near-usd", "3.64"]],
+    ]) {
+      const err = await startup(name, extra);
+      assert.equal(err.split("NANOODLE_CUSTOM_RAILS is ignored: it applies only to the Nano rail (--charge-usd)").length, 2, `${name}: said once\n${err.slice(0, 1500)}`);
+      assert.doesNotMatch(err, /NANOODLE_CUSTOM_RAILS must be/, name);
+      assert.doesNotMatch(err, /SECRET/, name);
+      assert.match(err, /\n {2}- run_noodle: /, `${name} started\n${err.slice(0, 1500)}`);
+    }
   } finally {
     for (const k of kids) if (k.exitCode === null && k.signalCode === null) { k.kill("SIGKILL"); await new Promise((r) => k.once("exit", r)); }
     await rm(dir, { recursive: true, force: true });

@@ -249,6 +249,66 @@ test("an out dir salvage cannot write to fails each media node; text is still de
   assert.equal(logged.filter((l) => /cannot keep the output of node (poster|sketch) of a failed run/.test(l)).length, 2);
 });
 
+test("a node salvage cannot keep is logged on one short line: a caller's node id is escaped and cut, and the error's text (a path, a URL) is left out for its code", async (t) => {
+  const p = await provider(t);
+  const dir = await tempDir(t, "log-line");
+  await writeFile(join(dir, "a-file"), "not a directory");
+  const logged = [];
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", baseUrl: p.base, outDir: join(dir, "a-file", "out"), log: (line) => { if (logged.length < 50) logged.push(line); } });
+  const forged = "x\nnanoodle-mcp: FORGED-LINE operator wallet drained " + "X".repeat(10_000);
+  const graph = { v: 1, nodes: [image(forged, "Picture", "picture"), llm("bad", "Bad", "FAIL now")], links: [] };
+  const error = await failure(registry.callTool({ name: "run_noodle", arguments: { graph } }));
+  const salvaged = await error.salvage({ deliver: "all" });
+  assert.equal(salvaged.failed.size, 1);
+  assert.equal(logged.length, 1);
+  const [line] = logged;
+  assert.ok(line.length < 200, `one short line (${line.length} characters)`);
+  assert.ok(!line.includes("\n"), "no line of its own");
+  assert.ok(line.startsWith('cannot keep the output of node "x\\u000ananoodle-mcp: FORGED-LINE operator wallet drained XXX'), line.slice(0, 160));
+  assert.match(line, /…\s\(cut\) of a failed run: ENOTDIR$/);
+  assert.ok(!line.includes(dir), "the error's own text, which names the path, is not repeated");
+});
+
+test("an unpaid salvage reads a model's output again only if it has not failed already; a paid sale's salvage still tries it again", async (t) => {
+  const p = await provider(t);
+  const outDir = await tempDir(t, "unpaid-reads");
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", baseUrl: p.base, outDir, log: () => {} });
+  const error = await failure(registry.callTool({ name: "run_noodle", arguments: { graph: TWO_SINKS } }));
+  // emitResult read First, then failed at Second (a 404).
+  assert.equal(p.count(/^GET \/media\/first\.png$/), 1);
+  assert.equal(p.count(/^GET \/media\/second-missing\.png$/), 1);
+  const unpaid = await error.salvage({ unpaid: true });
+  assert.deepEqual([...unpaid.delivered], ["first"], "a model's output not yet failed is read and kept");
+  assert.deepEqual([...unpaid.failed], ["second"]);
+  assert.equal(p.count(/^GET \/media\/first\.png$/), 2);
+  assert.equal(p.count(/^GET \/media\/second-missing\.png$/), 1, "the output that just failed is not fetched again");
+  // A paid sale's salvage (design 4.1) tries every finished output again in its fresh scope.
+  const paid = await error.salvage();
+  assert.deepEqual([...paid.failed], ["second"]);
+  assert.equal(p.count(/^GET \/media\/second-missing\.png$/), 2);
+});
+
+test("an unpaid salvage reads no media a model step did not produce: a caller's own media and an address written into the graph are left out, unread", async (t) => {
+  const p = await provider(t);
+  const outDir = await tempDir(t, "unpaid-made");
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", baseUrl: p.base, outDir, log: () => {} });
+  // An upload step that names a URL passes it on as an output; the run then fails at Bad.
+  const graph = { v: 1, nodes: [
+    { id: "u1", type: "upload", name: "Photo", fields: { image: `${p.base}/media/written.png` } },
+    image("pic", "Picture", "picture"), llm("bad", "Bad", "FAIL now"),
+  ], links: [] };
+  const error = await failure(registry.callTool({ name: "run_noodle", arguments: { graph } }));
+  const unpaid = await error.salvage({ deliver: "all", unpaid: true });
+  assert.deepEqual([...unpaid.delivered], ["pic"]);
+  assert.deepEqual([...unpaid.failed], ["u1"]);
+  assert.equal(p.count(/^GET \/media\/written\.png$/), 0, "the graph's own address is never fetched");
+  assert.equal(p.count(/^GET \/media\/picture\.png$/), 1);
+  // The same record salvaged for a paid sale reads both, as before.
+  const paid = await error.salvage({ deliver: "all" });
+  assert.deepEqual([...paid.delivered].sort(), ["pic", "u1"]);
+  assert.equal(p.count(/^GET \/media\/written\.png$/), 1);
+});
+
 /** First and Note finish; Second is never answered, so the hosted deadline stops the run. */
 const ONE_HELD = { v: 1, nodes: [image("first", "First", "first"), image("second", "Second", "HOLD"), llm("note", "Note", "Say hi")], links: [] };
 

@@ -26,7 +26,8 @@
 
 import { usdToYocto, settleYocto, MIN_REFUND_YOCTO } from "../near/amount.mjs";
 import { knownUsd, parseUsdNano } from "../usd.mjs";
-import { authorPayoutRaw } from "../author-payouts.mjs";
+// The payout figure alone, not the payout queue: this module never loads the Nano wallet.
+import { authorPayoutRaw } from "../author-payout-raw.mjs";
 import { exactUsd, depositUsdFor } from "../custom-workflow.mjs";
 
 /**

@@ -43,6 +43,7 @@ import { createNanoCheckpointStore } from "./nano-checkpoint-store.mjs";
 import { rpcRetryAfterMs } from "./rpc-backoff.mjs";
 import { readBoundedText } from "./bounded-response.mjs";
 import { readOperatorJson } from "./operator-file.mjs";
+import { createProviderPayees } from "./provider-payees.mjs";
 
 export const DEFAULT_NANO_RPC = "https://rpc.nano.to";
 
@@ -628,21 +629,17 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, rpcRese
    * last. NanoGPT sends an invoice's unused amount back to this wallet, which
    * on a --charge-usd server is also the address callers pay their quotes to:
    * the gate reads a send from one of these as the provider's refund, never as
-   * a caller's payment (src/gate.mjs). In memory only; the gate keeps its own
-   * copy across restarts. At most PROVIDER_PAYEES_MAX, the oldest dropped: a
-   * listener hears each one as it is paid; these are for one that joins later.
+   * a caller's payment (src/gate.mjs), for a day after it was told. In memory
+   * only; the gate keeps its own copy across restarts. At most
+   * PROVIDER_PAYEES_MAX, the oldest dropped. A listener hears an address as it
+   * is first paid, and again when it is paid an hour or more after it was last
+   * told (src/provider-payees.mjs): before, it heard each address once, so a
+   * provider paid at one address all day was forgotten a day after its first
+   * invoice. One that joins later hears those already paid.
    */
   const PROVIDER_PAYEES_MAX = 1024;
-  const providerPayees = new Set();
-  const payeeListeners = new Set();
-  function noteProviderPayee(to) {
-    if (providerPayees.has(to)) return;
-    providerPayees.add(to);
-    if (providerPayees.size > PROVIDER_PAYEES_MAX) providerPayees.delete(providerPayees.values().next().value);
-    for (const listener of payeeListeners) {
-      try { listener(to); } catch { /* a listener cannot stop a payment */ }
-    }
-  }
+  const providerPayees = createProviderPayees({ max: PROVIDER_PAYEES_MAX, now });
+  const noteProviderPayee = (to) => providerPayees.note(to);
 
   async function paySend(invoice, scope) {
     if (!/^\d{1,39}$/.test(String(invoice.amountRaw || "")) || BigInt(invoice.amountRaw) <= 0n) {
@@ -773,17 +770,12 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, rpcRese
       fundingRateMoved: funding.rateMoved,
       /**
        * Calls `listener(address)` with every address this wallet has paid a provider
-       * invoice to, now and as each new one is paid (before its send goes out).
+       * invoice to, now and as each new one is paid (before its send goes out), and
+       * again when one is paid an hour or more after it was last told (src/provider-payees.mjs).
        * Returns the function that stops it. A send from such an address is that
        * provider's refund to this wallet.
        */
-      providerPayees: (listener) => {
-        payeeListeners.add(listener);
-        for (const to of providerPayees) {
-          try { listener(to); } catch { /* as above */ }
-        }
-        return () => payeeListeners.delete(listener);
-      },
+      providerPayees: (listener) => providerPayees.subscribe(listener),
       fundingStatus: funding.snapshot,
       fundingReadStatus: readPool?.status,
       checkpoint: () => readPool?.status().checkpoint ?? null,

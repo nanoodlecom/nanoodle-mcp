@@ -272,7 +272,8 @@ test("s10 regression: a $0.32 step, then one that fails on purpose: charged $0.3
     const body = text(result);
     assert.match(body, /^The run failed at "Critic"\. What the finished steps produced is below\./);
     assert.ok(body.includes(`partial: Essay: ${REPLY}`), body);
-    assert.ok(body.includes('You pay only the model cost of the steps that ran, with no service fee: "Essay" $0.32.'), body);
+    assert.ok(body.includes('The model cost of the steps that ran: "Essay" $0.32.'), body);
+    assert.equal(body.split("You pay only the model cost of the steps that ran").length, 2, "said once, in the first line (S10 9.1)");
     assert.ok(body.includes('"Critic" was refused by the provider, so it costs you nothing'), body);
     assert.doesNotMatch(body, /Provider costs already incurred are the operator's/);
     assert.ok(body.indexOf("partial: Essay") < body.indexOf("Paid "), "partial content first, the receipt last");
@@ -544,8 +545,9 @@ test("api_key: a run stopped at the quote's limit after a step cost more than it
     `You pay $${capUsd}, the most this quote allows (the steps that ran cost $0.32 in models), with no service fee, and you receive what they produced.`), body.slice(0, 600));
   assert.doesNotMatch(body, /You pay only the model cost of the steps that finished/);
   // The steps' sentence gives their cost and what is paid of it.
-  assert.ok(body.includes(`The model cost of the steps that ran, with no service fee: "Essay" $0.32, of which you pay only $${capUsd}, the most this quote allows. "Critic" was stopped at this quote's limit before its request was sent, so it costs you nothing.`), body);
+  assert.ok(body.includes(`The model cost of the steps that ran: "Essay" $0.32, of which you pay only $${capUsd}, the most this quote allows. "Critic" was stopped at this quote's limit before its request was sent, so it costs you nothing.`), body);
   assert.doesNotMatch(body, /You pay only the model cost of the steps that ran, with no service fee: "Essay"/);
+  assert.doesNotMatch(body, /The model cost of the steps that ran, with no service fee/);
   assert.match(body, /capped at the most this quote allows/);
   // A replay after a restart reads the same from the record.
   const n = await w.restart();

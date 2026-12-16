@@ -1229,9 +1229,11 @@ export function bindPaidGraph(workflowGraph, catalogs) {
       // A 400-digit maxTokens parses to Infinity: the run would send no max_tokens
       // and the provider's own limit would apply, far above what was priced.
       if (!Number.isSafeInteger(f.maxTokens) || f.maxTokens < 1) {
+        // Only a number above the range is told why: a zero, a fraction or a word is simply not one of those.
         refusals.push({
           code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
-          message: `${label(n)}: fields.maxTokens must be a whole number of tokens from 1 to ${Number.MAX_SAFE_INTEGER}; a larger value cannot be sent as a limit`,
+          message: `${label(n)}: fields.maxTokens must be a whole number of tokens from 1 to ${Number.MAX_SAFE_INTEGER}` +
+            (f.maxTokens > Number.MAX_SAFE_INTEGER ? "; a larger value cannot be sent as a limit" : ""),
         });
       }
     }

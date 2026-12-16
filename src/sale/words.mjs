@@ -275,9 +275,7 @@ export function stepLabel({ nodeId, name = null, type = null }) {
  * @param {boolean} [o.capped]    the steps' model cost was more than this quote allows, so the charge is capped
  */
 export function partialFailedWords({ step = null, timedOut = false, delivered = 0, sinksOnly = false, outputs = [], capped = false }) {
-  const where = timedOut
-    ? `The run stopped at this server's time limit${step ? ` while ${step} was running` : ""}.`
-    : `The run failed${step ? ` at ${step}` : ""}.`;
+  const where = failedWhere({ step, timedOut });
   // Such a run is settled failed_partial only when it returned at least one output (with none it is
   // refunded in full: RUN_FAILED.noOutputs), so the line names what it returned.
   const named = outputs.length ? `: you receive ${listWords(outputs)}, below` : ", below";
@@ -289,6 +287,32 @@ export function partialFailedWords({ step = null, timedOut = false, delivered = 
     : " You pay only the model cost of the steps that ran, with no service fee,";
   return `${where}${what}${pay} and everything else you sent comes back.`;
 }
+
+/** Where a run stopped, the first sentence of a failed run's reply: this server's time limit, or the step it failed at. */
+const failedWhere = ({ step = null, timedOut = false }) => (timedOut
+  ? `The run stopped at this server's time limit${step ? ` while ${step} was running` : ""}.`
+  : `The run failed${step ? ` at ${step}` : ""}.`);
+
+/* ------------------------------------------------------------------ */
+/* a failed run nobody paid for: a free --serve listener, stdio (S10)  */
+/* ------------------------------------------------------------------ */
+//
+// No money moves, so nothing here says what was charged: a free listener's
+// operator pays its model provider, and a stdio user pays their own. The
+// reply gives back what the finished steps produced (src/sale/salvage.mjs),
+// then the run's own error, which names the step that failed and the steps
+// that never ran, as it always has.
+
+/**
+ * The first line of such a reply, before the outputs.
+ * @param {{ timedOut?: boolean, sinksOnly?: boolean }} o  `timedOut`: this server's time limit
+ *   stopped the run; `sinksOnly`: a saved tool, which returns only its finished outputs, never
+ *   its other steps' (src/tools.mjs emitPartial "sinks")
+ */
+export const unpaidFailedWords = ({ timedOut = false, sinksOnly = false } = {}) =>
+  `${timedOut ? "The run stopped at this server's time limit" : "The run did not complete"}, but ` +
+  (sinksOnly ? "some of this workflow's outputs finished: they are below." : "some of its steps finished: what they produced is below.") +
+  " The error comes last.";
 
 /** At most this many names in one list; the rest are counted. */
 const LISTED = 10;
@@ -336,6 +360,14 @@ const limitWhy = ({ before, limitUsd, refused, rateMoved = false }) => (rateMove
   : refused
     ? `We stopped this run before ${before}: paying for that step would have taken this run's model costs past this quote's limit of $${limitUsd}, so it was not run.`
     : `We stopped this run before ${before} because its model costs reached this quote's limit of $${limitUsd}.`);
+/**
+ * A failed_partial reply's details when the XNO price fell after the quote and so stopped the run
+ * (limitWords `rateMoved`): the step's own error says only that its payment to the model provider
+ * did not complete, which reads as a provider failure. The operator log keeps that error.
+ */
+export const rateMovedDetails = (step) =>
+  `${step ?? "The next step"} was not run: its price fitted this quote in dollars, but the XNO set aside for this run's models no longer covered it after the XNO price fell, so it was never paid for or sent.`;
+
 /** Whose the stop is: an estimate that was too low, or a rate that moved; ours either way. */
 const ESTIMATE_LOW_OURS = "Our estimate was too low; that is on us.";
 const RATE_MOVED_OURS = "That is on us, not on what you were quoted.";
@@ -363,16 +395,19 @@ export const serverStatusOf = (n) => (Number.isSafeInteger(n[4]) && n[4] >= 500 
  * A failed_partial settlement's steps for partialStepsWords, from the compact nodes a record
  * keeps (src/sale/meter.mjs compactNodes): each with what it costs the caller and why, named
  * as `names` (step id → { name, type }, the run's progress view) names it, else by its id.
- * `limitNodeId`: the step the run was stopped before at the quote's limit. Odd entries are skipped.
+ * `limitNodeId`: the step the run was stopped before at the quote's limit; `limitRate`: it was
+ * stopped because the XNO price fell after the quote (the record's limitHit.rateMoved), not
+ * because the limit was reached. Odd entries are skipped.
  */
-export function partialStepsOf(nodes, { names = new Map(), limitNodeId = null } = {}) {
+export function partialStepsOf(nodes, { names = new Map(), limitNodeId = null, limitRate = false } = {}) {
   if (!Array.isArray(nodes)) return [];
   return nodes.filter((n) => Array.isArray(n) && typeof n[0] === "string" && typeof n[1] === "string" && /^[0-9]{1,30}$/.test(n[1]) && typeof n[2] === "string")
     .map((n) => {
       const [nodeId, nano, basis, code] = n;
       const step = { nodeId, name: names.get(nodeId)?.name ?? null, type: names.get(nodeId)?.type ?? null };
       return { ...step, label: stepLabel(step), usd: usdOfNano(BigInt(nano)), basis, code: typeof code === "string" ? code : null,
-        status: typeof code === "string" ? serverStatusOf(n) : null, limit: nodeId === limitNodeId };
+        status: typeof code === "string" ? serverStatusOf(n) : null, limit: nodeId === limitNodeId,
+        ...(nodeId === limitNodeId && limitRate === true && { rateMoved: true }) };
     });
 }
 
@@ -389,9 +424,13 @@ export const partialStepView = (st) => ({ nodeId: st.nodeId, ...(st.name && st.n
  * group, from the settlement's steps (src/sale/meter.mjs basis codes). Every
  * step charged at the most it can cost says why here, so the receipt that
  * follows does not say it again.
- * @param {Array<{ label: string, usd: string, basis: string, code?: string|null, status?: number|null, limit?: boolean }>} steps
+ * The reply's first line already says the caller pays only the steps' model
+ * cost with no service fee (partialFailedWords, limitWords), so this one
+ * only lists it.
+ * @param {Array<{ label: string, usd: string, basis: string, code?: string|null, status?: number|null, limit?: boolean, rateMoved?: boolean }>} steps
  *   `code` is the engine's error code when the step failed, `status` the HTTP status of a provider
- *   server error (5xx); `limit` marks the step the run was stopped before at the quote's limit
+ *   server error (5xx); `limit` marks the step the run was stopped before at the quote's limit,
+ *   and `rateMoved` that it was stopped because the XNO price fell (partialStepsOf `limitRate`)
  * @param {{ capped?: { modelUsd: string, chargedUsd: string|null } | null }} [o]  given when the
  *   steps' model cost (`modelUsd`, their sum) was more than this quote allows: the caller pays only
  *   `chargedUsd` of it (null when the record's rate cannot be read), and the sentence says so
@@ -410,14 +449,16 @@ export function partialStepsWords(steps, { capped = null } = {}) {
           ? `${st.label} failed at the provider after the request was paid for or accepted, so it is charged at the most it can cost, $${st.usd}`
           : `${st.label} stopped after the provider accepted it, so it is charged at the most it can cost, $${st.usd}`); break;
       case "p": free.push(`${st.label} failed at the provider, which refunds failed jobs, so it costs you nothing`); break;
-      case "h": free.push(st.limit ? `${st.label} was stopped at this quote's limit before it was paid for, so it costs you nothing`
+      case "h": free.push(st.limit && st.rateMoved ? `${st.label} was not run, because the XNO this server pays its models with fell in price after your quote, so it costs you nothing`
+        : st.limit ? `${st.label} was stopped at this quote's limit before it was paid for, so it costs you nothing`
         : st.status ? `${st.label} failed at the provider (HTTP ${st.status}), so it costs you nothing`
           : `${st.label} was refused by the provider, so it costs you nothing`); break;
       // Wallet mode, with the engine's payment code: the step's own payment failed here, before the
       // wallet's send went out (src/sale/meter.mjs), which is this server's doing, not the provider's.
       case "w": free.push(/^x402/.test(st.code ?? "") ? `${st.label} could not be paid for by this server, so it costs you nothing`
         : `${st.label} was never paid for, so it costs you nothing`); break;
-      case "s": free.push(st.limit ? `${st.label} was stopped at this quote's limit before its request was sent, so it costs you nothing`
+      case "s": free.push(st.limit && st.rateMoved ? `${st.label} was not run, because the XNO this server pays its models with fell in price after your quote, so it costs you nothing`
+        : st.limit ? `${st.label} was stopped at this quote's limit before its request was sent, so it costs you nothing`
         : `${st.label} never sent its request, so it costs you nothing`); break;
       case "d": free.push(`${st.label} finished but we could not save its output, so it costs you nothing`); break;
       default: notRun++;
@@ -426,10 +467,10 @@ export function partialStepsWords(steps, { capped = null } = {}) {
   if (notRun) free.push("steps that never started cost nothing");
   // Capped: the figures above add up to more than the charge, so say what the caller pays of them.
   const head = capped
-    ? `The model cost of the steps that ran, with no service fee: ${paid.length ? paid.join("; ") : "nothing"}` +
+    ? `The model cost of the steps that ran: ${paid.length ? paid.join("; ") : "nothing"}` +
       `${paid.length > 1 ? `; together $${capped.modelUsd}` : ""}, of which you pay only ` +
       `${capped.chargedUsd != null ? `$${capped.chargedUsd}, ` : ""}the most this quote allows.`
-    : `You pay only the model cost of the steps that ran, with no service fee: ${paid.length ? paid.join("; ") : "nothing"}.`;
+    : `The model cost of the steps that ran: ${paid.length ? paid.join("; ") : "nothing"}.`;
   if (!free.length) return head;
   const tail = free.join("; ");
   return `${head} ${tail[0].toUpperCase()}${tail.slice(1)}.`;
