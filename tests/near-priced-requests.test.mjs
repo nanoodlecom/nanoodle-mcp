@@ -126,6 +126,7 @@ async function world({ wallet = false, remote = false } = {}) {
   };
   /** Ask for a quote only (no payment), for graphs the paid server must refuse. */
   run.quote = (graph) => callTool({ name: "run_noodle", arguments: { graph } });
+  run.ledger = ledger;
   return run;
 }
 
@@ -173,6 +174,26 @@ for (const wallet of [false, true]) {
     assert.equal(r.sent.filter((s) => s.path.endsWith("/speech")).length, 0, "no tts request (and no tts invoice) left the server");
     assert.equal(r.receipt.outcome, "run_failed");
     assert.match(r.text, /carries 86249 characters, more than the 6000 this run was priced for; it was not sent/);
+  });
+
+  // The engine sends a model id without its surrounding spaces, but looked up the tts
+  // model's character limit by the id as written: the spaced id was quoted, found no
+  // limit to trim to, and its long prompt was refused mid-run (audit 2026-12-14,
+  // final verification, harness/final-recheck/money/variants-tts.mjs V7).
+  test(`${mode}: a tts model id written with surrounding spaces is quoted and run as the id the engine sends`, async () => {
+    const run = await world({ wallet });
+    nano.setReply("dashes");
+    const r = await run(direct(` ${QWEN.id}  `));
+    assert.equal(r.receipt.outcome, "succeeded", r.text);
+    const tts = r.sent.filter((s) => s.path.endsWith("/speech"));
+    assert.equal(tts.length, 1);
+    assert.ok(tts[0].chars <= pricedChars(r.pricing), `the tts request carried ${tts[0].chars} characters against ${pricedChars(r.pricing)} priced`);
+    assert.match(r.text, /prompt trimmed for "Speech".*this run was priced for at most 6000/);
+    // The quote's record keeps nothing for the trimmed id: the presented graph gives it again.
+    const quotes = run.ledger.quotes();
+    assert.equal(quotes.length, 1);
+    const kept = quotes.flatMap((q) => q.catalogDefaults || []);
+    assert.ok(kept.every(([, values, digests]) => !("model" in values) && !(digests && "model" in digests)), JSON.stringify(kept).slice(0, 300));
   });
 
   test(`${mode}: honest text into a per-character tts still runs, and a short answer is not trimmed`, async () => {

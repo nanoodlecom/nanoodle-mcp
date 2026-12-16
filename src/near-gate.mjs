@@ -32,7 +32,7 @@ import {
 import { providerPaymentFailure } from "./tools.mjs";
 import {
   DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, readGraphArgs, assertGraphSafe, checkGraphSafety,
-  priceGraph, refusalsForQuote, formatQuote, formatReceipt, exactUsd, estUsd, shortNear, rateExtras,
+  priceGraph, refusalsForQuote, formatQuote, formatReceipt, exactUsd, estUsd, shortNear, rateExtras, MODEL_ID_FIELDS,
 } from "./custom-workflow.mjs";
 import { parseUsdNano } from "./gate.mjs";
 import {
@@ -97,14 +97,17 @@ const own = (o, k) => (o && typeof o === "object" && Object.hasOwn(o, k) ? o[k] 
  * number normalised. As [node index, { field: value written }] entries, plus
  * { field: SHA-256 of what it held } for fields that were not blank. Numbers
  * and short strings from binding only: the quote never keeps the caller's text.
- * Exported for tests.
+ * A model id is left out: binding only trims it, which the caller's own value
+ * gives again at pay time whatever the catalog says, so keeping it would only
+ * make every ledger write longer. Exported for tests.
  */
 export function catalogDefaultsOf(graph, boundGraph) {
   const out = [];
   boundGraph.nodes.forEach((n, i) => {
     const given = graph.nodes[i]?.fields, set = {}, held = {};
+    const modelIds = n && Object.hasOwn(MODEL_ID_FIELDS, n.type) ? MODEL_ID_FIELDS[n.type] : [];
     for (const [k, v] of Object.entries(n?.fields || {})) {
-      if (!BOUND_FIELD.test(k) || !keepable(v) || Object.is(own(given, k), v)) continue;
+      if (!BOUND_FIELD.test(k) || !keepable(v) || Object.is(own(given, k), v) || modelIds.includes(k)) continue;
       set[k] = v;
       const mark = heldMark(k, own(given, k));
       if (mark) held[k] = mark;
@@ -1019,8 +1022,11 @@ export function createNearGate({
   const presentedClaim = (q0, t) => ({ paymentId: q0.id, payer: t.payer, amountYocto: t.amountYocto.toString(),
     asset: t.asset || "near", ...(t.tokenContract ? { tokenContract: t.tokenContract } : {}), blockTimeMs: t.blockTimeMs, at: now() });
 
+  // The watcher may still match it to that quote by its amount (see refuseTransfer), so the
+  // reply says what happens then too: it promised a full refund that a run could pre-empt.
   const LEFT_FOR_ITS_QUOTE = "Nothing was consumed. If that quote's holder pays it with their own transfer, or no open quote takes it, " +
-    "it is refunded in full to the account that signed it.";
+    "it is refunded in full to the account that signed it. If that quote runs on it first, before its holder's own transfer " +
+    "arrives, it pays for that run, and that account gets back only the run's change.";
   const contestedNote = (state) => !state ? ""
     : state === "replaced" ? " It had been matched to that payment by its amount only, and that payment's own exact transfer has replaced it: " +
       "it is refunded in full to the account that signed it."
@@ -1382,6 +1388,11 @@ export function createNearGate({
 
   /** Discovered receipts are only hints: verify FINAL, then match an exact quote. */
   async function observeTransfer(txHash, senderId) {
+    // The merchant's own transactions (refunds, payouts, sweeps) are never a
+    // customer's payment (readMerchantDeposit refuses them), and each one the
+    // watcher saw cost up to three transaction lookups before that was found.
+    // A transfer someone presents is read in full as before (acceptPayment).
+    if (senderId === merchantId) return;
     const claimed = ledger.consumedBy(txHash);
     if (claimed) {
       if (ledger.hasUnattachedPayment(claimed)) await confirmDiscoveredPayment(claimed, txHash, senderId);

@@ -23,6 +23,7 @@ import { join } from "node:path";
 import * as gate from "../src/gate.mjs";
 import { fetchCatalogs, loadTools } from "../src/tools.mjs";
 import { createNearGate, catalogDefaultsOf, withCatalogDefaults } from "../src/near-gate.mjs";
+import { bindPaidGraph, MODEL_ID_FIELDS } from "../src/custom-workflow.mjs";
 import { createNearRpc, openNearLedger, createNearUsdRate, createNearRates, createRefunder, parseNearSecretKey, parseNearToYocto } from "../src/near/index.mjs";
 import { createFakeChain, throwawayNearKey, WORKED_CATALOGS, WORKED_GRAPH, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
 import { createRunFunding } from "../src/run-funding.mjs";
@@ -398,6 +399,26 @@ test("the quote keeps every field binding changed, not a fixed list: a default r
     [[3, { prompt: "y" }]]]) {
     assert.deepEqual(withCatalogDefaults(other, bad).nodes.map((n) => n.fields), other.nodes.map((n) => n.fields), JSON.stringify(bad));
   }
+});
+
+test("binding writes every model id of every node type as the engine sends it, and the quote's record keeps none of them", () => {
+  // The engine sends a model id without surrounding spaces; pricing, the request
+  // guard and the engine's own catalog lookups must all see that one id.
+  const types = Object.keys(MODEL_ID_FIELDS);
+  assert.ok(types.includes("tts") && types.includes("llm") && !types.includes("endpoint"), types.join(","));
+  const graph = { nodes: types.map((type, i) => ({ id: "n" + i, type,
+    fields: Object.fromEntries(MODEL_ID_FIELDS[type].map((k) => [k, `  acme/${type}-${k} `])) })), links: [] };
+  const { graph: bound } = bindPaidGraph(graph, {});
+  for (const [i, type] of types.entries()) {
+    for (const k of MODEL_ID_FIELDS[type]) assert.equal(bound.nodes[i].fields[k], `acme/${type}-${k}`, `${type}.${k}`);
+  }
+  assert.equal(graph.nodes[0].fields.model, "  acme/llm-model ", "the presented graph itself is not modified");
+  const kept = catalogDefaultsOf(graph, bound);
+  assert.ok(kept.every(([i, values, digests]) => !MODEL_ID_FIELDS[graph.nodes[i].type].some((k) => k in values || (digests && k in digests))),
+    JSON.stringify(kept).slice(0, 300));
+  // The presented graph, given the record back, binds to the same ids again.
+  assert.deepEqual(bindPaidGraph(withCatalogDefaults(graph, JSON.parse(JSON.stringify(kept))), {}).graph.nodes.map((n) => n.fields.model),
+    bound.nodes.map((n) => n.fields.model));
 });
 
 test("a paid run binds the quoted graph from the stored record, also for a value the caller set that binding rewrote", async () => {

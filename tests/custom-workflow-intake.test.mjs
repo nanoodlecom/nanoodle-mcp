@@ -507,25 +507,26 @@ test("tens of thousands of links are refused before the engine loads them, with 
 
 test("links that are not a list, and node fields that are not an object, are refused before the engine loads them (intake-8)", () => {
   const chat = { id: "a", type: "llm", fields: { model: "z-ai/glm-5.3-flash", prompt: "hi", maxTokens: 50 } };
+  // The time this process spent computing, not the time on the wall clock: a busy host that keeps
+  // this test waiting for a CPU does not add to it, and the work being measured always does.
+  const cpuMs = (fn) => { const c0 = process.cpuUsage(); const value = fn(); const c = process.cpuUsage(c0); return { value, ms: (c.user + c.system) / 1000 }; };
   // The engine reads any iterable as the links: a 190 kB string was 190,000 links, each with its own refusal.
   for (const links of ["x".repeat(190_000), { 0: { from: { node: "a" } } }, true, 7, ""]) {
     const name = `links ${JSON.stringify(links).slice(0, 20)}`;
-    const t0 = Date.now();
-    const r = checkGraphSafety({ nodes: [chat], links });
+    const { value: r, ms } = cpuMs(() => checkGraphSafety({ nodes: [chat], links }));
     assertCodes(r, ["BAD_GRAPH"], name);
     assert.match(r.refusals[0].message, /"links" must be a list of links/, name);
     assert.ok(r.workflowGraph === null, `${name}: not loaded`);
-    assert.ok(Date.now() - t0 < 100, `${name}: refused in ${Date.now() - t0} ms`);
+    assert.ok(ms < 100, `${name}: refused in ${ms} ms of CPU time`);
   }
   // The engine copies a node's fields key by key: a 190 kB string became 190,000 fields, 300 ms to load.
   for (const fields of ["x".repeat(190_000), Array.from({ length: 30_000 }, () => 1), "", 5]) {
     const name = `fields ${JSON.stringify(fields).slice(0, 20)}`;
-    const t0 = Date.now();
-    const r = checkGraphSafety({ nodes: [chat, { id: "b", type: "llm", fields }], links: [] });
+    const { value: r, ms } = cpuMs(() => checkGraphSafety({ nodes: [chat, { id: "b", type: "llm", fields }], links: [] }));
     assertCodes(r, ["BAD_GRAPH"], name);
     assert.match(r.refusals[0].message, /node at position 2 has "fields" that are not an object/, name);
     assert.ok(r.workflowGraph === null, `${name}: not loaded`);
-    assert.ok(Date.now() - t0 < 100, `${name}: refused in ${Date.now() - t0} ms`);
+    assert.ok(ms < 100, `${name}: refused in ${ms} ms of CPU time`);
   }
   // Leaving links or fields out is fine.
   assert.deepEqual(checkGraphSafety({ nodes: [chat] }).refusals, []);

@@ -124,8 +124,9 @@ Serve mode (host your noodles over HTTP instead of stdio):
   --nano-ws u      Nano node websocket (wss://…) for push payment detection;
                    polling via --nano-rpc is the always-on fallback (NANO_WS_URL —
                    env or --env-file — keeps a key-bearing ws URL off the command line)
-  --allow-unsafe-graphs  DANGEROUS — free --serve only, and only on a network where you
-                   trust every caller. Every HTTP listener, free or paid, normally runs a
+  --allow-unsafe-graphs  DANGEROUS — free --serve only (refused with --charge-usd, NEAR
+                   payments or --nanusd-serve), and only on a network where you trust
+                   every caller. Every HTTP listener, free or paid, normally runs a
                    caller's run_noodle graph only when it passes the same safety checks a
                    NEAR-paid server applies (price_noodle lists them; no upload, vision,
                    endpoint or local-media nodes). This flag turns those checks off: any
@@ -305,9 +306,10 @@ async function main() {
     console.error("the --near-* options need --near-merchant <account> (or NEAR_MERCHANT)"); usage();
   }
   // stdio already runs anything for its one local user, and a paid listener
-  // sells only what it can price safely: the opt-out means nothing there.
-  if (allowUnsafeGraphs && (serveSpec === null || chargeUsd != null || nearMode)) {
-    console.error("--allow-unsafe-graphs only applies to a free --serve listener (no --charge-usd, no --near-merchant)"); usage();
+  // sells only what it can price safely: the opt-out means nothing there. The
+  // NanoUSD door is a paid listener on the same registry, so it is refused too.
+  if (allowUnsafeGraphs && (serveSpec === null || chargeUsd != null || nearMode || (nanusdServeFlag ?? process.env.NANUSD_SERVE ?? null) !== null)) {
+    console.error("--allow-unsafe-graphs only applies to a free --serve listener (no --charge-usd, no --near-merchant, no --nanusd-serve)"); usage();
   }
   // Two listeners, one wallet queue and one NEAR ledger. A separate wallet
   // process for the NEAR hostname would race the existing Nano account.

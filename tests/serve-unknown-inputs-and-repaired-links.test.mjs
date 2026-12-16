@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { loadTools } from "../src/tools.mjs";
-import { limitRefusals, MAX_REFUSALS } from "../src/custom-workflow.mjs";
+import { limitRefusals, MAX_REFUSALS, MAX_LOAD_INPUTS } from "../src/custom-workflow.mjs";
 import { WORKED_GRAPH, WORKED_CATALOGS, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
 
 const BASE = "https://nanogpt.unknown-inputs.invalid";
@@ -64,10 +64,19 @@ test("limitRefusals counts problems it was told of but never built, and changes 
 });
 
 test("price_noodle lists unknown input names within the refusal limits, on a free HTTP listener and over stdio", async () => {
-  const inputs = { Idea: "a lighthouse at dawn" };
-  const N = 20_000;
-  for (let i = 0; i < N; i++) inputs[`k${String(i).padStart(8, "0")}`] = "";
+  const many = (n) => {
+    const inputs = { Idea: "a lighthouse at dawn" };
+    for (let i = 0; i < n; i++) inputs[`k${String(i).padStart(8, "0")}`] = "";
+    return inputs;
+  };
+  // An HTTP listener reads at most MAX_LOAD_INPUTS (4,000) input names and refuses more
+  // unread (tests/caller-name-caps.test.mjs), so its list is checked at the most it reads.
+  const over = await (await registryFor({ remote: true })).callTool({ name: "price_noodle", arguments: { graph: WORKED_GRAPH, inputs: many(20_000) } });
+  assert.deepEqual(over.structuredContent.thisServer.refusals.map((x) => x.code), ["INPUTS_TOO_LARGE"]);
+  assert.ok(JSON.stringify(over).length < 120_000);
   for (const remote of [true, false]) {
+    const N = remote ? MAX_LOAD_INPUTS - 1 : 20_000;
+    const inputs = many(N);
     const registry = await registryFor({ remote });
     const r = await registry.callTool({ name: "price_noodle", arguments: { graph: WORKED_GRAPH, inputs } });
     const stop = r.structuredContent.thisServer.refusals;
@@ -84,6 +93,35 @@ test("price_noodle lists unknown input names within the refusal limits, on a fre
   const r = await registry.callTool({ name: "price_noodle", arguments: { graph: WORKED_GRAPH, inputs: { Idea: "x", Mood: "y", Tone: "z" } } });
   assert.deepEqual(r.structuredContent.thisServer.refusals.map((x) => x.message),
     ['unknown input "Mood" — this graph\'s inputs: "Idea", "System_prompt"', 'unknown input "Tone"']);
+});
+
+// With the safety check off (--allow-unsafe-graphs), what stops a run is the engine's own load
+// warnings: one per wire, each naming its node in full. 1,600 wires into a node with a
+// 20,000-character name made a 100 kB request's price_noodle answer 64 MB, and run_noodle's error 32 MB
+// (audit 2026-12-14, final verification).
+test("with the graph checks off, the engine's warnings are listed within the refusal limits too", async () => {
+  const graph = { v: 1, nodes: [{ id: "s", type: "text", name: "s", fields: { text: "x" } }, { id: "d", type: "text", name: "D".repeat(20_000), fields: { text: "" } }],
+    links: Array.from({ length: 1600 }, (_, i) => ({ id: "l" + i, from: { node: "s", port: "text" }, to: { node: "d", port: "zz" + i } })) };
+  const out = await mkdtemp(join(tmpdir(), "unknown-inputs-unsafe-"));
+  dirs.push(out);
+  const registry = await loadTools({ dirs: [], apiKey: "test-key", baseUrl: BASE, outDir: out, publicBase: "http://127.0.0.1:1", log: () => {},
+    remote: true, allowUnsafeGraphs: true });
+  const r = await registry.callTool({ name: "price_noodle", arguments: { graph } });
+  const stop = r.structuredContent.thisServer.refusals;
+  assert.equal(r.structuredContent.thisServer.ok, false);
+  assert.ok(stop.length > 1 && stop.length <= MAX_REFUSALS, `${stop.length} refusals`);
+  const engine = stop.filter((x) => x.code === "CANNOT_RUN");
+  assert.equal(engine[0], stop[0]);
+  assert.match(engine.at(-1).message, /^and \d+ more problems, not listed; fix the ones above and check the graph again$/);
+  assert.equal(engine.length - 1 + Number(/^and (\d+)/.exec(engine.at(-1).message)[1]), 1600, "every warning is listed or counted");
+  const bytes = JSON.stringify(r).length;
+  assert.ok(bytes < 300_000, `a ${bytes}-byte answer`);
+  await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { graph } }), (e) => {
+    assert.match(e.message, /^this graph can't run headlessly — /);
+    assert.ok(e.message.length < 60_000, `a ${e.message.length}-character error`);
+    assert.match(e.message, /and \d+ more problems, not listed/);
+    return true;
+  });
 });
 
 test("a free stdio server's run_noodle says when it ran a share link it had to repair, and only then", async () => {

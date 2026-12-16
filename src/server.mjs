@@ -24,6 +24,80 @@ import { WORKFLOW_META_KEY, workflowMessage } from "./workflow-progress.mjs";
 export const LATEST_PROTOCOL_VERSION = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
+/**
+ * The most argument names one tools/call may carry. No tool takes more than a
+ * few dozen: a saved tool one per input, run_noodle seven. The payment gates
+ * copy and hash a call's arguments before any tool reads them, and two million
+ * names (a 32 MiB request) held every caller's requests for 3 to 7 s there, so
+ * more than this are refused before anything reads them. The call's params
+ * (name, arguments, _meta) are held to it too: the rail router and the hosted
+ * workflow endpoints copy them whole.
+ */
+export const MAX_ARGUMENT_NAMES = 4000;
+
+/**
+ * The most values one tools/call's params may hold in all, at any depth (each
+ * name in an object and each item in a list counts one), and the most levels
+ * of objects and lists they may nest (params itself is the first). The payment
+ * gates hash every argument, nested ones included, to bind a quote to its call
+ * before any tool counts them: two million names inside one argument (a 27 MiB
+ * request) held every caller's requests for 3.4 to 5.4 s there. A call this
+ * server checks carries at most a 220,480-byte graph, which holds at most
+ * about 110,000 values (two bytes each), and 4,000 input names. The graphs
+ * this repository and the engine ship hold a few hundred values and nest five
+ * levels at most; an operator's own graph on stdio or an
+ * --allow-unsafe-graphs listener, which no byte cap holds, would need lists
+ * of thousands of items in its fields to come near either limit.
+ */
+export const MAX_ARGUMENT_VALUES = 250_000;
+export const MAX_ARGUMENT_DEPTH = 64;
+
+/**
+ * What makes a tools/call's params too large to hand to any tool, or null.
+ * Reads at most MAX_ARGUMENT_VALUES values: a list is counted by its length
+ * and an object by its names before any of their values is read, so a request
+ * built to stall the server costs one read of its largest object's names.
+ * Walks with its own stack, never recursion, so no nesting overflows it.
+ */
+function oversizedParams(params) {
+  let values = 0;
+  const pending = [params], levels = [1];
+  while (pending.length) {
+    const v = pending.pop(), level = levels.pop();
+    if (level > MAX_ARGUMENT_DEPTH) return `nest more than ${MAX_ARGUMENT_DEPTH} levels of objects and lists; a tool takes at most ${MAX_ARGUMENT_DEPTH}`;
+    const list = Array.isArray(v);
+    const names = list ? null : Object.keys(v);
+    const n = list ? v.length : names.length;
+    values += n;
+    if (values > MAX_ARGUMENT_VALUES) return `hold more than ${MAX_ARGUMENT_VALUES} names and list items in all; a tool takes at most ${MAX_ARGUMENT_VALUES}`;
+    for (let i = 0; i < n; i++) {
+      const x = list ? v[i] : v[names[i]];
+      if (x !== null && typeof x === "object") { pending.push(x); levels.push(level + 1); }
+    }
+  }
+  return null;
+}
+
+/** The longest progress token a call's progress notifications repeat. */
+export const MAX_PROGRESS_TOKEN_CHARS = 1000;
+
+/**
+ * The progress token a call asked for (params._meta.progressToken), or
+ * undefined when it asked for none. MCP allows a string or a number. Every
+ * progress notification repeats the token, and a call can run for minutes
+ * with one every 10 s: a 30 MB token (a string, or an object of names) was
+ * serialized and written again each time, 390 MB streamed back from one 6 s
+ * call, with every other caller held about 0.2 s per notification. Any other
+ * token, or a string longer than MAX_PROGRESS_TOKEN_CHARS, gets no progress
+ * notifications; the call itself is answered as usual.
+ */
+export function progressTokenOf(params) {
+  const meta = params && typeof params === "object" ? params._meta : null;
+  const token = meta && typeof meta === "object" ? meta.progressToken : undefined;
+  if (typeof token === "number") return Number.isFinite(token) ? token : undefined;
+  return typeof token === "string" && token.length <= MAX_PROGRESS_TOKEN_CHARS ? token : undefined;
+}
+
 /** Package root (parent of src/) — `git -C` here, not process.cwd(), so a server started elsewhere still reports its own checkout. */
 const PKG_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -103,6 +177,19 @@ export function createDispatcher({ name, version, commit, listTools, refreshCost
         return reply(id, { tools: listTools() });
       }
       if (method === "tools/call") {
+        const args = params && typeof params === "object" ? params.arguments : null;
+        for (const [what, held] of [["params", params], ["arguments", args]]) {
+          if (!held || typeof held !== "object" || Array.isArray(held)) continue;
+          const names = Object.keys(held).length;
+          if (names > MAX_ARGUMENT_NAMES) return fail(id, -32602, `tools/call ${what} hold ${names} names; a tool takes at most ${MAX_ARGUMENT_NAMES}`);
+        }
+        // An in-process caller's params that cannot be walked (a getter that
+        // throws) go to the tool as before, which reports them.
+        let oversized = null;
+        if (params && typeof params === "object") {
+          try { oversized = oversizedParams(params); } catch { /* the tool reports it */ }
+        }
+        if (oversized) return fail(id, -32602, `tools/call params ${oversized}`);
         try {
           return reply(id, await callTool(params, ctx));
         } catch (e) {
@@ -146,7 +233,7 @@ export function serveMcp({
   const write = (msg) => output.write(JSON.stringify(msg) + "\n");
   const dispatch = createDispatcher({ name, version, listTools, refreshCosts, callTool, instructions, log });
   const handle = async (msg) => {
-    const token = msg?.params?._meta?.progressToken;
+    const token = progressTokenOf(msg && msg.params);
     let progress = 0;
     const announce = (message, workflow) => write({ jsonrpc: "2.0", method: "notifications/progress", params: {
       progressToken: token, progress: ++progress, message, ...(workflow ? { _meta: { [WORKFLOW_META_KEY]: workflow } } : {}),

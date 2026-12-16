@@ -64,7 +64,7 @@ import { basename, extname, join } from "node:path";
 import { pipeline } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { qrModules } from "nanoodle";
-import { createDispatcher, gitShortSha } from "./server.mjs";
+import { createDispatcher, gitShortSha, progressTokenOf } from "./server.mjs";
 import { renderCost } from "./tools.mjs";
 import { receiptsHtml, RECEIPTS_CSS } from "./receipts.mjs";
 import { workflowExample } from "./workflow-examples.mjs";
@@ -1032,7 +1032,7 @@ export async function serveHttp({
         // plain-JSON path below, which still answers correctly (a paid call just
         // returns its quote to relay instead of holding open). Graceful, not a 503.
         if (isCall && activeStreams < maxStreams && /\btext\/event-stream\b/i.test(req.headers.accept || "")) {
-          const progressToken = msg.params && msg.params._meta ? msg.params._meta.progressToken : undefined;
+          const progressToken = progressTokenOf(msg.params); // a string or number of bounded length, or none
           res.writeHead(200, {
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache",

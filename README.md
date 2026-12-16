@@ -416,9 +416,10 @@ each redirect is checked again, the connection goes to the address that was
 checked, and a URL that is, or redirects to, loopback, the LAN, link-local or
 cloud metadata fails the run without being fetched. Such downloads stop at
 200 MB and 5 minutes. A saved tool whose graph processes a media input on
-this machine (`decide` judging an image, resize, video frames, combine,
-soundtrack, trim, extract-audio, inpaint, the 3D and sprite nodes) takes that
-input only as a `data:` URL: the executor names the file it hands ffmpeg after
+this machine (`decide` judging an image, `lipsync` trimming audio a model
+refused as too long, resize, video frames, combine, soundtrack, trim,
+extract-audio, inpaint, the 3D and sprite nodes) takes that input only as a
+`data:` URL: the executor names the file it hands ffmpeg after
 a URL's extension, so a URL ending `.m3u8` could make ffmpeg read it as a
 playlist of other files on the server. Share
 links decode only when they carry their `#g=`, `#j=` or `#a=` fragment and
@@ -434,12 +435,18 @@ everywhere; the node-count and input-length limits, which bound a deposit,
 apply where a deposit is quoted. A free listener still loads at most 400
 nodes of a caller's graph (also with `--allow-unsafe-graphs`): loading takes
 time that grows with the square of the node count, and one graph of thousands
-of tiny nodes held every caller's requests for seconds. `price_noodle` on a free listener reports
+of tiny nodes held every caller's requests for seconds. For the same reason
+every HTTP listener refuses more than 4,000 input names unread (a paid one
+accepts 32, see its caps), and any `tools/call` whose `arguments` (or `params`)
+hold more than 4,000 names, or whose `params` hold more than 250,000 names and
+list items in all or nest more than 64 levels deep, is refused (`-32602`)
+before a tool or payment check reads them. `price_noodle` on a free listener reports
 what a NEAR-paid server would charge and refuse, and lists separately
 (`thisServer`) the problems that stop a run on this server.
 
 `--allow-unsafe-graphs` turns those graph checks off, on a free `--serve`
-listener only (it is refused with `--charge-usd` or NEAR payments). It is
+listener only (it is refused with `--charge-usd`, NEAR payments or the NanoUSD
+door, `--nanusd-serve`, which sells runs from the same tools). It is
 **dangerous**: any caller can then run endpoint nodes, which make this machine
 POST to any address it can reach (loopback services, your LAN, cloud metadata)
 and return the reply, and upload nodes, which fetch any URL written into
@@ -1446,7 +1453,9 @@ music duration outside the model's range is sent clamped into it. The estimated 
 an upper bound on what that graph can be billed (chat input at one token per UTF-8
 byte, each image, video and audio node at the tier its request carries), with one
 exception: text an `llm` writes and a later `llm` or `decide` reads is counted at four
-bytes a token. Each provider request is checked against what was priced as it is sent,
+bytes a token. An image wired into an `llm` is counted at 1,500 tokens, an allowance
+rather than a bound: a model that counts a large image in tiles can bill it at more.
+Each provider request is checked against what was priced as it is sent,
 in both funding modes: a `tts` or `music` prompt an `llm` wrote is trimmed to the
 characters priced (with a notice), and a request that still carries more than was
 priced (characters, `max_tokens`, images, seconds, or a model or request the run was
@@ -1533,9 +1542,10 @@ Honest list — most of these are inherited from the executor:
 - **Feed-forward DAGs only.** nanoodle graphs are stateless pipelines; there
   are no loops, no conversations, no memory between calls.
 - **One run per call.** A `tools/call` returns when the whole workflow
-  finishes — video graphs can take minutes. Send a `progressToken` (over HTTP,
-  with `Accept: text/event-stream`) to receive `notifications/progress` while
-  it runs; clients reset their tool timeout on these.
+  finishes — video graphs can take minutes. Send a `progressToken` (a string
+  of at most 1,000 characters or a number; over HTTP, with `Accept:
+  text/event-stream`) to receive `notifications/progress` while it runs;
+  clients reset their tool timeout on these.
 - **Graphs load once at startup.** Adding or editing files in `--graphs`
   needs a restart; the set of tools doesn't change mid-session. The server
   advertises `tools.listChanged`, and over stdio sends

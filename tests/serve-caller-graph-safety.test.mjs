@@ -386,7 +386,9 @@ test("bin: --allow-unsafe-graphs is loud, and only accepted on a free --serve li
     c.stderr.on("data", (d) => { err += d; });
     c.once("exit", (code) => resolve({ code, err }));
   });
-  for (const args of [["--allow-unsafe-graphs"], ["--allow-unsafe-graphs", "--serve", "127.0.0.1:1", "--charge-usd", "0.05"]]) {
+  for (const args of [["--allow-unsafe-graphs"], ["--allow-unsafe-graphs", "--serve", "127.0.0.1:1", "--charge-usd", "0.05"],
+    // The NanoUSD door sells runs from the same registry: a paid listener too.
+    ["--allow-unsafe-graphs", "--serve", "127.0.0.1:1", "--nanusd-serve", "127.0.0.1:2", "--nanusd-public-url", "https://nanusd.example.test"]]) {
     const { code, err } = await refuse(args);
     assert.notEqual(code, 0);
     assert.match(err, /--allow-unsafe-graphs only applies to a free --serve listener/);

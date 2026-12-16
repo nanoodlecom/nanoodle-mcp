@@ -207,6 +207,30 @@ test("the watcher returns a second copy of a paid quote's exact amount, and new 
   assert.notEqual(fresh.amountYocto, p.amountYocto);
 });
 
+test("the watcher passes over the merchant's own transactions without looking them up, and they never pay a quote", async () => {
+  // Lifecycle verifier (c): each refund the merchant signed cost the watcher up to three transaction lookups.
+  const w = await world();
+  const p = await quote(w);
+  const tx1 = w.chain.transfer(PAYER, MERCHANT, BigInt(p.amountYocto), { blockTimeMs: Date.now() + 1 });
+  const done = await w.call({ ...ARGS, _payment_id: p.paymentId, _payment_tx: tx1, _payment_sender: PAYER });
+  assert.equal(done.structuredContent.receipt.refund.status, "sent");
+  const refunds = refundsTo(w.chain, PAYER);
+  assert.equal(refunds.length, 1);
+  const open = await quote(w, { graph: WORKED_GRAPH, inputs: { Idea: "still open" } });
+  // An operator's own transfer to the merchant account, of exactly an open quote's amount.
+  const self = w.chain.transfer(MERCHANT, MERCHANT, BigInt(open.amountYocto), { blockTimeMs: Date.now() + 2 });
+  const lookups = w.chain.log.length, sends = w.chain.sendTxCount;
+  for (const tx of [refunds[0].transaction.hash, self]) await w.gate.observeTransfer(tx, MERCHANT);
+  assert.equal(w.chain.log.slice(lookups).filter((c) => c.method === "tx").length, 0, "no transaction lookups");
+  assert.equal(w.chain.sendTxCount, sends, "nothing sent");
+  assert.equal(w.gate.quote(open.paymentId).status, "pending", "the merchant's own transfer pays no quote");
+  assert.equal(w.ledger.consumedBy(self), null);
+  // A customer's transfer seen by the watcher is still looked up and pays its quote.
+  const tx2 = w.chain.transfer(ALICE, MERCHANT, BigInt(open.amountYocto), { blockTimeMs: Date.now() + 3 });
+  await w.gate.observeTransfer(tx2, ALICE);
+  assert.equal(w.gate.quote(open.paymentId).status, "paid");
+});
+
 test("a stranger's transfer matched to a quote by amount alone is returned when the quote's holder presents their own payment", async () => {
   // quote-2, when the mistyped transfer is not presented and the watcher sees it first.
   const w = await world();
@@ -265,6 +289,8 @@ test("a transfer presented for one quote with another open quote's amount never 
   const refused = await w.call({ ...alice, _payment_id: a.paymentId, _payment_tx: atx, _payment_sender: ALICE });
   assert.match(text(refused), /the exact amount of a different quote, so it was not used for this one.*Nothing was consumed/s);
   assert.match(text(refused), /If that quote's holder pays it with their own transfer, or no open quote takes it, it is refunded in full/);
+  // It does not promise a full refund a run can pre-empt.
+  assert.match(text(refused), /If that quote runs on it first, before its holder's own transfer arrives, it pays for that run, and that account gets back only the run's change/);
   assert.equal(w.ledger.consumedBy(atx), null);
   await w.gate.observeTransfer(atx, ALICE); // the always-on watcher sees it
   // Anyone can present any transfer they see on chain, so a presentation with

@@ -331,6 +331,44 @@ test("a saved tool that hands a caller's media to ffmpeg takes it only inline; a
   assert.deepEqual(dialed, []);
 });
 
+test("lipsync trims a caller's audio with ffmpeg, so its audio comes only inline; its image, which only the provider reads, may stay a URL", { timeout: 60_000 }, async () => {
+  const dialed = [];
+  const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  const request = async (url) => { dialed.push(url.pathname); return { status: 200, headers: {}, stream: Readable.from([PNG]) }; };
+  const AVATAR_GRAPH = { v: 1, nodes: [
+    { id: "a1", type: "aupload", name: "Voice", fields: {} }, { id: "u1", type: "upload", name: "Face", fields: {} },
+    { id: "s1", type: "lipsync", name: "Talk", fields: { model: "acme/avatar" } }],
+    links: [{ id: "l1", from: { node: "a1", port: "audio" }, to: { node: "s1", port: "audio" } },
+      { id: "l2", from: { node: "u1", port: "image" }, to: { node: "s1", port: "image" } }] };
+  const graphs = await mkdtemp(join(work, "graphs-"));
+  await writeFile(join(graphs, "avatar.json"), JSON.stringify(AVATAR_GRAPH));
+  const registry = await loadTools({ dirs: [graphs], apiKey: "test-key", baseUrl: nano.url, outDir: await mkdtemp(join(work, "out-")),
+    publicBase: "http://127.0.0.1:1", log: () => {}, remote: true, callerMediaOptions: { lookup, request } });
+  const WAV_DATA = "data:audio/wav;base64," + Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WAVEfmt "), Buffer.alloc(32)]).toString("base64");
+  for (const url of ["https://cdn.example/voice.m3u8", "https://cdn.example/voice.mp3"]) {
+    await assert.rejects(registry.prepareCall({ name: "avatar", arguments: { Voice: url, Face: "https://cdn.example/face.png" } }),
+      (e) => { assert.equal(e.mcpCode, -32602); assert.match(e.message, /input "Voice" must be a data: URL for this workflow/); return true; }, url);
+  }
+  await registry.prepareCall({ name: "avatar", arguments: { Voice: WAV_DATA, Face: "https://cdn.example/face.png" } });
+  assert.deepEqual(dialed, [], "no caller URL was fetched");
+});
+
+test("every engine node type is sorted by whether it reads a caller's media on this machine", async () => {
+  const { NODE_TYPES } = await import("nanoodle");
+  const { LOCAL_MEDIA_STEPS, LOCAL_STEPS_WITHOUT_MEDIA, PROVIDER_STEPS_READING_MEDIA, PROVIDER_STEPS_SENDING_MEDIA } = await import("../src/tools.mjs");
+  const reading = new Set(LOCAL_MEDIA_STEPS), without = new Set(LOCAL_STEPS_WITHOUT_MEDIA), sending = new Set(PROVIDER_STEPS_SENDING_MEDIA);
+  for (const [type, spec] of Object.entries(NODE_TYPES)) {
+    // A local step is counted as reading media unless it is listed as reading none, so only provider steps need sorting by hand.
+    if (spec.local) assert.ok(reading.has(type) !== without.has(type), `${type}: a local step either reads media here or is listed as reading none`);
+    else assert.ok(Object.hasOwn(PROVIDER_STEPS_READING_MEDIA, type) !== sending.has(type),
+      `${type}: a new provider step; add it to PROVIDER_STEPS_READING_MEDIA if it runs ffmpeg or another local reader on its media, else to PROVIDER_STEPS_SENDING_MEDIA`);
+  }
+  for (const type of [...without, ...sending, ...Object.keys(PROVIDER_STEPS_READING_MEDIA)]) assert.ok(Object.hasOwn(NODE_TYPES, type), `${type} is an engine node type`);
+  for (const type of ["resize", "vframes", "combine", "soundtrack", "trim", "extractaudio", "inpaint", "decide", "lipsync", "slice-3d", "sprite-stack-render"]) {
+    assert.ok(reading.has(type), `${type} reads media on this machine`);
+  }
+});
+
 test("stdio is unchanged: a local caller's media URL is fetched with the plain fetch", { timeout: 60_000 }, async () => {
   const { registry, outDir } = await registryFor({ remote: false });
   const before = httpHits.length;

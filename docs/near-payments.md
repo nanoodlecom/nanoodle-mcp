@@ -177,7 +177,9 @@ While a paid quote's payment window is open (until one hour after it
 expires, or until its run deadline if it is still waiting for its call) the
 watcher also returns a second transfer of its exact amount, and a batch of
 native Transfer actions that adds up to a watched quote's amount, in full to
-the signer. A transfer someone presented with another payment id still pays
+the signer. The window is measured when the watcher processes the transfer,
+so one it first sees after an outage longer than the window is returned only
+if someone presents it. A transfer someone presented with another payment id still pays
 the quote whose exact amount it carries, but only as a contested payment that
 gives way to that quote's own exact payment (see
 [Transfers no quote can use](#transfers-no-quote-can-use)).
@@ -1013,7 +1015,11 @@ selections), so no input is a file path or a URL.
 
 A graph up to four times over the node, link or input-key cap is still loaded and checked,
 so `price_noodle` can show what it would cost; one further over is refused unread. A node's
-`fields` must be an object, or left out.
+`fields` must be an object, or left out. A graph plainly over the size cap is refused as
+"more than 200000 bytes of JSON" without being measured to the byte; one near it is measured
+exactly. Every server also refuses a `tools/call` whose `arguments` (or `params`) hold more than 4,000
+names, or whose `params` hold more than 250,000 names and list items in all (at any depth) or nest
+more than 64 levels (`-32602`), before any quote, payment check or graph check reads them.
 
 ### Pricing assumptions
 
@@ -1024,7 +1030,8 @@ unpriced (`UNPRICED_NODE`), with the reason. Each provider request is also held 
 priced as it is sent (see [Requests are held to the price](#requests-are-held-to-the-price)).
 One exception remains: text an `llm` writes and a later `llm` or `decide` reads is counted at
 four bytes a token (below); a tokenizer can pack more, and the server cannot count tokens
-before the provider does.
+before the provider does. An image wired into an `llm` is likewise counted at an allowance of
+1,500 tokens, not a bound: a model that counts a large image in tiles can bill it at more.
 
 - Prices come from NanoGPT's public catalog (`/api/v1/models?detailed=true`,
   `/api/v1/image-models`, `/api/v1/video-models`, `/api/v1/audio-models`,
@@ -1107,7 +1114,11 @@ written into it before it runs (saved graphs too):
   was priced at, and one without `resolution` is sent the model's default resolution when
   the model takes one (otherwise the provider picks its own tier);
 - a `music` node without `duration` is sent 30 s, clamped to the model's range, and a
-  `duration` outside that range is sent clamped into it.
+  `duration` outside that range is sent clamped into it;
+- every model id is sent as the engine sends it, without spaces around it, so the price,
+  the request check below and the engine's own catalog lookups name the same model (a
+  `tts` model id written with spaces was priced, but its priced character limit never
+  reached the engine, so the request check refused the speech request mid-run).
 
 ### Requests are held to the price
 
@@ -1126,8 +1137,12 @@ and the x402 completion call are not checked.
 A per-character `tts` or `music` model's `max_chars` is lowered, for the run, to the characters
 its prompt was priced for, so a longer prompt (an `llm` that wrote more than four bytes a
 token) is trimmed at a sentence boundary and the result says so ("this run was priced for at
-most N") instead of failing. A model whose catalog entry lists no supported parameters cannot
-be given that limit; its over-long request is refused.
+most N") instead of failing. The engine trims by model, not by node, so nodes on one model
+share one limit, the largest prompt priced among them, and a node whose prompt is wired is
+priced at that shared limit. Only the prompt is trimmed: a `tts` node's `instructions`, or a
+`music` node's `lyrics` or `negative_prompt`, wired from an `llm` that writes more than four
+bytes a token is refused as above. A model whose catalog entry lists no supported parameters cannot be given that limit;
+its over-long request is refused.
 
 The quote stores the SHA-256 of that bound graph with its inputs, every value binding
 wrote into the graph (a default written into a blank field, a value clamped into the
@@ -1173,7 +1188,7 @@ Quote record:
 | `id` | string | `nq_` + 12 random base64url characters (72 bits); a bearer secret. |
 | `tool`, `argsHash` | string | Binds the quote to one call (`hashArgs` from `src/gate.mjs`): the full SHA-256, 64 hex characters. Quotes written by earlier releases hold its first 16 hex characters; those still match their own call (`argsMatch`), and are held to their stored deposit at run time. Releases before this one compare only 16 characters, so do not roll back to one while quotes written by this release are paid but not yet run: the older code answers their resume as "issued for a different call" and neither runs nor refunds them until this release is deployed again, which then refunds each in full once its run deadline has passed. |
 | `boundGraphHash` | string (optional) | SHA-256 of the bound graph and inputs the quote priced; a paid run must bind to the same value. Absent on quotes written by earlier releases. |
-| `catalogDefaults` | array (optional) | `[node index, { field: value }, { field: SHA-256 }?]` entries: every value binding wrote into the graph (such as `maxTokens`, `duration` or `resolution`), and for a field the graph set, the SHA-256 of what it held. Before a paid run each value is written back into a field that still holds what it held, so the run binds the quoted graph. Numbers and short strings from binding only, never the caller's text. Absent when binding wrote nothing, and on quotes written by earlier releases. |
+| `catalogDefaults` | array (optional) | `[node index, { field: value }, { field: SHA-256 }?]` entries: every value binding wrote into the graph (such as `maxTokens`, `duration` or `resolution`), and for a field the graph set, the SHA-256 of what it held. A model id, which binding only trims of surrounding spaces, is not kept: the presented graph gives it again. Before a paid run each value is written back into a field that still holds what it held, so the run binds the quoted graph. Numbers and short strings from binding only, never the caller's text. Absent when binding wrote nothing, and on quotes written by earlier releases. |
 | `status` | enum | `pending` → `paid` → `running` → `settled` \| `failed`; `paid` → `failed` (outcome `abandoned`: the call did not come before `runBy`; refunded, never run); `pending` → `expired` (marked at startup once past `expiresAt`; it can still be paid late and is then refunded); `pending`/`expired` → `rejected` (wrong amount or late: refunded, never run). |
 | `amountYocto` | string | Exact deposit. |
 | `depositBaseYocto` | string (optional) | The deposit at the locked rate before the unique dust (micro-USDC for a USDC quote): the most a paid run is charged, so the dust comes back with the refund (unless the change is below the minimum refund). Absent on quotes written by earlier releases, which compute it from `depositUsd` and `rate`. |
@@ -1411,7 +1426,7 @@ and the amount counts toward `charged`.
 | **Replay** of a paid call | The payment id maps to one stored outcome. Repeat calls return it and never run, charge or refund again. A different tool or different arguments with the same id are refused. |
 | **Reuse of a consumed transaction** | `consumedTx` is durable and checked under the same synchronous step that records it. A second quote presenting the same hash is refused, even after a restart. |
 | **Front-running a visible tx hash** | Anyone can see your transfer on chain. To use it, an attacker needs a quote whose exact amount matches (dust makes amounts unique among open quotes) **and** your payment id, which is a 72-bit secret only you received. A hash presented with another quote while its amount is still held by your open quote is refused **without consuming it**, so nobody can burn your payment with a free quote of their own. A transfer that matches no open quote is consumed and refunded to its signer, never to the presenter. A presentation with another payment id does not stop the watcher from paying your quote with your transfer; it only marks that payment as contested, so another exact transfer seen before your run would pay instead and yours would be refunded in full (whoever sent it pays for your run). Nobody but the signer can receive a refund. Treat your payment id like a password. |
-| **Duplicate or unusable payment** | A second transfer for a quote that already has its payment, a payment in the other asset, or a batch of transfers is consumed into its own record and refunded in full to its signer, once, in the asset received. The quote keeps its own payment. A look-alike token is recorded and never credited as USDC. |
+| **Duplicate or unusable payment** | A second transfer for a quote that already has its payment, a payment in the other asset, or a batch of transfers is consumed into its own record and refunded in full to its signer, once, in the asset received, when it is presented or the watcher sees it inside the quote's watch window (see [Transfers no quote can use](#transfers-no-quote-can-use)). The quote keeps its own payment. A look-alike token is recorded and never credited as USDC. |
 | **Paid but never run** | A paid quote runs only until its `runBy` deadline (one quote lifetime after expiry by default, `--near-paid-run-window-min`). After that it is refunded in full and never runs, so nobody can hold a paid quote to run later at its old locked rates. |
 | **Underpayment / overpayment** | Exact match only. Any other amount is consumed and refunded in full, and nothing runs. So is a payment in the wrong asset or split over several actions. |
 | **Wrong network** | The server only queries its configured network. A mainnet hash is not found on testnet, so the call errors and nothing is consumed. Every quote names the network. |

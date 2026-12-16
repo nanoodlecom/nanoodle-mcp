@@ -264,11 +264,12 @@ function checkShareFragment(frag, maxGraphBytes, strict) {
 /**
  * Read `graph` | `url` and `inputs` from tool arguments.
  * With `limits`, the graph's size is checked before it is parsed or inflated.
- * With `allowShortLinks: false` (the paid rails) a share link is decoded
- * offline only: it must carry its fragment, `fetch` is never used, a damaged
- * link is refused instead of repaired, and the size checks apply even
- * without `limits`. On a free server, `recovered: true` marks a link the
- * engine repaired.
+ * With `allowShortLinks: false` (every HTTP listener: a stranger's call) a
+ * share link is decoded offline only: it must carry its fragment, `fetch` is
+ * never used, a damaged link is refused instead of repaired, the size checks
+ * apply even without `limits`, and the input names are counted before any is
+ * read: more than MAX_LOAD_INPUTS are refused unread (INPUTS_TOO_LARGE). On a
+ * free server, `recovered: true` marks a link the engine repaired.
  * @returns {Promise<{graph: object, source: "graph"|"url", url: string|null, inputs: Record<string,string>, recovered?: true}>}
  */
 export async function readGraphArgs(args, { allowShortLinks = true, fetch = globalThis.fetch, limits = null } = {}) {
@@ -288,9 +289,20 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
     if (!isPlainObject(args.inputs)) {
       throw new GraphArgsError('"inputs" must be an object mapping input names to string values');
     }
+    // A stranger's names are counted before any is read. A 32 MiB request
+    // holds about two million one-letter inputs, and reading and copying each
+    // of them held every caller's requests for 16 s or more before any count
+    // was checked. A stdio server's own operator is held to no count.
+    if (!allowShortLinks) {
+      const L = { ...DEFAULT_LIMITS, ...(limits || {}) };
+      const count = Object.keys(args.inputs).length;
+      if (count > MAX_LOAD_INPUTS) {
+        throw new GraphRefusedError([{ code: "INPUTS_TOO_LARGE", message: `${count} inputs given; this server accepts at most ${Math.min(L.maxInputKeys, MAX_LOAD_INPUTS)}` }]);
+      }
+    }
     for (const [k, v] of Object.entries(args.inputs)) {
       if (typeof v !== "string") {
-        throw new GraphArgsError(`"inputs.${k}" must be a string (got ${Array.isArray(v) ? "an array" : v === null ? "null" : typeof v})`);
+        throw new GraphArgsError(`"inputs.${clipName(k)}" must be a string (got ${Array.isArray(v) ? "an array" : v === null ? "null" : typeof v})`);
       }
     }
     inputs = { ...args.inputs };
@@ -437,6 +449,23 @@ function wirablePorts(type) {
 
 const isPaidNode = (n) => graphModelKinds({ nodes: [n] }).size > 0;
 
+/**
+ * The fields that name a model, per node type: the engine's own settings of
+ * kind "model" (an endpoint's "model" is free text it posts, not a model id).
+ */
+export const MODEL_ID_FIELDS = Object.freeze(Object.fromEntries(Object.entries(SETTING_SPECS)
+  .map(([type, specs]) => [type, Object.freeze((Array.isArray(specs) ? specs : []).filter((s) => s && s.kind === "model").map((s) => s.f))])
+  .filter(([, fields]) => fields.length)));
+
+/**
+ * A model id as the engine sends it: trimmed text (nanoodle nodes.mjs mdl()).
+ * The engine looks the same field up in the catalog as written, so an id with
+ * spaces around it was priced and guarded under one id and run under another:
+ * a tts node's priced character limit never reached the engine, which then
+ * sent the whole generated prompt, and the guard refused it mid-run.
+ */
+const modelIdOf = (v) => String(v || "").trim();
+
 /** The most characters of a caller's name, type or field key one refusal repeats. */
 const MAX_NAME_CHARS = 200;
 /**
@@ -515,6 +544,13 @@ const LOAD_OVER_CAP = 4;
  */
 export const MAX_LOAD_NODES = 400;
 const MAX_LOAD_LINKS = MAX_LOAD_NODES * 10;
+/**
+ * The most input names read from one call, whatever the limits: ten per node
+ * at MAX_LOAD_NODES. A graph has a few inputs per node, and an honest caller
+ * names each once, so only a request built to stall the server passes this.
+ * readGraphArgs refuses more before it reads any of them.
+ */
+export const MAX_LOAD_INPUTS = MAX_LOAD_NODES * 10;
 const loadCap = (cap, uncapped) => (Number.isFinite(cap) ? cap * LOAD_OVER_CAP : uncapped);
 
 /**
@@ -527,7 +563,8 @@ const loadCap = (cap, uncapped) => (Number.isFinite(cap) ? cap * LOAD_OVER_CAP :
  * into a node's fields, so those must be a list and an object. Counts the raw
  * arrays, comments included. A graph a little over a cap is still loadable,
  * so price_noodle can show what it would cost; far over it (LOAD_OVER_CAP
- * times the cap, or MAX_LOAD_NODES where the limits set none), it is not.
+ * times the cap, or MAX_LOAD_NODES, MAX_LOAD_LINKS and MAX_LOAD_INPUTS where
+ * the limits set none), it is not.
  * A server that skips the safety check (--allow-unsafe-graphs) still refuses
  * what is not `loadable` before the engine sees it.
  * @returns {{ refusals: Array, loadable: boolean }}
@@ -544,7 +581,7 @@ export function preloadCheck(graph, { inputs = {}, limits = DEFAULT_LIMITS } = {
   const rawCount = Array.isArray(raw.nodes) ? raw.nodes.length : 0;
   const rawLinks = Array.isArray(raw.links) ? raw.links.length : 0;
   const keyCount = isPlainObject(inputs) ? Object.keys(inputs).length : 0;
-  const nodeLoad = loadCap(L.maxNodes, MAX_LOAD_NODES), linkLoad = loadCap(L.maxLinks, MAX_LOAD_LINKS);
+  const nodeLoad = loadCap(L.maxNodes, MAX_LOAD_NODES), linkLoad = loadCap(L.maxLinks, MAX_LOAD_LINKS), inputLoad = loadCap(L.maxInputKeys, MAX_LOAD_INPUTS);
   if (rawCount > L.maxNodes || rawCount > nodeLoad) {
     refusals.push({ code: "TOO_MANY_NODES", message: `the graph has ${rawCount} nodes (comments included); this server accepts at most ${Math.min(L.maxNodes, nodeLoad)}` });
     if (rawCount > nodeLoad) return stop();
@@ -554,8 +591,8 @@ export function preloadCheck(graph, { inputs = {}, limits = DEFAULT_LIMITS } = {
     if (rawLinks > linkLoad) return stop();
   }
   // Each input name the graph does not have would get its own line in price_noodle's answer.
-  if (keyCount > L.maxInputKeys * LOAD_OVER_CAP) {
-    refusals.push({ code: "INPUTS_TOO_LARGE", message: `${keyCount} inputs given; this server accepts at most ${L.maxInputKeys}` });
+  if (keyCount > inputLoad) {
+    refusals.push({ code: "INPUTS_TOO_LARGE", message: `${keyCount} inputs given; this server accepts at most ${Math.min(L.maxInputKeys, inputLoad)}` });
     return stop();
   }
   for (let i = 0; i < rawCount; i++) {
@@ -567,6 +604,69 @@ export function preloadCheck(graph, { inputs = {}, limits = DEFAULT_LIMITS } = {
   }
   return { refusals, loadable: true };
 }
+
+/**
+ * A lower bound on the bytes of JSON `value` serializes to, worked out only
+ * until it passes `cap`: then the bound so far, which is more than `cap`, is
+ * returned. A caller's graph arrives parsed, and one object in it (its fields,
+ * a node, the graph itself) can hold millions of names in a 32 MiB request;
+ * serializing all of that to measure it held every caller's requests for a
+ * second or more per check. Walking stops after at most `cap` values, so only
+ * reading an object's names is left, which serializing it does as well.
+ * Every name or string counts at least its UTF-16 length plus its quotes
+ * (UTF-8 never takes fewer bytes, and an escape takes more), and any other
+ * value at least a byte. What JSON.stringify leaves out (undefined, functions)
+ * and what it hands to toJSON count nothing, and neither does the name of a
+ * member whose value has a toJSON (it may return undefined, which leaves the
+ * member out). The bound holds for what JSON.parse gives and for plain
+ * objects; an in-process caller's getter that answers differently on each
+ * read is measured by whichever read comes later. Exported for tests.
+ */
+export function jsonBytesAtLeast(value, cap) {
+  if (!Number.isFinite(cap)) return 0;
+  let low = 0;
+  const pending = [value];
+  while (pending.length && low <= cap) {
+    const v = pending.pop();
+    if (typeof v === "string") { low += v.length + 2; continue; }
+    if (v === null || typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") { low += 1; continue; }
+    if (typeof v !== "object" || typeof v.toJSON === "function") continue;
+    if (v instanceof String || v instanceof Number || v instanceof Boolean) { low += 1; continue; }
+    low += 2;
+    if (Array.isArray(v)) {
+      // A comma between elements; each element is counted as it is reached.
+      low += Math.max(0, v.length - 1);
+      for (let i = 0; i < v.length && low <= cap; i++) pending.push(v[i]);
+      continue;
+    }
+    const kept = MANY_NAMES.get(v);
+    const names = kept || Object.keys(v);
+    if (!kept && names.length >= MANY_NAMES_FROM) MANY_NAMES.set(v, names);
+    for (const k of names) {
+      if (low > cap) break;
+      // A kept list may name a member deleted, or made one JSON skips, since: it counts nothing.
+      if (kept && !Object.prototype.propertyIsEnumerable.call(v, k)) continue;
+      const x = v[k];
+      if (x === undefined || typeof x === "function" || typeof x === "symbol") continue;
+      if ((typeof x === "object" || typeof x === "bigint") && x !== null && typeof x.toJSON === "function") continue;
+      low += k.length + 3;
+      pending.push(x);
+    }
+  }
+  return low;
+}
+
+/**
+ * The names of each object with very many of them, as jsonBytesAtLeast last
+ * read them. Reading two million names takes most of a second, and one
+ * price_noodle call checks the same graph twice (for a NEAR-paid server and
+ * for this one). A list kept from before can only undercount: a name deleted
+ * or made non-enumerable since is skipped, one added since is missed, and the
+ * exact count still follows whenever the lower bound stays under the cap.
+ * Kept only while the object itself is.
+ */
+const MANY_NAMES = new WeakMap();
+const MANY_NAMES_FROM = 4096;
 
 /**
  * Check a caller's graph against the paid-server rules. Never throws; collects
@@ -584,7 +684,15 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
     return { ok: refusals.length === 0, refusals, workflowGraph };
   };
 
-  // 1. size
+  // 1. size: plainly too large without serializing it, then exactly. A graph
+  // that cannot be walked (an in-process caller's getter that throws) is
+  // left to the exact count, which reports it.
+  let plainlyTooLarge = false;
+  try { plainlyTooLarge = jsonBytesAtLeast(graph, L.maxGraphBytes) > L.maxGraphBytes; } catch { /* measured below */ }
+  if (plainlyTooLarge) {
+    refusals.push({ code: "GRAPH_TOO_LARGE", message: `the graph is more than ${L.maxGraphBytes} bytes of JSON, the most this server accepts` });
+    return done(null);
+  }
   let bytes;
   try { bytes = Buffer.byteLength(JSON.stringify(graph) ?? ""); } catch (e) {
     refusals.push({ code: "BAD_GRAPH", message: `the graph is not plain JSON: ${(e && e.message) || e}` });
@@ -713,7 +821,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
       message: `${label(n)} ${why}; as written the run would fail at this node, after the nodes before it were billed`,
     });
     if (n.type === "edit") {
-      const model = String(f.model || "").trim();
+      const model = modelIdOf(f.model);
       // An own-property lookup: the engine's table is a plain object, so a model named "constructor" would find a function.
       const roles = Object.hasOwn(IMG_INPUT_ROLES, model) && Array.isArray(IMG_INPUT_ROLES[model]) ? IMG_INPUT_ROLES[model] : [];
       const slots = roles.map((role, i) => `${role} (${i === 0 ? "image" : `image${i + 1}`})`);
@@ -1002,6 +1110,9 @@ const longestLineBytes = (v) => Math.max(0, ...(v == null ? "" : asText(v)).spli
  * The graph a paid server will actually run, with every quantity the price
  * depends on written into it, so the provider is asked for exactly what was
  * priced:
+ *   - every model id (MODEL_ID_FIELDS) written as the engine sends it
+ *     (modelIdOf), so pricing, the request guard and the engine's own catalog
+ *     lookups all see the one id;
  *   - llm: maxTokens set (the model's max output, at most DEFAULT_CHAT_OUTPUT_TOKENS)
  *     when the graph sets none, so the run always sends max_tokens;
  *   - tvideo/ivideo: duration set to the catalog default the run would send (a
@@ -1018,10 +1129,16 @@ export function bindPaidGraph(workflowGraph, catalogs) {
   const g = structuredClone(workflowGraph);
   const refusals = [];
   for (const n of g.nodes) {
+    for (const k of (n && Object.hasOwn(MODEL_ID_FIELDS, n.type) ? MODEL_ID_FIELDS[n.type] : [])) {
+      const v = n.fields ? n.fields[k] : null;
+      if (typeof v === "string" && modelIdOf(v) !== v) n.fields = { ...n.fields, [k]: modelIdOf(v) };
+    }
+  }
+  for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
     const f = n.fields = { ...(n.fields || {}) };
     const kind = KIND_OF(n);
-    const model = String(f.model || "").trim();
+    const model = modelIdOf(f.model);
     const entry = catalogEntry(catalogs, kind, model);
     const note = entry && entry.pricing && typeof entry.pricing.note === "string" ? entry.pricing.note : "";
     if (LIVE_QUOTE_RE.test(note)) {
@@ -1138,7 +1255,7 @@ function pricingCopy(boundGraph, inputs, catalogs) {
     const wired = (port) => g.links.some((l) => l.to.node === n.id && l.to.port === port);
     const len = (port) => Math.max(textLen(f[port]), wired(port) ? inBound(n.id, port) : 0);
     const tokens = (port) => Math.max(textBytes(f[port]), wired(port) ? inBound(n.id, port) : 0);
-    const entry = catalogEntry(catalogs, KIND_OF(n), String(f.model || "").trim());
+    const entry = catalogEntry(catalogs, KIND_OF(n), modelIdOf(f.model));
     const ctx = num(entry && entry.context_length);
     const ctxTokens = ctx && ctx > 0 ? ctx : Infinity;
     if (n.type === "llm") {
@@ -1181,7 +1298,7 @@ function sharePromptCaps(g, catalogs) {
   const byModel = new Map();
   for (const n of g.nodes) {
     if ((n.type !== "tts" && n.type !== "music") || !isPaidNode(n)) continue;
-    const model = String(n.fields.model || "").trim();
+    const model = modelIdOf(n.fields.model);
     const p = (catalogEntry(catalogs, KIND_OF(n), model) || {}).pricing || {};
     if (!(num(p.per_thousand_chars) > 0 || num(p.per_prompt_char_block) > 0)) continue; // not billed per character
     if (!byModel.has(model)) byModel.set(model, []);
@@ -1220,7 +1337,7 @@ export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {})
     const f = n.fields = { ...(n.fields || {}) };
     const wired = (port) => g.links.some((l) => l.to.node === n.id && l.to.port === port);
     const bytes = (port) => Math.max(textBytes(f[port]), wired(port) ? inBound(n.id, port) : 0);
-    const entry = catalogEntry(catalogs, KIND_OF(n), String(f.model || "").trim());
+    const entry = catalogEntry(catalogs, KIND_OF(n), modelIdOf(f.model));
     const ctx = num(entry && entry.context_length);
     const ctxBytes = ctx && ctx > 0 ? ctx * CHARS_PER_TOKEN : Infinity;
     if (n.type === "llm") {
@@ -1763,7 +1880,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
     const kind = KIND_OF(n);
-    const model = String((n.fields && n.fields.model) || "").trim();
+    const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
     const entry = catalogEntry(cats, kind, runs);
     const e = estimateGraphCost(nodeSlice(g, n), cats);
@@ -2096,20 +2213,29 @@ export function rateExtrasText(x) {
 
 const itemLine = (i) => `- ${i.node} (${i.model}): $${estUsd(i.usd)} — ${i.basis}`;
 
-function pricingLines(p, near) {
+/**
+ * The figures of a price. `otherServer` names the server the fee, charge and
+ * deposit lines describe when it is not the one answering (a free listener
+ * shows what a NEAR-paid server would charge): those lines are then labelled
+ * as its, here, rather than by matching the text afterwards, which a node
+ * name could imitate.
+ */
+function pricingLines(p, near, { otherServer = null } = {}) {
   const lines = ["Estimated cost:"];
   if (p.items.length) for (const i of p.items) lines.push(itemLine(i));
   else lines.push("- no paid model steps");
   lines.push(`Total estimated cost: $${estUsd(p.estimatedCostUsd)}`);
+  if (otherServer) lines.push(`${otherServer}:`);
+  const most = otherServer ? "the most it can charge" : "the most you can be charged";
   lines.push(`Service fee: 20% of the actual model cost (likely $${estUsd(p.estimatedCostUsd * SERVICE_FEE_RATE)})`);
   lines.push(`Likely charge: $${estUsd(p.likelyChargeUsd)}${near ? ` (${near.likelyChargeNear} NEAR)` : ""} (estimated cost + 20% service fee)`);
   if (near && !near.depositApprox) {
     const dust = near.dustNear ? `: the $${exactUsd(p.depositUsd)} deposit plus ${near.dustNear} NEAR that makes the amount unique and comes back with the refund` : "";
-    lines.push(`Deposit: ${near.depositNear} NEAR (about $${near.depositUsdSent} at the locked rate${dust}); the most you can be charged`);
+    lines.push(`Deposit: ${near.depositNear} NEAR (about $${near.depositUsdSent} at the locked rate${dust}); ${most}`);
   } else if (near) {
-    lines.push(`Deposit: $${exactUsd(p.depositUsd)} (about ${near.depositNear} NEAR before the quote's unique dust); the most you can be charged`);
+    lines.push(`Deposit: $${exactUsd(p.depositUsd)} (about ${near.depositNear} NEAR before the quote's unique dust); ${most}`);
   } else {
-    lines.push(`Deposit: $${exactUsd(p.depositUsd)}; the most you can be charged`);
+    lines.push(`Deposit: $${exactUsd(p.depositUsd)}; ${most}`);
   }
   lines.push(`Refund: the deposit minus what is actually charged, returned automatically (likely $${estUsd(Math.max(0, p.depositUsd - p.likelyChargeUsd))}${near && !near.depositApprox && near.dustNear ? " plus the dust" : ""})`);
   if (near) lines.push(`Rate: 1 NEAR = $${near.nearUsd} (${near.rateSource}, ${near.rateAt})${rateExtrasText(near.rateExtras)}, ${near.depositApprox ? "locked when you ask for a quote" : "locked for this quote"}; network ${near.network}`);
@@ -2120,8 +2246,9 @@ function pricingLines(p, near) {
  * Text + structured pricing for price_noodle (and the pricing half of a quote).
  * near (optional, strings): { network, nearUsd, rateSource, rateAt, likelyChargeNear, depositNear,
  *   rateExtras? (XNO/USD, swap rate, margin; see rateExtras) }
+ * otherServer (optional): the server the charge lines describe, when not this one (pricingLines).
  */
-export function pricingVocabulary(pricing, { near = null, safety = { ok: true, refusals: [] } } = {}) {
+export function pricingVocabulary(pricing, { near = null, safety = { ok: true, refusals: [] }, otherServer = null } = {}) {
   const p = pricing;
   const summary = summarySentence(p, near);
   const sp = structuredPricing(p, safety);
@@ -2141,7 +2268,7 @@ export function pricingVocabulary(pricing, { near = null, safety = { ok: true, r
   if (safety && safety.ok === false) {
     lines.push(`This workflow cannot run on this server as written: ${refusals.length} problem${refusals.length === 1 ? "" : "s"}, listed at the end. The figures below are what it would cost once fixed.`);
   }
-  lines.push(summary, depositWhySentence(p), "", ...pricingLines(p, near));
+  lines.push(summary, depositWhySentence(p), "", ...pricingLines(p, near, { otherServer }));
   if (p.conditional) lines.push("", "The estimate reserves for all branches. The run settles on observed charges from the selected paths.");
   if (refusals.length) {
     lines.push("", "Problems to fix before this can run:");

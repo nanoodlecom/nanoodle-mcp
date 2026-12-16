@@ -29,7 +29,7 @@ import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSide
 import { createWorkflowProgress } from "./workflow-progress.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
-import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds } from "nanoodle";
+import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, withPricedPromptCaps } from "./custom-workflow.mjs";
 import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck } from "./custom-workflow.mjs";
 import { estUsd, exactUsd } from "./custom-workflow.mjs";
@@ -716,28 +716,57 @@ function callerMediaType(bytes, kind) {
 const CALLER_MEDIA_TYPES = "PNG, JPEG, GIF, WebP, AVIF or HEIC images; WAV, MP3, AAC, M4A, Ogg or FLAC audio; MP4, MOV, WebM or MKV video; a binary glTF (.glb) for a 3D model";
 
 /**
- * Node types that read media on this machine: ffmpeg (resize, frames, combine,
- * soundtrack, trim, extract-audio, an inpaint mask, and decide, which shrinks
- * every image wired into it) or the library's own 3D and sprite readers.
+ * Node types the engine marks `local` that read no media wired into them: the
+ * text steps, a note, and the input nodes, where a caller's media enters.
  */
-const LOCAL_MEDIA_STEPS = new Set(["resize", "vframes", "combine", "soundtrack", "trim", "extractaudio", "inpaint", "decide",
-  "slice-3d", "sprite-stack-render", "render3d"]);
+export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze(["text", "choice", "join", "comment", "upload", "aupload", "vupload", "mupload"]);
+/**
+ * Provider steps that also read media on this machine, and the input ports it
+ * comes through: inpaint composites its mask onto the image (any port), decide
+ * shrinks every image it judges (its img ports), and lipsync trims audio a model
+ * refused as too long (its audio port). Each runs ffmpeg on it.
+ */
+export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({ inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio$/ });
+/**
+ * Provider steps that send their media on as it came: a URL by reference (an
+ * image they inline is shrunk only when it already came inline).
+ */
+export const PROVIDER_STEPS_SENDING_MEDIA = Object.freeze(["llm", "vision", "image", "edit", "tvideo", "ivideo", "vedit", "model3d",
+  "music", "remix", "tts", "transcribe", "cleanvoice", "endpoint"]);
+
+/**
+ * Node types that read media on this machine, each with the input ports it
+ * comes through (null: every port): ffmpeg (resize, frames, combine,
+ * soundtrack, trim, extract-audio), the library's own 3D and sprite readers,
+ * and the provider steps above. Built from the engine's own node table: every
+ * type it marks `local` counts unless it is listed as reading no media, so a
+ * local step the engine adds later is covered without being named here.
+ * tests/serve-media-egress.test.mjs fails when the engine gains a provider
+ * step that none of the lists above sorts.
+ */
+const LOCAL_MEDIA_PORTS = new Map([
+  ...Object.entries(NODE_TYPES).filter(([type, spec]) => spec && spec.local && !LOCAL_STEPS_WITHOUT_MEDIA.includes(type)).map(([type]) => [type, null]),
+  ...Object.entries(PROVIDER_STEPS_READING_MEDIA),
+]);
+/** The node types that read media on this machine (LOCAL_MEDIA_PORTS), for tests. */
+export const LOCAL_MEDIA_STEPS = Object.freeze([...LOCAL_MEDIA_PORTS.keys()]);
 
 /**
  * True when media entering a graph at node `id` can reach a step that reads
  * it on this machine, through any chain of wires (a node may pass its input
- * media on: decide hands on the image it judged). Decide reads only what
- * reaches one of its image ports.
+ * media on: decide hands on the image it judged). A provider step that reads
+ * media here only through some ports (decide, lipsync) counts only for those.
  */
 function reachesLocalMedia(graph, id) {
   const byId = new Map(graph.nodes.filter(Boolean).map((n) => [n.id, n]));
-  if (LOCAL_MEDIA_STEPS.has(byId.get(id)?.type)) return true;
+  if (LOCAL_MEDIA_PORTS.has(byId.get(id)?.type)) return true;
   const seen = new Set([id]);
   for (const from of seen) {
     for (const l of graph.links) {
       if (!l || !l.from || !l.to || l.from.node !== from) continue;
       const type = byId.get(l.to.node)?.type;
-      if (type === "decide" ? /^img\d*$/.test(String(l.to.port)) : LOCAL_MEDIA_STEPS.has(type)) return true;
+      const ports = LOCAL_MEDIA_PORTS.get(type);
+      if (LOCAL_MEDIA_PORTS.has(type) && (ports === null || ports.test(String(l.to.port)))) return true;
       seen.add(l.to.node);
     }
   }
@@ -1156,7 +1185,9 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
   // A gate that decoded the link itself (`read`) is held to the same intact-gzip
   // rule its price_noodle applies, so the two never disagree about a damaged link.
   if (remote && read) assertIntactShareLink(args, DEFAULT_LIMITS.maxGraphBytes);
-  const r = read || await (remote ? readRemoteGraphArgs(args) : readGraphArgs(args, { allowShortLinks, fetch }));
+  // A free listener holds no count of input names against its callers (RUN_CHECK_LIMITS); the
+  // read still refuses more than custom-workflow.mjs MAX_LOAD_INPUTS before it reads any.
+  const r = read || await (remote ? readRemoteGraphArgs(args, { maxInputKeys: RUN_CHECK_LIMITS.maxInputKeys }) : readGraphArgs(args, { allowShortLinks, fetch }));
   if (checkGraph) {
     try {
       assertGraphSafe(r.graph, { inputs: r.inputs, limits: RUN_CHECK_LIMITS });
@@ -1172,7 +1203,7 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
   const nullNode = r.graph.nodes.indexOf(null);
   if (nullNode !== -1) throw new Error(`node at position ${nullNode + 1} must be an object`);
   if (wf.warnings.length) {
-    throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${wf.warnings.join("; ")}`);
+    throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${warningRefusals(wf.warnings).map((w) => w.message).join("; ")}`);
   }
   // The graph is a stranger's, so the catalog matters MOST here: it's what
   // clamps variations to the model's real max_output_images and refs to
@@ -1214,9 +1245,12 @@ const REPAIRED_LINK_NOTICE = "note: this share link was damaged or cut short and
  *     the engine is never asked to load more than MAX_LOAD_NODES nodes
  *     (custom-workflow.mjs preloadCheck): its loader's time grows with the
  *     square of the node count, and one free price_noodle or NanoUSD quote of
- *     8,000 tiny nodes held every caller's requests for 25 s.
+ *     8,000 tiny nodes held every caller's requests for 25 s. Nor are more
+ *     than MAX_LOAD_INPUTS input names read: two million held them for 16 s.
+ * Exported for tests: the dispatcher's MAX_ARGUMENT_VALUES must stay above
+ * what a graph of this byte limit can hold (tests/caller-name-caps.test.mjs).
  */
-const RUN_CHECK_LIMITS = Object.freeze({
+export const RUN_CHECK_LIMITS = Object.freeze({
   ...DEFAULT_LIMITS,
   maxGraphBytes: DEFAULT_LIMITS.maxGraphBytes + DEFAULT_LIMITS.maxNodes * 512,
   maxNodes: Infinity, maxInputKeys: Infinity, maxInputChars: Infinity, maxTotalInputChars: Infinity,
@@ -1443,7 +1477,18 @@ function runStoppers(read, { checked, remote }) {
   try { wf = new Workflow(read.graph, { quiet: true }); } catch (e) {
     return [{ code: "BAD_GRAPH", message: `not a usable nanoodle graph: ${(e && e.message) || e}` }];
   }
-  return [...wf.warnings.map((w) => ({ code: "CANNOT_RUN", message: w })), ...inputRefusals(wf.graph, read.inputs, { remote })];
+  return [...warningRefusals(wf.warnings), ...inputRefusals(wf.graph, read.inputs, { remote })];
+}
+
+/**
+ * The engine's load warnings as a refusal list, cut like any other
+ * (limitRefusals). The engine writes one per wire, each naming its node in
+ * full, so with the safety check off (--allow-unsafe-graphs) 1,600 wires into
+ * a node with a 20,000-character name made a 100 kB request's answer 64 MB.
+ */
+function warningRefusals(warnings) {
+  const shown = warnings.slice(0, MAX_REFUSALS).map((w) => ({ code: "CANNOT_RUN", message: w }));
+  return limitRefusals(shown, warnings.length - shown.length);
 }
 
 /**
@@ -1484,9 +1529,8 @@ function freePriceResult(computed, { remote, checked }) {
   // The NEAR server's text without its refusal lines; this server's own lines replace them.
   // Its charge lines are labelled as that server's: nobody here is charged a fee or holds a deposit.
   const voc = pricingVocabulary(pricing, { safety });
-  const body = pricingVocabulary(pricing).text.replace(voc.structured.pricing.summary, summary)
-    .replace(/^Service fee:/m, "On a NEAR-paid nanoodle-mcp server:\nService fee:")
-    .replace(/; the most you can be charged$/m, "; the most it can charge");
+  const body = pricingVocabulary(pricing, { otherServer: "On a NEAR-paid nanoodle-mcp server" }).text
+    .replace(voc.structured.pricing.summary, () => summary);
   const lines = [note, ""];
   if (stoppers.length) lines.push(`This workflow cannot run on this server as written: ${stoppers.length} problem${stoppers.length === 1 ? "" : "s"}, listed at the end.`);
   lines.push(body);
