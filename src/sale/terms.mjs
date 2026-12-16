@@ -25,8 +25,7 @@
 // orders the steps and each rail's port maps these values onto its record.
 
 import { usdToYocto, settleYocto, MIN_REFUND_YOCTO } from "../near/amount.mjs";
-import { knownUsd } from "../usd.mjs";
-import { parseUsdNano } from "../gate.mjs";
+import { knownUsd, parseUsdNano } from "../usd.mjs";
 import { authorPayoutRaw } from "../author-payouts.mjs";
 import { exactUsd, depositUsdFor } from "../custom-workflow.mjs";
 
@@ -55,6 +54,28 @@ export function saleTermsSetting(value) {
   const must = `NANOODLE_SALE_TERMS must be "${TERMS.LEGACY}" or "${TERMS.EXACT}"`;
   if (/^[\w.-]{1,20}$/.test(String(value))) throw new TypeError(`${must}, not ${JSON.stringify(String(value))}`);
   throw new TypeError(`${must}; the value given is neither, and is not repeated here because it is not a plain word ` +
+    "(an env-file entry is NAME=value alone on its line, with no comment after it)");
+}
+
+/** The rails besides NEAR that can sell custom graphs (run_noodle) through the sale core. */
+export const CUSTOM_RAILS = Object.freeze(["nano"]);
+
+/**
+ * The server's NANOODLE_CUSTOM_RAILS: the rails besides NEAR that sell custom
+ * graphs, comma-separated. Unset or empty is none, and nothing about the Nano
+ * rail changes; "nano" sells run_noodle for Nano (XNO) too, on exact-1 terms
+ * whatever NANOODLE_SALE_TERMS says (the owner's terms for a caller's graph).
+ * Anything else is refused at startup, and named only when it is a plain
+ * word, as saleTermsSetting does.
+ * @returns {Set<string>}
+ */
+export function customRailsSetting(value) {
+  if (value == null || value === "") return new Set();
+  const names = String(value).split(",").map((n) => n.trim()).filter(Boolean);
+  if (names.length > 0 && names.every((n) => CUSTOM_RAILS.includes(n))) return new Set(names);
+  const must = `NANOODLE_CUSTOM_RAILS must be ${CUSTOM_RAILS.map((n) => `"${n}"`).join(" or ")}, or unset`;
+  if (/^[\w.,-]{1,20}$/.test(String(value))) throw new TypeError(`${must}, not ${JSON.stringify(String(value))}`);
+  throw new TypeError(`${must}; the value given is not, and is not repeated here because it is not a plain word ` +
     "(an env-file entry is NAME=value alone on its line, with no comment after it)");
 }
 

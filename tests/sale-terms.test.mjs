@@ -467,3 +467,18 @@ test("a limit stop refunded in full is said as the limit, and a provider payment
   assert.equal(p.why, "A model step's payment to the provider did not complete, so the run stopped. That payment is the operator's and needs nothing from you.");
   assert.equal(p.error, "A model step's payment to the provider did not complete, so the run stopped. That payment is the operator's and needs nothing from you. The full deposit is being returned.");
 });
+
+test("the Nano rail says a full refund as everything sent (its amount is more than its cap); every other word, and NEAR's, is unchanged", async () => {
+  const { everythingSentWords, RUN_FAILED, abandonedWords } = await import("../src/sale/words.mjs");
+  const words = [...Object.values(RUN_FAILED), abandonedWords("2026-12-15T12:30:00.000Z")];
+  const said = words.map(everythingSentWords);
+  assert.equal(said.filter((w) => /deposit/.test(w)).length, 0, said.filter((w) => /deposit/.test(w)).join(" | "));
+  assert.equal(everythingSentWords(RUN_FAILED.notStarted),
+    "The run did not start, so no model work was done. Everything you sent is being returned. Request a new quote to try again.");
+  assert.equal(everythingSentWords(abandonedWords("T")),
+    "The paid workflow was not started by T, so it did not run and nothing was charged. Everything you sent is refunded. Request a new quote to run it.");
+  // Sentences without the deposit are returned as they are.
+  assert.equal(everythingSentWords(RUN_FAILED.PRICE_ROSE), RUN_FAILED.PRICE_ROSE);
+  assert.equal(everythingSentWords(RUN_FAILED.incomplete), RUN_FAILED.incomplete);
+  assert.match(RUN_FAILED.notStarted, /The full deposit is being returned\./, "the shared sentence itself is NEAR's, unchanged");
+});

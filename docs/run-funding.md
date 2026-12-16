@@ -13,6 +13,12 @@ The quote's locked exchange pair determines these limits. Creator markup stays
 outside model authority. Provider maximum prepayments differ from final model
 cost: a provider refund increases future spendable capital and never resets the
 current run's cap. Failed or ambiguous payments still consume authority.
+Inside a run, `ops.fundingOverBudget()` lists the invoices its limits refused,
+and `ops.fundingRateMoved()` those of them whose USD fitted and whose raw did
+not: the XNO price fell after the quote locked the pair. The Nano rail's custom
+sales say such a stop as the rate's, not the estimate's. `ops.providerPayees`
+reports each address the wallet pays an invoice to, so the Nano gate never reads
+that provider's refund to this wallet as a caller's payment.
 The wallet checks current liabilities again right before publishing a provider
 payment. A send rebuilt on a fresher frontier must still fit the balance after
 covering other reservations and claims.

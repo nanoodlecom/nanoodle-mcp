@@ -7,6 +7,9 @@
  *   node scripts/rollback-check.mjs --out <dir>                  (reads <dir>/near-state.json)
  *   node scripts/rollback-check.mjs --state <near-state.json>
  *     [--target pre-fixes | post-fixes] [--allow-missing] [--json]
+ *   node scripts/rollback-check.mjs --nano (--out <dir> | --state <gate-state.json>) [--allow-missing] [--json]
+ *
+ * --out and --state both name the file to read; given both, the last one wins.
  *
  * Which binary is being rolled back to decides what must be closed first:
  *
@@ -41,6 +44,17 @@
  * failed_partial whose end time (or stored outputs' expiry) is not epoch
  * milliseconds (text, or seconds, which would read as long past). The server
  * never writes those; a hand-edited or damaged ledger can.
+ *
+ * --nano checks the Nano rail's gate-state.json instead, before going back to
+ * a release from before custom graphs were sold for Nano (NANOODLE_CUSTOM_RAILS,
+ * stage S6). Such a binary does not sell run_noodle for Nano: it drops a
+ * quote's sale record, refuses its run, and never refunds a paid one that did
+ * not run (a quote paid after the rollback would wait paid, or be pruned). So
+ * it must not run while any run_noodle quote is pending, paid and not yet run
+ * or refunded, running, or owed a send (its refund or its change). Unset
+ * NANOODLE_CUSTOM_RAILS first: new quotes stop, and a paid one is refunded in
+ * full at its run deadline, never run. Saved tools' quotes are left out:
+ * every release reads them alike.
  *
  * Exit codes: 0 the ledger is clear for the target; 1 refused; 2 the ledger
  * could not be read, or is not there. A ledger whose shape the server's own
@@ -149,6 +163,58 @@ export function rollbackCheck(state, { now = Date.now(), target = TARGETS[0] } =
   return { ok: blocking.length === 0, target, saleTermsSeen: seen, exact, blocking, openAnyTerms };
 }
 
+/** The tool a custom-graph quote is for (gate.mjs, NANOODLE_CUSTOM_RAILS=nano). */
+const RUN_NOODLE = "run_noodle";
+/** The statuses gate.mjs writes for a quote; any other is read as open. */
+const NANO_STATUSES = new Set(["pending", "paid", "consumed", "expired", "refunded"]);
+
+/**
+ * Decide from a Nano gate-state.json snapshot (--nano). Pure.
+ * @param {object} state  a gate-state.json v2 snapshot
+ * @returns {{ ok: boolean, target: "pre-custom-nano", custom: number, blocking: Array<{ reason, count, ids }> }}
+ */
+export function nanoRollbackCheck(state) {
+  // The shape gate.mjs's own loader requires: a file it would refuse is not clear to roll back to.
+  if (!plainObject(state) || !Array.isArray(state.quotes) || !Array.isArray(state.owed)) throw new Error("not a Nano gate state (gate-state.json)");
+  const reasons = new Map();
+  const block = (reason, id) => {
+    const r = reasons.get(reason) ?? { reason, count: 0, ids: [] };
+    r.count++;
+    if (r.ids.length < NAMED) r.ids.push(id);
+    reasons.set(reason, r);
+  };
+  const owedFor = new Set(state.owed.map((o) => o?.fields?.paymentId).filter((id) => typeof id === "string"));
+  let custom = 0;
+  for (const [i, q] of state.quotes.entries()) {
+    if (!plainObject(q)) { block("quote record not readable", `#${i}`); continue; }
+    if (q.tool !== RUN_NOODLE && q.sale == null) continue;
+    custom++;
+    const id = typeof q.id === "string" ? q.id : `#${i}`;
+    if (!NANO_STATUSES.has(q.status)) { block("custom quote status not known", id); continue; }
+    if (q.status === "pending") { block("custom quote pending (a payment could still arrive)", id); continue; }
+    // Running: claimed, its outcome not written. A restart refunds it; an older binary would too, but only
+    // this release's words say why. Paid and not run or refunded: an older binary would keep it.
+    const finished = q.settled === true || (typeof q.error === "string" && q.error.length > 0);
+    if (["paid", "consumed"].includes(q.status) && !finished) {
+      block(q.status === "consumed" && Number.isSafeInteger(q.runDeadlineAt) ? "custom quote running" : "custom quote paid, not run or refunded", id);
+      continue;
+    }
+    if (owedFor.has(id)) block("custom quote owed a send (refund or change) not yet sent", id);
+  }
+  const blocking = [...reasons.values()];
+  return { ok: blocking.length === 0, target: "pre-custom-nano", custom, blocking };
+}
+
+function nanoReport(r) {
+  const lines = [`Target: a release from before custom graphs were sold for Nano (NANOODLE_CUSTOM_RAILS). run_noodle quotes: ${r.custom}`];
+  if (r.ok) lines.push("OK: no run_noodle quote is pending, paid and not yet run or refunded, running, or owed a send.");
+  else {
+    lines.push("REFUSED: run_noodle quotes are still open or owed money. Unset NANOODLE_CUSTOM_RAILS and restart (new quotes stop; a paid one is refunded in full at its run deadline), wait, and run this again.");
+    for (const b of r.blocking) lines.push(`  - ${b.reason}: ${b.count}${b.ids.length ? ` (${b.ids.join(", ")}${b.count > b.ids.length ? ", …" : ""})` : ""}`);
+  }
+  return lines.join("\n");
+}
+
 const TARGET_WORDS = {
   "pre-fixes": "a release from before this release's payment fixes (4cfe6b6 or older)",
   "post-fixes": "a release with the payment fixes but older than the failed_partial settlement",
@@ -176,19 +242,28 @@ function report(r) {
   return lines.join("\n");
 }
 
-const USAGE = "usage: rollback-check.mjs (--out <dir> | --state <near-state.json>) [--target pre-fixes|post-fixes] [--allow-missing] [--json]\n";
+const USAGE = "usage: rollback-check.mjs (--out <dir> | --state <near-state.json>) [--target pre-fixes|post-fixes] [--allow-missing] [--json]\n" +
+  "       rollback-check.mjs --nano (--out <dir> | --state <gate-state.json>) [--allow-missing] [--json]\n";
 
 function main(argv) {
-  let file = null, json = false, allowMissing = false, target = TARGETS[0];
+  let file = null, json = false, allowMissing = false, target = TARGETS[0], targetGiven = false;
+  // --nano may come anywhere, so it is read first: it says which file --out names.
+  const nano = argv.includes("--nano");
   for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--nano") continue;
+    // --state and --out both name the file to read: the last one given wins, as before --nano.
     if (argv[i] === "--state") file = argv[++i];
-    else if (argv[i] === "--out") file = join(argv[++i] ?? "", "near-state.json");
+    else if (argv[i] === "--out") file = join(argv[++i] ?? "", nano ? "gate-state.json" : "near-state.json");
     else if (argv[i] === "--json") json = true;
     else if (argv[i] === "--allow-missing") allowMissing = true;
-    else if (argv[i] === "--target") target = argv[++i];
+    else if (argv[i] === "--target") { target = argv[++i]; targetGiven = true; }
     else { process.stderr.write(`unknown argument ${argv[i]}\n${USAGE}`); return 2; }
   }
   if (!file) { process.stderr.write(USAGE); return 2; }
+  if (nano) {
+    if (targetGiven) { process.stderr.write(`--target applies to the NEAR ledger, not --nano\n${USAGE}`); return 2; }
+    return mainNano(file, { json, allowMissing });
+  }
   if (!TARGETS.includes(target)) { process.stderr.write(`--target must be ${TARGETS.join(" or ")}\n${USAGE}`); return 2; }
   let text;
   try { text = readFileSync(file, "utf8"); } catch (e) {
@@ -209,6 +284,28 @@ function main(argv) {
     return 2;
   }
   process.stdout.write((json ? JSON.stringify(r) : report(r)) + "\n");
+  return r.ok ? 0 : 1;
+}
+
+function mainNano(file, { json, allowMissing }) {
+  let text;
+  try { text = readFileSync(file, "utf8"); } catch (e) {
+    if (e?.code === "ENOENT" && allowMissing) {
+      const r = { ok: true, target: "pre-custom-nano", missing: true, custom: 0, blocking: [] };
+      process.stdout.write((json ? JSON.stringify(r) : `No Nano gate state at ${file}; --allow-missing: this server never ran the Nano rail, so there is nothing to check.`) + "\n");
+      return 0;
+    }
+    process.stderr.write(e?.code === "ENOENT"
+      ? `rollback-check: no Nano gate state at ${file}. Check --out or --state (the server's --out directory holds gate-state.json); pass --allow-missing only for a server that never ran the Nano rail.\n`
+      : `rollback-check: cannot read ${file}: ${e?.message || e}\n`);
+    return 2;
+  }
+  let r;
+  try { r = nanoRollbackCheck(JSON.parse(text)); } catch (e) {
+    process.stderr.write(`rollback-check: cannot read ${file}: ${e?.message || e}\n`);
+    return 2;
+  }
+  process.stdout.write((json ? JSON.stringify(r) : nanoReport(r)) + "\n");
   return r.ok ? 0 : 1;
 }
 

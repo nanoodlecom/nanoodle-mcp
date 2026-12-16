@@ -71,7 +71,8 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
       throw new FundingError("FUNDING_INVALID", "A run must reserve model or creator funds");
     }
     const scope = { id, maxUsd: creatorOnly ? 0n : usd(maxUsd), maxRaw: modelRaw, overheadRaw: creatorRaw,
-      drawnUsd: 0n, drawnRaw: 0n, overheadDrawnRaw: 0n, invoices: new Set(), overBudget: new Set(), closed: false, startedAt: Date.now() };
+      drawnUsd: 0n, drawnRaw: 0n, overheadDrawnRaw: 0n, invoices: new Set(), overBudget: new Set(), rateMoved: new Set(),
+      closed: false, startedAt: Date.now() };
     await serial(async () => {
       if (active.has(id)) throw new FundingError("FUNDING_DUPLICATE", "This run already has a funding reservation");
       const required = obligations(scope) + held() + scope.maxRaw + scope.overheadRaw;
@@ -114,9 +115,13 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
       throw new FundingError("FUNDING_INVALID", "Provider invoice needs a payment identity");
     }
     if (scope.invoices.has(invoice.paymentId)) throw new FundingError("FUNDING_INVOICE_USED", "Provider invoice was already authorized for this run");
-    if (scope.drawnUsd + invoiceUsd > scope.maxUsd || scope.drawnRaw + amount > scope.maxRaw) {
-      // Kept for the sale: this run stopped at its quote's limit (overBudget below).
+    const usdOver = scope.drawnUsd + invoiceUsd > scope.maxUsd;
+    if (usdOver || scope.drawnRaw + amount > scope.maxRaw) {
+      // Kept for the sale: this run stopped at its quote's limit (overBudget below). When
+      // only the XNO figure passed it, the invoice's dollar figure fitted and the rate had
+      // fallen since the budget was priced at the quote's locked rate (rateMoved below).
       scope.overBudget.add(invoice.paymentId);
+      if (!usdOver) scope.rateMoved.add(invoice.paymentId);
       throw new FundingError("FUNDING_OVER_BUDGET", "Provider invoices exceed the approved run budget");
     }
     // Debit before external side effects. A refused/ambiguous invoice never
@@ -182,9 +187,16 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
     const scope = context.getStore();
     return scope ? new Set(scope.overBudget) : null;
   };
+  // Of those, the invoices whose dollar figure fitted the budget and whose XNO did not:
+  // the XNO price fell after the budget was priced, so the run stopped on the rate, not
+  // on an estimate its models outran. A copy, read inside the run's scope; null outside one.
+  const rateMoved = () => {
+    const scope = context.getStore();
+    return scope ? new Set(scope.rateMoved) : null;
+  };
 
   return {
-    run, capture: () => context.getStore() || null, debited, overBudget, authorize, authorizeBackup, requiredForPayment, requiredForTransfer, authorizeTransfer,
+    run, capture: () => context.getStore() || null, debited, overBudget, rateMoved, authorize, authorizeBackup, requiredForPayment, requiredForTransfer, authorizeTransfer,
     snapshot: () => ({ activeRuns: active.size, reservedRaw: held().toString() }),
     report: () => ({ activeRuns: active.size, reservedRaw: held().toString(), liabilitiesRaw: obligations(null, true).toString(),
       oldestStartedAt: active.size ? Math.min(...[...active.values()].map(s => s.startedAt)) : null, enforced: requireScope }),

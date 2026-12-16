@@ -56,6 +56,9 @@ export function recentPaidWorkflowFailures({ nano, near, market = [] }, now = Da
       && Number.isSafeInteger(quote.paidAt) && quote.paidAt > 0 && quote.paidAt <= quote.completedAt) {
       failures.nano++;
     }
+    // A custom graph sold for Nano (gate.mjs customWorkflows) that failed after billable steps ran
+    // is settled failed_partial: charged their model cost, but still a failed run.
+    if (quote.settled === true && quote.settleReceipt?.kind === "failed_partial" && recent(quote.completedAt)) failures.nano++;
   }
   for (const quote of values(near.quotes)) {
     // An exact-1 run that failed after billable steps ran (failed_partial) is charged their
@@ -101,14 +104,50 @@ const MAX_COUNTED_PAYERS = 10_000;
  *     failures do not hide it.
  * Read by scripts/operational-check.mjs, whose failed checks near-alert relays.
  */
-export function recentExactSaleSignals({ near }, now = Date.now(), { minFailures = 3, ratio = 0.5, maxFailures = 10 } = {}) {
+export function recentExactSaleSignals({ near }, now = Date.now(), opts = {}) {
+  return exactSaleSignals(values(near.quotes), typeof near?.meta?.saleTermsSeen === "string", now, opts);
+}
+
+/**
+ * The same signals for custom graphs sold for Nano (gate.mjs customWorkflows,
+ * NANOODLE_CUSTOM_RAILS=nano), from gate-state.json: a quote's `sale` holds its
+ * terms, estimate and outcome, its settleReceipt the metered cost and any limit
+ * stop, and its source the payer. `seen` once any quote was sold that way.
+ * A limit stop marked rateMoved (the operator's wallet pays the models in XNO,
+ * whose price fell after the quote: src/run-funding.mjs rateMoved) is not the
+ * estimator's: it is counted as `rateStops`, never as a limitStop.
+ */
+export function recentNanoExactSaleSignals({ nano }, now = Date.now(), opts = {}) {
+  const within = (at) => Number.isSafeInteger(at) && at <= now && now - at < PAID_FAILURE_WINDOW_MS;
+  const byRate = (hit) => hit && typeof hit === "object" && hit.rateMoved === true;
+  let rateStops = 0;
+  const records = (Array.isArray(nano?.quotes) ? nano.quotes : []).filter((q) => q?.sale && typeof q.sale === "object").map((q) => {
+    const r = q.settled === true && q.settleReceipt?.terms === "exact-1" ? q.settleReceipt : null;
+    let absorbed = q.sale.absorbed, limitHit = r?.limitHit;
+    if (q.sale.terms === "exact-1" && within(q.completedAt)) {
+      if (r && byRate(limitHit)) rateStops++;
+      else if (!r && q.sale.outcome === "run_failed" && byRate(absorbed?.limitHit)) rateStops++;
+    }
+    if (byRate(limitHit)) limitHit = null;
+    if (absorbed && typeof absorbed === "object" && byRate(absorbed.limitHit)) {
+      const { limitHit: _rate, ...rest } = absorbed;
+      absorbed = rest;
+    }
+    return { terms: q.sale.terms, estimatedCostUsd: q.sale.estimatedCostUsd, outcome: q.sale.outcome, notStarted: q.sale.notStarted,
+      absorbed, payer: q.source, finishedAt: q.completedAt,
+      settlement: r && { terms: "exact-1", meteredUsd: r.meteredUsd, ...(limitHit && { limitHit }) } };
+  });
+  return { ...exactSaleSignals(records, false, now, opts), rateStops };
+}
+
+function exactSaleSignals(records, seenBefore, now, { minFailures = 3, ratio = 0.5, maxFailures = 10 } = {}) {
   const within = (at, ms) => Number.isSafeInteger(at) && at <= now && now - at < ms;
   const nanoOf = (v) => { try { return parseUsdNano(String(v)); } catch { return null; } };
   const above = (a, b) => { const x = nanoOf(a), y = nanoOf(b); return x != null && y != null && x > y; };
-  let seen = typeof near?.meta?.saleTermsSeen === "string";
+  let seen = seenBefore;
   let overruns = 0, limitStops = 0;
   const byPayer = new Map();
-  for (const q of values(near.quotes)) {
+  for (const q of records) {
     if (q?.terms !== "exact-1") continue;
     seen = true;
     const s = q.settlement;

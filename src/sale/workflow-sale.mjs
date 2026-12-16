@@ -41,6 +41,13 @@
 //                           patch must read back from it as written (status
 //                           and outcome through read()); a port that returns
 //                           anything else is refused (persisted below).
+//   persistsAsync           optional, true: a rail whose store writes
+//                           asynchronously (the Nano gate rewrites its state
+//                           file). Its persist returns a promise of the
+//                           updated record, durable when it resolves; the sale
+//                           waits for it before anything else, and holds what
+//                           it resolves to to the same contract. Any other
+//                           port's promise is refused, never waited for.
 //   fund.debited()          optional, wallet mode: the provider invoices the
 //                           run drew so far, read inside its funding scope
 //                           (exact-1's meter: a step with none was not billed)
@@ -52,6 +59,11 @@
 //                           budget refused because they would have passed it,
 //                           read inside its funding scope (the run stopped at
 //                           its quote's limit)
+//   fund.rateMoved()        optional, wallet mode: of those, the invoices whose
+//                           dollar figure fitted the budget and whose XNO did
+//                           not (the rate fell after the quote). A stop made of
+//                           these alone is the rate's, not the estimate's: its
+//                           words say so and its record is marked rateMoved
 //   fund                    optional { checkEstimate, budget(record, repricedUsd),
 //                           run(budget, fn) }: a run paid from an operator wallet
 //   storeText(parts)        a durable copy of a text result (or of a failed run's
@@ -85,15 +97,14 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { NODE_TYPES } from "nanoodle";
-import { hashArgs, parseUsdNano } from "../gate.mjs";
+import { hashArgs } from "../gate.mjs";
+import { parseUsdNano } from "../usd.mjs";
 import {
   DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, readGraphArgs, assertGraphSafe, priceGraph, refusalsForQuote,
   exactUsd, MODEL_ID_FIELDS, pricedLines,
 } from "../custom-workflow.mjs";
 import { providerPaymentFailure } from "../tools.mjs";
 import { authorAddress } from "../wallet.mjs";
-import { NearError } from "../near/errors.mjs";
-import { FundingError } from "../run-funding.mjs";
 import { withHostedRun, withFreshHostedRun } from "../hosted-run.mjs";
 import {
   TERMS, legacyCapAtomic, legacyQuoteMoney, settleLegacy, saleEstimate, exactRefusals, capNanoOf, usdOfNano, compactItems,
@@ -103,10 +114,40 @@ import { meterRun, callsPerStep, BASIS } from "./meter.mjs";
 import { createSpendMeter, reportedNano } from "../provider-costs.mjs";
 import {
   runFailedWords, runningWords, CHECK_REFUSED, INTERRUPTED, abandonedWords, partialFailedWords, limitWords, limitRefundWords, stepLabel,
+  withCause,
 } from "./words.mjs";
 import { urlOrigins } from "../redact.mjs";
 
 export { TERMS };
+
+/**
+ * Why the sale refused to run a paid call, or could not keep its result: the
+ * same on every rail. `code` is one of CHECK_REFUSED's keys (src/sale/words.mjs),
+ * which the failure's first line is chosen by; `message` is that entry's words.
+ * A refusal never leaves run(): it becomes the refund of everything paid.
+ */
+export class SaleError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "SaleError";
+    this.code = code;
+  }
+}
+
+/**
+ * A refusal list as an agent-readable tool error (never a JSON-RPC error: the
+ * call was well-formed). Every rail answers a GraphRefusedError from prepare()
+ * with it.
+ */
+export function refusedResult(refusals) {
+  const lines = [
+    `This workflow cannot run on this server as written: ${refusals.length} problem${refusals.length === 1 ? "" : "s"}. Nothing was quoted or charged.`,
+    ...refusals.map((r) => `- ${r.message}`),
+    "",
+    "Fix the graph and check it for free with price_noodle; noodle_guide lists the allowed node types and priced models.",
+  ];
+  return { content: [{ type: "text", text: lines.join("\n") }], structuredContent: { refusals: refusals.map((r) => ({ ...r })) }, isError: true };
+}
 
 /** Every sale runs through run_noodle with the bound graph, saved tools too. */
 export const RUN_NOODLE = "run_noodle";
@@ -263,6 +304,14 @@ function readsBack(stored, written) {
  */
 function persisted(port, patch) {
   const updated = port.persist(patch);
+  // An asynchronous store (port.persistsAsync) is waited for, then held to the same contract.
+  if (port.persistsAsync === true && updated && typeof updated.then === "function") {
+    return updated.then((u) => checkedRecord(port, patch, u));
+  }
+  return checkedRecord(port, patch, updated);
+}
+
+function checkedRecord(port, patch, updated) {
   const stale = !updated || typeof updated !== "object" || typeof updated.then === "function"
     || Object.entries(patch).some(([k, v]) => (NAMED_FIELDS.has(k) ? v !== undefined && port.read(updated)[k] !== v : !readsBack(updated[k], v)));
   if (stale) throw new TypeError("port.persist must return the updated record");
@@ -361,13 +410,21 @@ function httpStatusOf(err) {
  * Details of a failed run of a workflow whose recipe is not the caller's (deliver "sinks"): the step
  * it failed at and the provider's HTTP status, never the error's own text. A provider's error can
  * quote the request it refused (some content-policy errors do), and with it the creator's hidden
- * prompt or a private step's output.
+ * prompt or a private step's output. What stopped the run from this side is said as such, since its
+ * words are this server's own: this server's time limit (`timedOut`), or the quote's limit
+ * (`limitStep`, the label of the step it stopped before, which was never sent; "" when none is named;
+ * the meter's limitHit when it ran, else a root error the spend meter or the run's budget refused).
  */
-function privateDetails(runResult, graph) {
+const LIMIT_STOP_CODES = new Set(["SPEND_LIMIT_REACHED", "FUNDING_OVER_BUDGET"]);
+function privateDetails(runResult, graph, { timedOut = false, limitStep = null } = {}) {
   const root = rootErrorOf(runResult);
   const step = root?.nodeId != null ? stepLabel(stepOf(graph, root.nodeId)) : null;
   const status = httpStatusOf(root);
-  return `run failed${step ? ` at ${step}` : ""}${status ? ` (HTTP ${status})` : ""}. This workflow's steps stay private, so the error's own text is not shown.`;
+  const PRIVATE = "This workflow's steps stay private, so the error's own text is not shown.";
+  const limited = limitStep ?? (LIMIT_STOP_CODES.has(root?.code) ? step ?? "" : null);
+  if (limited != null) return `stopped ${limited ? `before ${limited} ` : ""}at this quote's limit. ${PRIVATE}`;
+  if (timedOut) return `stopped at this server's time limit${step ? ` while ${step} was running` : ""}. ${PRIVATE}`;
+  return `run failed${step ? ` at ${step}` : ""}${status ? ` (HTTP ${status})` : ""}. ${PRIVATE}`;
 }
 
 /**
@@ -548,11 +605,11 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       // later release's), or an exact-1 record it cannot read, are never guessed at:
       // nothing runs and everything paid comes back.
       if ((terms !== TERMS.LEGACY && !exact) || (exact && !exactReadable(view))) {
-        throw new NearError("QUOTE_UNREADABLE", CHECK_REFUSED.QUOTE_UNREADABLE);
+        throw new SaleError("QUOTE_UNREADABLE", CHECK_REFUSED.QUOTE_UNREADABLE);
       }
       // Saved-tool arguments carry no graph. An active quote must still refer to the same workflow after a restart.
       if (view.savedWorkflowKey != null && view.savedWorkflowKey !== tool?.costKey) {
-        throw new NearError("QUOTED_WORKFLOW_CHANGED", CHECK_REFUSED.QUOTED_WORKFLOW_CHANGED);
+        throw new SaleError("QUOTED_WORKFLOW_CHANGED", CHECK_REFUSED.QUOTED_WORKFLOW_CHANGED);
       }
       // Run only the graph this quote priced, whoever pays the model provider:
       // the presented call, bound again with what the quote's binding
@@ -573,15 +630,15 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       // larger deposit than it paid.
       prepared = await prepare(call, { defaults: view.bound ? view.catalogDefaults : null, paid: true, terms: exact ? TERMS.EXACT : TERMS.LEGACY });
       if (view.bound && prepared.boundGraphHash !== view.boundGraphHash) {
-        throw new NearError("QUOTED_GRAPH_CHANGED", CHECK_REFUSED.QUOTED_GRAPH_CHANGED);
+        throw new SaleError("QUOTED_GRAPH_CHANGED", CHECK_REFUSED.QUOTED_GRAPH_CHANGED);
       }
       // Exact-1 has no headroom to absorb a rise: the same graph priced higher
       // today is refused before any work, and everything paid comes back.
       if (exact && priceRose(prepared.estimate.estimateNano, view.estimateNano)) {
-        throw new NearError("PRICE_ROSE", CHECK_REFUSED.PRICE_ROSE);
+        throw new SaleError("PRICE_ROSE", CHECK_REFUSED.PRICE_ROSE);
       }
       if (!exact && !view.bound && aboveQuoted(prepared.pricing.depositUsd, view.depositUsd)) {
-        throw new NearError("QUOTE_BUDGET_EXCEEDED", CHECK_REFUSED.QUOTE_BUDGET_EXCEEDED);
+        throw new SaleError("QUOTE_BUDGET_EXCEEDED", CHECK_REFUSED.QUOTE_BUDGET_EXCEEDED);
       }
       if (port.fund) {
         const repriced = !exact && view.bound && port.fund.checkEstimate && aboveQuoted(prepared.pricing.depositUsd, view.depositUsd)
@@ -589,7 +646,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
         budget = port.fund.budget(record, repriced);
         const freshNano = exact ? prepared.estimate.estimateNano : parseUsdNano(prepared.pricing.estimatedCostUsd, { roundUp: true });
         if (port.fund.checkEstimate && freshNano > parseUsdNano(budget.maxUsd)) {
-          throw new FundingError("QUOTE_BUDGET_EXCEEDED", CHECK_REFUSED.FUNDING_BUDGET_EXCEEDED);
+          throw new SaleError("QUOTE_BUDGET_EXCEEDED", CHECK_REFUSED.FUNDING_BUDGET_EXCEEDED);
         }
       }
     } catch (e) { prepError = e; }
@@ -599,7 +656,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       try { await port.ready(); }
       catch (e) { return port.retryable(e); }
     }
-    let res, resultRef, debited = null, overBudget = null;
+    let res, resultRef, debited = null, overBudget = null, rateMoved = null;
     // Exact-1 meters the run step by step. Paid through an API key (no wallet
     // budget that refuses an invoice), its spend meter stops new calls once the
     // reported cost reaches the most the caller can be charged. The provider
@@ -610,7 +667,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     try {
       if (prepError) throw prepError;
       const execute = async () => {
-        record = persisted(port, { status: "running" });
+        record = await persisted(port, { status: "running" });
         ctx?.announce?.(runningWords(name));
         let result;
         try {
@@ -628,17 +685,18 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
           // that the run stopped at its quote's limit.
           if (exact && budget && port.fund.debited) debited = port.fund.debited();
           if (exact && budget && port.fund.overBudget) overBudget = port.fund.overBudget();
+          if (exact && budget && port.fund.rateMoved) rateMoved = port.fund.rateMoved();
         }
         if (result.textOutput) {
           try {
             resultRef = port.storeText(result.content.filter(part => part?.type === "text"));
           } catch {
-            throw new NearError("RESULT_WRITE_FAILED", CHECK_REFUSED.RESULT_WRITE_FAILED);
+            throw new SaleError("RESULT_WRITE_FAILED", CHECK_REFUSED.RESULT_WRITE_FAILED);
           }
         }
         // Money-only checkpoint before the funding scope releases creator
         // overhead. No result text is persisted by this handoff.
-        if (budget) record = persisted(port, { fundingOutcomeReady: true });
+        if (budget) record = await persisted(port, { fundingOutcomeReady: true });
         return result;
       };
       res = await withHostedRun(() => budget ? port.fund.run(budget, execute) : execute(), runLimitMs);
@@ -651,11 +709,11 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
         let refunded = {};
         if (exact && !prepError && port.read(record).status === "running" && e?.code !== "RESULT_WRITE_FAILED") {
           const partial = await settlePartial(record, port, e, {
-            prepared, debited, overBudget, requestsSent: sent.counting ? sent.count : null,
+            prepared, debited, overBudget, rateMoved, requestsSent: sent.counting ? sent.count : null,
           });
           if (partial.answer) return partial.answer;
           // Its outputs could not be stored: refunded in full, in the words of a result that could not be saved.
-          if (partial.unsaved) e = new NearError("RESULT_WRITE_FAILED", CHECK_REFUSED.RESULT_WRITE_FAILED);
+          if (partial.unsaved) e = new SaleError("RESULT_WRITE_FAILED", CHECK_REFUSED.RESULT_WRITE_FAILED);
           else refunded = partial;
         }
         return await refundAll(record, port, e, {
@@ -679,7 +737,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     });
     // Record the durable result reference and terminal graph with the money
     // outcome, before sending the refund.
-    record = persisted(port, { ...port.progress?.finished?.(), ...port.settlementFields(settlement, { res, body, resultRef }) });
+    record = await persisted(port, { ...port.progress?.finished?.(), ...port.settlementFields(settlement, { res, body, resultRef }) });
     port.progress?.clear?.();
     if (!resultRef || body.content.some(part => part?.type !== "text")) port.remember(body);
     return finish(record, port, body);
@@ -719,14 +777,14 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     } else if (providerPayment) {
       // Deposit-1 keeps its words. Exact-1 first says what comes back in its own words (nothing is
       // charged; for a workflow that returns only its finished outputs, that none came back), then
-      // what happened at the provider.
-      error = exact && started ? `${error} ${providerPayment.why}` : providerPayment.error;
+      // what happened at the provider, then that a new quote can try again (withCause).
+      error = exact && started ? withCause(error, providerPayment.why) : providerPayment.error;
     }
     // Persist the failure before the refund goes out, so a restart never re-runs it.
     // A call refused while it was being prepared, or before its run started (a funding
     // reservation refused), is marked notStarted: no model ran, so its receipt says none was paid.
     const notStarted = Boolean(prepError) || !started;
-    record = persisted(port, {
+    record = await persisted(port, {
       status: "failed", outcome: "run_failed", error, finishedAt: now(), ...port.progress?.finished?.(), ...(notStarted ? { notStarted: true } : {}),
       ...(absorbed ? { absorbed } : {}),
     });
@@ -736,10 +794,11 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     // at; the operator log keeps the whole text. Deposit-1 keeps its words as they were.
     const details = providerPayment ? providerPayment.details : msg;
     const rr = e && typeof e === "object" && e.runResult && typeof e.runResult === "object" ? e.runResult : null;
-    const hidden = exact && rr && port.read(record).deliver === "sinks" ? { runResult: rr, graph } : null;
+    const hidden = exact && rr && port.read(record).deliver === "sinks"
+      ? { runResult: rr, graph, timedOut: timedOut(e, rr), limitStep: exact && started && limit ? limit.step ?? "" : null } : null;
     port.remember({ details: `Details: ${exact ? callerDetails(port, details, hidden) : details}` });
     const refund = await port.send({ reason: "run_failed", amountAtomic: BigInt(port.read(record).paidAtomic) });
-    record = persisted(port, port.refundFields(refund));
+    record = await persisted(port, port.refundFields(refund));
     return port.answer(record);
   }
 
@@ -772,7 +831,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * The failure's own message (the provider's or the caller's words) is kept
    * in memory only, as every failure's details are.
    */
-  async function settlePartial(record, port, e, { prepared, debited, overBudget, requestsSent }) {
+  async function settlePartial(record, port, e, { prepared, debited, overBudget, rateMoved = null, requestsSent }) {
     const view = port.read(record);
     const rr = e && typeof e === "object" ? e.runResult : null;
     if (!rr || typeof rr !== "object") return {};
@@ -785,12 +844,17 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     // refused before it was paid for (a wallet invoice the run's budget refused) or the costs
     // reported so far had reached it (the api_key spend meter, whose stopped step's code says so).
     const label = (id) => (id == null ? null : stepLabel(stepOf(graph, id)));
+    // Every invoice the budget refused fitted it in dollars: the XNO price fell after the quote (fund.rateMoved).
+    const rateOnly = overBudget instanceof Set && overBudget.size > 0 && rateMoved instanceof Set
+      && [...overBudget].every((id) => rateMoved.has(id));
     const limitOf = (mm) => {
       if (!mm.limitHit) return null;
       const limitStep = mm.limitHit.nodeId == null ? null : mm.nodes.find((n) => n.nodeId === String(mm.limitHit.nodeId));
       return { step: label(mm.limitHit.nodeId), limitUsd: usdOfNano(view.capNano),
-        refused: limitStep?.code !== "SPEND_LIMIT_REACHED" && !(limitStep?.usdNano > 0n) };
+        refused: limitStep?.code !== "SPEND_LIMIT_REACHED" && !(limitStep?.usdNano > 0n), ...(rateOnly && { rateMoved: true }) };
     };
+    // A stop as the record keeps it: the step, and whether the rate made it (operational-state.mjs counts those apart).
+    const limitRecord = (mm) => ({ nodeId: mm.limitHit.nodeId == null ? null : String(mm.limitHit.nodeId), ...(rateOnly && { rateMoved: true }) });
     let m;
     try { m = meter(null); } catch (err) {
       port.note(`its failed run could not be metered (${String(err?.message || err).slice(0, 160)}); refunded in full`);
@@ -826,16 +890,19 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     // everything comes back, and the operator absorbs the steps' model cost.
     const holdsPaidWork = sinksOnly ? fedByModel(graph, rr) : null;
     if (sinksOnly && !(salvaged && [...salvaged.delivered].some((id) => holdsPaidWork(id)))) {
-      // The meter's M: what the caller would have been charged. A step the provider billed and then
-      // failed (a 5xx through an API key) costs the operator too, so the cost is at least this.
+      // The meter's M: what the caller would have been charged. It is not a floor on what the provider
+      // billed: a step stopped mid-call (a deadline, a hang) counts at the most it can cost, which can
+      // be more than was billed; and a step the provider billed and then failed (a 5xx through an API
+      // key) costs the operator but not the caller. So it is the operator's cost "about".
       const reported = reportedNano(rr.costUsd);
-      port.note(`its failed run returned none of this workflow's finished outputs (its other steps stay private); refunded in full, the operator absorbs at least $${usdOfNano(m.meteredNano)} of model cost` +
+      port.note(`its failed run returned none of this workflow's finished outputs (its other steps stay private); refunded in full, the operator absorbs about $${usdOfNano(m.meteredNano)} of model cost (the meter's figure; a step stopped mid-call counts at the most it can cost)` +
         (reported != null && reported > m.meteredNano ? ` ($${usdOfNano(reported)} as the provider reported it)` : ""));
       const limit = limitOf(m);
       // Kept on the run_failed record (older binaries ignore it): the operator's checks count these
-      // runs' model cost and limit stops (operational-state.mjs recentExactSaleSignals).
+      // runs' model cost and limit stops (operational-state.mjs recentExactSaleSignals). meteredUsd is
+      // the meter's figure, about what the operator pays (see the note above), not a lower bound.
       const absorbed = { meteredUsd: usdOfNano(m.meteredNano), ...(reported != null && { reportedUsd: usdOfNano(reported) }),
-        ...(m.limitHit && { limitHit: { nodeId: m.limitHit.nodeId == null ? null : String(m.limitHit.nodeId) } }) };
+        ...(m.limitHit && { limitHit: limitRecord(m) }) };
       return { noOutputs: true, limit, absorbed };
     }
 
@@ -862,19 +929,19 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       // The api_key spend meter stops a run once the costs reported so far reach the limit. A wallet
       // budget refuses the step's own invoice first: its costs had not reached the limit, paying for
       // that step would have passed it, so it was never paid for or run (limitOf).
-      const { step, limitUsd, refused } = limitOf(m);
+      const { step, limitUsd, refused, rateMoved: rate } = limitOf(m);
       error = limitWords({ step, limitUsd, paidUsd: usdOfNano(paidNano),
         ...(s.capped && { modelUsd: usdOfNano(m.meteredNano) }), ...(refused && { refused: true }),
-        ...(sinksOnly && { outputs: outputLabels }) });
+        ...(sinksOnly && { outputs: outputLabels }), ...(rate && { rateMoved: true }) });
     } else {
       error = partialFailedWords({ step: label(failedStepOf(rr)), timedOut: timedOut(e, rr), delivered: count, sinksOnly,
         outputs: outputLabels, capped: s.capped });
     }
     const reported = reportedNano(rr.costUsd);
     const settlement = { ...s, nodes: m.nodes, estimateNano: view.estimateNano, exact: !m.nodes.some((n) => n.basis === BASIS.bound),
-      reportedUsd: reported != null ? Number(usdOfNano(reported)) : null, limitHit: m.limitHit };
+      reportedUsd: reported != null ? Number(usdOfNano(reported)) : null, limitHit: m.limitHit && (rateOnly ? { ...m.limitHit, rateMoved: true } : m.limitHit) };
     // Write 1, while the record is still running.
-    record = persisted(port, {
+    record = await persisted(port, {
       ...port.progress?.finished?.(), error, finishedAt: now(),
       ...port.settlementFields(settlement, { partial: { count, resultRef, ...(outputs && { outputs }) } }),
     });
@@ -885,7 +952,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     const providerPayment = providerPaymentFailure(e);
     if (providerPayment) port.note(providerPayment.operatorNote);
     const msg = callerDetails(port, providerPayment ? providerPayment.details : String((e && e.message) || e),
-      sinksOnly ? { runResult: rr, graph } : null);
+      sinksOnly ? { runResult: rr, graph, timedOut: timedOut(e, rr), limitStep: m.limitHit ? label(m.limitHit.nodeId) ?? "" : null } : null);
     const body = { content, details: `Details: ${msg}` };
     port.remember(body);
     return { answer: await finish(record, port, body) };
@@ -902,7 +969,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
   function callerDetails(port, text, hidden = null) {
     if (hidden) {
       port.note(`failure details, shown to the caller as the failed step and its status only (this workflow's steps stay private): ${text.slice(0, 500)}`);
-      return privateDetails(hidden.runResult, hidden.graph);
+      return privateDetails(hidden.runResult, hidden.graph, hidden);
     }
     const shown = urlOrigins(text);
     if (shown !== text) port.note(`failure details, shown to the caller with URLs cut to their host: ${text.slice(0, 500)}`);
@@ -921,7 +988,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     const failedPartial = view.settlement.kind === "failed_partial";
     if (!failedPartial) port.payout?.(record);
     const refund = await port.send({ reason: failedPartial ? "run_failed" : "change", amountAtomic: BigInt(view.settlement.refundAtomic) });
-    record = persisted(port, {
+    record = await persisted(port, {
       ...(failedPartial ? { status: "failed", outcome: "failed_partial" } : { status: "settled", outcome: "succeeded" }),
       ...port.refundFields(refund), finishedAt: view.finishedAt ?? now(),
     });
@@ -946,17 +1013,17 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
   /** Under the rail's lock: never run a paid quote after its deadline; refund the whole deposit. */
   async function abandon(record, port) {
     const deadline = new Date(port.read(record).runBy).toISOString();
-    record = persisted(port, { status: "failed", outcome: "abandoned", finishedAt: now(), error: abandonedWords(deadline) });
+    record = await persisted(port, { status: "failed", outcome: "abandoned", finishedAt: now(), error: abandonedWords(deadline) });
     port.note("not started by its run deadline; refunding the whole deposit, never running it");
     const refund = await port.send({ reason: "abandoned", amountAtomic: BigInt(port.read(record).paidAtomic) });
-    return persisted(port, port.refundFields(refund));
+    return await persisted(port, port.refundFields(refund));
   }
 
   /** At a restart: a run that was in progress is never run again; what was paid goes back. */
   async function interrupt(record, port, { at = now() } = {}) {
-    record = persisted(port, { status: "failed", outcome: "interrupted", error: INTERRUPTED, finishedAt: at });
+    record = await persisted(port, { status: "failed", outcome: "interrupted", error: INTERRUPTED, finishedAt: at });
     const refund = await port.send({ reason: "interrupted", amountAtomic: BigInt(port.read(record).paidAtomic) });
-    persisted(port, port.refundFields(refund));
+    await persisted(port, port.refundFields(refund));
     port.note(`interrupted by a restart — whole deposit refunded (${refund.status}), not re-run`);
   }
 
@@ -968,10 +1035,10 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
   async function oweRefund(record, port, reason) {
     const view = port.read(record);
     const refund = await port.send({ reason, amountAtomic: BigInt(view.settlement ? view.settlement.refundAtomic : view.paidAtomic) });
-    if (refund.refundId || refund.status === "none") persisted(port, port.refundFields(refund));
+    if (refund.refundId || refund.status === "none") await persisted(port, port.refundFields(refund));
   }
 
-  /** At a restart: an unpaid quote past its expiry. */
+  /** At a restart: an unpaid quote past its expiry. The record, or (port.persistsAsync) a promise of it. */
   function expire(record, port) {
     return persisted(port, { status: "expired" });
   }

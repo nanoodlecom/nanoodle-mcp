@@ -301,6 +301,25 @@ test("one wallet enforces a cumulative budget across parallel provider invoices"
   await assert.rejects(wallet.payment({ payTo: PAY_TO, amountRaw: AMOUNT }), { code: "FUNDING_REQUIRED" });
 });
 
+test("the wallet tells its listeners each provider address it pays, before the send goes out (the Nano gate's refund filter)", async () => {
+  const mock = fakeRpc(), wallet = createNanoWallet({ secretKey: SECRET, fetch: mock.fetch });
+  const early = [];
+  const stop = wallet.ops.providerPayees((a) => early.push([a, mock.state.processed.length]));
+  await wallet.payment(invoice());
+  assert.deepEqual(early, [[PAY_TO, 0]], "told before the invoice's block was published");
+  await wallet.payment(invoice({ paymentId: "pay_2" }));
+  assert.equal(early.length, 1, "each address once");
+  const late = [];
+  wallet.ops.providerPayees((a) => late.push(a));
+  assert.deepEqual(late, [PAY_TO], "a listener that joins later hears the addresses already paid");
+  stop();
+  const other = deriveAddress(derivePublicKey(deriveSecretKey(SEED, 2)), { useNanoPrefix: true });
+  await wallet.payment(invoice({ paymentId: "pay_3", payTo: other }));
+  assert.equal(early.length, 1, "a stopped listener hears nothing more");
+  assert.deepEqual(late, [PAY_TO, other]);
+  assert.equal(mock.state.processed.length, 3);
+});
+
 test("hosted funding observations refresh the read pool without signing, work or inference", async () => {
   let at = 1_000, height = 1, reads = 0;
   const mock = fakeRpc({ account_info: (_body, state, reply) => {

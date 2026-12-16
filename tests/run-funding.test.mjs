@@ -42,6 +42,21 @@ test("parallel paid nodes share one cumulative USD and raw budget", async () => 
   assert.deepEqual(w.pool.snapshot(), { activeRuns: 0, reservedRaw: "0" });
 });
 
+test("an invoice refused only for its XNO (its dollars fitted) is told apart as the rate's: rateMoved, within overBudget", async () => {
+  const w = world();
+  let seen = null;
+  await w.pool.run(budget("rate", 100n, 1), async () => {
+    await w.pay(40n, 0.4, "fits");
+    // $0.40 more fits the $1 budget; 80 raw more does not fit 100: the XNO price fell since the budget was priced.
+    await assert.rejects(w.pay(80n, 0.4, "rate"), { code: "FUNDING_OVER_BUDGET" });
+    // $0.70 more passes the dollars too: the estimate's, not the rate's.
+    await assert.rejects(w.pay(10n, 0.7, "usd"), { code: "FUNDING_OVER_BUDGET" });
+    seen = { over: [...w.pool.overBudget()].sort(), rate: [...w.pool.rateMoved()] };
+  });
+  assert.deepEqual(seen, { over: ["rate", "usd"], rate: ["rate"] });
+  assert.equal(w.pool.rateMoved(), null, "outside a run's scope there is none");
+});
+
 test("backup key requests draw from the same USD budget as Nano invoices", async () => {
   const w = world();
   const quote = { paymentId: "backup-quote", amountUsd: "0.60" };

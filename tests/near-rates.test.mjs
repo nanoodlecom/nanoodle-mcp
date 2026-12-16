@@ -342,3 +342,30 @@ test("reload (SIGHUP): new static values apply, static → live refetches, an in
   assert.equal(calls.cg, 1);
   assert.deepEqual(r.config, { nearUsd: null, xnoUsd: null, spreadBps: 0, xnoRequired: false });
 });
+
+test("a refused rate setting is repeated only when it looks like a plain number: a secret pasted on the wrong line never reaches the log (S6 carry-over 1)", async () => {
+  const SECRET = "ed25519:4fXk9SecretKeyMaterialThatMustNeverBeLogged";
+  const NOT_REPEATED = "the value given is not repeated here because it is not a plain number";
+  // parseSpreadBps: a plain number is shown, anything else is not.
+  for (const [bad, shown] of [["2001", true], ["-1", true], ["1.5", true], [" 150x", false], [SECRET, false], ["abc", false], ["1e3", false]]) {
+    assert.throws(() => parseSpreadBps(bad), (e) => {
+      assert.equal(e.code, "BAD_RATE", bad);
+      if (shown) assert.ok(e.message.endsWith(`got ${JSON.stringify(bad)}`), e.message);
+      else assert.ok(e.message.endsWith(NOT_REPEATED) && !e.message.includes(bad.trim()), e.message);
+      return true;
+    });
+  }
+  // The SIGHUP reload: a bad NEAR_USD or XNO_USD value, as the log line repeats the error.
+  const r = createNearRates({ nearUsd: "3.64", xnoUsd: "0.95", fetch: async () => { throw new Error("must not fetch"); }, now: () => 0, ...noTimer });
+  for (const [patch, shown] of [[{ nearUsd: SECRET }, false], [{ xnoUsd: SECRET }, false], [{ nearUsd: "0" }, true], [{ nearUsd: "-3,64" }, true], [{ spreadBps: SECRET }, false]]) {
+    const value = Object.values(patch)[0];
+    await assert.rejects(r.reload({ nearUsd: "3.64", xnoUsd: "0.95", spreadBps: 0, ...patch }), (e) => {
+      assert.equal(e.code, "BAD_RATE");
+      assert.equal(e.message.includes(value), shown, e.message);
+      if (!shown) assert.ok(e.message.endsWith(NOT_REPEATED), e.message);
+      assert.ok(!e.message.includes("SecretKeyMaterial"), "never any part of the secret");
+      return true;
+    });
+  }
+  assert.equal((await r.current()).nearUsd, "3.64", "nothing changed");
+});

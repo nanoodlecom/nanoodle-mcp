@@ -714,3 +714,41 @@ test("an exact-1 record whose cap does not agree with its estimate and rate is n
   await s.run(lower, call, fakePort(lower, log), null);
   assert.ok(log.some((e) => e[0] === "callTool"));
 });
+
+test("a port that declares persistsAsync is waited for on every write, held to the same contract, and refused errors are SaleError", async () => {
+  const { SaleError } = await import("../src/sale/workflow-sale.mjs");
+  const later = (v) => new Promise((r) => setTimeout(() => r(v), 1));
+  // Every write resolves later; the run sees each one durable before the next step.
+  const s = sale(), log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const port = { ...fakePort(rec, log), persistsAsync: true };
+  const sync = port.persist;
+  port.persist = (patch) => later(sync(patch));
+  let statusAtCall = null;
+  call.registry = registry(log, { callTool: async () => { statusAtCall = port.store.rec.status; return OK_RESULT; } });
+  const answer = await s.run(rec, call, port, null);
+  assert.equal(statusAtCall, "running");
+  assert.deepEqual(answer, { settled: "settled" });
+  assert.ok(at(log, persistOf("settlement")) < at(log, (e) => e[0] === "send"));
+  // A stale record is refused whether it comes now or later.
+  const log2 = [];
+  const call2 = { registry: registry(log2), name: RUN_NOODLE, args: ARGS };
+  const rec2 = await paidRecord(s, call2);
+  const stale = { ...fakePort(rec2, log2), persistsAsync: true };
+  stale.persist = (patch) => { log2.push(["persist", patch]); return later({ ...rec2 }); };
+  await assert.rejects(s.run(rec2, call2, stale, null), /port\.persist must return the updated record/);
+  assert.equal(log2.filter((e) => e[0] === "callTool").length, 0);
+  // expire() hands back the promise of an asynchronous store, and the record of a synchronous one.
+  const log3 = [];
+  const asyncPort = { ...fakePort(rec, log3), persistsAsync: true };
+  const sync3 = asyncPort.persist;
+  asyncPort.persist = (patch) => later(sync3(patch));
+  const expired = s.expire(rec, asyncPort);
+  assert.equal(typeof expired.then, "function");
+  assert.equal((await expired).status, "expired");
+  assert.equal(s.expire(rec, fakePort(rec, [])).status, "expired");
+  // A check that refuses a run throws the rail-neutral SaleError, with the code the words are keyed by.
+  const e = new SaleError("PRICE_ROSE", CHECK_REFUSED.PRICE_ROSE);
+  assert.deepEqual([e.name, e.code, e instanceof Error], ["SaleError", "PRICE_ROSE", true]);
+});

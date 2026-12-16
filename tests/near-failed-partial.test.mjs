@@ -919,7 +919,7 @@ test("creator-hosted workflow: a failed run that returns none of its finished ou
   // The writer ran and was billed: that model cost is the operator's, and the log says so.
   assert.deepEqual(nano.s.billed.slice(billed0), [{ kind: "chat", usd: 0.00041 }]);
   // At least: a step the provider billed and then failed is the operator's too, and not in the meter's figure (S4 close repair 2).
-  assert.ok(w.logs.some((l) => l.includes("returned none of this workflow's finished outputs") && l.includes("the operator absorbs at least $0.00041")), w.logs.slice(-5).join("\n"));
+  assert.ok(w.logs.some((l) => l.includes("returned none of this workflow's finished outputs") && l.includes("the operator absorbs about $0.00041")), w.logs.slice(-5).join("\n"));
   // The absorbed model cost is kept on the record, for the operator's checks (older binaries ignore it).
   assert.deepEqual(rec.absorbed, { meteredUsd: "0.00041", reportedUsd: "0.00041" });
   // The same after a restart.
@@ -1076,7 +1076,7 @@ test("a final output no finished model step feeds is not something the run retur
       assert.ok(body.startsWith(NO_OUTPUTS), `${label}: ${body.slice(0, 600)}`);
       assert.ok(!body.includes("You asked about") && !body.includes(REPLY), `${label}: nothing of the run is shown`);
       assert.equal(rec.absorbed?.meteredUsd, "0.00041", label);
-      assert.ok(w.logs.some((l) => l.includes("the operator absorbs at least $0.00041")), label);
+      assert.ok(w.logs.some((l) => l.includes("the operator absorbs about $0.00041")), label);
     }
   }
   // The same output fed by the writer holds work the caller paid for: settled failed_partial and returned, named.
@@ -1113,7 +1113,9 @@ test("a hosted workflow that returns no output: the first line says so in wallet
     }
     assert.equal(result.structuredContent.receipt.outcome, "run_failed", body.slice(0, 1500));
     assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount);
-    assert.ok(body.startsWith(`${NO_OUTPUTS} A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you.`), body.slice(0, 800));
+    // The outcome, then its cause, then the advice to try again (S6 carry-over 4: the cause no longer follows the advice).
+    const outcome = NO_OUTPUTS.slice(0, -" You can try again with a new quote.".length);
+    assert.ok(body.startsWith(`${outcome} A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you. You can try again with a new quote.`), body.slice(0, 800));
     assert.doesNotMatch(body.split("\n")[0], /deposit/);
     assert.doesNotMatch(body, /inv-\d|x402\/status/, "the provider payment ids stay in the operator's log");
     assert.ok(w.logs.some((l) => /provider payment inv-\d+ was paid, then the step did not complete/.test(l)));
@@ -1144,6 +1146,9 @@ test("the quote's limit stopping a run before any output: said as the limit (ref
       : `We stopped this run before "Critic" because its model costs reached this quote's limit of $${rec.depositUsd}.`;
     assert.ok(body.startsWith(`${why} Our estimate was too low; that is on us. It returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. You can try again with a new quote.`), `${label}: ${body.slice(0, 800)}`);
     assert.doesNotMatch(body.split("\n")[0], /payment to the provider did not complete|deposit/, label);
+    // Critic was never sent: its Details say where the limit stopped the run, not that it failed there (S6 carry-over 5).
+    assert.ok(body.includes(`Details: stopped before "Critic" at this quote's limit. This workflow's steps stay private, so the error's own text is not shown.`), `${label}: ${body.slice(0, 1500)}`);
+    assert.doesNotMatch(body, /run failed at "Critic"/, label);
     // Kept for the operator: what it absorbed and where the limit stopped the run.
     assert.deepEqual([rec.absorbed?.meteredUsd, rec.absorbed?.limitHit], [metered, { nodeId: "b" }], label);
     const state = JSON.parse(await readFile(w.file, "utf8"));
@@ -1213,4 +1218,50 @@ test("a hosted workflow's or saved tool's failure Details name the step and the 
   const own = await run();
   assert.equal(own.structuredContent.receipt.outcome, "failed_partial");
   assert.match(text(own), /Details: run failed at "Critic": 400: [^\n]*content policy violation/);
+});
+
+// ---- S6 carry-over: exact-1 wording ----
+
+test("a hosted workflow this server's time limit stopped with none of its outputs: its Details say the time limit stopped it, at the step that was running (S6 carry-over 2)", async () => {
+  for (const wallet of [false, true]) {
+    const label = wallet ? "wallet" : "api_key";
+    const w = await world({ wallet, runTimeoutMs: 1_500 });
+    // "Prompt writer" is private; "Slow", the only final output, never answers before the time limit.
+    const graph = { v: 1, nodes: [
+      { id: "n1", type: "text", name: "Idea", fields: { text: "" } },
+      { id: "n2", type: "llm", name: "Prompt writer", fields: { model: FLASH, maxTokens: 50 } },
+      { id: "n3", type: "image", name: "Slow", fields: { model: IMAGE, size: "1024x1024" } },
+    ], links: [
+      { id: "l1", from: { node: "n1", port: "text" }, to: { node: "n2", port: "prompt" } },
+      { id: "l2", from: { node: "n2", port: "text" }, to: { node: "n3", port: "prompt" } },
+    ] };
+    const args = { graph, inputs: { Idea: "a lighthouse" } };
+    const q = await w.callTool({ name: "run_noodle", arguments: args }, HOSTED);
+    assert.ok(!q.isError, text(q));
+    const pay = q.structuredContent.payment;
+    const { amount, tx } = transfer(w, pay);
+    nano.s.hangImages = true;
+    let result;
+    try {
+      result = await w.callTool({ name: "run_noodle", arguments: { ...args, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER } }, HOSTED);
+    } finally { nano.s.hangImages = false; }
+    const body = text(result);
+    assert.equal(result.structuredContent.receipt.outcome, "run_failed", `${label}: ${body.slice(0, 1500)}`);
+    assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount, `${label}: everything comes back`);
+    assert.ok(body.includes(`Details: stopped at this server's time limit while "Slow" was running. This workflow's steps stay private, so the error's own text is not shown.`), `${label}: ${body.slice(0, 1500)}`);
+    assert.doesNotMatch(body, /run failed at "Slow"/, label);
+  }
+});
+
+test("the retry advice closes a no-output refund's first line: the outcome, then what happened at the provider, then try again (S6 carry-over 4)", async () => {
+  const { withCause, RUN_FAILED } = await import("../src/sale/words.mjs");
+  const why = "A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you.";
+  assert.equal(withCause(RUN_FAILED.noOutputs, why),
+    "The run did not complete and returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. " +
+    `${why} You can try again with a new quote.`);
+  assert.equal(withCause(RUN_FAILED.nothingBilled, why),
+    "The run did not complete, and no step that ran costs you anything, so nothing is charged and everything you sent is being returned. " +
+    `${why} You can try again with a new quote.`);
+  // A first line without the advice gets the cause after it.
+  assert.equal(withCause("Something else.", why), `Something else. ${why}`);
 });

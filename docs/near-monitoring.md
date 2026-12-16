@@ -284,7 +284,8 @@ Coverage:
   raise an advisory while payment admission continues. Late or wrong-amount
   transfers and Market jobs declined before execution are excluded. An exact-1
   run settled `failed_partial` (see `NANOODLE_SALE_TERMS` in
-  [NEAR payments](near-payments.md#sale-terms-nanoodle_sale_terms)) counts as a failure.
+  [NEAR payments](near-payments.md#sale-terms-nanoodle_sale_terms)) counts as a failure,
+  on NEAR and USDC and for a custom graph sold for Nano (`NANOODLE_CUSTOM_RAILS=nano`).
 - Exact-1 sales, as advisories (counts only, no payer, step or text), listed
   only once the NEAR ledger has sold on exact-1 terms (its `meta.saleTermsSeen`,
   or any `exact-1` record), so a server that never set `NANOODLE_SALE_TERMS`
@@ -300,7 +301,10 @@ Coverage:
   or carried at least half of the model cost of their paid runs, or had ten such
   runs whatever else they ran (a caller who may be failing runs on purpose to
   avoid the service fee; a few cheap successes beside expensive failures do not
-  hide one).
+  hide one). Custom graphs sold for Nano get the same two checks from
+  `gate-state.json`, `nano-exact-estimate-exceeded` and
+  `nano-failed-partial-payer-ratio`, listed only once one was sold (see
+  [Custom workflows paid in Nano](nano-custom-workflows.md#monitoring)).
 - For wallet-funded Market listings with chat steps, the public provider manifest must
   advertise a Nano scheme for chat. For a dedicated Market provider key, the monitor
   checks account credit and compares it with each published default workflow’s budget.

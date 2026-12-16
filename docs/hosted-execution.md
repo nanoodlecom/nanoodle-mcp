@@ -39,7 +39,8 @@ its own. Outside any scope it has none. Its files are named like any output
 and are never removed by the call's failure cleanup; the `--out-ttl` sweep
 removes them.
 
-Only exact-1 sales (`NANOODLE_SALE_TERMS=exact-1`, on NEAR and USDC) call
+Only exact-1 sales (`NANOODLE_SALE_TERMS=exact-1`, on NEAR and USDC, and custom
+graphs sold for Nano with `NANOODLE_CUSTOM_RAILS=nano`) call
 salvage, when a paid run fails after billable steps ran
 (src/sale/workflow-sale.mjs). A caller's own `run_noodle` graph gets the output
 of every finished step. A workflow whose recipe is not the caller's, a

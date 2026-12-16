@@ -13,7 +13,8 @@
 // deposit is the most the caller can be charged, and it is what comes back
 // when nothing ran.
 
-import { PROVIDER_ERROR_CODES } from "./meter.mjs";
+import { PROVIDER_ERROR_CODES, BASIS } from "./meter.mjs";
+import { usdOfNano } from "./terms.mjs";
 
 /** The reply's first line when a paid run ends without a result, by what stopped it. */
 export const RUN_FAILED = Object.freeze({
@@ -70,6 +71,18 @@ export function runFailedWords({ prepError = null, error = null, started = false
   return words;
 }
 
+/** The closing advice of an exact-1 refund's first line (RUN_FAILED.nothingBilled and .noOutputs). */
+const TRY_AGAIN = " You can try again with a new quote.";
+
+/**
+ * An exact-1 refund's first line with what stopped the run (`why`, a provider-payment failure's own
+ * words) said before its closing advice to try again: the outcome, then its cause, then what to do.
+ * A first line that does not close with that advice gets `why` after it.
+ */
+export const withCause = (words, why) => (words.endsWith(TRY_AGAIN)
+  ? `${words.slice(0, -TRY_AGAIN.length)} ${why}${TRY_AGAIN}`
+  : `${words} ${why}`);
+
 /**
  * What each check before a paid run says when it refuses it. They reach the
  * caller as the failure's details ("Details: ..."), after the words above.
@@ -94,6 +107,19 @@ export const INTERRUPTED = "The server restarted while this run was in progress.
 /** A paid quote whose bound call did not come before its run deadline (an ISO time). */
 export const abandonedWords = (deadline) =>
   `The paid workflow was not started by ${deadline}, so it did not run and nothing was charged. The whole deposit is refunded. Request a new quote to run it.`;
+
+/**
+ * The sentences above as a rail says them whose exact-1 caller sends more than the most it can be
+ * charged (the Nano rail's quote: the cap and a tag on top that always comes back), so "the
+ * deposit" would name less than what is returned: everything sent is. Every other word is the
+ * same; NEAR says the sentences as they are.
+ */
+const DEPOSIT_RETURNED = [
+  ["The full deposit is being returned.", "Everything you sent is being returned."],
+  ["The whole deposit is refunded.", "Everything you sent is refunded."],
+];
+export const everythingSentWords = (text) => (typeof text !== "string" ? text
+  : DEPOSIT_RETURNED.reduce((t, [deposit, sent]) => t.split(deposit).join(sent), text));
 
 /* ------------------------------------------------------------------ */
 /* exact-1 (src/sale/terms.mjs): the two-number quote and the receipts */
@@ -286,21 +312,33 @@ function listWords(items) {
  *   (a wallet invoice the run's budget refused); the costs so far had not reached the limit. Without
  *   it, the costs reported so far had reached it (the api_key spend meter). `outputs`: a workflow
  *   whose recipe is not the caller's returns only its finished outputs, named here (stepLabel).
+ *   `rateMoved`: the step's invoice fitted the limit in dollars, but the XNO this server pays its
+ *   models with fell in price after the quote, so the XNO the quote set aside for them could not pay
+ *   for it (src/run-funding.mjs rateMoved). Not the estimate's error, and said so.
  */
-export function limitWords({ step = null, stepName = null, limitUsd, paidUsd, modelUsd = null, refused = false, outputs = null }) {
-  const why = limitWhy({ before: step ?? (stepName ? `"${stepName}"` : "its next step"), limitUsd, refused });
+export function limitWords({ step = null, stepName = null, limitUsd, paidUsd, modelUsd = null, refused = false, outputs = null, rateMoved = false }) {
+  const why = limitWhy({ before: step ?? (stepName ? `"${stepName}"` : "its next step"), limitUsd, refused, rateMoved });
   // A workflow whose recipe is not the caller's returns only its finished outputs (partialFailedWords).
   const receive = outputs == null ? "what they produced"
     : `this workflow's finished outputs${outputs.length ? `, ${listWords(outputs)}` : ""}; its other steps stay private`;
-  return `${why} Our estimate was too low; that is on us. ` + (modelUsd != null
+  return `${why} ${rateMoved ? RATE_MOVED_OURS : ESTIMATE_LOW_OURS} ` + (modelUsd != null
     ? `You pay $${paidUsd}, the most this quote allows (the steps that ran cost $${modelUsd} in models), with no service fee, and you receive ${receive}. A new quote prices the rest.`
     : `You pay only the model cost of the steps that finished, $${paidUsd}, with no service fee, and you receive ${receive}. A new quote prices the rest.`);
 }
 
-/** Why the quote's limit stopped a run (limitWords): the costs reported so far reached it, or paying for the next step would have passed it. */
-const limitWhy = ({ before, limitUsd, refused }) => (refused
-  ? `We stopped this run before ${before}: paying for that step would have taken this run's model costs past this quote's limit of $${limitUsd}, so it was not run.`
-  : `We stopped this run before ${before} because its model costs reached this quote's limit of $${limitUsd}.`);
+/**
+ * Why the quote's limit stopped a run (limitWords): the costs reported so far reached it, paying
+ * for the next step would have passed it, or (`rateMoved`) the XNO set aside for the run's models
+ * no longer paid for that step at the price XNO had fallen to.
+ */
+const limitWhy = ({ before, limitUsd, refused, rateMoved = false }) => (rateMoved
+  ? `We stopped this run before ${before}: the XNO this server pays its models with fell in price after your quote, so the XNO the quote set aside for this run's models could no longer pay for that step, and it was not run.`
+  : refused
+    ? `We stopped this run before ${before}: paying for that step would have taken this run's model costs past this quote's limit of $${limitUsd}, so it was not run.`
+    : `We stopped this run before ${before} because its model costs reached this quote's limit of $${limitUsd}.`);
+/** Whose the stop is: an estimate that was too low, or a rate that moved; ours either way. */
+const ESTIMATE_LOW_OURS = "Our estimate was too low; that is on us.";
+const RATE_MOVED_OURS = "That is on us, not on what you were quoted.";
 
 /**
  * The reply's first line when the quote's limit stopped a run that is then
@@ -309,14 +347,42 @@ const limitWhy = ({ before, limitUsd, refused }) => (refused
  * caller's returned none of its finished outputs, so the operator absorbs its
  * steps' model cost. Said as the limit, never as a provider payment that did
  * not complete: the run's own budget refused it.
- * @param {{ step?: string|null, limitUsd: string, refused?: boolean, noOutputs?: boolean }} o  as limitWords takes them
+ * @param {{ step?: string|null, limitUsd: string, refused?: boolean, noOutputs?: boolean, rateMoved?: boolean }} o  as limitWords takes them
  */
-export function limitRefundWords({ step = null, limitUsd, refused = false, noOutputs = false }) {
+export function limitRefundWords({ step = null, limitUsd, refused = false, noOutputs = false, rateMoved = false }) {
   const back = noOutputs
     ? "It returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private."
     : "No step that ran costs you anything, so nothing is charged and everything you sent is being returned.";
-  return `${limitWhy({ before: step ?? "its next step", limitUsd, refused })} Our estimate was too low; that is on us. ${back} You can try again with a new quote.`;
+  return `${limitWhy({ before: step ?? "its next step", limitUsd, refused, rateMoved })} ${rateMoved ? RATE_MOVED_OURS : ESTIMATE_LOW_OURS} ${back} You can try again with a new quote.`;
 }
+
+/** A compact node's provider server error status (src/sale/meter.mjs compactNodes), or null. */
+export const serverStatusOf = (n) => (Number.isSafeInteger(n[4]) && n[4] >= 500 && n[4] <= 599 ? n[4] : null);
+
+/**
+ * A failed_partial settlement's steps for partialStepsWords, from the compact nodes a record
+ * keeps (src/sale/meter.mjs compactNodes): each with what it costs the caller and why, named
+ * as `names` (step id → { name, type }, the run's progress view) names it, else by its id.
+ * `limitNodeId`: the step the run was stopped before at the quote's limit. Odd entries are skipped.
+ */
+export function partialStepsOf(nodes, { names = new Map(), limitNodeId = null } = {}) {
+  if (!Array.isArray(nodes)) return [];
+  return nodes.filter((n) => Array.isArray(n) && typeof n[0] === "string" && typeof n[1] === "string" && /^[0-9]{1,30}$/.test(n[1]) && typeof n[2] === "string")
+    .map((n) => {
+      const [nodeId, nano, basis, code] = n;
+      const step = { nodeId, name: names.get(nodeId)?.name ?? null, type: names.get(nodeId)?.type ?? null };
+      return { ...step, label: stepLabel(step), usd: usdOfNano(BigInt(nano)), basis, code: typeof code === "string" ? code : null,
+        status: typeof code === "string" ? serverStatusOf(n) : null, limit: nodeId === limitNodeId };
+    });
+}
+
+/** Basis codes as a record keeps them (src/sale/meter.mjs), by name for a structured receipt. */
+const BASIS_NAME = Object.fromEntries(Object.entries(BASIS).map(([name, code]) => [code, name]));
+
+/** One step of partialStepsOf as a structured receipt lists it. */
+export const partialStepView = (st) => ({ nodeId: st.nodeId, ...(st.name && st.name !== st.type && { name: st.name }), usd: st.usd,
+  basis: BASIS_NAME[st.basis] ?? st.basis, ...(st.code && { code: st.code }), ...(st.status && { httpStatus: st.status }),
+  ...(st.limit && { limitHit: true }) });
 
 /**
  * What each step of a failed_partial run costs the caller, in one sentence

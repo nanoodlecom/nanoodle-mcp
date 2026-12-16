@@ -623,6 +623,27 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, rpcRese
     }
   }
 
+  /*
+   * The addresses this wallet paid provider invoices to (x402 payTo), newest
+   * last. NanoGPT sends an invoice's unused amount back to this wallet, which
+   * on a --charge-usd server is also the address callers pay their quotes to:
+   * the gate reads a send from one of these as the provider's refund, never as
+   * a caller's payment (src/gate.mjs). In memory only; the gate keeps its own
+   * copy across restarts. At most PROVIDER_PAYEES_MAX, the oldest dropped: a
+   * listener hears each one as it is paid; these are for one that joins later.
+   */
+  const PROVIDER_PAYEES_MAX = 1024;
+  const providerPayees = new Set();
+  const payeeListeners = new Set();
+  function noteProviderPayee(to) {
+    if (providerPayees.has(to)) return;
+    providerPayees.add(to);
+    if (providerPayees.size > PROVIDER_PAYEES_MAX) providerPayees.delete(providerPayees.values().next().value);
+    for (const listener of payeeListeners) {
+      try { listener(to); } catch { /* a listener cannot stop a payment */ }
+    }
+  }
+
   async function paySend(invoice, scope) {
     if (!/^\d{1,39}$/.test(String(invoice.amountRaw || "")) || BigInt(invoice.amountRaw) <= 0n) {
       throw new Error("x402 invoice has no usable Nano amount — refusing to pay");
@@ -657,6 +678,8 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, rpcRese
         ` but ${address} holds ${rawToXno(state.balance)} XNO — top up the wallet to continue`);
     }
     const checkBalance = funding.authorize(scope, invoice, state.balance);
+    // Before the send goes out: the provider's refund of this invoice comes back from this address.
+    noteProviderPayee(invoice.payTo);
     await sendFrom(state, invoice.payTo, amount, checkBalance, "paid",
       invoice.amountUsd != null ? ` (~$${invoice.amountUsd.toFixed(4)})` : "");
   }
@@ -746,6 +769,21 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, rpcRese
       fundingDebited: funding.debited,
       // The invoices the current funded run's budget refused (run-funding.mjs): the run stopped at its quote's limit.
       fundingOverBudget: funding.overBudget,
+      // Of those, the ones whose dollar figure fitted the budget but whose XNO did not: the rate fell since the quote.
+      fundingRateMoved: funding.rateMoved,
+      /**
+       * Calls `listener(address)` with every address this wallet has paid a provider
+       * invoice to, now and as each new one is paid (before its send goes out).
+       * Returns the function that stops it. A send from such an address is that
+       * provider's refund to this wallet.
+       */
+      providerPayees: (listener) => {
+        payeeListeners.add(listener);
+        for (const to of providerPayees) {
+          try { listener(to); } catch { /* as above */ }
+        }
+        return () => payeeListeners.delete(listener);
+      },
       fundingStatus: funding.snapshot,
       fundingReadStatus: readPool?.status,
       checkpoint: () => readPool?.status().checkpoint ?? null,

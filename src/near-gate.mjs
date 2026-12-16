@@ -65,14 +65,15 @@ import { sameCreatorPayout } from "./creator-payout-evidence.mjs";
 import { SETTLED_NEAR_QUOTE_RETENTION_MS } from "./near/ledger.mjs";
 import { createNearResultStore } from "./near/result-store.mjs";
 import { readMerchantDeposit } from "./near/verify.mjs";
-import { createWorkflowSale, RUN_NOODLE, pastRunDeadline } from "./sale/workflow-sale.mjs";
+import { createWorkflowSale, RUN_NOODLE, pastRunDeadline, refusedResult } from "./sale/workflow-sale.mjs";
 import {
-  TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals, capNanoOf,
+  TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals,
 } from "./sale/terms.mjs";
 import { compactNodes, BASIS } from "./sale/meter.mjs";
+import { exactPricingFields, exactPriceFigures as sharedExactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import {
-  exactQuoteLines, rateLockedWords, overrunWords, ESTIMATE_PHRASE, partialStepsWords, stepLabel, PARTIAL_KEPT, PARTIAL_PENDING,
-  failureWords, onFailureTerms, partialOverrunWords, PARTIAL_PENDING_SINKS,
+  exactQuoteLines, rateLockedWords, overrunWords, partialStepsWords, partialStepsOf, partialStepView, serverStatusOf, stepLabel, PARTIAL_KEPT, PARTIAL_PENDING,
+  onFailureTerms, partialOverrunWords, PARTIAL_PENDING_SINKS,
 } from "./sale/words.mjs";
 
 // Moved to the sale core with prepare(); still exported here for the callers that import them from the gate.
@@ -103,16 +104,6 @@ const errResult = (text, structuredContent) => ({
   isError: true,
 });
 
-/** A refusal list as an agent-readable tool error (never a JSON-RPC error: the call was well-formed). */
-function refusedResult(refusals) {
-  const lines = [
-    `This workflow cannot run on this server as written: ${refusals.length} problem${refusals.length === 1 ? "" : "s"}. Nothing was quoted or charged.`,
-    ...refusals.map((r) => `- ${r.message}`),
-    "",
-    "Fix the graph and check it for free with price_noodle; noodle_guide lists the allowed node types and priced models.",
-  ];
-  return errResult(lines.join("\n"), { refusals: refusals.map((r) => ({ ...r })) });
-}
 
 /**
  * USD (9 decimals) for a yocto amount at a locked rate, to the nearest
@@ -282,7 +273,7 @@ export function createNearGate({
   }
 
   /** A compact node's provider server error status (src/sale/meter.mjs compactNodes), or null. */
-  const serverStatus = (n) => (Number.isSafeInteger(n[4]) && n[4] >= 500 && n[4] <= 599 ? n[4] : null);
+  const serverStatus = serverStatusOf;
 
   /**
    * Exact-1: a step that failed at the provider with a server error (HTTP 5xx) costs
@@ -521,9 +512,6 @@ export function createNearGate({
     return formatReceipt(receipt);
   }
 
-  /** Basis codes as a record keeps them (src/sale/meter.mjs), by name for a structured receipt. */
-  const BASIS_NAME = Object.fromEntries(Object.entries(BASIS).map(([name, code]) => [code, name]));
-
   /**
    * A failed_partial settlement in a structured receipt: the model cost, no fee, each step and the
    * outputs kept. `deliver` "sinks" (sinksOnlySource) returned only the workflow's finished outputs,
@@ -535,9 +523,7 @@ export function createNearGate({
     const sinks = sinksOnlySource(q);
     return {
       kind: "failed_partial", modelCostUsd: s.meteredUsd ?? null, feeUsd: "0",
-      nodes: partialSteps(q).map((st) => ({ nodeId: st.nodeId, ...(st.name && st.name !== st.type && { name: st.name }), usd: st.usd,
-        basis: BASIS_NAME[st.basis] ?? st.basis, ...(st.code && { code: st.code }), ...(st.status && { httpStatus: st.status }),
-        ...(st.limit && { limitHit: true }) })),
+      nodes: partialSteps(q).map(partialStepView),
       ...(sinks && { deliver: "sinks" }),
       partial: { count: Number.isSafeInteger(q.partial?.count) ? q.partial.count : 0,
         expiresAt: ref && Number.isFinite(ref.expiresAt) ? new Date(ref.expiresAt).toISOString() : null,
@@ -632,14 +618,7 @@ export function createNearGate({
     const s = q.settlement;
     if (s?.kind !== "failed_partial" || !Array.isArray(s.nodes)) return [];
     const view = new Map((Array.isArray(q.workflow?.nodes) ? q.workflow.nodes : []).filter((n) => n && typeof n.id === "string").map((n) => [n.id, n]));
-    const limit = s.limitHit?.nodeId ?? null;
-    return s.nodes.filter((n) => Array.isArray(n) && typeof n[0] === "string" && typeof n[1] === "string" && /^[0-9]{1,30}$/.test(n[1]) && typeof n[2] === "string")
-      .map((n) => {
-        const [nodeId, nano, basis, code] = n;
-        const step = { nodeId, name: view.get(nodeId)?.name ?? null, type: view.get(nodeId)?.type ?? null };
-        return { ...step, label: stepLabel(step), usd: usdOfNano(BigInt(nano)), basis, code: typeof code === "string" ? code : null,
-          status: typeof code === "string" ? serverStatus(n) : null, limit: nodeId === limit };
-      });
+    return partialStepsOf(s.nodes, { names: view, limitNodeId: s.limitHit?.nodeId ?? null });
   }
 
   /**
@@ -1012,24 +991,8 @@ export function createNearGate({
     finally { nextFundingTurn(); }
   }
 
-  /** What an exact-1 sale says about why its deposit is what it is (structured `pricing.deposit.why`). */
-  const EXACT_DEPOSIT_WHY = "the most you can be charged: the most these models can cost, plus 20%";
   /** The smallest unit each asset rounds to, as the rounding sentence names it. */
   const SMALLEST_UNIT = { NEAR: "yoctoNEAR", USDC: "micro-USDC (0.000001 USDC)" };
-
-  /**
-   * The deposit-1 fields of structured pricing, with the meanings exact-1 gives
-   * them (design section 3.8): the deposit and the likely charge are the most
-   * you can be charged, with no headroom above it, so the likely refund is the
-   * tag alone; the summary is the exact-1 one.
-   */
-  function exactPricingFields(sp, { capUsd, summary }) {
-    sp.deposit = { ...sp.deposit, usd: capUsd, headroom: "1", why: EXACT_DEPOSIT_WHY };
-    sp.likelyCharge = { usd: capUsd };
-    sp.likelyChargeUsd = capUsd;
-    sp.refund = { ...sp.refund, likelyUsd: "0" };
-    sp.summary = summary;
-  }
 
   /**
    * The answer to an exact-1 quote: the two-number price (src/sale/words.mjs
@@ -1064,17 +1027,14 @@ export function createNearGate({
       // NEAR amounts use the rate less the swap margin, so the line names both.
       rateLine: usdc ? null : rateLockedWords({ usdPerUnit: r.nearUsd, unit, until: record.expiresAt, margin: rateExtrasText(rateExtras(r)) }),
     });
-    const items = prepared.lines.map((l, i) => ({ nodeId: l.nodeId, node: pricing.items[i].node, model: pricing.items[i].model,
-      basis: pricing.items[i].basis, usd: usdOfNano(l.usdNano), fixedPrice: l.fixed }));
+    const steps = quotedSteps(prepared, { allFixed, estimateUsd, capUsd }), items = steps.items;
     const text = [
       ...words, "",
       pay.next,
       usdc ? `Use the NEAR network. Token contract: ${usdcToken}. Amount: ${amountYocto} integer units (${show(amountYocto)} USDC, six decimals). Network gas is paid separately.`
         : `Amount: ${amountYocto} yoctoNEAR, one transfer, no other actions.`,
       `The payment id is a secret; do not share it. The quote expires at ${pay.expiresAt}.`,
-      "", `Priced steps (the most each can cost; ${allFixed ? "fixed prices" : "the run is charged what it uses"}):`,
-      ...items.map((i) => `- ${i.node} (${i.model}): $${i.usd} — ${i.basis}`),
-      `Total: $${estimateUsd}; with the 20% service fee, at most $${capUsd}.`,
+      "", ...steps.lines,
     ].join("\n");
     const structured = structuredClone(q.structured);
     structured.terms = TERMS.EXACT;
@@ -1148,61 +1108,24 @@ export function createNearGate({
   }
 
   /**
-   * price_noodle under exact-1: the exact terms, the priced steps at the most
-   * each can cost, and the structured fields with the meanings an exact-1 quote
-   * gives them (deposit and likely charge = the most you can be charged;
-   * near.depositNear = the cap on the grid, without the tag). None of the
-   * deposit-1 money sentences (deposit, headroom, likely charge, refund) are
-   * said: they do not apply to these terms.
+   * price_noodle under exact-1 (src/sale/price.mjs), with this rail's figures:
+   * the money at the rate a NEAR or USDC quote would lock, the cap in the asset
+   * (near.depositNear = the cap on the grid, without the tag) and the rate line.
    */
   function exactPriceFigures(result, { computed, estimate, lines, note = null, near = null, rate: r = null, usdc = false, sinksOnly = false }) {
     const sc = result.structuredContent;
     if (!sc?.pricing) return result;
-    const pricing = computed.pricing;
-    const capUsd = usdOfNano(capNanoOf(estimate.estimateNano)), estimateUsd = usdOfNano(estimate.estimateNano);
-    const allFixed = estimate.fixedNano === estimate.estimateNano;
-    // A quote's money at the rate it would lock (USDC's is fixed): its least and its fixed price in USD are
-    // what the amounts it charges are worth (exactQuoteMoney). With no NEAR rate, the figures the formula gives.
+    // A quote's money at the rate it would lock (USDC's is fixed). With no NEAR rate, the figures the formula gives.
     const pair = usdc ? { usdNano: USDC_RATE.usdNano, atomic: USDC_RATE.yocto } : r ? { usdNano: r.usdNano, atomic: r.yocto } : null;
     const money = pair && estimate.estimateNano > 0n ? exactQuoteMoney({ ...estimate, pair, grid: usdc ? 1n : DUST_STEP_YOCTO }) : null;
-    const fixedUsd = money ? usdOfNano(money.fixedUsdNano) : capUsd;
-    const floorUsd = allFixed ? fixedUsd
-      : estimate.fixedNano > 0n ? usdOfNano(money ? money.floorUsdNano : estimate.fixedNano + estimate.fixedNano / 5n) : "0";
-    sc.terms = TERMS.EXACT;
-    sc.price = {
-      minUsd: floorUsd, maxUsd: capUsd,
-      estimatedCost: { usd: estimateUsd, items: lines.map((l, i) => ({ nodeId: l.nodeId, node: pricing.items[i].node, usd: usdOfNano(l.usdNano), fixedPrice: l.fixed })) },
-      serviceFee: { rate: "0.2", appliesTo: "actual model cost" },
-      onFailure: onFailureTerms({ sinksOnly }),
-    };
     let inAsset = "";
     if (sc.near && r && money) {
       sc.near.depositNear = formatYoctoAsNear(money.baseAtomic);
       sc.near.likelyChargeNear = formatYoctoAsNear(money.baseAtomic);
       inAsset = ` (about ${sc.near.depositNear} NEAR before the quote's tag)`;
     }
-    const least = allFixed ? ` This graph has fixed prices only: if it succeeds you pay exactly $${fixedUsd}.`
-      : floorUsd !== "0" ? ` You will pay at least $${floorUsd} (its fixed-price steps plus 20%).` : "";
-    const summary = `This server sells on exact terms: you pay the model cost the run actually uses plus a 20% service fee, never more than $${capUsd}${inAsset}: ${ESTIMATE_PHRASE}, $${estimateUsd}, plus 20%.${least}`;
-    exactPricingFields(sc.pricing, { capUsd, summary });
-    const refusals = computed.safety?.refusals || [];
-    const text = [
-      summary,
-      "A quote states the exact amount to send, with a small tag on top that identifies your payment and always comes back. Everything you are not charged returns right after the run. " +
-        (sinksOnly ? failureWords({ sinksOnly })
-          : "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced; if nothing ran, everything you sent comes back."),
-      ...(note ? ["", note] : []),
-      "",
-      ...(computed.safety?.ok === false
-        ? [`This workflow cannot run on this server as written: ${refusals.length} problem${refusals.length === 1 ? "" : "s"}, listed at the end. The figures below are what it would cost once fixed.`] : []),
-      `Priced steps (the most each can cost; ${allFixed ? "fixed prices" : "the run is charged what it uses"}):`,
-      ...(lines.length ? lines.map((l, i) => `- ${pricing.items[i].node} (${pricing.items[i].model}): $${usdOfNano(l.usdNano)} — ${pricing.items[i].basis}`) : ["- no paid model steps"]),
-      `Total: $${estimateUsd}; with the 20% service fee, at most $${capUsd}.`,
-      ...(near ? [`Rate: 1 NEAR = $${near.nearUsd} (${near.rateSource}, ${near.rateAt})${rateExtrasText(near.rateExtras)}, locked when you ask for a quote; network ${near.network}`] : []),
-      ...(pricing.conditional ? ["", "The most reserves for every branch. The run is charged only for the steps that run."] : []),
-      ...(refusals.length ? ["", "Problems to fix before this can run:", ...refusals.map((x) => `- ${x.message}`)] : []),
-    ];
-    return { ...result, content: [{ type: "text", text: text.join("\n") }] };
+    return sharedExactPriceFigures(result, { computed, estimate, lines, note, money, inAsset, sinksOnly,
+      rateLine: near ? `Rate: 1 NEAR = $${near.nearUsd} (${near.rateSource}, ${near.rateAt})${rateExtrasText(near.rateExtras)}, locked when you ask for a quote; network ${near.network}` : null });
   }
 
   /** XNO amount (9 decimals, half-up) of a USD amount; both in nano-USD. */

@@ -59,12 +59,23 @@ export function ratioDecimal(num, den, decimals = 9) {
   return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
+/**
+ * A refused rate setting, as an error message may repeat it: only when it looks
+ * like a plain number ("3,64", "-1", "1.5"). These values come from the
+ * environment or an env file that also holds keys, and a SIGHUP reload logs the
+ * refusal, so a value pasted on the wrong line (a secret key) is never repeated.
+ */
+const shownSetting = (v) => {
+  const s = String(v);
+  return /^[\d.,\s+-]{1,20}$/.test(s) ? `got ${JSON.stringify(s)}` : "the value given is not repeated here because it is not a plain number";
+};
+
 /** An integer number of basis points, 0..MAX_SPREAD_BPS. */
 export function parseSpreadBps(v) {
   if (v == null || v === "") return 0;
   const s = String(v).trim();
   if (!/^\d{1,5}$/.test(s) || Number(s) > MAX_SPREAD_BPS) {
-    throw new NearError("BAD_RATE", `the swap spread must be a whole number of basis points from 0 to ${MAX_SPREAD_BPS}, got ${JSON.stringify(String(v).slice(0, 32))}`);
+    throw new NearError("BAD_RATE", `the swap spread must be a whole number of basis points from 0 to ${MAX_SPREAD_BPS}; ${shownSetting(v)}`);
   }
   return Number(s);
 }
@@ -80,7 +91,7 @@ export const bpsPercent = (bps) => ratioDecimal(BigInt(bps), 100n, 2);
 function positiveUsd(text, what) {
   let nano;
   try { nano = parseUsdNano(typeof text === "string" ? text.trim() : text); } catch { nano = 0n; }
-  if (nano <= 0n) throw new NearError("BAD_RATE", `the ${what} rate must be a positive decimal, got ${JSON.stringify(String(text).slice(0, 32))}`);
+  if (nano <= 0n) throw new NearError("BAD_RATE", `the ${what} rate must be a positive decimal; ${shownSetting(text)}`);
   return nano;
 }
 

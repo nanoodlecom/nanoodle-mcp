@@ -7,7 +7,9 @@
  * others exist; this module only decides which one answers.
  *
  * Routing, in order:
- *   1. a tool only the composition gate offers (run_noodle, price_noodle, noodle_guide) → composition
+ *   1. a tool only the composition gate offers (run_noodle, price_noodle, noodle_guide) → composition,
+ *      unless the Nano gate sells it too (NANOODLE_CUSTOM_RAILS=nano, its `customTools`) and the
+ *      call says "_pay_with": "nano" or resumes a "pay_" quote                         → Nano
  *   2. _payment_id starting with the composition gate's prefix ("nq_" / "uq_")          → composition
  *   3. _payment_id starting "pay_"                                                      → Nano
  *   4. no _payment_id and "_pay_with" naming the composition rail                       → composition
@@ -50,7 +52,8 @@ const SECOND_ROUTES = {
 
 /**
  * @param {object} o
- * @param {{listTools: Function, callTool: Function}} o.nano  createChargeGate().wrapRegistry(registry)
+ * @param {{listTools: Function, callTool: Function, customTools?: Set<string>}} o.nano  createChargeGate().wrapRegistry(registry);
+ *        `customTools`: the composition gate's tools it sells too (custom graphs sold for Nano)
  * @param {{listTools: Function, callTool: Function, sells: Function, nearOnly: Set<string>}} [o.near]
  *        createNearGate().wrapRegistry(registry)
  * @param {{listTools: Function, callTool: Function, sells: Function, railOnly: Set<string>}} [o.nanusd]
@@ -61,6 +64,8 @@ export function createRailRouter({ nano, near = null, nanusd = null }) {
   const second = near ? SECOND_ROUTES.near(near) : nanusd ? SECOND_ROUTES.nanusd(nanusd) : null;
   if (!second) throw new Error("rail router: provide a composition rail (near or nanusd)");
   const railOnly = second.railOnly;
+  // Custom graphs sold for Nano too (gate.mjs customWorkflows). With none, routing is as it always was.
+  const nanoCustom = nano.customTools instanceof Set ? nano.customTools : new Set();
   const PAY_WITH = new Set(["nano", ...second.payValues]);
   const CLAIM_FIELDS = second.claimFields;
   const payWithList = () => {
@@ -93,6 +98,17 @@ export function createRailRouter({ nano, near = null, nanusd = null }) {
       return { refusal: "USDC payments are not enabled on this server. If you already have a quote, keep its original _payment_id and payment asset. Nothing was charged." };
     }
     if (railOnly.has(name)) {
+      // Sold on both rails: Nano only when the call names it or resumes a Nano quote, so a call
+      // with no selector keeps going where it always went.
+      if (nanoCustom.has(name) && (payWith === "nano" || nanoQuote)) {
+        if ((payWith !== undefined && payWith !== "nano") || hasClaimFields) {
+          const remove = ["_pay_with", ...CLAIM_FIELDS].join(", ").replace(/, ([^,]*)$/, " and $1");
+          return { refusal: nanoQuote
+            ? `payment id ${pid} is a Nano (XNO) quote. Keep the same _payment_id and original workflow arguments; remove ${remove}, then retry. Nothing was consumed.`
+            : `Nano (XNO) requests do not use ${CLAIM_FIELDS.join(" or ")}. For Nano, remove ${CLAIM_FIELDS.join(" and ")} and retry with the same workflow arguments. Nothing was charged.` };
+        }
+        return { gate: "nano", params: stripped };
+      }
       if (payWith === "nano" || nanoQuote) {
         return { refusal: `${name} does not accept Nano (XNO) payments on this server. See the tool schema for supported payment assets. Nothing was charged.` };
       }
@@ -137,8 +153,35 @@ export function createRailRouter({ nano, near = null, nanusd = null }) {
       : ', "nanusd" (NanoUSD on the NanUSD network).'),
   };
 
+  /**
+   * A composition-rail tool the Nano gate sells too: the composition rail's entry (a call with no
+   * selector goes there), with "nano" among its payment assets.
+   */
+  function soldForNanoToo(t) {
+    const props = (t.inputSchema && t.inputSchema.properties) || {};
+    const own = props._pay_with && Array.isArray(props._pay_with.enum) ? props._pay_with : null;
+    const values = [...(own ? own.enum : second.enabledPayValues.slice(0, 1)), "nano"];
+    const quote = t.name === "price_noodle"
+      ? ' Add "_pay_with": "nano" for its figures in Nano (XNO).'
+      : ' It can also be paid in Nano (XNO): add "_pay_with": "nano" for a Nano quote, pay it, then call again with the same arguments plus the quote\'s _payment_id.';
+    return {
+      ...t,
+      description: t.description + quote,
+      inputSchema: {
+        ...t.inputSchema,
+        properties: {
+          ...props,
+          _pay_with: {
+            type: "string", enum: values,
+            description: `Payment asset: ${values.slice(0, -1).map((v) => `"${v}"`).join(", ")} (default ${values[0]}) on this tool's ${second.assetWord(values[0])} rail, or "nano" for Nano (XNO) over x402.`,
+          },
+        },
+      },
+    };
+  }
+
   function listTools() {
-    const nanoList = nano.listTools();
+    const nanoList = nano.listTools().filter((t) => !(railOnly.has(t.name) && nanoCustom.has(t.name)));
     const secondList = second.wrapped.listTools();
     const secondByName = new Map(secondList.map((t) => [t.name, t]));
     const out = nanoList.map((t) => {
@@ -159,7 +202,7 @@ export function createRailRouter({ nano, near = null, nanusd = null }) {
       };
     });
     const have = new Set(out.map((t) => t.name));
-    for (const t of secondList) if (railOnly.has(t.name) && !have.has(t.name)) out.push(t);
+    for (const t of secondList) if (railOnly.has(t.name) && !have.has(t.name)) out.push(nanoCustom.has(t.name) && t.name !== "noodle_guide" ? soldForNanoToo(t) : t);
     return out;
   }
 

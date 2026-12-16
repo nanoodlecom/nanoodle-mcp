@@ -568,11 +568,18 @@ Nano has no payment memo, so each quote's amount carries a few raw of random
 dust — **the amount is the memo**. Quotes expire after 15 minutes; a payment
 that arrives late is bounced straight back, and **a run that fails after
 payment is refunded automatically**. Arguments are validated *before* a quote
-is issued (nobody pays for a typo). `run_noodle` is not sold for Nano: custom
+is issued (nobody pays for a typo). By default `run_noodle` is not sold for Nano: custom
 workflows (composed graphs and share links) are sold for NEAR or USDC on NEAR,
 by servers that run the NEAR rail (such as `https://near.nanoodle.com/mcp`),
 and the Nano server's refusal says so — see
-[Pay with NEAR](#pay-with-near--run-custom-workflows).
+[Pay with NEAR](#pay-with-near--run-custom-workflows). With
+`NANOODLE_CUSTOM_RAILS=nano` the Nano rail sells them too, through the same sale
+core and on the same exact-1 terms as NEAR: the quote is the most the graph's
+models can cost plus 20%, in XNO at the locked rate, plus a tag; a run is charged
+the model cost it actually used plus 20% and the rest comes back; a run that fails
+after some steps ran is charged only those steps' model cost, with no fee, and
+returns what they produced. Saved tools keep the deposit terms above. See
+[Custom workflows paid in Nano](docs/nano-custom-workflows.md).
 
 For unpinned tools, the Nano deposit uses the higher of the catalog forecast
 and the observed cost high-water mark used for pricing. The gate adds 20%,
@@ -1347,6 +1354,7 @@ should send from its key.
 | `--near-max-deposit-usd <n>` | | `2` | Refuse any call whose deposit would exceed this. |
 | | `NEAR_USDC` | off | Set `1` to accept Circle USDC after contract metadata and merchant storage checks. Refunds use the same asset and signing queue. |
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origins allowed on the NEAR listener, for compatibility hostnames. |
+| | `NANOODLE_CUSTOM_RAILS` (also `--env-file`, which wins) | none | Set `nano` to sell custom workflows (`run_noodle`, with `price_noodle` and `noodle_guide`) for Nano too, on exact-1 terms whatever `NANOODLE_SALE_TERMS` says; needs `--charge-usd`. Unset, nothing about the Nano rail changes. An entry left empty in `--env-file` (`NANOODLE_CUSTOM_RAILS=`) turns it off over the environment. Any other value stops the server at startup. Before going back to a release without it, unset it, restart, and run `node scripts/rollback-check.mjs --nano --out <out>` until it exits 0. See [Custom workflows paid in Nano](docs/nano-custom-workflows.md). |
 | | `NANOODLE_SALE_TERMS` (also `--env-file`, which wins) | `deposit-1` | Terms of new NEAR/USDC quotes: `deposit-1` (a failed run is refunded in full) or `exact-1` (charged the model cost actually used plus 20%; a run that fails after some steps ran is charged only those steps' model cost, with no fee, and returns what they produced; a hosted workflow or saved tool returns only its finished outputs, and is refunded in full when none of them holds a model step's work). Each quote keeps its own terms. Any other value stops the server at startup. Before going back to an older release, run `node scripts/rollback-check.mjs --out <out>` (add `--target post-fixes` for a release that already has this release's payment fixes) until it exits 0; a missing ledger is exit 2, not a pass. See [Sale terms](docs/near-payments.md#sale-terms-nanoodle_sale_terms). |
 
 NanoGPT is still paid by your API key or Nano wallet, exactly as in the other
@@ -1371,7 +1379,9 @@ node bin/nanoodle-mcp.mjs --graphs ./noodles --serve 0.0.0.0:8402 --public-url h
 
 Each call is paid in Nano by default, exactly as with `--charge-usd` alone. A saved tool
 the NEAR gate also sells says so in its description and takes `"_pay_with": "near"` for a
-NEAR quote; `run_noodle`, `price_noodle` and `noodle_guide` are NEAR-side tools. A Nano
+NEAR quote; `run_noodle`, `price_noodle` and `noodle_guide` are NEAR-side tools (with
+`NANOODLE_CUSTOM_RAILS=nano` they stay NEAR's by default, and `"_pay_with": "nano"` quotes
+them in Nano instead). A Nano
 payment id starts with `pay_`, a NEAR one with `nq_`, and the server routes the paying
 call by it. The two rails keep separate state and ledgers (`usage.jsonl` and
 `near-usage.jsonl`). `npm run simulate:dual` shows it offline: a tool quoted in Nano, the

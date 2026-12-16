@@ -15,7 +15,7 @@ import { deriveAddress, derivePublicKey, checkAddress, hashBlock } from "nanocur
 import { createProbeFetch } from "../src/probe-http.mjs";
 import { waitForRecentAppStart } from "../src/probe-startup.mjs";
 import { paymentLiabilities, nearLiquidityChecks, nanoLiquidityCheck, paidNearRunFundingRaw, paidNanoRunFundingRaw,
-  marketRunFunding, recentPaidWorkflowFailures, recentExactSaleSignals } from "../src/operational-state.mjs";
+  marketRunFunding, recentPaidWorkflowFailures, recentExactSaleSignals, recentNanoExactSaleSignals } from "../src/operational-state.mjs";
 import { findUnrecordedNanoPayments, nanoWatchDemand, NANO_SCAN_GRACE_MS } from "../src/operational-nano-watch.mjs";
 import { completeAnchoredNanoHistory, NANO_HISTORY_PAGE, NANO_RECEIVABLE_COUNT } from "../src/nano-payment-history.mjs";
 import { base58Encode, base58Decode, createNearRpcPool, loadNearSigner, checkUsdcMerchant, parseNearToYocto, USDC_CONTRACTS } from "../src/near/index.mjs";
@@ -515,6 +515,17 @@ export async function runOperationalCheck(config, deps = {}) {
         ...(estimatorOk ? {} : { code: "near-exact-estimate-exceeded", domains: [] }) });
       checks.push({ stage: "near-exact-failed-partial", ok: exact.payersOverRatio === 0, payers: exact.payersOverRatio,
         ...(exact.payersOverRatio === 0 ? {} : { code: "near-failed-partial-payer-ratio", domains: [] }) });
+    }
+    // The same for custom graphs sold for Nano (NANOODLE_CUSTOM_RAILS=nano): listed only once one was.
+    // A stop because the XNO price fell after the quote is not the estimator's: counted, not failed.
+    const nanoExact = recentNanoExactSaleSignals({ nano }, checkedAt);
+    if (nanoExact.seen) {
+      const estimatorOk = nanoExact.overruns === 0 && nanoExact.limitStops === 0;
+      checks.push({ stage: "nano-exact-estimator", ok: estimatorOk, overruns: nanoExact.overruns, limitStops: nanoExact.limitStops,
+        rateStops: nanoExact.rateStops,
+        ...(estimatorOk ? {} : { code: "nano-exact-estimate-exceeded", domains: [] }) });
+      checks.push({ stage: "nano-exact-failed-partial", ok: nanoExact.payersOverRatio === 0, payers: nanoExact.payersOverRatio,
+        ...(nanoExact.payersOverRatio === 0 ? {} : { code: "nano-failed-partial-payer-ratio", domains: [] }) });
     }
     return { liabilities, near, nano };
   });

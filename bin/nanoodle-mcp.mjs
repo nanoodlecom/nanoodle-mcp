@@ -48,7 +48,7 @@ import { serveMcp } from "../src/server.mjs";
 import { serveHttp } from "../src/http.mjs";
 import { redactUrl } from "../src/redact.mjs";
 // Every reader of --env-file: a value ends at its line's end (CR, LF, CRLF), and only spaces and tabs pad the "=".
-import { envFileEntry, envFileWord, envFileHasEntry } from "../src/env-file.mjs";
+import { envFileEntry, envFileWord, envFileHasEntry, envFileLines } from "../src/env-file.mjs";
 import { startSweeper } from "../src/sweep.mjs";
 import { acquireWriterLocks, canonicalStatePath } from "../src/process-lock.mjs";
 import { createMaintenanceBarrier, maintenanceConfig } from "../src/maintenance.mjs";
@@ -419,6 +419,8 @@ async function main() {
   let nanoWs = nanoWsFlag || process.env.NANO_WS_URL || null;
   // The terms new NEAR/USDC quotes are sold on: the environment, or --env-file, which wins.
   let saleTermsText = process.env.NANOODLE_SALE_TERMS;
+  // The rails besides NEAR that sell custom graphs (run_noodle): the environment, or --env-file, which wins.
+  let customRailsText = process.env.NANOODLE_CUSTOM_RAILS;
   let envText = null;
   if (envFile) {
     try { envText = await readFile(envFile, "utf8"); }
@@ -438,6 +440,11 @@ async function main() {
     if (nearSpreadFlag == null) nearSpreadText = entry("NEAR_SWAP_SPREAD_BPS") ?? nearSpreadText;
     if (nearMode && nearUsdText != null) positive("--near-usd (NEAR_USD)", nearUsdText);
     saleTermsText = entry("NANOODLE_SALE_TERMS") ?? saleTermsText;
+    // The file wins here when it says nothing too: an entry left empty (NANOODLE_CUSTOM_RAILS=) turns
+    // custom graphs off for Nano even when the environment sets them, so the file alone can turn the
+    // flag off (envFileEntry reads an empty entry as none, which would leave the environment's).
+    customRailsText = entry("NANOODLE_CUSTOM_RAILS")
+      ?? (envFileLines(envText).some((line) => /^NANOODLE_CUSTOM_RAILS[ \t]*=[ \t]*(?:""[ \t]*)?$/.test(line)) ? "" : customRailsText);
     if (!fileKey && !fileBackupKey && entry("NANO_SEED") === undefined && entry("NANO_PRIVATE_KEY") === undefined && !(nearMode && envFileHasEntry(envText, "NEAR_PRIVATE_KEY"))) {
       console.error(`--env-file: no NanoGPT API key or wallet credential entry in ${envFile}`);
       process.exit(1);
@@ -457,6 +464,17 @@ async function main() {
     try { saleTerms = saleTermsSetting(saleTermsText); }
     catch (e) { console.error("nanoodle-mcp: " + e.message); process.exit(1); }
   }
+  // NANOODLE_CUSTOM_RAILS=nano (src/sale/terms.mjs customRailsSetting): the Nano rail sells custom
+  // graphs too, through the same sale core as NEAR. Unset, nothing about the Nano rail changes.
+  // A value that names no rail stops the server here, as a bad NANOODLE_SALE_TERMS does.
+  let customRails = new Set();
+  if (customRailsText != null && customRailsText !== "") {
+    const { customRailsSetting } = await import("../src/sale/terms.mjs");
+    try { customRails = customRailsSetting(customRailsText); }
+    catch (e) { console.error("nanoodle-mcp: " + e.message); process.exit(1); }
+    if (chargeUsd == null) console.error("nanoodle-mcp: NANOODLE_CUSTOM_RAILS=nano has no effect without the Nano rail (--charge-usd)");
+  }
+  const nanoSellsCustom = customRails.has("nano") && chargeUsd != null;
 
   const resolvedOut = resolve(outDir || "./nanoodle-out");
   const maintenance = serveSpec === null ? null : createMaintenanceBarrier(maintenanceConfig());
@@ -690,7 +708,8 @@ async function main() {
     console.error(`nanoodle-mcp ${pkg.version}: serving ${registry.tools.length} tool(s) from ${dirList}`);
     for (const t of registry.tools) console.error(`  - ${t.name} (${label(t)}): ${t.description}`);
     if (nearMode) {
-      console.error("  - run_noodle: custom workflows enabled (NEAR-paid, allowlisted nodes); price_noodle and noodle_guide are free");
+      console.error("  - run_noodle: custom workflows enabled (NEAR-paid" + (nanoSellsCustom ? " and Nano-paid (NANOODLE_CUSTOM_RAILS=nano)" : "") +
+        ", allowlisted nodes); price_noodle and noodle_guide are free");
     } else if (serveSpec === null) {
       console.error("  - run_noodle: runs any nanoodle share link or custom graph on the fly (always available)");
     } else if (chargeUsd == null && allowUnsafeGraphs) {
@@ -700,6 +719,8 @@ async function main() {
         "Use it only on a trusted network, never on the open internet or behind a public proxy.");
     } else if (chargeUsd == null) {
       console.error("  - run_noodle: runs share links and custom graphs that pass the paid-server safety checks (allowlisted nodes, no local files, no short links)");
+    } else if (nanoSellsCustom) {
+      console.error("  - run_noodle: custom workflows sold for Nano on exact-1 terms (NANOODLE_CUSTOM_RAILS=nano, allowlisted nodes); price_noodle and noodle_guide are free");
     } else {
       console.error("  - run_noodle: not sold for Nano — custom workflows are sold on the NEAR / USDC rail (--near-merchant)");
     }
@@ -825,6 +846,15 @@ async function main() {
         verifyPaymentReads: guardedFunding,
         log: (line) => console.error("nanoodle-mcp: " + line),
         usage: usageLog, maintenance,
+        // Custom graphs for Nano (NANOODLE_CUSTOM_RAILS=nano): priced from the registry's catalogs; the
+        // wallet's invoices are the meter's evidence when it pays the model provider.
+        ...(nanoSellsCustom && {
+          customWorkflows: true, catalogBase,
+          fundDebited: !apiKey ? wallet.ops.fundingDebited ?? null : null,
+          fundOverBudget: !apiKey ? wallet.ops.fundingOverBudget ?? null : null,
+          // A step refused only because the XNO price fell since the quote: said as that, not as our estimate.
+          fundRateMoved: !apiKey ? wallet.ops.fundingRateMoved ?? null : null,
+        }),
       });
       fundingSources?.registerNano(gate.fundingLiabilitiesRaw, gate.nanoTransferClaims);
       if (maintenance) await maintenance.recover(() => gate.resume());
@@ -843,8 +873,16 @@ async function main() {
         "The amount paid is a DEPOSIT: the real price is the run's actual metered model cost + 20% (the markup goes to the " +
         "workflow's author when its graph names a payout address, and to the operator when it does not), and the difference " +
         "is sent back to the paying wallet as change after the run. " +
-        "Quotes expire after 15 minutes. If a run fails after payment, the whole payment is refunded automatically.";
+        "Quotes expire after 15 minutes. If a run fails after payment, the whole payment is refunded automatically." +
+        // Custom graphs (NANOODLE_CUSTOM_RAILS=nano) are sold on exact-1 terms: their own failure terms.
+        (nanoSellsCustom
+          ? " Custom workflows are sold here too: run_noodle runs a graph you compose (design it with noodle_guide, price it free with " +
+            "price_noodle). Its quote is the most the run can cost plus 20%; you pay the model cost it actually uses plus 20% and the rest " +
+            "comes back after the run. If such a run fails after some steps ran, you pay only those steps' model cost, with no fee, and " +
+            "receive what they produced; if nothing ran, the whole payment is refunded."
+          : "");
       instructions = nanoInstructions;
+      if (nanoSellsCustom) console.error("nanoodle-mcp: custom workflows (run_noodle) are sold for Nano too, on exact-1 terms (NANOODLE_CUSTOM_RAILS=nano)");
       if (near) {
         // Both rails on one server: a small router sends each call to the gate that issued (or will issue) its quote.
         const { createRailRouter } = await import("../src/rail-router.mjs");
@@ -855,7 +893,9 @@ async function main() {
           "NANO (default): " + nanoInstructions.replace(/^Every tool on this server is paid per call in Nano \(XNO\) — no account or API key needed\. /, "") +
           " NEAR: " + near.instructions +
           ` A saved tool whose description says it can be paid in NEAR takes "_pay_with": "near" for a NEAR quote; ` +
-          "run_noodle (custom workflows), price_noodle and noodle_guide are NEAR-side tools. " +
+          (nanoSellsCustom
+            ? 'run_noodle (custom workflows), price_noodle and noodle_guide go to NEAR unless the call adds "_pay_with": "nano" (or resumes a pay_ id). '
+            : "run_noodle (custom workflows), price_noodle and noodle_guide are NEAR-side tools. ") +
           "A Nano payment id starts with pay_, a NEAR one with nq_; pass the id back unchanged.";
         paymentNote = near.paymentNote;
         usagePath = join(resolvedOut, "usage.jsonl");

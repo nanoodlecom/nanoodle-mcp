@@ -864,7 +864,8 @@ already issued.
   finished model step's work went into: a final output no such step feeds (a fixed text, or
   a join of a label and the caller's own input) finishes in every run and does not count.
   When none does, it is refunded in full (`run_failed`), and the operator absorbs the model
-  cost of the steps that ran, at least the meter's figure, which the record keeps as
+  cost of the steps that ran, about the meter's figure (a step stopped mid-call counts at
+  the most it can cost, so the provider may have billed less), which the record keeps as
   `absorbed` (with `limitHit` when the quote's limit stopped the run). That includes a run
   the quote's limit stopped before any output finished, after a step cost more than its
   price line: the operator pays the whole model cost, and the `near-exact-estimator` check
@@ -878,7 +879,9 @@ already issued.
   For a hosted workflow or saved tool it shows only the step that failed and the provider's
   HTTP status ("run failed at "Critic" (HTTP 400)"), never the error's own text, which can
   quote the request (and so a hidden prompt or a private step's output); the operator's log
-  keeps the text. On `deposit-1` the `Details:` line is unchanged: it still carries the
+  keeps the text. A run this server stopped says so in its own words: "stopped at this
+  server's time limit while "Slow" was running", or "stopped before "Final" at this quote's
+  limit" for a step the quote's limit kept from being sent. On `deposit-1` the `Details:` line is unchanged: it still carries the
   provider's error text, for these workflows too.
 
   What a provider failure costs depends on how this server pays NanoGPT. Through an API
@@ -1333,7 +1336,7 @@ Quote record:
 | `outcome` | string \| null | `succeeded`, `run_failed`, `failed_partial` (exact-1 only: status `failed`, the model cost of the steps that ran charged with no fee, the rest refunded), `wrong_amount`, `late_payment`, `interrupted` or `abandoned`. |
 | `terms` | string (optional) | `exact-1` on a quote sold on those terms (with `capYocto`, `floorYocto` and the priced `items`); absent on a `deposit-1` quote. See [Sale terms](#sale-terms-nanoodle_sale_terms). |
 | `partial` | object (optional) | A `failed_partial` quote: `{ count, resultRef }`, how many steps' outputs were delivered and the result file holding their text (as for a success, 24 hours); for a hosted workflow or saved tool also `outputs`, the ids of the finished outputs it returned. |
-| `absorbed` | object (optional) | An `exact-1` hosted workflow or saved tool that failed with none of its finished outputs, refunded in full (`run_failed`): `{ meteredUsd, reportedUsd?, limitHit? }`, the model cost of the steps that ran by the meter (the operator's, at least this), the provider's reported total when known, and the step the quote's limit stopped (`{ nodeId }`). Read only by the operator's checks; older releases ignore it. |
+| `absorbed` | object (optional) | An `exact-1` hosted workflow or saved tool that failed with none of its finished outputs, refunded in full (`run_failed`): `{ meteredUsd, reportedUsd?, limitHit? }`, the model cost of the steps that ran by the meter (about what the operator pays: a step stopped mid-call counts at the most it can cost), the provider's reported total when known, and the step the quote's limit stopped (`{ nodeId }`). Read only by the operator's checks; older releases ignore it. |
 | `finishedAt` | number \| null | When the quote reached a final status. |
 | `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. An `exact-1` settlement adds `terms`, `meteredUsd` (the metered model cost), `capped` and `nodes`, one `[nodeId, nano-USD charged, basis, error code, HTTP status]` per priced step (the basis is a one-letter code from `src/sale/meter.mjs`; the error code only when the step failed, the status only for a provider server error), and a `failed_partial` one adds `kind: "failed_partial"`, plus `limitHit: { nodeId }` when the quote's limit stopped the run. |
 | `notStarted` | `true` (optional) | Set on a `run_failed` quote whose paid call was refused while it was being prepared, before any model ran. |
