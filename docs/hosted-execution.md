@@ -37,8 +37,24 @@ scope it is called in. Inside the scope that timed out it writes nothing. A
 fresh `withHostedRun` scope, opened outside any other, gives it a deadline of
 its own. Outside any scope it has none. Its files are named like any output
 and are never removed by the call's failure cleanup; the `--out-ttl` sweep
-removes them. No rail calls salvage yet, so a failed run is still refunded
-and answered on every rail exactly as described below, with no partial output.
+removes them.
+
+Only exact-1 sales (`NANOODLE_SALE_TERMS=exact-1`, on NEAR and USDC) call
+salvage, when a paid run fails after billable steps ran
+(src/sale/workflow-sale.mjs). A caller's own `run_noodle` graph gets the output
+of every finished step. A workflow whose recipe is not the caller's, a
+creator-hosted workflow (`run_workflow`) or an operator's saved tool
+(`--graphs`), gets only its finished final outputs; its other steps stay
+private, and its failure details name only the step that failed and the
+provider's HTTP status (a provider's error text can quote the request). An
+output counts only when a finished model step's work went into it; a fixed text
+or the caller's own input passed through does not. If at least one output comes
+back, the caller pays the model cost of the steps that ran, with no service fee
+and no creator payout. If none does, the run is refunded in full and the
+operator absorbs the model cost, which the record keeps as `absorbed`. The
+quote says which before payment. Every other sale (deposit-1 terms, the Nano rail,
+the market) still refunds a failed run in full and answers it exactly as
+described below, with no partial output.
 
 The existing failure path refunds a direct customer's hosted deposit. Replaying
 that failed payment returns the stored outcome without paying another provider

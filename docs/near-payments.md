@@ -756,7 +756,10 @@ nothing is labelled settled that is not:
    basis is "paid from the operator's NanoGPT balance" and `xno` is `null`. A run billed
    at the estimate still shows what NanoGPT reported here, not the estimate: when some
    calls reported no price the figure is a lower bound (`lowerBound: true`, "at least
-   $X"). When the cost is not known (a failed or interrupted run, or a provider that
+   $X"). On `exact-1` through an API key, a step the provider failed with a server error
+   (HTTP 5xx) may have been billed without a price, so the figure is a lower bound for that
+   reason too (`lowerBoundWhy: "failed_at_provider"`, or `"unpriced_and_failed_at_provider"`
+   with both). When the cost is not known (a failed or interrupted run, or a provider that
    reported nothing) the status is `unknown` and `usd` is `null`, never zero; when
    nothing ran it is `none`.
 3. **refund**: the NEAR refund with its status (`sent`, `pending`, `none`,
@@ -781,9 +784,21 @@ The line adds ", capped at the deposit", "+ $U of change below the minimum refun
 `none` (nothing to return) or `failed_permanent` (retries exhausted; contact the operator
 with the payment id). A failed, rejected or interrupted call is returned with `isError: true`
 and the same `receipt`. `outcome` is `succeeded`, `run_failed` (whole deposit refunded),
+`failed_partial` (exact-1 quotes only: the run failed after some steps ran; their model cost
+is charged with no fee, their outputs come before the receipt (a hosted workflow's or
+saved tool's finished outputs only, named; see [Sale terms](#sale-terms-nanoodle_sale_terms)), the rest is refunded, and
+`receipt.settlement` lists each step's cost and basis, with `httpStatus` on a step the
+provider failed with a server error, and `partial: { count, expiresAt }`; the step sentences
+before the receipt explain every step, so the receipt text does not repeat why a step was
+charged the most it can cost; when the steps' model cost is more than the quote allows, the
+charge is capped there, and the first line and the step sentences say what is paid of it;
+a model cost above the most the quote said the graph's models can cost is called the
+estimate's error, as a success's answer calls it),
 `wrong_amount` (no run; everything you sent was refunded), `late_payment` (no run; refunded),
 `interrupted` (the server restarted during the run; whole deposit refunded), or `abandoned`
 (the paid call did not come before its run deadline; no run, whole deposit refunded).
+An `exact-1` receipt calls the payment what was sent, not a deposit ("Paid 0.026 NEAR"), and
+a full refund "everything you sent".
 A transaction presented with `_payment_tx` that the quote did not use is reported beside the
 quote's own answer in `structuredContent.unusedPayment` and in the text.
 
@@ -809,6 +824,121 @@ either rail per call (see [One server, both rails](#one-server-both-rails)).
 | `--near-max-deposit-usd <n>` | | `2` | Refuse any call whose deposit would exceed this. |
 | | `NEAR_USDC` | off | Set `1` to accept verified Circle USDC, with token refunds. |
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origin aliases for the NEAR listener. |
+| | `NANOODLE_SALE_TERMS` (also read from `--env-file`, which wins) | `deposit-1` | The terms new NEAR and USDC quotes are sold on: `deposit-1` or `exact-1` (see [Sale terms](#sale-terms-nanoodle_sale_terms)). Read at startup; a restart applies a change. Unset or empty is `deposit-1`; an empty `NANOODLE_SALE_TERMS=` entry in the file counts as no entry, so a later entry, or else the environment's value, applies; the line after it is never read as its value, whether the file ends its lines with LF, CRLF or CR, or with a vertical tab, form feed, NEL or Unicode line or paragraph separator. Any other value stops the server at startup, before any RPC, also when the Nano rail runs beside NEAR; the message repeats the value only when it is a plain word, as an env file also holds keys. |
+
+### Sale terms (`NANOODLE_SALE_TERMS`)
+
+Every quote is settled on the terms it was sold on, which its record keeps; the
+setting only decides the terms of new quotes, so changing it never changes a quote
+already issued.
+
+- **`deposit-1`** (the default, and every quote written before this setting existed):
+  the deposit is the estimate plus headroom, a run is charged its actual model cost
+  plus 20% (never more than the deposit), and **a run that fails is refunded in full**,
+  with nothing delivered. This document describes these terms unless it says otherwise.
+- **`exact-1`**: the request is the most the graph's models can cost plus 20%, and a
+  success is charged the model cost each step actually used plus 20%. **A run that fails
+  after some steps ran** is settled `failed_partial`: the caller pays only the model cost
+  of the steps that ran, **with no service fee and no creator payout**, receives what
+  those steps produced, and the rest comes back (refund reason `run_failed`). The answer
+  says which step failed and why, what each step cost, and what was charged and
+  returned; repeating the call with the same `_payment_id` within 24 hours shows it
+  again. A step the provider refused or failed (from a Nano wallet, only one whose
+  payment had not yet left; see below), a step whose request never left, a step this
+  server could not pay the provider for, a step that never started and a finished step
+  whose output could not be saved cost nothing. A run whose steps cost nothing, a restart
+  mid-run, and a result this server could not save are still refunded in full. A run stopped at the quote's limit (an
+  estimate that was too low, which is ours to own) is charged what the finished steps
+  cost, at most the quote's maximum, with no fee. The first line of a full refund says
+  first that nothing is charged; from a Nano wallet it then says what happened at the
+  provider, without the `deposit-1` words ("The full deposit is being returned"). A
+  provider invoice the run's own budget refused is said as the quote's limit, never as a
+  payment that did not complete.
+
+  A workflow whose recipe is not the caller's keeps its steps private when it fails: a
+  creator-hosted workflow (`run_workflow`) or an operator's saved tool (any tool but
+  `run_noodle`). Such a failed run returns only the workflow's finished final outputs,
+  named in the answer and the receipt (`receipt.settlement.deliver: "sinks"`, and
+  `partial.outputs` lists them), and never what its other steps produced. It is settled
+  `failed_partial` as above only when at least one finished output comes back that a
+  finished model step's work went into: a final output no such step feeds (a fixed text, or
+  a join of a label and the caller's own input) finishes in every run and does not count.
+  When none does, it is refunded in full (`run_failed`), and the operator absorbs the model
+  cost of the steps that ran, at least the meter's figure, which the record keeps as
+  `absorbed` (with `limitHit` when the quote's limit stopped the run). That includes a run
+  the quote's limit stopped before any output finished, after a step cost more than its
+  price line: the operator pays the whole model cost, and the `near-exact-estimator` check
+  (`near-exact-estimate-exceeded`, see [NEAR monitoring](near-monitoring.md)) counts it as a limit stop. The
+  first line says that none of the workflow's outputs came back and nothing is charged. Its quote says this before payment, in its own sentence and in
+  `price.onFailure` ("model cost of the steps that ran, no fee, only when at least one
+  finished output is returned; otherwise a full refund"); a `run_noodle` quote says "model
+  cost of finished steps, no fee", and `price_workflow` says what its `run_workflow` will.
+  On these terms a failure's `Details:` line shows a URL only as its host ("https://host/…"),
+  so a provider's media address is never handed to the caller; the operator's log keeps it.
+  For a hosted workflow or saved tool it shows only the step that failed and the provider's
+  HTTP status ("run failed at "Critic" (HTTP 400)"), never the error's own text, which can
+  quote the request (and so a hidden prompt or a private step's output); the operator's log
+  keeps the text. On `deposit-1` the `Details:` line is unchanged: it still carries the
+  provider's error text, for these workflows too.
+
+  What a provider failure costs depends on how this server pays NanoGPT. Through an API
+  key, a step the provider answers with an HTTP error costs the caller nothing, even when
+  the provider billed the work and then failed with a server error (5xx): the operator
+  absorbs that bill, as it absorbs every failed run's cost on `deposit-1`. The answer says
+  the step "failed at the provider (HTTP 5xx)", and the receipt's Leg 2 says "at least",
+  as the provider's own figure leaves that bill out. From a Nano wallet, NanoGPT is paid
+  per request before it answers, so a step whose payment had already left the wallet when
+  the provider failed it is charged the most it can cost, and the answer says the provider
+  failed it after the request was paid for. A step the provider refused before its payment
+  left costs nothing in both modes. So does a step whose payment this server's own wallet
+  could not send (a Nano RPC or work-server outage, or a send that failed part way): a
+  payment is charged unless the wallet's send reported a failure, and if a send that
+  reported a failure had in fact gone out, the operator absorbs it. The answer says the step "could
+  not be paid for by this server".
+
+The first `exact-1` quote marks the ledger (`meta.saleTermsSeen: "exact-1"`). Before running
+an older release over this `--out` directory, set `NANOODLE_SALE_TERMS=deposit-1`, restart,
+and run `node scripts/rollback-check.mjs --out <out> --target <target>` until it exits 0.
+It only reads the ledger. For `pre-fixes`, every new quote this release issues is one the
+older release cannot serve, so stop new quotes too ([Maintenance admission and
+draining](maintenance.md)) and let the open ones finish. Pick the target by the release you
+roll back to:
+
+| `--target` | Rolling back to | Refuses (exit 1) while |
+|---|---|---|
+| `pre-fixes` (the default) | 4cfe6b6 or older: a release from before this release's payment fixes | any quote of any terms is pending, paid or running, owed a refund or its change, or has a refund queued or signed but not sent; and everything `post-fixes` refuses |
+| `post-fixes` | a release with those fixes that does not yet settle `failed_partial` | any `exact-1` record (or one naming terms the check does not know) is pending, paid or running, owed a refund or its change, has a refund not yet sent, or is a `failed_partial` whose outputs can still be replayed (24 hours, or longer if its stored outputs are kept longer) |
+
+Exit 0 means the ledger is clear for that target, 1 that it is not yet (the reasons and up to
+20 quote ids each are printed; `--json` prints the same as JSON), and 2 that the ledger could
+not be read, including one whose shape the server's own loader refuses (`quotes`, `consumedTx`
+or `refunds` missing or not a plain object, a list included; `payouts` or `meta` present and
+not one; no `network` or `merchant`): no
+release would open it. A ledger that is not there is exit 2 too, never a pass: a mistyped `--out` or
+`--state` would otherwise clear a rollback while the real ledger holds open quotes. Pass
+`--allow-missing` only for a server that never ran NEAR. A record the check cannot read
+with certainty counts as open, never as clear: a quote entry that is not a record (for
+every target), a status this server does not write (such as `Paid`), a `refundId` whose
+refund record is missing (refund records are never pruned) or belongs to another payment,
+a settlement on other terms than its record's (a settlement saying `exact-1` on a record
+that does not, which also counts as `exact-1`), or a `failed_partial` whose `finishedAt`
+or stored outputs' expiry is not whole epoch milliseconds (text, or seconds, which would
+read as a time long past). The server never writes those; a hand-edited or damaged ledger can, and then
+the record needs an operator's look before any rollback.
+
+Why each target needs this:
+
+- **4cfe6b6 or older** cannot read the argument binding this release writes into every
+  NEAR quote, `deposit-1` included. It answers every call and every replay of such a quote
+  with "payment … was issued for a different call" and never runs, charges or refunds it.
+  A paid quote then stays `paid` with no deadline (if its watcher saw the transfer), or is
+  pruned some hours after it expires with nobody refunding it. A paid `exact-1` record
+  stays `paid` the same way.
+- **A release with the fixes but without `failed_partial`** reads an `exact-1` record as
+  `deposit-1` terms. It still sends a recorded settlement's refund amount, never more and
+  never twice, but it marks a failed run that stopped after its settlement was recorded
+  and before its refund as succeeded, replays a `failed_partial` run without its outputs,
+  and on USDC words that replay as "Nothing was charged" although the steps that ran were.
 
 NanoGPT is paid exactly as it is today, with the operator's `NANOGPT_API_KEY` or Nano wallet.
 NEAR mode changes only how callers pay the operator.
@@ -1200,9 +1330,12 @@ Quote record:
 | `matchedByAmount` | boolean (optional) | The watcher matched the payment by its amount; its holder may still replace it before the run (see [Transfers no quote can use](#transfers-no-quote-can-use)). |
 | `contestedBy` | string \| null (optional) | A matched payment that someone presented with this other payment id. The quote's own exact transfer, presented or seen by the watcher, replaces it before the run. |
 | `runBy` | number (ms) (optional) | Run deadline of a paid quote: when it was paid or when it expired, whichever is later, plus the paid run window. A quote paid before this field existed uses `expiresAt` plus the window. |
-| `outcome` | string \| null | `succeeded`, `run_failed`, `wrong_amount`, `late_payment`, `interrupted` or `abandoned`. |
+| `outcome` | string \| null | `succeeded`, `run_failed`, `failed_partial` (exact-1 only: status `failed`, the model cost of the steps that ran charged with no fee, the rest refunded), `wrong_amount`, `late_payment`, `interrupted` or `abandoned`. |
+| `terms` | string (optional) | `exact-1` on a quote sold on those terms (with `capYocto`, `floorYocto` and the priced `items`); absent on a `deposit-1` quote. See [Sale terms](#sale-terms-nanoodle_sale_terms). |
+| `partial` | object (optional) | A `failed_partial` quote: `{ count, resultRef }`, how many steps' outputs were delivered and the result file holding their text (as for a success, 24 hours); for a hosted workflow or saved tool also `outputs`, the ids of the finished outputs it returned. |
+| `absorbed` | object (optional) | An `exact-1` hosted workflow or saved tool that failed with none of its finished outputs, refunded in full (`run_failed`): `{ meteredUsd, reportedUsd?, limitHit? }`, the model cost of the steps that ran by the meter (the operator's, at least this), the provider's reported total when known, and the step the quote's limit stopped (`{ nodeId }`). Read only by the operator's checks; older releases ignore it. |
 | `finishedAt` | number \| null | When the quote reached a final status. |
-| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. |
+| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. An `exact-1` settlement adds `terms`, `meteredUsd` (the metered model cost), `capped` and `nodes`, one `[nodeId, nano-USD charged, basis, error code, HTTP status]` per priced step (the basis is a one-letter code from `src/sale/meter.mjs`; the error code only when the step failed, the status only for a provider server error), and a `failed_partial` one adds `kind: "failed_partial"`, plus `limitHit: { nodeId }` when the quote's limit stopped the run. |
 | `notStarted` | `true` (optional) | Set on a `run_failed` quote whose paid call was refused while it was being prepared, before any model ran. |
 | `refundId` | string \| null | Links to the refund record. |
 | `workflow` | object (optional) | Completed execution graph for the payment page. Includes steps, links and status. Workflow input values and provider output stay out of the graph. |
@@ -1237,7 +1370,15 @@ Rules that make restarts safe:
   model run at most and never runs anything twice. If its settlement was already written
   (the run finished, the server stopped before the refund was recorded), it is settled
   instead and only the change is refunded.
-- A `failed` or `rejected` quote found at startup without a refund record gets one.
+- **An exact-1 run that fails after billable steps ran is written in three steps:** its
+  settlement (`kind: "failed_partial"`) and partial-output reference while the quote is
+  still `running`, then the refund of the rest (`settlement.refundYocto`, reason
+  `run_failed`), then `failed` / `failed_partial` with the refund reference. A restart,
+  the recovery pass or the caller's next call finishes whichever steps are missing,
+  sending that refund once; it never marks the run `succeeded` and never refunds the
+  whole deposit. A stop before the first write is `interrupted` and refunded in full.
+- A `failed` or `rejected` quote found at startup without a refund record gets one (the
+  settlement's refund when it has a settlement, else the whole deposit).
 - **A paid quote is never run after its `runBy` deadline.** At startup, once a minute
   while serving, and when its call finally arrives, it moves to `failed` with outcome
   `abandoned` and its whole deposit is refunded once.

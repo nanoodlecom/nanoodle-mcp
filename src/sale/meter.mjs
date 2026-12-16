@@ -16,6 +16,12 @@
 //     That holds only while every invoice the run drew is tied to a step: an
 //     invoice the engine never saw (the API-key backup pays a provider quote
 //     inside the fetch) could be any step's, so then no step is "not billed".
+//     An invoice leaves when the wallet's send returns. The run's budget is
+//     debited before the send, so a debit alone is not evidence: a send that
+//     failed (a Nano RPC or work-server outage) reached no provider, and the
+//     step whose own payment this server could not make is not billed either.
+//     If a send that reported a failure had in fact gone out, that is this
+//     server's fault, and the operator absorbs it.
 //   - a provider error code means nothing was generated, unless the step's own
 //     invoice was paid first (a payment that could not be redeemed): then the
 //     money left and the step is charged as if it ran.
@@ -35,8 +41,15 @@
 //   b bound               billed with no reported cost, or with one that may cover only some
 //                         of its calls: charged its line
 //   p provider_refunded   the provider failed the job, and refunds failed jobs
-//   h provider_refused    the provider answered with an HTTP error: nothing was generated
-//   w not_billed          wallet mode: no invoice for it left the wallet
+//   h provider_refused    the provider answered the step's request with an HTTP error: nothing
+//                         was generated (not when it had already accepted the job and given it
+//                         an id: an error on a later status poll leaves the job billable). A
+//                         server error (HTTP 5xx) keeps its status with the step: the caller
+//                         still pays nothing for it, but a provider paid through an API key may
+//                         have done and billed the work before it failed, which the operator
+//                         absorbs, so the receipt calls the provider's own figure a lower bound
+//   w not_billed          wallet mode: no invoice for it left the wallet (with the engine's code
+//                         x402: its own payment failed here, before the wallet's send went out)
 //   s not_sent            its call never left this server: refused here before it was sent
 //                         (the quote's request limits, the spend limit), or no provider
 //                         request left for it at all (it failed before sending one)
@@ -53,8 +66,23 @@ export const BASIS = Object.freeze({
 
 /** Engine error codes for a provider that answered with an HTTP error, a refused payment, or a block. */
 const PROVIDER_REFUSED = new Set(["http", "auth", "funds", "blocked", "x402"]);
+/** The same codes, for the sentences that say a step failed at the provider (src/sale/words.mjs). */
+export const PROVIDER_ERROR_CODES = PROVIDER_REFUSED;
+
+/**
+ * The HTTP status of a provider's server error (5xx) on a step's own request, or null. The engine
+ * keeps it on the error when the step paid an invoice, and otherwise in its message, which for code
+ * "http" starts "<status>: " (nanoodle client.mjs httpError).
+ */
+function serverErrorStatus(err) {
+  if (err?.code !== "http") return null;
+  const status = Number.isSafeInteger(err.status) ? err.status : Number(/^([0-9]{3}): /.exec(String(err.message ?? ""))?.[1]);
+  return status >= 500 && status <= 599 ? status : null;
+}
 /** A wallet payment whose callback returned: the transfer went out. */
 const PAID = "callback-returned";
+/** A wallet payment whose callback threw: in wallet mode, this server's send did not go out (see above). */
+const SEND_FAILED = "callback-failed";
 /** Codes this server gives a call it refused before sending (custom-workflow.mjs guardPricedRequests, provider-costs.mjs). */
 export const NOT_SENT_CODES = new Set(["REQUEST_EXCEEDS_QUOTE", "SPEND_LIMIT_REACHED"]);
 
@@ -65,17 +93,24 @@ export const NOT_SENT_CODES = new Set(["REQUEST_EXCEEDS_QUOTE", "SPEND_LIMIT_REA
  * @param {Array<{nodeId, usdNano: bigint}>} o.quoted  the record's lines
  * @param {Array<{nodeId, usdNano: bigint}>|null} [o.fresh]  the same graph priced now
  * @param {Set<string>|null} [o.debited]  wallet mode: provider invoice ids debited to the run's budget
- *   (run-funding.mjs debited(): they may have left the wallet); null when the provider is paid
- *   otherwise (or this is not known), which turns the not_billed rule off
+ *   (run-funding.mjs debited(): authorized, so they may have left the wallet; one whose payment
+ *   callback then failed did not); null when the provider is paid otherwise (or this is not
+ *   known), which turns the not_billed rule off
  * @param {number|null} [o.requestsSent]  provider requests that left this server during the run
  *   (custom-workflow.mjs guardPricedRequests); null when they were not counted
  * @param {Map<string, number>|null} [o.calls]  billed calls each step was priced for
  *   (callsPerStep of the run's pricing.requestLimits); a step not in it makes one
  * @param {Set<string>|null} [o.undelivered]  finished nodes whose output could not be saved here
  * @param {object} [o.graph]  the run's graph, for node types ({ nodes: [{ id, type }] })
- * @returns {{ meteredNano: bigint, nodes: Array<{ nodeId, usdNano: bigint, basis: string, code?: string }>, limitHit: { nodeId } | null }}
+ * @param {Set<string>|null} [o.overBudget]  wallet mode: provider invoice ids the run's budget refused because
+ *   they would have passed it (run-funding.mjs overBudget()); the run stopped at its quote's limit
+ * @returns {{ meteredNano: bigint, nodes: Array<{ nodeId, usdNano: bigint, basis: string, code?: string, status?: number }>, limitHit: { nodeId } | null }}
+ *   status: the HTTP status of a provider server error (5xx) the step failed with
+ *   limitHit: the step the run was stopped before because its model costs reached the quote's limit (the
+ *   api_key spend meter's SPEND_LIMIT_REACHED, or a wallet invoice the budget refused). Its nodeId is null
+ *   when the refused invoice is not tied to a step (the API-key backup pays inside the fetch).
  */
-export function meterRun({ runResult, quoted, fresh = null, debited = null, requestsSent = null, calls = null, undelivered = null, graph = null }) {
+export function meterRun({ runResult, quoted, fresh = null, debited = null, requestsSent = null, calls = null, undelivered = null, graph = null, overBudget = null }) {
   const records = runResult && typeof runResult.nodes === "object" && runResult.nodes ? runResult.nodes : {};
   const errors = Array.isArray(runResult?.errors) ? runResult.errors : [];
   const payments = Array.isArray(runResult?.payments) ? runResult.payments : [];
@@ -89,15 +124,25 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
     if (q == null) return f ?? 0n;
     return f != null && f < q ? f : q;
   };
-  const codeOf = (id) => errors.find((e) => e && e.nodeId != null && key(e.nodeId) === id && e.code)?.code ?? null;
+  const errorOf = (id) => errors.find((e) => e && e.nodeId != null && key(e.nodeId) === id && e.code) ?? null;
+  const codeOf = (id) => errorOf(id)?.code ?? null;
   const paymentsOf = (id) => payments.filter((p) => p && p.nodeId != null && key(p.nodeId) === id);
   const wallet = debited instanceof Set;
   // Every invoice the run drew is tied to a step, or "not billed" cannot be told from "billed by another way".
   const attributed = new Set(payments.map((p) => p?.paymentId));
   const allAttributed = wallet && [...debited].every((id) => attributed.has(id));
-  const walletUnbilled = (id) => allAttributed && !paymentsOf(id).some((p) => debited.has(p.paymentId));
-  // The step's own invoice was paid (or, with no wallet evidence, its callback ran): money left for it.
-  const invoicePaid = (id) => paymentsOf(id).some((p) => (wallet ? debited.has(p.paymentId) : p.status === "callback-failed") || p.status === PAID);
+  // Money left for this payment. Wallet mode: its send returned, or it is debited and still in flight
+  // (it may yet go out); one whose send failed did not. With no wallet evidence, a callback that ran
+  // at all may have sent it.
+  const left = (p) => p.status === PAID || (wallet ? debited.has(p.paymentId) && p.status !== SEND_FAILED : p.status === SEND_FAILED);
+  const walletUnbilled = (id) => allAttributed && !paymentsOf(id).some(left);
+  // The step's own invoice was paid: money left for it.
+  const invoicePaid = (id) => paymentsOf(id).some(left);
+  // Wallet mode: the run's budget authorized the step's own payment and the wallet's send then failed,
+  // and none of its payments left. (A payment refused before the debit, at the quote's limit or for
+  // want of funds, was never debited: those keep their own rules below.)
+  const unpaidHere = (id) => wallet && !invoicePaid(id)
+    && paymentsOf(id).some((p) => p.status === SEND_FAILED && debited.has(p.paymentId));
   // Steps that certainly sent a provider request: a reported price, a provider job id, an invoice.
   const sender = (id, rec) => reportedNano(rec?.costUsd) != null || rec?.runId != null || paymentsOf(id).length > 0;
   const senders = new Set(Object.entries(records).filter(([id, rec]) => rec?.started && sender(id, rec)).map(([id]) => id));
@@ -121,9 +166,11 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
     const type = typeOf.get(nodeId) ?? null;
     const spec = type ? NODE_TYPES[type] : null;
     const code = rec ? codeOf(nodeId) : null;
-    if (code === "SPEND_LIMIT_REACHED" && !limitHit) limitHit = { nodeId };
+    const status = rec ? serverErrorStatus(errorOf(nodeId)) : null;
+    const refusedOverBudget = overBudget instanceof Set && paymentsOf(nodeId).some((p) => overBudget.has(p.paymentId));
+    if ((code === "SPEND_LIMIT_REACHED" || refusedOverBudget) && !limitHit) limitHit = { nodeId };
     const charge = (basis, usdNano = 0n) => {
-      nodes.push({ nodeId, usdNano, basis, ...(code ? { code } : {}) });
+      nodes.push({ nodeId, usdNano, basis, ...(code ? { code } : {}), ...(status ? { status } : {}) });
       meteredNano += usdNano;
     };
     // A local step or a note calls no provider: never billed, so not listed.
@@ -151,7 +198,11 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
       if (unaccounted(nodeId, code) > 0 && line > reported) charge(BASIS.bound, line);
       else charge(BASIS.reported, reported);
     }
-    else if (PROVIDER_REFUSED.has(code) && !invoicePaid(nodeId)) charge(BASIS.provider_refused);
+    // Wallet mode: this server could not send the step's payment, so no money reached the provider for it.
+    else if (unpaidHere(nodeId) && rec.runId == null) charge(BASIS.not_billed);
+    // A provider job id means the provider accepted the job: an HTTP error after that came from a
+    // later status poll, not the request, and the job may still be billed.
+    else if (PROVIDER_REFUSED.has(code) && !invoicePaid(nodeId) && rec.runId == null) charge(BASIS.provider_refused);
     else if (NOT_SENT_CODES.has(code)) charge(BASIS.not_sent);
     else if (walletUnbilled(nodeId)) charge(BASIS.not_billed);
     else if (sentNone(nodeId)) charge(BASIS.not_sent);
@@ -160,6 +211,8 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
     // waiting for it.
     else charge(BASIS.bound, lineOf(nodeId));
   }
+  // A refused invoice no step holds (the API-key backup pays inside the fetch): the run still stopped at its limit.
+  if (!limitHit && overBudget instanceof Set && overBudget.size > 0) limitHit = { nodeId: null };
   return { meteredNano, nodes, limitHit };
 }
 
@@ -172,5 +225,10 @@ export function callsPerStep(requestLimits) {
   return calls;
 }
 
-/** A meter's nodes as a record keeps them: [[nodeId, usdNano as a decimal string, basis code]]. */
-export const compactNodes = (nodes) => nodes.map((n) => [n.nodeId, n.usdNano.toString(), n.basis, ...(n.code ? [n.code] : [])]);
+/**
+ * A meter's nodes as a record keeps them: [[nodeId, usdNano as a decimal string, basis code]], then
+ * the engine's error code when the step failed, then a provider server error's HTTP status (a number).
+ * Readers take the elements they know by position, so an older binary reads these as before.
+ */
+export const compactNodes = (nodes) => nodes.map((n) => [n.nodeId, n.usdNano.toString(), n.basis,
+  ...(n.code ? [n.code] : []), ...(n.code && n.status ? [n.status] : [])]);

@@ -71,7 +71,7 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
       throw new FundingError("FUNDING_INVALID", "A run must reserve model or creator funds");
     }
     const scope = { id, maxUsd: creatorOnly ? 0n : usd(maxUsd), maxRaw: modelRaw, overheadRaw: creatorRaw,
-      drawnUsd: 0n, drawnRaw: 0n, overheadDrawnRaw: 0n, invoices: new Set(), closed: false, startedAt: Date.now() };
+      drawnUsd: 0n, drawnRaw: 0n, overheadDrawnRaw: 0n, invoices: new Set(), overBudget: new Set(), closed: false, startedAt: Date.now() };
     await serial(async () => {
       if (active.has(id)) throw new FundingError("FUNDING_DUPLICATE", "This run already has a funding reservation");
       const required = obligations(scope) + held() + scope.maxRaw + scope.overheadRaw;
@@ -115,6 +115,8 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
     }
     if (scope.invoices.has(invoice.paymentId)) throw new FundingError("FUNDING_INVOICE_USED", "Provider invoice was already authorized for this run");
     if (scope.drawnUsd + invoiceUsd > scope.maxUsd || scope.drawnRaw + amount > scope.maxRaw) {
+      // Kept for the sale: this run stopped at its quote's limit (overBudget below).
+      scope.overBudget.add(invoice.paymentId);
       throw new FundingError("FUNDING_OVER_BUDGET", "Provider invoices exceed the approved run budget");
     }
     // Debit before external side effects. A refused/ambiguous invoice never
@@ -173,9 +175,16 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
     const scope = context.getStore();
     return scope ? new Set(scope.invoices) : null;
   };
+  // The provider invoices the current run's budget refused because they would
+  // have passed it: the evidence that the run stopped at its quote's limit
+  // (src/sale/meter.mjs limitHit). A copy, read inside the run's scope; null outside one.
+  const overBudget = () => {
+    const scope = context.getStore();
+    return scope ? new Set(scope.overBudget) : null;
+  };
 
   return {
-    run, capture: () => context.getStore() || null, debited, authorize, authorizeBackup, requiredForPayment, requiredForTransfer, authorizeTransfer,
+    run, capture: () => context.getStore() || null, debited, overBudget, authorize, authorizeBackup, requiredForPayment, requiredForTransfer, authorizeTransfer,
     snapshot: () => ({ activeRuns: active.size, reservedRaw: held().toString() }),
     report: () => ({ activeRuns: active.size, reservedRaw: held().toString(), liabilitiesRaw: obligations(null, true).toString(),
       oldestStartedAt: active.size ? Math.min(...[...active.values()].map(s => s.startedAt)) : null, enforced: requireScope }),

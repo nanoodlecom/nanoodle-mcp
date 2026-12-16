@@ -16,9 +16,24 @@
 //   - each sale sends its money back once, through port.send, which the rail
 //     journals before it broadcasts.
 //
+// An exact-1 run that fails after billable steps ran (design D3) is settled
+// "failed_partial" in three writes: (1) its settlement, while the record is
+// still running; (2) the refund of the rest, reason run_failed; (3) the final
+// status failed / failed_partial with the refund reference. A restart or a
+// retry after write 1 finishes writes 2 and 3 from the record alone
+// (recover() "finish"); a crash before write 1 leaves a running record with
+// no settlement, which a restart refunds in full (interrupted).
+//
 // RailPort (one per paid sale, over the rail's record; see near-gate.mjs
 // salePort for the NEAR one):
-//   read(record)            the record in the sale's names (see saleView there)
+//   read(record)            the record in the sale's names (see saleView there);
+//                           `deliver` "sinks" keeps a failed run's other steps'
+//                           outputs private (a workflow whose recipe is not the
+//                           caller's: creator-hosted, or an operator's saved
+//                           tool), else "all". An exact-1 "sinks" run that
+//                           failed is charged only when it returns at least one
+//                           finished output that a finished model step fed;
+//                           with none it is refunded in full
 //   persist(patch)          durable before it returns; returns the UPDATED
 //                           record. run() reads the record it returns (the
 //                           failure words depend on whether "running" was
@@ -33,30 +48,43 @@
 //                           right now; the sale then answers retryable(e) and
 //                           leaves the record paid
 //   retryable(e)            that answer
+//   fund.overBudget()       optional, wallet mode: the provider invoices the run's
+//                           budget refused because they would have passed it,
+//                           read inside its funding scope (the run stopped at
+//                           its quote's limit)
 //   fund                    optional { checkEstimate, budget(record, repricedUsd),
 //                           run(budget, fn) }: a run paid from an operator wallet
-//   storeText(parts)        a durable copy of a text result, or throws
+//   storeText(parts)        a durable copy of a text result (or of a failed run's
+//                           partial text), or throws
 //   send({ reason, amountAtomic })  the refund; returns the rail's refund
 //                           result ({ refundId, status, txHash })
 //   refundFields(refund)    the record fields that reference that refund
-//   settlementFields(s, { res, body, resultRef })  the record fields for a
-//                           settlement (the core's settlement is never stored
-//                           as it is)
+//   settlementFields(s, { res, body, resultRef, partial })  the record fields
+//                           for a settlement (the core's settlement is never
+//                           stored as it is); for s.kind "failed_partial",
+//                           `partial` is { count, resultRef, outputs }: how many
+//                           steps' outputs were delivered, where their text is,
+//                           and (deliver "sinks") the ids of the outputs delivered.
+//                           read() gives settlement { refundAtomic, kind } back
 //   progress                { workflow(state), finished() -> fields, clear() }
 //   remember(body)          what a replay in this process answers with
 //   payout(record)          optional: the creator payout, after the settlement
 //                           is durable
 //   pending(record, e)      the answer while a recorded settlement waits for
-//                           its last steps
-//   settled(record, refund, body)  the answer once it is settled
+//                           its last steps (worded by the settlement's kind)
+//   settled(record, refund, body)  the answer once it is settled (or, for a
+//                           failed_partial settlement, failed: what the
+//                           steps produced and the receipt)
 //   answer(record)          the stored outcome (a replay)
 //   note(text)              an operator log line about this sale
 //
 // Persisted status and outcome names are the NEAR ledger's (pending, paid,
 // running, settled, failed, rejected, expired; succeeded, run_failed,
-// interrupted, abandoned, ...). A rail with other names maps them in persist.
+// failed_partial, interrupted, abandoned, ...). A rail with other names maps
+// them in persist.
 
 import { isDeepStrictEqual } from "node:util";
+import { NODE_TYPES } from "nanoodle";
 import { hashArgs, parseUsdNano } from "../gate.mjs";
 import {
   DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, readGraphArgs, assertGraphSafe, priceGraph, refusalsForQuote,
@@ -66,14 +94,17 @@ import { providerPaymentFailure } from "../tools.mjs";
 import { authorAddress } from "../wallet.mjs";
 import { NearError } from "../near/errors.mjs";
 import { FundingError } from "../run-funding.mjs";
-import { withHostedRun } from "../hosted-run.mjs";
+import { withHostedRun, withFreshHostedRun } from "../hosted-run.mjs";
 import {
   TERMS, legacyCapAtomic, legacyQuoteMoney, settleLegacy, saleEstimate, exactRefusals, capNanoOf, usdOfNano, compactItems,
-  priceRose, settleExact,
+  priceRose, settleExact, nanoOfAtomic, atomicOfNano,
 } from "./terms.mjs";
 import { meterRun, callsPerStep, BASIS } from "./meter.mjs";
 import { createSpendMeter, reportedNano } from "../provider-costs.mjs";
-import { runFailedWords, runningWords, CHECK_REFUSED, INTERRUPTED, abandonedWords } from "./words.mjs";
+import {
+  runFailedWords, runningWords, CHECK_REFUSED, INTERRUPTED, abandonedWords, partialFailedWords, limitWords, limitRefundWords, stepLabel,
+} from "./words.mjs";
+import { urlOrigins } from "../redact.mjs";
 
 export { TERMS };
 
@@ -178,10 +209,14 @@ const RECOVER_CALLERS = new Set(["resume", "sweep", "pay"]);
  * port.read(record); `now` the time; `startedAt` when a resume began (an
  * unpaid quote counts as expired from then). The rail carries the action out
  * under its lock, through the same port. Kinds:
- *   finish       a recorded settlement whose last steps did not happen (all callers)
+ *   finish       a recorded settlement whose last steps did not happen (all callers):
+ *                a success sends the change and ends settled / succeeded; a
+ *                failed_partial one sends the rest back (run_failed) and ends
+ *                failed / failed_partial, never succeeded (complete)
  *   interrupted  a run a restart cut off: never run again, refund what was paid (resume)
  *   busy         a run in progress in this process (pay: "still being processed")
- *   owe_refund   failed or rejected and paid, with no refund recorded (resume, sweep)
+ *   owe_refund   failed or rejected and paid, with no refund recorded (resume, sweep);
+ *                the amount is the settlement's refund when it has one, else what was paid
  *   abandon      paid, not started by its run deadline (all callers)
  *   expire       unpaid past its expiry (resume)
  *   payout       settled: make sure its creator payout is queued (resume)
@@ -245,8 +280,12 @@ const positiveInt = (v) => (typeof v === "string" && /^[1-9][0-9]{0,59}$/.test(v
  */
 function exactReadable(view) {
   const big = (v) => typeof v === "bigint" && v > 0n;
-  return big(view.capNano) && big(view.estimateNano) && big(view.capAtomic) && Array.isArray(view.lines) && view.lines.length > 0
-    && positiveInt(view.pair?.usdNano) != null && positiveInt(view.pair?.atomic) != null;
+  if (!(big(view.capNano) && big(view.estimateNano) && big(view.capAtomic) && Array.isArray(view.lines) && view.lines.length > 0
+    && positiveInt(view.pair?.usdNano) != null && positiveInt(view.pair?.atomic) != null)) return false;
+  // The figures agree with each other as quote() wrote them (terms.mjs exactQuoteMoney): the cap is
+  // E + 20%, and the cap in the asset is never above that cap at the locked pair. A cap in the
+  // asset raised by hand could otherwise charge more than the quote's most.
+  return view.capNano === capNanoOf(view.estimateNano) && view.capAtomic <= atomicOfNano(view.capNano, view.pair);
 }
 
 /**
@@ -284,6 +323,108 @@ function settleMetered(view, prepared, res, { debited = null, requestsSent = nul
   });
   return { ...s, nodes: meter.nodes, estimateNano: view.estimateNano, overrun: meter.meteredNano > view.estimateNano, exact,
     reportedUsd: typeof res.costUsd === "number" && Number.isFinite(res.costUsd) ? res.costUsd : null };
+}
+
+/** How long a failed run's outputs may take to be saved, in a scope of their own (design 4.1). */
+const SALVAGE_MS = 60_000;
+
+/** A step of the run's graph as these sentences name it: the name the run's progress view gives it (workflow-progress.mjs). */
+function stepOf(graph, nodeId) {
+  const id = String(nodeId);
+  const n = (Array.isArray(graph?.nodes) ? graph.nodes : []).find((x) => x && String(x.id) === id);
+  return { nodeId: id, type: n?.type ?? null, name: n ? n.name || n.fields?.name || null : null };
+}
+
+/** The error a run failed with: the first that is not another step's failure passed downstream; null when none. */
+function rootErrorOf(runResult) {
+  const errs = Array.isArray(runResult?.errors) ? runResult.errors.filter(Boolean) : [];
+  return errs.find((x) => !/^upstream failed: /.test(x.message || "")) ?? errs[0] ?? null;
+}
+
+/** The step a run failed at (rootErrorOf). */
+function failedStepOf(runResult) {
+  const root = rootErrorOf(runResult);
+  return root && root.nodeId != null ? String(root.nodeId) : null;
+}
+
+/**
+ * The HTTP status a provider answered a step with, from the engine's error: kept on it when the step
+ * paid an invoice, else at the start of its message ("<status>: ", code "http"); null when neither.
+ */
+function httpStatusOf(err) {
+  const status = Number.isSafeInteger(err?.status) ? err.status
+    : err?.code === "http" ? Number(/^([0-9]{3}): /.exec(String(err.message ?? ""))?.[1]) : NaN;
+  return status >= 400 && status <= 599 ? status : null;
+}
+
+/**
+ * Details of a failed run of a workflow whose recipe is not the caller's (deliver "sinks"): the step
+ * it failed at and the provider's HTTP status, never the error's own text. A provider's error can
+ * quote the request it refused (some content-policy errors do), and with it the creator's hidden
+ * prompt or a private step's output.
+ */
+function privateDetails(runResult, graph) {
+  const root = rootErrorOf(runResult);
+  const step = root?.nodeId != null ? stepLabel(stepOf(graph, root.nodeId)) : null;
+  const status = httpStatusOf(root);
+  return `run failed${step ? ` at ${step}` : ""}${status ? ` (HTTP ${status})` : ""}. This workflow's steps stay private, so the error's own text is not shown.`;
+}
+
+/**
+ * Whether a finished output of a failed run holds work the caller paid for: the output is a model
+ * step (an engine network node) that finished, or one fed, through any path, by a model step that
+ * finished. A sink no such step feeds (a fixed text, a join of a label and the caller's own input)
+ * finishes in every run, so it never counts as something the run returned (settlePartial).
+ */
+function fedByModel(graph, runResult) {
+  const nodes = new Map((Array.isArray(graph?.nodes) ? graph.nodes : []).filter(Boolean).map((n) => [String(n.id), n]));
+  const into = new Map();
+  for (const l of Array.isArray(graph?.links) ? graph.links : []) {
+    if (l?.from?.node == null || l?.to?.node == null) continue;
+    const to = String(l.to.node);
+    if (!into.has(to)) into.set(to, []);
+    into.get(to).push(String(l.from.node));
+  }
+  const records = runResult && typeof runResult.nodes === "object" && runResult.nodes ? runResult.nodes : {};
+  const modelFinished = (id) => {
+    const rec = records[id];
+    return Boolean(NODE_TYPES[nodes.get(id)?.type]?.network) && rec != null && (rec.status === "done" || rec.status === "gated");
+  };
+  return (sinkId) => {
+    const seen = new Set(), stack = [String(sinkId)];
+    // Each node is visited once, so a graph with a cycle still ends (the engine refuses one anyway).
+    while (stack.length) {
+      const id = stack.pop();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (modelFinished(id)) return true;
+      stack.push(...(into.get(id) ?? []));
+    }
+    return false;
+  };
+}
+
+/** This server's time limit stopped the run (hosted-run.mjs), read from the error's codes and the run record's, never its text. */
+function timedOut(e, runResult) {
+  const TIMEOUT = "HOSTED_RUN_TIMEOUT";
+  if (Array.isArray(runResult?.errors) && runResult.errors.some((r) => r?.code === TIMEOUT)) return true;
+  for (let x = e, depth = 0; x && typeof x === "object" && depth < 5; x = x.cause, depth++) {
+    if (x.code === TIMEOUT) return true;
+  }
+  return false;
+}
+
+/**
+ * A failed run's error holds the engine's run record and its outputs, for the
+ * settlement (tools.mjs callTool: non-enumerable runResult and salvage). Once
+ * the sale is settled they are dropped, so the outputs are not kept in memory
+ * by whatever still holds the error.
+ */
+function release(e) {
+  if (!e || typeof e !== "object") return;
+  for (const k of ["runResult", "salvage"]) {
+    try { if (Object.hasOwn(e, k)) e[k] = undefined; } catch { /* a frozen error keeps them */ }
+  }
 }
 
 /**
@@ -458,7 +599,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       try { await port.ready(); }
       catch (e) { return port.retryable(e); }
     }
-    let res, resultRef, debited = null;
+    let res, resultRef, debited = null, overBudget = null;
     // Exact-1 meters the run step by step. Paid through an API key (no wallet
     // budget that refuses an invoice), its spend meter stops new calls once the
     // reported cost reaches the most the caller can be charged. The provider
@@ -471,16 +612,23 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       const execute = async () => {
         record = persisted(port, { status: "running" });
         ctx?.announce?.(runningWords(name));
-        const result = await registry.callTool(prepared.run, {
-          ...ctx,
-          xnoUsd: port.read(record).xnoUsd,
-          // Every provider request must fit what this graph was priced for (guardPricedRequests).
-          pricedRequests: prepared.pricing.requestLimits || [],
-          workflow(state) { port.progress?.workflow?.(state); ctx?.workflow?.(state); },
-          ...(exact && { keepRunResult: true, requestsSent: sent, ...(spend && { spend }) }),
-        });
-        // The wallet invoices this run drew, read inside its funding scope: evidence a step was billed.
-        if (exact && budget && port.fund.debited) debited = port.fund.debited();
+        let result;
+        try {
+          result = await registry.callTool(prepared.run, {
+            ...ctx,
+            xnoUsd: port.read(record).xnoUsd,
+            // Every provider request must fit what this graph was priced for (guardPricedRequests).
+            pricedRequests: prepared.pricing.requestLimits || [],
+            workflow(state) { port.progress?.workflow?.(state); ctx?.workflow?.(state); },
+            ...(exact && { keepRunResult: true, requestsSent: sent, ...(spend && { spend }) }),
+          });
+        } finally {
+          // The wallet invoices this run drew, and those its budget refused, read inside its
+          // funding scope whether the run finished or failed: evidence a step was billed, or
+          // that the run stopped at its quote's limit.
+          if (exact && budget && port.fund.debited) debited = port.fund.debited();
+          if (exact && budget && port.fund.overBudget) overBudget = port.fund.overBudget();
+        }
         if (result.textOutput) {
           try {
             resultRef = port.storeText(result.content.filter(part => part?.type === "text"));
@@ -494,36 +642,29 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
         return result;
       };
       res = await withHostedRun(() => budget ? port.fund.run(budget, execute) : execute(), runLimitMs);
-    } catch (e) {
-      const msg = String((e && e.message) || e);
-      // A call refused while it was being prepared (for example a quote from
-      // before this server's rules changed) never reached a model.
-      // A reservation refused before execute() ran (the record still "paid") reached no model.
-      const started = port.read(record).status !== "paid";
-      let error = runFailedWords({ prepError, error: e, started, creatorOnly: budget?.maxRaw === 0n });
-      // The library words a provider-payment failure for the paying wallet's
-      // owner ("may already have sent a transfer… check <status URL> before
-      // paying again"). That wallet is the operator's: tell the payer what it
-      // means for them (a payment that never went through, or a step the
-      // provider failed after it was paid), and keep the provider's payment
-      // ids in the operator log.
-      const providerPayment = prepError ? null : providerPaymentFailure(e);
-      if (providerPayment) {
-        error = providerPayment.error;
-        port.note(providerPayment.operatorNote);
+    } catch (e0) {
+      try {
+        let e = e0;
+        // Exact-1 (design D3): a run that failed after billable steps ran is settled for
+        // those steps' model cost, with no fee, and the caller gets what they produced.
+        // A result this server could not save is its own fault: refunded in full.
+        let refunded = {};
+        if (exact && !prepError && port.read(record).status === "running" && e?.code !== "RESULT_WRITE_FAILED") {
+          const partial = await settlePartial(record, port, e, {
+            prepared, debited, overBudget, requestsSent: sent.counting ? sent.count : null,
+          });
+          if (partial.answer) return partial.answer;
+          // Its outputs could not be stored: refunded in full, in the words of a result that could not be saved.
+          if (partial.unsaved) e = new NearError("RESULT_WRITE_FAILED", CHECK_REFUSED.RESULT_WRITE_FAILED);
+          else refunded = partial;
+        }
+        return await refundAll(record, port, e, {
+          prepError, budget, exact, noOutputs: refunded.noOutputs === true, limit: refunded.limit ?? null, absorbed: refunded.absorbed ?? null,
+          graph: prepared?.run?.arguments?.graph ?? null,
+        });
+      } finally {
+        release(e0);
       }
-      // Persist the failure before the refund goes out, so a restart never re-runs it.
-      // A call refused while it was being prepared, or before its run started (a funding
-      // reservation refused), is marked notStarted: no model ran, so its receipt says none was paid.
-      const notStarted = Boolean(prepError) || !started;
-      record = persisted(port, {
-        status: "failed", outcome: "run_failed", error, finishedAt: now(), ...port.progress?.finished?.(), ...(notStarted ? { notStarted: true } : {}),
-      });
-      port.progress?.clear?.();
-      port.remember({ details: `Details: ${providerPayment ? providerPayment.details : msg}` });
-      const refund = await port.send({ reason: "run_failed", amountAtomic: BigInt(port.read(record).paidAtomic) });
-      record = persisted(port, port.refundFields(refund));
-      return port.answer(record);
     }
 
     const body = strip(res);
@@ -545,15 +686,245 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
   }
 
   /**
+   * A paid run that ended without a result, refunded everything paid: a check
+   * before the run refused it, its funding was refused, a deposit-1 run failed
+   * (always: deposit-1 never keeps a failed run's outputs), or an exact-1 run
+   * failed with nothing billable, with outputs this server could not store, or
+   * with a result it could not save. `noOutputs`: an exact-1 run of a workflow
+   * that returns only its finished outputs failed with none of them finished;
+   * its steps' model cost is the operator's (settlePartial), kept on the
+   * record as `absorbed` for the operator's checks. `limit`: an exact-1 run the
+   * quote's limit stopped ({ step, limitUsd, refused }), said as the limit.
+   * `graph`: the graph that ran, to name a step in a private workflow's details.
+   */
+  async function refundAll(record, port, e, { prepError, budget, exact, noOutputs = false, limit = null, absorbed = null, graph = null }) {
+    const msg = String((e && e.message) || e);
+    // A call refused while it was being prepared (for example a quote from
+    // before this server's rules changed) never reached a model.
+    // A reservation refused before execute() ran (the record still "paid") reached no model.
+    const started = port.read(record).status !== "paid";
+    let error = runFailedWords({ prepError, error: e, started, creatorOnly: budget?.maxRaw === 0n, exact: exact && started, noOutputs });
+    // The library words a provider-payment failure for the paying wallet's
+    // owner ("may already have sent a transfer… check <status URL> before
+    // paying again"). That wallet is the operator's: tell the payer what it
+    // means for them (a payment that never went through, or a step the
+    // provider failed after it was paid), and keep the provider's payment
+    // ids in the operator log.
+    const providerPayment = prepError ? null : providerPaymentFailure(e);
+    if (providerPayment) port.note(providerPayment.operatorNote);
+    if (exact && started && limit) {
+      // Exact-1: the run's own budget stopped it at the quote's limit (a wallet invoice it refused reads
+      // to the library as a payment that did not complete): said as the limit.
+      error = limitRefundWords({ ...limit, noOutputs });
+    } else if (providerPayment) {
+      // Deposit-1 keeps its words. Exact-1 first says what comes back in its own words (nothing is
+      // charged; for a workflow that returns only its finished outputs, that none came back), then
+      // what happened at the provider.
+      error = exact && started ? `${error} ${providerPayment.why}` : providerPayment.error;
+    }
+    // Persist the failure before the refund goes out, so a restart never re-runs it.
+    // A call refused while it was being prepared, or before its run started (a funding
+    // reservation refused), is marked notStarted: no model ran, so its receipt says none was paid.
+    const notStarted = Boolean(prepError) || !started;
+    record = persisted(port, {
+      status: "failed", outcome: "run_failed", error, finishedAt: now(), ...port.progress?.finished?.(), ...(notStarted ? { notStarted: true } : {}),
+      ...(absorbed ? { absorbed } : {}),
+    });
+    port.progress?.clear?.();
+    // Exact-1 replies never show a URL's address, only its host (a provider's media URL in a failed
+    // download's error), and a workflow whose recipe is not the caller's shows only the step it failed
+    // at; the operator log keeps the whole text. Deposit-1 keeps its words as they were.
+    const details = providerPayment ? providerPayment.details : msg;
+    const rr = e && typeof e === "object" && e.runResult && typeof e.runResult === "object" ? e.runResult : null;
+    const hidden = exact && rr && port.read(record).deliver === "sinks" ? { runResult: rr, graph } : null;
+    port.remember({ details: `Details: ${exact ? callerDetails(port, details, hidden) : details}` });
+    const refund = await port.send({ reason: "run_failed", amountAtomic: BigInt(port.read(record).paidAtomic) });
+    record = persisted(port, port.refundFields(refund));
+    return port.answer(record);
+  }
+
+  /**
+   * Exact-1, after the run threw (design D3, section 4.4). Returns { answer }
+   * when the run is settled failed_partial, else { unsaved } (true when its
+   * outputs could not be stored) or { noOutputs, limit, absorbed } and the
+   * caller refunds everything paid (refundAll).
+   *
+   *   1. Meter the steps that ran (src/sale/meter.mjs). A run whose steps cost
+   *      the caller nothing (M = 0), or that kept no run record, or whose
+   *      record cannot be metered, is refunded in full.
+   *   2. Save what the finished steps produced (callTool's salvage), in a
+   *      scope of its own with a 60-second deadline: the run's own scope has
+   *      closed, and may have timed out. A finished step whose output could
+   *      not be saved is charged nothing (not_delivered); then meter again.
+   *      A workflow whose recipe is not the caller's (view.deliver "sinks")
+   *      returns only its finished outputs; one that returns none holding
+   *      work the caller paid for (fedByModel) is refunded in full
+   *      ({ noOutputs }), its steps' cost the operator's.
+   *   3. Settle: the model cost M of the steps that ran, at the locked rate,
+   *      no fee, never more than the cap; no creator payout.
+   *   4. Store the outputs' text (port.storeText). If that fails, nothing has
+   *      been written yet, so the run is refunded in full: the operator
+   *      absorbs the model cost of a result it could not keep.
+   *   5. Write 1: the settlement, how many steps' outputs were delivered and
+   *      where their text is, and the failure's first line, while the record
+   *      is still running. From here a restart or a retry finishes the sale.
+   *   6-7. finish(): writes 2 and 3 (complete below).
+   * The failure's own message (the provider's or the caller's words) is kept
+   * in memory only, as every failure's details are.
+   */
+  async function settlePartial(record, port, e, { prepared, debited, overBudget, requestsSent }) {
+    const view = port.read(record);
+    const rr = e && typeof e === "object" ? e.runResult : null;
+    if (!rr || typeof rr !== "object") return {};
+    const graph = prepared.run.arguments.graph;
+    const meter = (undelivered) => meterRun({
+      runResult: rr, quoted: view.lines, fresh: prepared.lines, debited, requestsSent,
+      calls: callsPerStep(prepared.pricing.requestLimits), undelivered, graph, overBudget,
+    });
+    // The quote's limit, when it stopped the run: the step, the limit and whether that step was
+    // refused before it was paid for (a wallet invoice the run's budget refused) or the costs
+    // reported so far had reached it (the api_key spend meter, whose stopped step's code says so).
+    const label = (id) => (id == null ? null : stepLabel(stepOf(graph, id)));
+    const limitOf = (mm) => {
+      if (!mm.limitHit) return null;
+      const limitStep = mm.limitHit.nodeId == null ? null : mm.nodes.find((n) => n.nodeId === String(mm.limitHit.nodeId));
+      return { step: label(mm.limitHit.nodeId), limitUsd: usdOfNano(view.capNano),
+        refused: limitStep?.code !== "SPEND_LIMIT_REACHED" && !(limitStep?.usdNano > 0n) };
+    };
+    let m;
+    try { m = meter(null); } catch (err) {
+      port.note(`its failed run could not be metered (${String(err?.message || err).slice(0, 160)}); refunded in full`);
+      return {};
+    }
+    if (m.meteredNano === 0n) return { limit: limitOf(m) };
+
+    // Every finished step's output, sinks first (tools.mjs emitPartial). The value is taken
+    // inside the scope: withHostedRun throws at its deadline even after this resolved.
+    // A workflow whose recipe is not the caller's (view.deliver "sinks": creator-hosted, or an
+    // operator's saved tool) keeps it private: only its finished outputs, never its other steps'
+    // (an intermediate step's output can reveal a hidden prompt).
+    const sinksOnly = view.deliver === "sinks";
+    let salvaged = null;
+    if (typeof e.salvage === "function") {
+      try { await withFreshHostedRun(async () => { salvaged = await e.salvage({ deliver: sinksOnly ? "sinks" : "all" }); }, SALVAGE_MS); }
+      catch { /* what was saved before the deadline is kept */ }
+    }
+    // A finished step whose output could not be saved costs nothing; with no salvage at all, none was saved.
+    const finished = Object.entries(rr.nodes && typeof rr.nodes === "object" ? rr.nodes : {})
+      .filter(([, rec]) => rec && (rec.status === "done" || rec.status === "gated")).map(([id]) => String(id));
+    const undelivered = new Set(salvaged ? [...salvaged.failed].map(String) : finished);
+    try { m = meter(undelivered); } catch (err) {
+      port.note(`its failed run could not be metered (${String(err?.message || err).slice(0, 160)}); refunded in full`);
+      return {};
+    }
+    if (m.meteredNano === 0n) return { limit: limitOf(m) };
+    const count = salvaged ? salvaged.delivered.size : 0;
+    // Such a workflow is charged for a failed run only when it gives the caller at least one of its
+    // finished outputs (its quote says so before payment), one that holds work the caller paid for:
+    // a sink no finished model step feeds (a fixed text, the caller's own input passed through)
+    // finishes in every run and does not count. With none, the caller has received nothing:
+    // everything comes back, and the operator absorbs the steps' model cost.
+    const holdsPaidWork = sinksOnly ? fedByModel(graph, rr) : null;
+    if (sinksOnly && !(salvaged && [...salvaged.delivered].some((id) => holdsPaidWork(id)))) {
+      // The meter's M: what the caller would have been charged. A step the provider billed and then
+      // failed (a 5xx through an API key) costs the operator too, so the cost is at least this.
+      const reported = reportedNano(rr.costUsd);
+      port.note(`its failed run returned none of this workflow's finished outputs (its other steps stay private); refunded in full, the operator absorbs at least $${usdOfNano(m.meteredNano)} of model cost` +
+        (reported != null && reported > m.meteredNano ? ` ($${usdOfNano(reported)} as the provider reported it)` : ""));
+      const limit = limitOf(m);
+      // Kept on the run_failed record (older binaries ignore it): the operator's checks count these
+      // runs' model cost and limit stops (operational-state.mjs recentExactSaleSignals).
+      const absorbed = { meteredUsd: usdOfNano(m.meteredNano), ...(reported != null && { reportedUsd: usdOfNano(reported) }),
+        ...(m.limitHit && { limitHit: { nodeId: m.limitHit.nodeId == null ? null : String(m.limitHit.nodeId) } }) };
+      return { noOutputs: true, limit, absorbed };
+    }
+
+    const s = settleExact({
+      kind: "failed_partial", paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: m.meteredNano,
+      pair: view.pair, minRefundAtomic: view.minRefundAtomic,
+    });
+    const content = salvaged && Array.isArray(salvaged.content) ? salvaged.content : [];
+    // The outputs delivered, by step id, sinks first: named in the reply and the receipt.
+    const outputs = sinksOnly ? [...salvaged.delivered].map(String) : null;
+    let resultRef = null;
+    const texts = content.filter((part) => part?.type === "text");
+    if (texts.length) {
+      try { resultRef = port.storeText(texts); } catch { return { unsaved: true }; }
+    }
+
+    // The first line: the quote's limit, or the step it failed at (by name only).
+    const outputLabels = outputs ? outputs.map(label) : [];
+    let error;
+    if (m.limitHit) {
+      // What the caller pays for the steps that ran, in USD: M, or what the cap left of it.
+      // Capped, it also names M, so the step figures that follow (which add up to M) read as what they are.
+      const paidNano = s.capped ? nanoOfAtomic(s.chargedAtomic - s.foldedAtomic, view.pair) : m.meteredNano;
+      // The api_key spend meter stops a run once the costs reported so far reach the limit. A wallet
+      // budget refuses the step's own invoice first: its costs had not reached the limit, paying for
+      // that step would have passed it, so it was never paid for or run (limitOf).
+      const { step, limitUsd, refused } = limitOf(m);
+      error = limitWords({ step, limitUsd, paidUsd: usdOfNano(paidNano),
+        ...(s.capped && { modelUsd: usdOfNano(m.meteredNano) }), ...(refused && { refused: true }),
+        ...(sinksOnly && { outputs: outputLabels }) });
+    } else {
+      error = partialFailedWords({ step: label(failedStepOf(rr)), timedOut: timedOut(e, rr), delivered: count, sinksOnly,
+        outputs: outputLabels, capped: s.capped });
+    }
+    const reported = reportedNano(rr.costUsd);
+    const settlement = { ...s, nodes: m.nodes, estimateNano: view.estimateNano, exact: !m.nodes.some((n) => n.basis === BASIS.bound),
+      reportedUsd: reported != null ? Number(usdOfNano(reported)) : null, limitHit: m.limitHit };
+    // Write 1, while the record is still running.
+    record = persisted(port, {
+      ...port.progress?.finished?.(), error, finishedAt: now(),
+      ...port.settlementFields(settlement, { partial: { count, resultRef, ...(outputs && { outputs }) } }),
+    });
+    port.progress?.clear?.();
+    // As in refundAll: a provider-payment failure is worded for the operator's wallet ("Payment
+    // <id>. Check <status URL> before paying again"). The payer reads what it means for them; the
+    // operator log keeps the provider's payment id.
+    const providerPayment = providerPaymentFailure(e);
+    if (providerPayment) port.note(providerPayment.operatorNote);
+    const msg = callerDetails(port, providerPayment ? providerPayment.details : String((e && e.message) || e),
+      sinksOnly ? { runResult: rr, graph } : null);
+    const body = { content, details: `Details: ${msg}` };
+    port.remember(body);
+    return { answer: await finish(record, port, body) };
+  }
+
+  /**
+   * A failure's details as an exact-1 reply shows them: every URL cut to its
+   * host (redact.mjs urlOrigins), so a provider's media URL in a failed
+   * download's error never reaches the caller. `hidden` ({ runResult, graph }):
+   * a workflow whose recipe is not the caller's shows only the step it failed
+   * at and the provider's HTTP status (privateDetails). The operator log keeps
+   * the whole text when either changed it.
+   */
+  function callerDetails(port, text, hidden = null) {
+    if (hidden) {
+      port.note(`failure details, shown to the caller as the failed step and its status only (this workflow's steps stay private): ${text.slice(0, 500)}`);
+      return privateDetails(hidden.runResult, hidden.graph);
+    }
+    const shown = urlOrigins(text);
+    if (shown !== text) port.note(`failure details, shown to the caller with URLs cut to their host: ${text.slice(0, 500)}`);
+    return shown;
+  }
+
+  /**
    * The creator payout, the change and the final status after a recorded
    * settlement. Throws what a step throws (the settlement stays recorded, so
-   * the next call, the sweep or a restart finishes it).
+   * the next call, the sweep or a restart finishes it). A failed_partial
+   * settlement (writes 2 and 3 of D3) pays no creator, sends the rest back
+   * as run_failed and ends failed / failed_partial.
    */
   async function complete(record, port) {
     const view = port.read(record);
-    port.payout?.(record);
-    const refund = await port.send({ reason: "change", amountAtomic: BigInt(view.settlement.refundAtomic) });
-    record = persisted(port, { status: "settled", outcome: "succeeded", ...port.refundFields(refund), finishedAt: view.finishedAt ?? now() });
+    const failedPartial = view.settlement.kind === "failed_partial";
+    if (!failedPartial) port.payout?.(record);
+    const refund = await port.send({ reason: failedPartial ? "run_failed" : "change", amountAtomic: BigInt(view.settlement.refundAtomic) });
+    record = persisted(port, {
+      ...(failedPartial ? { status: "failed", outcome: "failed_partial" } : { status: "settled", outcome: "succeeded" }),
+      ...port.refundFields(refund), finishedAt: view.finishedAt ?? now(),
+    });
     return { record, refund };
   }
 
@@ -589,9 +960,14 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     port.note(`interrupted by a restart — whole deposit refunded (${refund.status}), not re-run`);
   }
 
-  /** Stopped between recording the outcome and recording the refund: owe it now. */
+  /**
+   * Stopped between recording the outcome and recording the refund: owe it
+   * now. A record with a settlement (a failed_partial one) is owed the
+   * settlement's refund, never what was paid (near/refund-terms.mjs).
+   */
   async function oweRefund(record, port, reason) {
-    const refund = await port.send({ reason, amountAtomic: BigInt(port.read(record).paidAtomic) });
+    const view = port.read(record);
+    const refund = await port.send({ reason, amountAtomic: BigInt(view.settlement ? view.settlement.refundAtomic : view.paidAtomic) });
     if (refund.refundId || refund.status === "none") persisted(port, port.refundFields(refund));
   }
 

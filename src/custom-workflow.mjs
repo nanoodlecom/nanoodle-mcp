@@ -17,8 +17,9 @@
 //                   XNO/USD and the swap rate derived from the two ("1 NEAR = N
 //                   XNO"), and the swap margin when non-zero; locked by a quote
 //
-// Under exact-1 terms (src/sale/terms.mjs; only tests reach them for now) a
-// quote says these instead of "deposit" and "estimated cost":
+// Under exact-1 terms (src/sale/terms.mjs; sold only when the operator sets
+// NANOODLE_SALE_TERMS=exact-1) a quote says these instead of "deposit" and
+// "estimated cost":
 //   most these models can cost   the sum of the priced lines (E), each line the
 //                   most its step can cost; one number, computed in one place
 //   most you can be charged   E plus 20%: the cap on the charge, in USD and asset
@@ -28,6 +29,19 @@
 //                   provider reported no price for, at the most it can cost, and
 //                   the receipt names it) plus 20%, never more than the most you
 //                   can be charged
+//   failed after some steps ran   (outcome failed_partial) charged the model
+//                   cost of the steps that ran, with no service fee, never more
+//                   than the most you can be charged; the caller receives what
+//                   they produced. A run where no step that ran costs anything
+//                   is refunded in full, as is one this server could not keep
+//                   the outputs of
+//   finished outputs   what a workflow whose recipe is not the caller's (a
+//                   creator-hosted workflow, an operator's saved tool) returns
+//                   when it fails: its finished final outputs only, never its
+//                   other steps'. It is charged as above only when it returns
+//                   at least one that a finished model step's work went into
+//                   (a fixed text or the caller's own input passed through
+//                   does not count); with none it is refunded in full
 
 import {
   Workflow, NODE_TYPES, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, planBranches,
@@ -2463,9 +2477,32 @@ function boundStepsWords(cost) {
   return ` The provider reported no price for ${steps.length} steps, so each is charged at the most it can cost: ${steps.map((st) => `${label(st)}, $${st.usd}`).join("; ")}.`;
 }
 
+/** At most this many outputs are named in a receipt; the rest are counted. */
+const NAMED_OUTPUTS = 10;
+
+/**
+ * A failed_partial receipt of a workflow whose recipe is not the caller's (a
+ * creator-hosted workflow, an operator's saved tool; settlement.deliver
+ * "sinks"): it returned only its finished outputs, named here as the gate
+ * named them (src/near-gate.mjs partialView), and kept its other steps
+ * private. "" for a caller's own graph, which returns every finished step.
+ */
+function sinksReturnedWords(settlement) {
+  if (settlement?.deliver !== "sinks") return "";
+  const labels = (Array.isArray(settlement.partial?.outputs) ? settlement.partial.outputs : [])
+    .map((o) => o?.label).filter((l) => typeof l === "string" && l !== "");
+  const shown = labels.slice(0, NAMED_OUTPUTS).join(", ") + (labels.length > NAMED_OUTPUTS ? `, and ${labels.length - NAMED_OUTPUTS} more` : "");
+  return ` You received this workflow's finished outputs${shown ? ` (${shown})` : ""}; its other steps stay private.`;
+}
+
 export function formatReceipt(receipt) {
   const r = receipt || {};
   const dep = r.deposit || {}, ref = r.refund || {}, ch = r.charged || {}, cost = r.actualCost || {}, rate = r.rate || {};
+  // Exact-1 (src/sale/terms.mjs) calls its cap the most the quote allows; it holds no deposit above it.
+  const capName = r.terms === "exact-1" ? "the most this quote allows" : "the deposit";
+  // A failed_partial answer says what each step costs and why just before this receipt
+  // (src/sale/words.mjs partialStepsWords), steps charged at their most included: said once.
+  const partialBound = r.settlement?.kind === "failed_partial" ? "" : boundStepsWords(cost);
   if (r.asset === "USDC") {
     const billed = cost.billedAs === "estimate"
       ? `The provider reported ${knownUsd(cost.reportedUsd) != null ? `only $${cost.reportedUsd}` : "no cost"}, so the estimated model cost $${cost.usd} is billed`
@@ -2473,8 +2510,12 @@ export function formatReceipt(receipt) {
     // The cost rounds up to a whole micro-USDC and the fee down (src/near/amount.mjs settleYocto).
     const charge = cost.usd == null ? "No model cost was reported, so nothing was charged."
       : `${billed}; charged ${ch.amount} USDC including the 20% service fee, the cost rounded up and the fee rounded down to whole micro-USDC` +
-        `${ch.capped ? `, capped at the deposit ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.${boundStepsWords(cost)}`;
-    const outcome = r.outcome === "succeeded" ? charge : "The workflow did not run successfully. Nothing was charged; the whole received deposit is refunded.";
+        `${ch.capped ? `, capped at ${capName} ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.${boundStepsWords(cost)}`;
+    // Exact-1, failed after billable steps ran: their model cost was charged, with no fee.
+    const partial = `The run failed after some steps ran. Charged ${ch.amount} USDC: the model cost of the steps that ran ($${cost.usd}), rounded up to whole micro-USDC, with no service fee` +
+      `${ch.capped ? `, capped at ${capName}` : ""}${ch.unsentRefund ? `, including ${ch.unsentRefund.amount} USDC of change too small to send` : ""}.${partialBound}${sinksReturnedWords(r.settlement)}`;
+    const outcome = r.outcome === "succeeded" ? charge : r.outcome === "failed_partial" ? partial
+      : `The workflow did not run successfully. Nothing was charged; ${r.terms === "exact-1" ? "everything you sent" : "the whole received deposit"} is refunded.`;
     return { text: [
       `Paid ${dep.amount} USDC on ${r.network} (tx ${dep.txHash}${dep.explorerUrl ? ", " + dep.explorerUrl : ""}). ${outcome}`,
       `Refund ${ref.amount} USDC to ${ref.to}: ${refundStatusText(ref, r.paymentId)}.`,
@@ -2482,7 +2523,10 @@ export function formatReceipt(receipt) {
       ...legLines(r.legs || [], r.paymentId),
     ].join("\n"), structured: { receipt: r } };
   }
-  const paid = `Paid ${shortNear(dep.near)} NEAR deposit (tx ${dep.txHash}${dep.explorerUrl ? `, ${dep.explorerUrl}` : ""}).`;
+  // An exact-1 quote never calls the payment a deposit: it is what was sent, and what is not charged comes back.
+  const exactTerms = r.terms === "exact-1";
+  const paid = `Paid ${shortNear(dep.near)} NEAR${exactTerms ? "" : " deposit"} (tx ${dep.txHash}${dep.explorerUrl ? `, ${dep.explorerUrl}` : ""}).`;
+  const wholeBack = exactTerms ? "everything you sent is refunded" : "the whole deposit is refunded";
   const refundLine = `Refund ${shortNear(ref.near)} NEAR to ${ref.to}: ${refundStatusText(ref, r.paymentId)}.`;
   // A record whose locked rate cannot be read has a receipt in NEAR alone (src/near-gate.mjs receiptFor).
   const rateLine = r.rate
@@ -2509,7 +2553,7 @@ export function formatReceipt(receipt) {
         const belowMinimum = "change below the 0.00001 NEAR minimum refund (not sent)";
         let charge;
         if (ch.capped) {
-          charge = `${estimate ? " + 20% service fee, capped at the deposit" : " + 20% service fee is more than the deposit, so the charge is capped at the deposit"}: ` +
+          charge = `${estimate ? ` + 20% service fee, capped at ${capName}` : ` + 20% service fee is more than ${capName}, so the charge is capped at ${capName}`}: ` +
             `${amount}, of which ${fee} is service fee${unsent ? ` and ${unsent} is ${belowMinimum}` : ""}.`;
         } else if (unsent) {
           charge = ` + 20% service fee ${fee}, plus ${unsent} of ${belowMinimum}: ${amount}.`;
@@ -2523,10 +2567,21 @@ export function formatReceipt(receipt) {
       }
       break;
     case "run_failed":
-      body = `${paid} The run failed, so nothing was charged and the whole deposit is refunded. ${refundLine}`;
+      body = `${paid} The run failed, so nothing was charged and ${wholeBack}. ${refundLine}`;
       break;
+    case "failed_partial": {
+      // Exact-1, failed after billable steps ran (design D3): their model cost, no fee, never above the cap.
+      const unsent = ch.unsentRefund ? `, plus $${ch.unsentRefund.usd} of change below the 0.00001 NEAR minimum refund (not sent)` : "";
+      const pct = rate.spreadBps ? `${bpsPct(rate.spreadBps)}% ` : "";
+      const margin = ch.marketUsd != null
+        ? ` NEAR amounts include the ${pct}swap margin, so the NEAR charged is worth $${ch.marketUsd} at the market rate of 1 NEAR = $${rate.nearUsd}.` : "";
+      body = `${paid} The run failed after some steps ran: charged ${ch.usd != null ? `$${ch.usd} ` : ""}(${shortNear(ch.near)} NEAR), ` +
+        `the model cost of the steps that ran${cost.usd != null ? ` ($${cost.usd})` : ""} with no service fee${ch.capped ? `, capped at ${capName}` : ""}${unsent}.` +
+        `${margin}${partialBound}${sinksReturnedWords(r.settlement)} ${refundLine}`;
+      break;
+    }
     case "interrupted":
-      body = `${paid} The server restarted during the run, so nothing was charged and the whole deposit is refunded. The run was not repeated. ${refundLine}`;
+      body = `${paid} The server restarted during the run, so nothing was charged and ${wholeBack}. The run was not repeated. ${refundLine}`;
       break;
     case "wrong_amount":
       body = `Received ${shortNear(dep.near)} NEAR (tx ${dep.txHash}), which is not the quoted amount, so nothing ran and nothing was charged. Everything you sent is refunded. ${refundLine} Ask for a new quote and send its exact amount.`;
@@ -2540,6 +2595,14 @@ export function formatReceipt(receipt) {
   const legs = Array.isArray(r.legs) ? legLines(r.legs, r.paymentId) : [];
   return { text: [`${body} ${rateLine}`, ...legs].join("\n"), structured: { receipt: r } };
 }
+
+/** Why Leg 2 is a lower bound (the NEAR gate's model leg lowerBoundWhy; unpriced when it gives none). */
+const LOWER_BOUND_WHY = {
+  unpriced: "some calls reported no price",
+  // Exact-1, through an API key: a step the provider failed with a server error may have been billed.
+  failed_at_provider: "a step that failed at the provider may have been billed",
+  unpriced_and_failed_at_provider: "some calls reported no price and a step that failed at the provider may have been billed",
+};
 
 /** The receipt's three money legs as three short lines (r.legs from the NEAR gate). */
 function legLines(legs, paymentId) {
@@ -2557,7 +2620,7 @@ function legLines(legs, paymentId) {
     else {
       // What the provider reported, never the estimate a run may be billed at.
       const paidBy = model.fundedBy === "wallet" ? "paid from the operator's wallet" : model.basis;
-      t = model.lowerBound ? `at least $${model.usd} (${paidBy}; a lower bound, as some calls reported no price)` : `$${model.usd} (${paidBy})`;
+      t = model.lowerBound ? `at least $${model.usd} (${paidBy}; a lower bound, as ${LOWER_BOUND_WHY[model.lowerBoundWhy] ?? LOWER_BOUND_WHY.unpriced})` : `$${model.usd} (${paidBy})`;
     }
     out.push(`Leg 2, model payment to NanoGPT: ${t}.`);
   }

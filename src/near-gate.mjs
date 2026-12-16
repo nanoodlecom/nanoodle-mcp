@@ -19,6 +19,11 @@
  *   4. Repeating the paying call returns the stored outcome. It never runs,
  *      charges or refunds again, also across restarts.
  *
+ * A quote sold on exact-1 terms (NANOODLE_SALE_TERMS=exact-1; src/sale/terms.mjs)
+ * is charged its metered model cost + 20%, never more than its cap, and a run
+ * of one that fails after billable steps ran is charged those steps' model
+ * cost with no fee and returns what they produced (outcome failed_partial).
+ *
  * Money state lives in src/near/ledger.mjs (sync, fsync'd). A private result
  * file is committed before settlement and expires after the replay window.
  *
@@ -65,7 +70,10 @@ import {
   TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals, capNanoOf,
 } from "./sale/terms.mjs";
 import { compactNodes, BASIS } from "./sale/meter.mjs";
-import { exactQuoteLines, rateLockedWords, overrunWords, ESTIMATE_PHRASE } from "./sale/words.mjs";
+import {
+  exactQuoteLines, rateLockedWords, overrunWords, ESTIMATE_PHRASE, partialStepsWords, stepLabel, PARTIAL_KEPT, PARTIAL_PENDING,
+  failureWords, onFailureTerms, partialOverrunWords, PARTIAL_PENDING_SINKS,
+} from "./sale/words.mjs";
 
 // Moved to the sale core with prepare(); still exported here for the callers that import them from the gate.
 export { catalogDefaultsOf, withCatalogDefaults } from "./sale/workflow-sale.mjs";
@@ -76,6 +84,18 @@ const TEXT_NOT_RETAINED = "The result text was not retained across a server rest
 const RESULT_UNAVAILABLE = "The saved result is temporarily unavailable. Keep your original payment ID for recovery.";
 const RESULT_EXPIRED = "The 24-hour result retention window has expired.";
 const ERROR_NOT_RETAINED = "Details: (error details not retained across restarts)";
+/** Ledger meta: "exact-1" once this ledger has held an exact-1 record (scripts/rollback-check.mjs reads it). */
+export const SALE_TERMS_SEEN = "saleTermsSeen";
+
+/**
+ * A sale whose recipe is not the caller's: a creator-hosted workflow (run_workflow, kept as
+ * resumeTool) or an operator's saved tool (any tool but run_noodle). Its graph stays private, so
+ * an exact-1 run of it that fails returns only its finished outputs, never its other steps'
+ * (an intermediate step can reveal a hidden prompt), and is charged only when it returns one.
+ * A caller's own run_noodle graph returns what every finished step produced. Works on a quote
+ * record ({ tool, resumeTool }) and on a call about to be quoted.
+ */
+const sinksOnlySource = ({ tool, resumeTool }) => Boolean(resumeTool) || (tool != null && tool !== RUN_NOODLE);
 
 const errResult = (text, structuredContent) => ({
   content: [{ type: "text", text }],
@@ -172,16 +192,20 @@ export function createNearGate({
   maintenance = null,
   runTimeoutMs = undefined,
   refundFunding = null,
-  // The terms new quotes are sold on (src/sale/terms.mjs). Exact-1 is reachable
-  // only through this option for now (tests); the server flag comes with
-  // partial settlement on failure. A record keeps its own terms whatever this
-  // says.
+  // The terms new quotes are sold on (src/sale/terms.mjs): the server's
+  // NANOODLE_SALE_TERMS (bin/nanoodle-mcp.mjs), deposit-1 unless the operator
+  // sets exact-1. A record keeps its own terms whatever this says. The first
+  // exact-1 quote marks the ledger (meta saleTermsSeen), which
+  // scripts/rollback-check.mjs reads.
   saleTerms = TERMS.LEGACY,
   // Wallet mode: the provider invoices the current run drew (run-funding.mjs debited()), for the exact-1 meter.
   fundDebited = null,
+  // Wallet mode: the invoices the current run's budget refused (run-funding.mjs overBudget()): it stopped at its limit.
+  fundOverBudget = null,
 }) {
   if (saleTerms !== TERMS.LEGACY && saleTerms !== TERMS.EXACT) throw new TypeError(`saleTerms must be "${TERMS.LEGACY}" or "${TERMS.EXACT}"`);
   if (fundDebited !== null && typeof fundDebited !== "function") throw new TypeError("fundDebited must be a function or null");
+  if (fundOverBudget !== null && typeof fundOverBudget !== "function") throw new TypeError("fundOverBudget must be a function or null");
   const executionLimit = hostedRunTimeout(runTimeoutMs);
   const providerUsesWallet = modelPayment !== "api_key";
   if (!isNearAccountId(merchantId)) throw new TypeError("createNearGate needs a valid merchant account id");
@@ -257,6 +281,22 @@ export function createNearGate({
       .map(([nodeId, nano]) => ({ nodeId, ...(names.get(nodeId) && { name: names.get(nodeId) }), usd: usdOfNano(BigInt(nano)) }));
   }
 
+  /** A compact node's provider server error status (src/sale/meter.mjs compactNodes), or null. */
+  const serverStatus = (n) => (Number.isSafeInteger(n[4]) && n[4] >= 500 && n[4] <= 599 ? n[4] : null);
+
+  /**
+   * Exact-1: a step that failed at the provider with a server error (HTTP 5xx) costs
+   * the caller nothing (meter basis "h"), but a provider paid through an API key may
+   * have done and billed the work before it failed. The operator absorbs that, and
+   * what the provider reported is then less than what it was paid. In wallet mode
+   * such a step's invoice never left the wallet, so nothing was paid for it.
+   */
+  function failedAtProvider(q, fundedBy) {
+    const s = q.settlement;
+    if (s?.terms !== TERMS.EXACT || !Array.isArray(s.nodes) || fundedBy === "wallet") return false;
+    return s.nodes.some((n) => Array.isArray(n) && n[2] === BASIS.provider_refused && serverStatus(n) != null);
+  }
+
   /**
    * What this server paid NanoGPT for the run, in USD and (wallet-funded) XNO.
    * The XNO figure is derived from the settled USD cost at the quote's locked
@@ -266,16 +306,19 @@ export function createNearGate({
    * `reported` (the receipt's model leg) uses what the provider reported: a
    * run billed at the estimate, or metered with steps charged at their line,
    * keeps those figures only as the basis of its charge, and a total some calls
-   * did not price is marked as a lower bound. The operator ledger keeps the
-   * settled cost (without `reported`).
+   * did not price, or that leaves out a step that failed at the provider after
+   * it may have been billed (failedAtProvider), is marked as a lower bound. The
+   * operator ledger keeps the settled cost (without `reported`).
    */
   function modelSpend(q, { reported = false } = {}) {
     const s = q.settlement;
     const fundedBy = s?.modelPayment ?? (s && modelPayment === "wallet_with_key_backup" ? "wallet" : modelPayment);
-    const ran = q.outcome === "succeeded" || q.outcome === "run_failed" || q.outcome === "interrupted";
+    const ran = q.outcome === "succeeded" || q.outcome === "run_failed" || q.outcome === "failed_partial" || q.outcome === "interrupted";
     const metered = s?.billedAs === "metered";
     const spent = reported && (s?.billedAs === "estimate" || metered) ? s.reportedUsd : s?.costUsd;
-    const lowerBound = reported && s?.costUsd != null && (s.exact === false || (metered && meteredBound(q).length > 0));
+    const unpriced = s?.exact === false || (metered && meteredBound(q).length > 0);
+    const providerError = metered && failedAtProvider(q, fundedBy);
+    const lowerBound = reported && s?.costUsd != null && (unpriced || providerError);
     const usd = s && spent != null && !(lowerBound && knownUsd(spent) === 0) ? exactUsd(spent) : null;
     let xno = null;
     if (usd != null && fundedBy === "wallet" && q.rate && q.rate.xnoUsd) {
@@ -284,7 +327,9 @@ export function createNearGate({
         if (xnoNano > 0n) xno = ratioXno(parseUsdNano(usd), xnoNano);
       } catch { xno = null; }
     }
-    return { ran, usd, xno, fundedBy, lowerBound };
+    // Why the leg is a lower bound, when that is not (only) the unpriced calls it has always meant.
+    const lowerBoundWhy = !lowerBound || !providerError ? null : unpriced ? "unpriced_and_failed_at_provider" : "failed_at_provider";
+    return { ran, usd, xno, fundedBy, lowerBound, lowerBoundWhy };
   }
 
   /** The three money legs of a receipt, each with its own honest status. */
@@ -306,7 +351,9 @@ export function createNearGate({
       const noPrice = q.settlement?.billedAs === "estimate" ? "the provider reported no price; the charge used the estimated cost"
         : q.settlement?.billedAs === "metered" ? "the provider reported no price; each step without one is charged at the most it can cost"
           : "the provider reported no cost";
-      model = { leg: "model payment", status: "unknown", usd: null, xno: null, basis: q.outcome === "succeeded" ? noPrice : "the run did not complete; any provider cost is unknown and the operator's", fundedBy };
+      // A failed_partial settlement is metered like a success: its charge has a basis too.
+      const settledOn = q.outcome === "succeeded" || q.outcome === "failed_partial";
+      model = { leg: "model payment", status: "unknown", usd: null, xno: null, basis: settledOn ? noPrice : "the run did not complete; any provider cost is unknown and the operator's", fundedBy };
     } else {
       model = {
         leg: "model payment", status: "paid", usd: m.usd,
@@ -315,8 +362,10 @@ export function createNearGate({
           ? (m.xno != null ? "XNO derived from the reported cost at the locked XNO/USD rate" : "paid in XNO from the operator's Nano wallet; XNO amount unknown (no XNO/USD rate was locked)")
           : fundedBy === "api_key" ? "paid from the operator's NanoGPT balance" : "paid by the operator",
         fundedBy,
-        // Some calls reported no price: the provider was paid at least this much.
+        // Some calls reported no price, or a step failed at the provider after it may have been billed:
+        // the provider was paid at least this much.
         ...(m.lowerBound && { lowerBound: true }),
+        ...(m.lowerBoundWhy && { lowerBoundWhy: m.lowerBoundWhy }),
       };
     }
     const refund = {
@@ -462,10 +511,53 @@ export function createNearGate({
       },
       rate: q.rate && typeof q.rate === "object" ? rateView(q) : null,
       outcome: q.outcome,
+      // Exact-1 says what its cap is called ("the most this quote allows"); a failed_partial
+      // settlement says what each step cost and where the outputs are (design 4.6).
+      ...(q.terms === TERMS.EXACT && { terms: TERMS.EXACT }),
+      ...(s?.kind === "failed_partial" && { settlement: partialView(q) }),
       ...(payoutView(q) ? { authorPayout: payoutView(q) } : {}),
     };
     receipt.legs = receiptLegs(q, receipt);
     return formatReceipt(receipt);
+  }
+
+  /** Basis codes as a record keeps them (src/sale/meter.mjs), by name for a structured receipt. */
+  const BASIS_NAME = Object.fromEntries(Object.entries(BASIS).map(([name, code]) => [code, name]));
+
+  /**
+   * A failed_partial settlement in a structured receipt: the model cost, no fee, each step and the
+   * outputs kept. `deliver` "sinks" (sinksOnlySource) returned only the workflow's finished outputs,
+   * listed in `partial.outputs` with the names the run's progress view gave them.
+   */
+  function partialView(q) {
+    const s = q.settlement;
+    const ref = q.partial?.resultRef;
+    const sinks = sinksOnlySource(q);
+    return {
+      kind: "failed_partial", modelCostUsd: s.meteredUsd ?? null, feeUsd: "0",
+      nodes: partialSteps(q).map((st) => ({ nodeId: st.nodeId, ...(st.name && st.name !== st.type && { name: st.name }), usd: st.usd,
+        basis: BASIS_NAME[st.basis] ?? st.basis, ...(st.code && { code: st.code }), ...(st.status && { httpStatus: st.status }),
+        ...(st.limit && { limitHit: true }) })),
+      ...(sinks && { deliver: "sinks" }),
+      partial: { count: Number.isSafeInteger(q.partial?.count) ? q.partial.count : 0,
+        expiresAt: ref && Number.isFinite(ref.expiresAt) ? new Date(ref.expiresAt).toISOString() : null,
+        ...(sinks && { outputs: partialOutputs(q).map(({ nodeId, name, label }) => ({ nodeId, ...(name && { name }), label })) }) },
+      ...(s.limitHit && { limitHit: { nodeId: s.limitHit.nodeId ?? null } }),
+    };
+  }
+
+  /**
+   * The outputs a failed_partial run of a workflow that returns only its finished outputs
+   * returned, by step id, named as the run's progress view named them (partialSteps). A record
+   * from before they were kept, or one that keeps none, gives none.
+   */
+  function partialOutputs(q) {
+    const ids = Array.isArray(q.partial?.outputs) ? q.partial.outputs.filter((id) => typeof id === "string") : [];
+    const view = new Map((Array.isArray(q.workflow?.nodes) ? q.workflow.nodes : []).filter((n) => n && typeof n.id === "string").map((n) => [n.id, n]));
+    return ids.map((nodeId) => {
+      const step = { nodeId, name: view.get(nodeId)?.name ?? null, type: view.get(nodeId)?.type ?? null };
+      return { ...step, label: stepLabel(step) };
+    });
   }
 
   /**
@@ -520,12 +612,81 @@ export function createNearGate({
       if (q.result) return withReceipt(q, q.result);
       return withReceipt(q, { content: [] }, TEXT_NOT_RETAINED);
     }
+    // Exact-1, failed after billable steps ran: what they produced, what each costs, the receipt.
+    if (q.outcome === "failed_partial" && q.settlement) return partialResult(q);
     // failed or rejected: a gate-authored sentence + the receipt
     const rc = receiptFor(q);
     const details = results.get(q.id)?.details;
     const head = q.error || "Nothing ran and nothing was charged.";
     const tail = q.outcome === "run_failed" ? `\n\n${details || ERROR_NOT_RETAINED}` : "";
     return errResult(`${head}\n\n${rc.text}${tail}`, rc.structured);
+  }
+
+  /**
+   * Exact-1, a failed_partial settlement's steps for its words (src/sale/words.mjs
+   * partialStepsWords): each step the meter listed, with what it costs the
+   * caller and why, named as the run's terminal progress view named it (the
+   * record keeps no other caller text).
+   */
+  function partialSteps(q) {
+    const s = q.settlement;
+    if (s?.kind !== "failed_partial" || !Array.isArray(s.nodes)) return [];
+    const view = new Map((Array.isArray(q.workflow?.nodes) ? q.workflow.nodes : []).filter((n) => n && typeof n.id === "string").map((n) => [n.id, n]));
+    const limit = s.limitHit?.nodeId ?? null;
+    return s.nodes.filter((n) => Array.isArray(n) && typeof n[0] === "string" && typeof n[1] === "string" && /^[0-9]{1,30}$/.test(n[1]) && typeof n[2] === "string")
+      .map((n) => {
+        const [nodeId, nano, basis, code] = n;
+        const step = { nodeId, name: view.get(nodeId)?.name ?? null, type: view.get(nodeId)?.type ?? null };
+        return { ...step, label: stepLabel(step), usd: usdOfNano(BigInt(nano)), basis, code: typeof code === "string" ? code : null,
+          status: typeof code === "string" ? serverStatus(n) : null, limit: nodeId === limit };
+      });
+  }
+
+  /**
+   * The answer for an exact-1 run that failed after billable steps ran
+   * (design 4.5): the failure's first line, its details while this process
+   * has them, what the finished steps produced, what each step costs, and the
+   * receipt last. `body` is this process's copy ({ content, details }); with
+   * none (a replay after a restart), the outputs' text from the result store.
+   */
+  function partialResult(q, body = null) {
+    const mem = body ?? results.get(q.id) ?? null;
+    let content = Array.isArray(mem?.content) ? mem.content : null, note = null;
+    const ref = q.partial?.resultRef;
+    if (ref && now() >= ref.expiresAt) { content = null; note = RESULT_EXPIRED; }
+    else if (!content && ref) {
+      const stored = resultStore.load(q.id, ref);
+      if (stored && Array.isArray(stored.content)) content = stored.content;
+      else note = RESULT_UNAVAILABLE;
+    } else if (!content && q.partial?.count > 0) note = TEXT_NOT_RETAINED;
+    const rc = receiptFor(q);
+    const kept = content && content.length > 0 && q.partial?.count > 0;
+    // Capped: the steps' figures add up to more than the charge, which their sentence then says. What
+    // the caller pays of them is the charge less any change too small to send (the receipt names that),
+    // at the locked rate, as the limit line words it; with no readable rate, no figure.
+    const pair = lockedPair(q);
+    const capped = q.settlement.capped === true && typeof q.settlement.meteredUsd === "string" ? {
+      modelUsd: q.settlement.meteredUsd,
+      chargedUsd: pair ? yoctoToUsd(BigInt(q.settlement.chargedYocto) - unsentRefundYocto(q.settlement), pair.usdNano, pair.rateYocto) : null,
+    } : null;
+    // The steps that ran cost more than the quote's bound for the whole graph: our estimate's error,
+    // said as a success says it (withReceipt). Only when both figures can be read.
+    const above = (a, b) => { try { return parseUsdNano(a) > parseUsdNano(b); } catch { return false; } };
+    const modelUsd = q.settlement.meteredUsd;
+    const overrun = typeof modelUsd === "string" && above(modelUsd, q.estimatedCostUsd)
+      ? ` ${partialOverrunWords({ modelUsd, estimateUsd: q.estimatedCostUsd, chargedUsd: capped?.chargedUsd ?? null, capped: q.settlement.capped === true })}` : "";
+    return {
+      content: [
+        { type: "text", text: q.error || "The run failed after some steps ran." },
+        { type: "text", text: mem?.details || ERROR_NOT_RETAINED },
+        ...(content || []),
+        ...(note ? [{ type: "text", text: note }] : []),
+        { type: "text", text: partialStepsWords(partialSteps(q), { capped }) + overrun + (kept ? ` ${PARTIAL_KEPT}` : "") },
+        { type: "text", text: rc.text },
+      ],
+      structuredContent: rc.structured,
+      isError: true,
+    };
   }
 
   /**
@@ -682,7 +843,9 @@ export function createNearGate({
     resultStore.sweep();
     for (const id of results.keys()) {
       const q = ledger.getQuote(id);
-      if (!q || (q.resultRef && t >= q.resultRef.expiresAt)) results.delete(id);
+      // A failed_partial run keeps its outputs' text under partial.resultRef.
+      const ref = q?.resultRef ?? q?.partial?.resultRef;
+      if (!q || (ref && t >= ref.expiresAt)) results.delete(id);
     }
   }
 
@@ -798,6 +961,9 @@ export function createNearGate({
           return errResult("Cannot quote right now: the shared Nano wallet cannot cover this workflow. Try again shortly. Nothing was quoted or charged.");
         }
       }
+      // The ledger remembers that it has held an exact-1 record, durably before the first one
+      // exists: no binary older than partial settlement may then run it (scripts/rollback-check.mjs).
+      if (exact && ledger.getMeta(SALE_TERMS_SEEN) !== TERMS.EXACT) ledger.setMeta(SALE_TERMS_SEEN, TERMS.EXACT);
       ledger.putQuote(record);
       for (const s of quoteScopes(client)) clientQuotes.set(s.key, (clientQuotes.get(s.key) || new Set()).add(id));
       ev("quote", { paymentId: id, tool: name, depositUsd: record.depositUsd, amountYocto: record.amountYocto, nearUsd: r.nearUsd, rateSource: r.source, ...rateExtras(r) });
@@ -825,7 +991,7 @@ export function createNearGate({
           } : {}),
         },
       });
-      if (exact) return exactQuoteAnswer({ q, pricing, prepared, record, money, amountYocto, r, asset });
+      if (exact) return exactQuoteAnswer({ q, pricing, prepared, record, money, amountYocto, r, asset, sinksOnly: sinksOnlySource(record) });
       return { content: [{ type: "text", text: q.text }], structuredContent: q.structured };
     };
     if (!refundFunding) return issue();
@@ -871,9 +1037,11 @@ export function createNearGate({
    * step can cost. Structured content keeps every deposit-1 field with the
    * meanings exact-1 gives them (deposit and likely charge = the most you can
    * be charged; near.depositNear = the cap on the grid, without the tag), and
-   * adds `terms`, `price` and the payment's cap, floor and tag.
+   * adds `terms`, `price` and the payment's cap, floor and tag. `sinksOnly`: a
+   * workflow whose recipe is not the caller's (sinksOnlySource) says what its
+   * failed run returns and when it is charged (words.mjs failureWords).
    */
-  function exactQuoteAnswer({ q, pricing, prepared, record, money, amountYocto, r, asset }) {
+  function exactQuoteAnswer({ q, pricing, prepared, record, money, amountYocto, r, asset, sinksOnly = false }) {
     const usdc = asset === "usdc", unit = usdc ? "USDC" : "NEAR";
     const grid = usdc ? 1n : DUST_STEP_YOCTO;
     // Shown on the asset's grid: the most rounds up, the least rounds down.
@@ -892,7 +1060,7 @@ export function createNearGate({
       capUsd, capAmount: show(up(money.capAtomic)), capAmountExact: up(money.capAtomic) === money.capAtomic, fixedUsd,
       estimateUsd, floorUsd, floorAmount: floorUsd ? show(down(money.floorAtomic)) : null,
       allFixed, textSteps: pricing.items.some((i) => i.type === "llm" || i.type === "decide"), tag: show(tag),
-      returnTo: `the account that paid, in ${unit}`, partialOnFailure: false, smallestUnit: SMALLEST_UNIT[unit],
+      returnTo: `the account that paid, in ${unit}`, partialOnFailure: true, sinksOnly, smallestUnit: SMALLEST_UNIT[unit],
       // NEAR amounts use the rate less the swap margin, so the line names both.
       rateLine: usdc ? null : rateLockedWords({ usdPerUnit: r.nearUsd, unit, until: record.expiresAt, margin: rateExtrasText(rateExtras(r)) }),
     });
@@ -914,7 +1082,7 @@ export function createNearGate({
       minUsd: allFixed ? fixedUsd : floorUsd ?? "0", maxUsd: capUsd,
       estimatedCost: { usd: estimateUsd, items },
       serviceFee: { rate: "0.2", appliesTo: "actual model cost" },
-      onFailure: "full refund",
+      onFailure: onFailureTerms({ sinksOnly }),
     };
     if (structured.pricing) exactPricingFields(structured.pricing, { capUsd, summary: words.slice(0, 2).join(" ") });
     if (structured.near) {
@@ -931,7 +1099,12 @@ export function createNearGate({
 
   /* ---------------- price_noodle with NEAR figures ---------------- */
 
-  async function priceNear(args) {
+  /**
+   * `sinksOnly`: the price of a workflow whose recipe is not the caller's (a
+   * creator-hosted workflow's price_workflow), which says what its failed run
+   * returns and when it is charged, as its quote will (sinksOnlySource).
+   */
+  async function priceNear(args, { sinksOnly = false } = {}) {
     const { _pay_with = "near", ...priceArgs } = args;
     if (!["near", "usdc"].includes(_pay_with)) throw new GraphArgsError("_pay_with must be near or usdc");
     if (_pay_with === "usdc" && !usdcEnabled) throw new GraphArgsError("USDC payments are not enabled on this server");
@@ -949,7 +1122,7 @@ export function createNearGate({
     if (_pay_with === "usdc") {
       const result = priceNoodleResult(computed, { note: "Request a USDC quote with _pay_with: usdc. Amounts use six decimal places; unused USDC returns to the paying account." });
       result.structuredContent.usdc = { network, tokenContract: usdcToken, decimals: 6, usdcUsd: "1", pricingBasis: "USDC denomination" };
-      return estimate ? exactPriceFigures(result, { computed, estimate, lines: priced.lines, note: result.structuredContent.note ?? null, usdc: true }) : result;
+      return estimate ? exactPriceFigures(result, { computed, estimate, lines: priced.lines, note: result.structuredContent.note ?? null, usdc: true, sinksOnly }) : result;
     }
     let note = null, near = null, nearRate = null;
     if (computed.pricing) {
@@ -971,7 +1144,7 @@ export function createNearGate({
       }
     }
     const result = priceNoodleResult(computed, { near, note });
-    return estimate ? exactPriceFigures(result, { computed, estimate, lines: priced.lines, note, near, rate: near && nearRate }) : result;
+    return estimate ? exactPriceFigures(result, { computed, estimate, lines: priced.lines, note, near, rate: near && nearRate, sinksOnly }) : result;
   }
 
   /**
@@ -982,7 +1155,7 @@ export function createNearGate({
    * deposit-1 money sentences (deposit, headroom, likely charge, refund) are
    * said: they do not apply to these terms.
    */
-  function exactPriceFigures(result, { computed, estimate, lines, note = null, near = null, rate: r = null, usdc = false }) {
+  function exactPriceFigures(result, { computed, estimate, lines, note = null, near = null, rate: r = null, usdc = false, sinksOnly = false }) {
     const sc = result.structuredContent;
     if (!sc?.pricing) return result;
     const pricing = computed.pricing;
@@ -1000,7 +1173,7 @@ export function createNearGate({
       minUsd: floorUsd, maxUsd: capUsd,
       estimatedCost: { usd: estimateUsd, items: lines.map((l, i) => ({ nodeId: l.nodeId, node: pricing.items[i].node, usd: usdOfNano(l.usdNano), fixedPrice: l.fixed })) },
       serviceFee: { rate: "0.2", appliesTo: "actual model cost" },
-      onFailure: "full refund",
+      onFailure: onFailureTerms({ sinksOnly }),
     };
     let inAsset = "";
     if (sc.near && r && money) {
@@ -1015,7 +1188,9 @@ export function createNearGate({
     const refusals = computed.safety?.refusals || [];
     const text = [
       summary,
-      "A quote states the exact amount to send, with a small tag on top that identifies your payment and always comes back. Everything you are not charged returns right after the run; if the run fails, everything you sent comes back.",
+      "A quote states the exact amount to send, with a small tag on top that identifies your payment and always comes back. Everything you are not charged returns right after the run. " +
+        (sinksOnly ? failureWords({ sinksOnly })
+          : "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced; if nothing ran, everything you sent comes back."),
       ...(note ? ["", note] : []),
       "",
       ...(computed.safety?.ok === false
@@ -1649,7 +1824,11 @@ export function createNearGate({
       author: q.author ?? null,
       bound: q.boundGraphHash != null, boundGraphHash: q.boundGraphHash, catalogDefaults: q.catalogDefaults,
       savedWorkflowKey: q.savedWorkflowKey,
-      settlement: q.settlement ? { refundAtomic: q.settlement.refundYocto } : null,
+      // A creator-hosted workflow (run_workflow, kept as resumeTool) or an operator's saved tool keeps
+      // its recipe private: a failed run returns only its finished outputs, never its other steps'.
+      deliver: sinksOnlySource(q) ? "sinks" : "all",
+      // A settlement with no kind is a success (every one recorded before failed_partial existed).
+      settlement: q.settlement ? { refundAtomic: q.settlement.refundYocto, kind: q.settlement.kind === "failed_partial" ? "failed_partial" : "success" } : null,
       finishedAt: q.finishedAt, outcome: q.outcome, refundId: q.refundId, refundWaived: q.refundWaived, stray: q.stray,
       runBy: runDeadline(q), expiresAt: q.expiresAt,
     };
@@ -1674,8 +1853,10 @@ export function createNearGate({
         checkEstimate: providerUsesWallet,
         budget: (rec, budgetUsd) => nearRunFundingBudget(rec, { providerUsesWallet, ...(budgetUsd ? { budgetUsd } : {}) }),
         run: fundRun,
-        // Only when the wallet pays the provider: a step with no invoice debited was not billed.
+        // Only when the wallet pays the provider: a step with no invoice debited was not billed,
+        // and an invoice the budget refused stopped the run at its quote's limit.
         ...(providerUsesWallet && fundDebited && { debited: fundDebited }),
+        ...(providerUsesWallet && fundOverBudget && { overBudget: fundOverBudget }),
       } : null,
       storeText: (parts) => resultStore.store(q.id, parts),
       // The change goes out with the "change" event (settled below); every other refund announces itself.
@@ -1683,7 +1864,24 @@ export function createNearGate({
         ? refunder.refund({ paymentId: q.id, to: q.payer, amountYocto: amountAtomic, reason, ...refundAsset(q) })
         : refundFor(q, q.payer, amountAtomic, reason),
       refundFields: refundReference,
-      settlementFields(s, { res, body, resultRef }) {
+      settlementFields(s, { res, body, resultRef, partial }) {
+        if (s.kind === "failed_partial") {
+          // Exact-1, a run that failed after billable steps ran (design D3): the model cost of
+          // those steps, no fee, no creator payout; what they produced is in the result store
+          // (partial.resultRef), and the step the quote's limit stopped is kept with the steps.
+          return {
+            // A workflow that returns only its finished outputs keeps which ones it returned (by step id).
+            partial: { count: partial.count, ...(partial.resultRef && { resultRef: partial.resultRef }),
+              ...(Array.isArray(partial.outputs) && { outputs: partial.outputs }) },
+            settlement: {
+              kind: "failed_partial", terms: TERMS.EXACT, costUsd: Number(usdOfNano(s.meteredNano)), meteredUsd: usdOfNano(s.meteredNano),
+              exact: s.exact !== false, modelPayment, billedAs: "metered", reportedUsd: s.reportedUsd,
+              costYocto: s.costAtomic.toString(), feeYocto: "0",
+              chargedYocto: s.chargedAtomic.toString(), refundYocto: s.refundAtomic.toString(), foldedYocto: s.foldedAtomic.toString(),
+              capped: s.capped, nodes: compactNodes(s.nodes), ...(s.limitHit && { limitHit: { nodeId: s.limitHit.nodeId } }),
+            },
+          };
+        }
         // Media-only links use the legacy result field.
         const persisted = res.textOutput ? null : { content: (body.content || []).filter((c) => c && c.type === "text") };
         return {
@@ -1716,9 +1914,15 @@ export function createNearGate({
       payout: ensureAuthorPayout,
       pending: settlementPending,
       settled(rec, rf, body) {
-        ev("change", { paymentId: rec.id, tool: rec.tool, to: rec.payer, costUsd: rec.settlement.costUsd,
+        // A failed_partial settlement's refund announced itself ("refund", reason run_failed); this records its charge.
+        const failedPartial = rec.outcome === "failed_partial";
+        ev(failedPartial ? "failed_partial" : "change", { paymentId: rec.id, tool: rec.tool, to: rec.payer, costUsd: rec.settlement.costUsd,
           chargedYocto: rec.settlement.chargedYocto, refundYocto: rec.settlement.refundYocto, status: rf.status, hash: rf.txHash || null,
           ...accounting(rec) });
+        if (failedPartial) {
+          if (!body) log(`NEAR payment ${rec.id}: failed run settled after an interrupted settlement`);
+          return partialResult(rec, body);
+        }
         if (body) return withReceipt(rec, body);
         log(`NEAR payment ${rec.id}: settled after an interrupted settlement`);
         return replay(rec);
@@ -1736,8 +1940,11 @@ export function createNearGate({
    */
   function settlementPending(q, e) {
     if (e?.code === "STATE_DURABILITY_UNCERTAIN") throw e;
-    log(`NEAR payment ${q.id}: settled run is waiting for its last steps (${e?.code || "error"}); retrying in this process`);
-    return errResult(`Your run finished and its charge is recorded. The refund of the unused deposit is being finalized: call again with the same arguments and _payment_id to receive the result and receipt. Do not pay again.`,
+    // A failed run's settlement (failed_partial) never says the run finished.
+    const failedPartial = q.settlement?.kind === "failed_partial";
+    log(`NEAR payment ${q.id}: ${failedPartial ? "failed" : "settled"} run is waiting for its last steps (${e?.code || "error"}); retrying in this process`);
+    return errResult(failedPartial ? (sinksOnlySource(q) ? PARTIAL_PENDING_SINKS : PARTIAL_PENDING)
+      : `Your run finished and its charge is recorded. The refund of the unused deposit is being finalized: call again with the same arguments and _payment_id to receive the result and receipt. Do not pay again.`,
       { payment: { paymentId: q.id, status: "running", retryable: true } });
   }
 
@@ -1808,9 +2015,10 @@ export function createNearGate({
       if (q.asset === "usdc" && q.tokenContract !== usdcToken) throw new NearError("STATE_MISMATCH", "A stored USDC quote belongs to a different token contract");
       const action = sale.recover(saleView(q), { caller: "resume", now: now(), startedAt: t });
       if (action.kind === "finish") {
-        // The run finished and was settled; only the refund intent may be missing.
+        // The run was settled (or, failed_partial, settled for the steps that ran); only the refund
+        // intent and the final status may be missing. complete() ends each on its own kind.
         await sale.complete(q, salePort(q));
-        log(`NEAR payment ${q.id}: settled after a restart`);
+        log(`NEAR payment ${q.id}: ${q.settlement?.kind === "failed_partial" ? "failed run settled" : "settled"} after a restart`);
       } else if (action.kind === "interrupted") {
         await sale.interrupt(q, salePort(q), { at: t });
       } else if (action.kind === "owe_refund") {
@@ -1905,7 +2113,8 @@ export function createNearGate({
       const rawArgs = params.arguments == null ? {} : params.arguments;
       if (typeof rawArgs !== "object" || Array.isArray(rawArgs)) throw new ParamsError("tools/call arguments must be an object");
       try {
-        if (name === PRICE_NOODLE_NAME) return await priceNear(rawArgs);
+        // A creator-hosted workflow's price_workflow (hosted-workflows.mjs names it as ctx.paymentTool) prices a recipe that is not the caller's.
+        if (name === PRICE_NOODLE_NAME) return await priceNear(rawArgs, { sinksOnly: /^[a-zA-Z0-9_-]{1,64}$/.test(ctx?.paymentTool || "") });
         if (!paidNames.has(name)) {
           throw new ParamsError(`unknown tool "${name}" — available: ${[...offeredNames].join(", ")}`);
         }

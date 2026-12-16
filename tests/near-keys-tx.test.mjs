@@ -128,6 +128,19 @@ test("loadNearSigner precedence and account checks", async () => {
     assert.equal((await loadNearSigner({ accountId: "merchant.testnet", envFileText, env })).publicKey, pubB);
     assert.equal((await loadNearSigner({ accountId: "merchant.testnet", env })).publicKey, pubC);
     assert.equal((await loadNearSigner({ accountId: "merchant.testnet", envFileText: "NEAR_PRIVATE_KEY=" + keyB, env: {} })).publicKey, pubB);
+    // An empty entry is no entry, whatever ends its line (a lone CR, a Unicode line separator, a vertical
+    // tab): the key on the next line is never read as its value, so the environment's key applies (S4 close).
+    for (const end of ["\n", "\r\n", "\r", " ", "\v", "\f", "\u0085"]) {
+      assert.equal((await loadNearSigner({ accountId: "merchant.testnet", envFileText: `NEAR_PRIVATE_KEY=${end}${keyB}${end}`, env })).publicKey, pubC, JSON.stringify(end));
+      // A later entry of the name, on its own line, is read (the last one wins).
+      assert.equal((await loadNearSigner({ accountId: "merchant.testnet", envFileText: `A=1${end}NEAR_PRIVATE_KEY=${end}export NEAR_PRIVATE_KEY=${keyB}${end}`, env: {} })).publicKey, pubB, JSON.stringify(end));
+    }
+    // A byte-order mark at the start of the file (Windows Notepad writes one) does not hide a key on its
+    // first line: the file's key wins over the environment's, as it does without the mark (S4 close repair 2).
+    for (const end of ["\n", "\r\n"]) {
+      assert.equal((await loadNearSigner({ accountId: "merchant.testnet", envFileText: `﻿NEAR_PRIVATE_KEY=${keyB}${end}OTHER=1${end}`, env })).publicKey, pubB, JSON.stringify(end));
+      assert.equal((await loadNearSigner({ accountId: "merchant.testnet", envFileText: `﻿NEAR_PRIVATE_KEY=${keyB}${end}`, env: {} })).publicKey, pubB, JSON.stringify(end));
+    }
     await assert.rejects(loadNearSigner({ accountId: "merchant.testnet", env: {} }), { code: "BAD_KEY", message: /no NEAR refund key configured/ });
 
     await assert.rejects(loadNearSigner({ accountId: "other.testnet", keyFile, env: {} }), { code: "KEY_ACCOUNT_MISMATCH" });

@@ -357,3 +357,113 @@ test("the exact-1 words: the design's G2 quote, the fixed and mixed sentences, t
   assert.equal(ESTIMATE_PHRASE, "the most these models can cost for this graph");
   assert.match(RUN_FAILED.PRICE_ROSE, /^Prices rose since your quote, so nothing ran/);
 });
+
+test("NANOODLE_SALE_TERMS: unset or empty is deposit-1; a refusal repeats the value only when it is a plain word (S4 repair 2)", async () => {
+  const { saleTermsSetting } = await import("../src/sale/terms.mjs");
+  assert.equal(saleTermsSetting(undefined), "deposit-1");
+  assert.equal(saleTermsSetting(""), "deposit-1");
+  assert.equal(saleTermsSetting("exact-1"), "exact-1");
+  // A typo is named, so the operator can see it.
+  for (const v of ["exact-2", "EXACT-1", "deposit", "0"]) {
+    assert.throws(() => saleTermsSetting(v), { message: `NANOODLE_SALE_TERMS must be "deposit-1" or "exact-1", not ${JSON.stringify(v)}` });
+  }
+  // Anything else may be a secret from the same env file (a key line, or a key pasted after the value): not repeated.
+  for (const [v, secret] of [["NANOGPT_API_KEY=sk-fake-0123456789abcdef", "0123456789abcdef"], ["ed25519:5kCRAxoWBvYu8nZfakefakefake", "5kCRAxoWBvYu8nZ"],
+    ["exact-1 # note", "# note"], [" exact-1", "\" exact-1"], ["a".repeat(21), "aaaaaaaaaaaaaaaaaaaaa"]]) {
+    let message = "";
+    try { saleTermsSetting(v); } catch (e) { message = e.message; }
+    assert.match(message, /^NANOODLE_SALE_TERMS must be "deposit-1" or "exact-1"; the value given is neither, and is not repeated here/);
+    assert.equal(message.includes(secret), false, "the value is not in the message");
+  }
+});
+
+test("failed_partial words when the charge is capped: the steps' sum, what the caller pays of it, and a limit line that does not call the cap the model cost (S4 repair 2)", async () => {
+  const { partialStepsWords, limitWords, partialFailedWords } = await import("../src/sale/words.mjs");
+  const steps = [
+    { label: "\"Outline\"", usd: "0.0000313", basis: "r" },
+    { label: "\"Essay\"", usd: "0.27333", basis: "r" },
+    { label: "\"Polish\"", usd: "0", basis: "s", code: "SPEND_LIMIT_REACHED", limit: true },
+  ];
+  // Not capped: as before.
+  assert.equal(partialStepsWords(steps),
+    "You pay only the model cost of the steps that ran, with no service fee: \"Outline\" $0.0000313; \"Essay\" $0.27333. \"Polish\" was stopped at this quote's limit before its request was sent, so it costs you nothing.");
+  assert.equal(partialStepsWords(steps, { capped: null }), partialStepsWords(steps));
+  // Capped: the figures add up to more than the charge, and the sentence says what is paid of them.
+  assert.equal(partialStepsWords(steps, { capped: { modelUsd: "0.2733613", chargedUsd: "0.07260828" } }),
+    "The model cost of the steps that ran, with no service fee: \"Outline\" $0.0000313; \"Essay\" $0.27333; together $0.2733613, of which you pay only $0.07260828, the most this quote allows. \"Polish\" was stopped at this quote's limit before its request was sent, so it costs you nothing.");
+  // One paid step needs no sum; a record whose rate cannot be read has no dollar figure for the charge.
+  assert.equal(partialStepsWords(steps.slice(1, 2), { capped: { modelUsd: "0.27333", chargedUsd: null } }),
+    "The model cost of the steps that ran, with no service fee: \"Essay\" $0.27333, of which you pay only the most this quote allows.");
+  // The limit line, capped: what is paid, named as the most this quote allows, and the model cost beside it.
+  assert.equal(limitWords({ step: "\"Polish\"", limitUsd: "0.07260828", paidUsd: "0.07260828", modelUsd: "0.2733613" }),
+    "We stopped this run before \"Polish\" because its model costs reached this quote's limit of $0.07260828. Our estimate was too low; that is on us. You pay $0.07260828, the most this quote allows (the steps that ran cost $0.2733613 in models), with no service fee, and you receive what they produced. A new quote prices the rest.");
+  // The first line of any other capped failure.
+  assert.equal(partialFailedWords({ step: "\"Critic\"", delivered: 1, capped: true }),
+    "The run failed at \"Critic\". What the finished steps produced is below. You pay the model cost of the steps that ran, with no service fee, capped at the most this quote allows, and everything else you sent comes back.");
+  assert.equal(partialFailedWords({ step: "\"Critic\"", delivered: 1 }),
+    "The run failed at \"Critic\". What the finished steps produced is below. You pay only the model cost of the steps that ran, with no service fee, and everything else you sent comes back.");
+});
+
+test("a step whose payment this server's wallet could not send is said to cost nothing because of this server, not the provider (S4 repair 2)", async () => {
+  const { partialStepsWords } = await import("../src/sale/words.mjs");
+  const words = partialStepsWords([{ label: "\"Essay\"", usd: "0.0000162", basis: "r" }, { label: "\"Critic\"", usd: "0", basis: "w", code: "x402" }]);
+  assert.equal(words, "You pay only the model cost of the steps that ran, with no service fee: \"Essay\" $0.0000162. \"Critic\" could not be paid for by this server, so it costs you nothing.");
+  assert.doesNotMatch(words, /failed at the provider/);
+  // No invoice of its own left the wallet, for another reason: as before.
+  assert.match(partialStepsWords([{ label: "\"Critic\"", usd: "0", basis: "w", code: "timeout" }]), /"Critic" was never paid for, so it costs you nothing\./);
+});
+
+test("the words of a workflow whose recipe is not the caller's, a limit refused before paying, and a charge above the quoted bound (S4 close)", async () => {
+  const { failureWords, onFailureTerms, exactQuoteLines, partialFailedWords, limitWords, partialOverrunWords, runFailedWords, RUN_FAILED } = await import("../src/sale/words.mjs");
+  // Before payment: the caller's own graph keeps its sentence and structured terms; a hosted or saved one gets its own.
+  assert.equal(failureWords(), "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. If nothing ran, everything comes back.");
+  assert.equal(failureWords({ sinksOnly: true }), "If the run fails after some steps ran and returns at least one of this workflow's finished outputs, you pay only the model cost of the steps that ran, with no service fee, and you receive those outputs; its other steps stay private. If it returns none of them, everything you sent comes back.");
+  assert.equal(onFailureTerms(), "model cost of finished steps, no fee");
+  assert.equal(onFailureTerms({ sinksOnly: true }), "model cost of the steps that ran, no fee, only when at least one finished output is returned; otherwise a full refund");
+  const quoteLines = (sinksOnly) => exactQuoteLines({ header: "NEAR testnet", unit: "NEAR", amount: "0.003437", payTo: "m.testnet", capUsd: "0.012", capAmount: "0.0033",
+    estimateUsd: "0.01", floorUsd: null, floorAmount: null, allFixed: false, textSteps: true, tag: "0.000137", returnTo: "the account that paid, in NEAR",
+    partialOnFailure: true, sinksOnly, rateLine: null, smallestUnit: "yoctoNEAR" }).join("\n");
+  assert.ok(quoteLines(true).includes(failureWords({ sinksOnly: true })) && !quoteLines(true).includes(failureWords()));
+  assert.ok(quoteLines(false).includes(failureWords()));
+  // After a failure: the outputs it returns are named, ten at most.
+  assert.equal(partialFailedWords({ step: "\"Critic\"", delivered: 1, sinksOnly: true, outputs: ["\"Poster\""] }),
+    "The run failed at \"Critic\". This workflow returns only its finished outputs, and its other steps stay private: you receive \"Poster\", below. You pay only the model cost of the steps that ran, with no service fee, and everything else you sent comes back.");
+  assert.match(partialFailedWords({ delivered: 3, sinksOnly: true, outputs: ["\"A\"", "\"B\"", "\"C\""] }), /you receive "A", "B" and "C", below\./);
+  const twelve = Array.from({ length: 12 }, (_, i) => `"S${i}"`);
+  assert.match(partialFailedWords({ delivered: 12, sinksOnly: true, outputs: twelve }), /you receive "S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9" and 2 more, below\./);
+  // No outputs: an exact-1 run of such a workflow is refunded in full, and says why; deposit-1's words are unchanged.
+  assert.equal(runFailedWords({ started: true, exact: true, noOutputs: true }), RUN_FAILED.noOutputs);
+  assert.equal(runFailedWords({ started: true, exact: true }), RUN_FAILED.nothingBilled);
+  assert.equal(runFailedWords({ started: true, noOutputs: true }), runFailedWords({ started: true }));
+  // A limit the run's budget refused before paying: the costs had not reached it.
+  assert.equal(limitWords({ step: "\"Critic\"", limitUsd: "0.0121", paidUsd: "0.00041", refused: true }),
+    "We stopped this run before \"Critic\": paying for that step would have taken this run's model costs past this quote's limit of $0.0121, so it was not run. Our estimate was too low; that is on us. You pay only the model cost of the steps that finished, $0.00041, with no service fee, and you receive what they produced. A new quote prices the rest.");
+  assert.equal(limitWords({ step: "\"Critic\"", limitUsd: "0.0121", paidUsd: "0.00041", outputs: ["\"Poster\""] }),
+    "We stopped this run before \"Critic\" because its model costs reached this quote's limit of $0.0121. Our estimate was too low; that is on us. You pay only the model cost of the steps that finished, $0.00041, with no service fee, and you receive this workflow's finished outputs, \"Poster\"; its other steps stay private. A new quote prices the rest.");
+  // The steps that ran cost more than the quoted bound: within what the quote allows, or capped.
+  assert.equal(partialOverrunWords({ modelUsd: "0.32", estimateUsd: "0.3", capped: false }),
+    "The steps that ran cost $0.32 in models, more than the $0.3 we quoted as the most this graph's models can cost. That is our estimate's error, and the charge, their model cost with no service fee, stays within what this quote allows.");
+  assert.equal(partialOverrunWords({ modelUsd: "0.32", estimateUsd: "0.075", chargedUsd: "0.09", capped: true }),
+    "The steps that ran cost $0.32 in models, more than the $0.075 we quoted as the most this graph's models can cost. That is our estimate's error: you pay $0.09, the most this quote allows, and we cover the rest.");
+  assert.equal(partialOverrunWords({ modelUsd: "0.32", estimateUsd: "0.075", chargedUsd: null, capped: true }),
+    "The steps that ran cost $0.32 in models, more than the $0.075 we quoted as the most this graph's models can cost. That is our estimate's error: you pay the most this quote allows, and we cover the rest.");
+});
+
+test("a limit stop refunded in full is said as the limit, and a provider payment's words split from the deposit-1 refund sentence (S4 close repair 2)", async () => {
+  const { limitRefundWords, limitWords } = await import("../src/sale/words.mjs");
+  assert.equal(limitRefundWords({ step: "\"Critic\"", limitUsd: "0.0121", refused: true, noOutputs: true }),
+    "We stopped this run before \"Critic\": paying for that step would have taken this run's model costs past this quote's limit of $0.0121, so it was not run. " +
+    "Our estimate was too low; that is on us. It returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. You can try again with a new quote.");
+  assert.equal(limitRefundWords({ step: null, limitUsd: "0.0121" }),
+    "We stopped this run before its next step because its model costs reached this quote's limit of $0.0121. " +
+    "Our estimate was too low; that is on us. No step that ran costs you anything, so nothing is charged and everything you sent is being returned. You can try again with a new quote.");
+  // limitWords keeps its sentence, word for word (its why is shared now).
+  assert.equal(limitWords({ stepName: "Upscale", limitUsd: "0.0996", paidUsd: "0.0812" }),
+    "We stopped this run before \"Upscale\" because its model costs reached this quote's limit of $0.0996. Our estimate was too low; that is on us. You pay only the model cost of the steps that finished, $0.0812, with no service fee, and you receive what they produced. A new quote prices the rest.");
+  // providerPaymentFailure: `error` is still `why` and the deposit-1 refund sentence, byte for byte.
+  const { providerPaymentFailure } = await import("../src/tools.mjs");
+  const e = { result: { errors: [{ nodeId: "b", name: "Critic", code: "x402", message: "x", paymentId: "inv-1", stage: "payment" }], payments: [] } };
+  const p = providerPaymentFailure(e);
+  assert.equal(p.why, "A model step's payment to the provider did not complete, so the run stopped. That payment is the operator's and needs nothing from you.");
+  assert.equal(p.error, "A model step's payment to the provider did not complete, so the run stopped. That payment is the operator's and needs nothing from you. The full deposit is being returned.");
+});

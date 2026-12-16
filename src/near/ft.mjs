@@ -25,7 +25,11 @@ export function usdcDeposit(usd, taken, rng = randomInt, { baseAtomic = null } =
   if (baseAtomic !== null && (typeof baseAtomic !== "bigint" || baseAtomic <= 0n)) throw new RangeError("baseAtomic must be a positive bigint");
   const base = baseAtomic ?? usdToYocto(usd, USDC_RATE, "ceil");
   for (let i = 0; i < 200; i++) {
-    const amount = base + BigInt(rng(1, QUOTE_DUST_SLOTS + 1));
+    const dust = rng(1, QUOTE_DUST_SLOTS + 1);
+    // The tag is 1 to 999 micro-USDC and always comes back: a draw outside that is not used
+    // (it would leave a quote with no tag, or one the change could not return), as depositYocto does.
+    if (!(Number.isSafeInteger(dust) && dust >= 1 && dust <= QUOTE_DUST_SLOTS)) continue;
+    const amount = base + BigInt(dust);
     if (!taken(amount)) return amount;
   }
   for (let dust = 1; dust <= QUOTE_DUST_SLOTS; dust++) {

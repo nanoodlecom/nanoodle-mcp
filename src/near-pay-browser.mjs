@@ -36,7 +36,11 @@ function render(state) {
     paid: "Payment confirmed. Your agent is continuing — no further payment needed.",
     running: "Payment confirmed. Your workflow is running.",
     settled: `Complete. Unused ${asset} is returned to the wallet that paid.`,
-    failed: "The run failed. Your deposit is being refunded to the wallet that paid.",
+    // Exact-1, failed after some steps ran (failed_partial): their model cost is charged and their outputs are kept.
+    // A workflow whose recipe is not the caller's (settlement.deliver "sinks") returns only its finished outputs.
+    failed: state.receipt?.outcome === "failed_partial"
+      ? `The run failed after some steps ran. You pay only their model cost, with no service fee; your agent receives ${state.receipt.settlement?.deliver === "sinks" ? "this workflow's finished outputs (its other steps stay private)" : "what they produced"}, and the rest of your ${asset} returns to the wallet that paid.`
+      : "The run failed. Your deposit is being refunded to the wallet that paid.",
     rejected: `This payment could not buy the run. Received ${asset} is being refunded.`,
     expired: `This ${asset} quote expired. If you sent a transfer, confirm it below.`,
     unknown: `Unknown payment. Ask your agent for a fresh ${asset} quote.`,

@@ -301,8 +301,30 @@ test("a salvage scope that times out writes nothing for the read it stopped", { 
   const error = await failure(registry.callTool({ name: "run_noodle", arguments: { graph: ONE_HELD } }));
   let salvaged;
   await assert.rejects(withHostedRun(async () => { salvaged = await error.salvage(); }, 200), { code: "HOSTED_RUN_TIMEOUT" });
-  assert.deepEqual([...salvaged.failed], ["first", "note"], "and nothing after it, once the scope has timed out");
+  // S4 repair 2: Note's text was in hand and is written before any read, so only the read that stalled fails.
+  assert.deepEqual([...salvaged.failed], ["first"], "only the node whose read stalled");
+  assert.deepEqual([...salvaged.delivered], ["note"]);
+  assert.deepEqual(texts(salvaged.content), [REPLY]);
   assert.deepEqual(await files(outDir), []);
+});
+
+test("a media read that stalls until the deadline costs only the nodes still waiting to be read: finished text is delivered, in the usual order (S4 repair 2)", { timeout: 30_000 }, async (t) => {
+  // Poster (a finished sink) is read first and its download hangs; Prompt writer's text needs no read.
+  const p = await provider(t, { stall: (name, n) => name === "poster" && n === 1 });
+  const outDir = await tempDir(t, "salvage-text-first");
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", baseUrl: p.base, outDir, hosted: true, log: () => {} });
+  const error = await failure(registry.callTool({ name: "run_noodle", arguments: { graph: FAILING_GRAPH } }));
+  let salvaged;
+  await assert.rejects(withHostedRun(async () => { salvaged = await error.salvage({ deliver: "all" }); }, 500), { code: "HOSTED_RUN_TIMEOUT" });
+  assert.deepEqual([...salvaged.delivered], ["writer"]);
+  assert.deepEqual([...salvaged.failed], ["poster", "sketch"], "the stalled read, and the read after it in the scope that timed out");
+  assert.deepEqual(texts(salvaged.content), [`partial: Prompt writer: ${REPLY}`]);
+  assert.deepEqual(await files(outDir), [], "no half-written image");
+  // With nothing stalling, the answer keeps its order: the sink first, then the finished steps.
+  const again = await withHostedRun(() => error.salvage({ deliver: "all" }), 60_000);
+  assert.deepEqual([...again.delivered], ["poster", "writer", "sketch"]);
+  assert.deepEqual(texts(again.content).map((l) => l.split(":")[0]), ["Poster", "partial", "partial"]);
+  assert.match(texts(again.content)[1], /^partial: Prompt writer: /);
 });
 
 test("the deadline striking while the outputs are written, after the engine returned: the error carries the whole run, and salvage writes it again", { timeout: 30_000 }, async (t) => {

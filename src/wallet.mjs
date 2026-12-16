@@ -744,6 +744,8 @@ export function createNanoWallet({ secretKey, rpcUrl = null, rpcStandby, rpcRese
       authorizeBackup: funding.authorizeBackup,
       // The invoices the current funded run drew (run-funding.mjs): the exact-1 meter's billing evidence.
       fundingDebited: funding.debited,
+      // The invoices the current funded run's budget refused (run-funding.mjs): the run stopped at its quote's limit.
+      fundingOverBudget: funding.overBudget,
       fundingStatus: funding.snapshot,
       fundingReadStatus: readPool?.status,
       checkpoint: () => readPool?.status().checkpoint ?? null,

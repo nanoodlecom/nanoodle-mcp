@@ -143,6 +143,10 @@ test("USDC unit formatting and unique dust stay within six-decimal token precisi
   assert.equal(formatUsdc(1n), "0.000001"); assert.equal(formatUsdc(1000000n), "1");
   assert.equal(usdcDeposit("0.01", () => false, () => 999), 10999n);
   assert.throws(() => usdcDeposit("0.01", () => true), { code: "NO_UNIQUE_AMOUNT" });
+  // A dust draw outside 1-999 (a broken generator) is never used: the quote still carries a tag.
+  for (const bad of [0, -1, 1000, 1.5, NaN]) {
+    assert.equal(usdcDeposit("0.01", () => false, () => bad), 10_001n, String(bad));
+  }
 });
 
 for (const name of ["poster", "run_noodle"]) test(`maintenance preserves a paid USDC ${name} quote and resumes its existing deposit`, async t => {

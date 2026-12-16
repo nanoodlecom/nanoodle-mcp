@@ -558,3 +558,159 @@ test("the terms' Q1 comment names every reader of E as a most, and keeps the ope
   assert.match(q1, /\$2 limit/);
   assert.match(q1, /stay on the bound|stays on the bound/);
 });
+
+/* ---------------- exact-1 failed_partial (design D3, stage S4) ---------------- */
+
+/** A run that threw after `n2` (the worked graph's llm) finished and reported $0.00041: callTool's error, with its run record and outputs. */
+function failedAfterLlm({ n3 = { status: "error", started: true }, code = "http", salvage = true } = {}) {
+  const e = Object.assign(new Error('run failed at "Poster": stub'), { code: "x" });
+  const runResult = { nodes: { n1: { status: "done", started: true }, n2: { status: "done", started: true, costUsd: 0.00041 }, n3 },
+    errors: [{ nodeId: "n3", code, message: "stub" }], payments: [] };
+  Object.defineProperty(e, "runResult", { value: runResult, enumerable: false, writable: true });
+  if (salvage) {
+    Object.defineProperty(e, "salvage", { enumerable: false, writable: true, value: async () => ({
+      content: [{ type: "text", text: "partial: LLM: a lighthouse" }], delivered: new Set(["n2"]), failed: new Set(), files: [] }) });
+  }
+  return e;
+}
+
+/** fakePort, with the failed_partial settlement's kind read back (as near-gate's saleView does). */
+function partialPort(rec, log, opts) {
+  const port = fakePort(rec, log, opts);
+  port.settlementFields = (st, { resultRef, partial } = {}) => ({
+    ...(resultRef && { resultRef }), ...(partial && { partial: { count: partial.count, resultRef: partial.resultRef ? "ref" : null } }),
+    settlement: { kind: st.kind, refundAtomic: st.refundAtomic.toString(), chargedAtomic: st.chargedAtomic.toString(), feeAtomic: st.feeAtomic.toString() },
+  });
+  return port;
+}
+
+const C_NEAR = (usdNano) => (usdNano * 10n ** 24n + 3_640_000_000n - 1n) / 3_640_000_000n;
+
+test("exact-1 failed_partial: three writes in order (settlement while running, the refund of the rest, then failed), no fee, no payout", async () => {
+  const s = sale(), log = [];
+  const call = { registry: registry(log, { callTool: async () => { throw failedAfterLlm(); } }), name: RUN_NOODLE, args: ARGS };
+  const rec = await exactRecord(s, call, { author: "nano_1qs6dkbx5336j7szmhab3i6et8qcuybx84o1er73kp88k43ct7jg3pekjaet" });
+  const port = partialPort(rec, log);
+  const out = await s.run(rec, call, port, null);
+  assert.deepEqual(out, { settled: "failed" });
+  const w1 = at(log, persistOf("settlement")), w2 = at(log, (e) => e[0] === "send"), w3 = at(log, persistOf("outcome", "failed_partial"));
+  assert.ok(w1 > 0 && w1 < w2 && w2 < w3, JSON.stringify(log.map((e) => e[0])));
+  assert.equal(log[w1][1].status, undefined, "write 1 leaves the record running");
+  assert.equal(at(log, (e) => e[0] === "storeText"), w1 - 1, "the outputs' text is stored just before write 1");
+  assert.equal(at(log, (e) => e[0] === "payout"), -1, "no creator payout on a failed run");
+  const st = port.store.rec.settlement;
+  assert.deepEqual([st.kind, st.feeAtomic, st.chargedAtomic], ["failed_partial", "0", C_NEAR(410_000n).toString()]);
+  assert.deepEqual(sends(log), [["send", "run_failed", (BigInt(rec.paidAtomic) - C_NEAR(410_000n)).toString()]]);
+  assert.deepEqual(port.store.rec.partial, { count: 1, resultRef: "ref" });
+  assert.match(port.store.rec.error, /^The run failed at step n3 \(image\)\. What the finished steps produced is below\. You pay only the model cost of the steps that ran, with no service fee/);
+});
+
+test("exact-1 failed_partial: killed between every pair of writes, recover() finishes it from the record, one send", async () => {
+  const s = sale();
+  // Write 1 done, then the process died: the sweep, a paying retry and a restart all finish it, never interrupt it.
+  for (const caller of ["resume", "sweep", "pay"]) {
+    const log = [];
+    const call = { registry: registry(log, { callTool: async () => { throw failedAfterLlm(); } }), name: RUN_NOODLE, args: ARGS };
+    const rec = await exactRecord(s, call);
+    const port = partialPort(rec, log, { sendFails: 1 });
+    assert.deepEqual(await s.run(rec, call, port, null), { pending: true }, "the send failed: the answer waits");
+    const view = port.read(port.store.rec);
+    assert.equal(view.status, "running");
+    assert.deepEqual(recover(view, { caller, now: T }), { kind: "finish" });
+    const refund = (BigInt(rec.paidAtomic) - C_NEAR(410_000n)).toString();
+    const r = await s.complete(port.store.rec, port);
+    assert.deepEqual([r.record.status, r.record.outcome], ["failed", "failed_partial"], caller);
+    assert.deepEqual(sends(log).map((e) => e[2]), [refund, refund], "the same amount asked for again: the rail's one refund per id answers it");
+    assert.deepEqual(recover(port.read(r.record), { caller, now: T }), { kind: "none" });
+  }
+  // Write 2 done, write 3 not: owe_refund is never the answer (the record is still running with its settlement).
+  const log = [];
+  const call = { registry: registry(log, { callTool: async () => { throw failedAfterLlm(); } }), name: RUN_NOODLE, args: ARGS };
+  const rec = await exactRecord(s, call);
+  const port = partialPort(rec, log);
+  const persist = port.persist;
+  port.persist = (patch) => { if (patch.outcome === "failed_partial") throw new Error("killed"); return persist(patch); };
+  assert.deepEqual(await s.run(rec, call, port, null), { pending: true }, "write 3 failed: the answer waits");
+  assert.deepEqual(recover(port.read(port.store.rec), { caller: "resume", now: T }), { kind: "finish" });
+  port.persist = persist;
+  const r = await s.complete(port.store.rec, port);
+  assert.equal(r.record.outcome, "failed_partial");
+  // A record that failed with its refund unrecorded (an older binary's owe_refund path) is owed the settlement's refund, not what was paid.
+  const owed = { ...port.store.rec, refundId: null };
+  const log2 = [];
+  const port2 = partialPort(owed, log2);
+  await s.oweRefund(owed, port2, "run_failed");
+  assert.deepEqual(sends(log2).map((e) => e[2]), [port.store.rec.settlement.refundAtomic]);
+});
+
+test("exact-1 failed run: no billable step, no run record, or outputs it cannot store: refunded in full", async () => {
+  const s = sale();
+  const cases = [
+    ["nothing billed", () => failedAfterLlm({ n3: { status: "error", started: true } }), {}, (e) => { e.runResult.nodes.n2.costUsd = 0; e.runResult.nodes.n2.status = "error"; e.runResult.errors.push({ nodeId: "n2", code: "http" }); }],
+    ["no run record", () => Object.assign(new Error("boom"), { code: "x" }), {}, () => {}],
+    ["outputs not stored", () => failedAfterLlm(), { storeFails: true }, () => {}],
+    ["every output lost", () => failedAfterLlm({ salvage: false }), {}, () => {}],
+  ];
+  for (const [label, make, opts, tweak] of cases) {
+    const log = [];
+    const call = { registry: registry(log, { callTool: async () => { const e = make(); tweak(e); throw e; } }), name: RUN_NOODLE, args: ARGS };
+    const rec = await exactRecord(s, call);
+    const port = partialPort(rec, log, opts);
+    await s.run(rec, call, port, null);
+    assert.deepEqual([port.store.rec.status, port.store.rec.outcome, port.store.rec.settlement], ["failed", "run_failed", null], label);
+    assert.deepEqual(sends(log).map((e) => e[2]), [rec.paidAtomic], `${label}: everything paid comes back`);
+    if (label === "outputs not stored") assert.match(port.store.rec.error, /^The result could not be saved\. The full deposit is being returned\./);
+  }
+});
+
+test("critic W1 S7, forced past intake: a step cut off after its request left is charged its line, with no fee", async () => {
+  // Intake refuses a caller's own step deadline (tests/near-failed-partial.test.mjs). Forced: the
+  // image was sent (the request count shows it), then stopped with no reported price.
+  const s = sale(), log = [];
+  const e = failedAfterLlm({ n3: { status: "error", started: true }, code: "aborted" });
+  const call = { registry: registry(log, { callTool: async (c, ctx) => { ctx.requestsSent.count = 2; ctx.requestsSent.counting = true; throw e; } }), name: RUN_NOODLE, args: ARGS };
+  const rec = await exactRecord(s, call);
+  const port = partialPort(rec, log);
+  await s.run(rec, call, port, null);
+  const line = BigInt(rec.lines.find((l) => l.nodeId === "n3").usdNano);
+  assert.equal(port.store.rec.settlement.chargedAtomic, C_NEAR(410_000n + line).toString());
+  assert.equal(port.store.rec.settlement.feeAtomic, "0");
+});
+
+test("deposit-1 failed run: refunded in full, its outputs never salvaged", async () => {
+  const s = sale(), log = [];
+  let salvaged = false;
+  const e = failedAfterLlm();
+  e.salvage = async () => { salvaged = true; return { content: [], delivered: new Set(), failed: new Set(), files: [] }; };
+  const call = { registry: registry(log, { callTool: async () => { throw e; } }), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const port = partialPort(rec, log);
+  await s.run(rec, call, port, null);
+  assert.equal(salvaged, false);
+  assert.deepEqual(sends(log).map((x) => x[2]), [rec.paidAtomic]);
+  assert.equal(at(log, (x) => x[0] === "storeText"), -1);
+});
+
+test("an exact-1 record whose cap does not agree with its estimate and rate is never run: everything paid comes back", async () => {
+  const s = sale();
+  const probe = await exactRecord(s, { registry: registry([]), name: RUN_NOODLE, args: ARGS });
+  const cases = [
+    ["a cap in the asset above E + 20% at the locked pair", { capAtomic: probe.capAtomic + 1n }],
+    ["a cap in USD that is not E + 20%", { capNano: probe.capNano + 1n }],
+  ];
+  for (const [label, extra] of cases) {
+    const log = [];
+    const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+    const rec = await exactRecord(s, call, extra);
+    const port = fakePort(rec, log);
+    await s.run(rec, call, port, null);
+    assert.equal(log.some((e) => e[0] === "callTool"), false, `${label}: nothing ran`);
+    assert.deepEqual(sends(log), [["send", "run_failed", rec.paidAtomic]], label);
+  }
+  // A cap a unit or two below C(cap), as an all-fixed graph's is, still runs.
+  const log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const lower = await exactRecord(s, call, { capAtomic: probe.capAtomic - 2n });
+  await s.run(lower, call, fakePort(lower, log), null);
+  assert.ok(log.some((e) => e[0] === "callTool"));
+});

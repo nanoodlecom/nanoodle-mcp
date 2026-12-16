@@ -54,6 +54,8 @@ before(async () => {
       // A slow model: answers only when the run's deadline aborts the request.
       if (/SLOW/.test(prompt)) return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true }));
       if (/BAD/.test(prompt)) return json(400, { error: { message: "stub: bad request" } });
+      // A provider whose upstream failed: a server error.
+      if (/BOOM/.test(prompt)) return json(502, { error: { message: "stub: upstream failed" } });
       return json(200, { choices: [{ message: { content: "ok" } }], x_nanogpt_pricing: { costUsd: 0.4 } });
     }
     if (method === "POST" && u === "/api/generate-video") return json(200, { runId: "vid1", cost: 0.25 });
@@ -98,6 +100,8 @@ test("an HTTP 400 costs nothing; a video job the provider failed costs nothing e
   const mh = meterRun({ runResult: http.runResult, quoted: [{ nodeId: "a", usdNano: LINE }], graph: { nodes: [{ id: "a", type: "llm" }] } });
   assert.deepEqual(byId(mh), { a: [BASIS.provider_refused, 0n] });
   assert.equal(mh.nodes[0].code, "http");
+  assert.equal(mh.nodes[0].status, undefined, "a refusal (4xx) keeps no status");
+  assert.deepEqual(compactNodes(mh.nodes), [["a", "0", "h", "http"]]);
 
   const graph = { v: 1, nodes: [{ id: "v", type: "tvideo", fields: { model: "kling-v26-std", prompt: "x", duration: "5" } }], links: [] };
   const video = await failedRun(graph);
@@ -105,6 +109,27 @@ test("an HTTP 400 costs nothing; a video job the provider failed costs nothing e
   const mv = meterRun({ runResult: video.runResult, quoted: [{ nodeId: "v", usdNano: 250_000_000n }], graph });
   assert.deepEqual(byId(mv), { v: [BASIS.provider_refunded, 0n] });
   assert.equal(mv.meteredNano, 0n);
+});
+
+test("a provider server error (5xx) still costs the caller nothing, and keeps its status for the receipt", async () => {
+  // Through the engine (api_key): the status is read from the error's message, "502: ...".
+  const boom = await failedRun({ v: 1, nodes: [llm("a", "BOOM")], links: [] });
+  const m = meterRun({ runResult: boom.runResult, quoted: [{ nodeId: "a", usdNano: LINE }], graph: { nodes: [{ id: "a", type: "llm" }] } });
+  assert.deepEqual(m.nodes, [{ nodeId: "a", usdNano: 0n, basis: BASIS.provider_refused, code: "http", status: 502 }]);
+  assert.deepEqual(compactNodes(m.nodes), [["a", "0", "h", "http", 502]]);
+  // In the engine's record shape: a status the error carries (a step that paid an invoice) is used as is;
+  // a 4xx, another code, or a message that names no status keeps none.
+  const rec = (errors) => ({ nodes: Object.fromEntries(errors.map((e) => [e.nodeId, { started: true, status: "error" }])), errors, payments: [] });
+  const quoted = ["b", "c", "d", "e"].map((nodeId) => ({ nodeId, usdNano: LINE }));
+  const m2 = meterRun({ runResult: rec([
+    { nodeId: "b", code: "http", status: 503, message: "stub" },
+    { nodeId: "c", code: "http", message: "429: slow down" },
+    { nodeId: "d", code: "x402", status: 500, message: "500: refused after payment" },
+    { nodeId: "e", code: "http", message: "upstream said 500: no" },
+  ]), quoted });
+  assert.deepEqual(m2.nodes.map((n) => [n.nodeId, n.basis, n.code, n.status ?? null]),
+    [["b", "h", "http", 503], ["c", "h", "http", null], ["d", "h", "x402", null], ["e", "h", "http", null]]);
+  assert.equal(m2.meteredNano, 0n);
 });
 
 test("api_key spend meter: once the reported cost reaches the limit, the next call is not sent and costs nothing", async () => {
@@ -366,4 +391,55 @@ test("a graph whose node ids are numbers is metered on the same lines: the run r
   assert.equal(m.nodes.length, 2, "one entry per step, not one per spelling of its id");
   assert.deepEqual(byId(m), { 3: [BASIS.bound, 9_000_000n], 4: [BASIS.bound, LINE] });
   assert.equal(m.meteredNano, 9_000_000n + LINE);
+});
+
+test("an async job the provider accepted (it has a job id) whose later status poll is refused is charged its line, not zero", () => {
+  const graph = { nodes: [{ id: "v", type: "tvideo" }, { id: "w", type: "tvideo" }] };
+  const runResult = {
+    nodes: { v: { status: "error", started: true, costUsd: null, runId: "job-1" }, w: { status: "error", started: true, costUsd: null } },
+    errors: [{ nodeId: "v", code: "http", message: "HTTP 404 on status" }, { nodeId: "w", code: "http", message: "HTTP 400" }],
+    payments: [],
+  };
+  const quoted = [{ nodeId: "v", usdNano: LINE }, { nodeId: "w", usdNano: LINE }];
+  // v was accepted (job id) and its poll failed: billable. w's submit itself was refused: nothing.
+  assert.deepEqual(byId(meterRun({ runResult, quoted, graph })), { v: [BASIS.bound, LINE], w: [BASIS.provider_refused, 0n] });
+});
+
+test("wallet mode: a step whose invoice the run's budget debited but whose wallet send then failed reached no provider: not billed (S4 repair 2)", () => {
+  // As src/wallet.mjs pays: run-funding debits the invoice (authorize), then the send fails before it is
+  // published (a Nano RPC or work-server outage), so the engine records the callback as failed (code x402).
+  const graph = { nodes: [{ id: "a", type: "llm" }, { id: "b", type: "llm" }, { id: "c", type: "llm" }, { id: "p", type: "llm" }] };
+  const runResult = {
+    nodes: {
+      a: { status: "done", started: true, costUsd: 0.0000162 },
+      b: { status: "error", started: true, costUsd: null },
+      c: { status: "error", started: true, costUsd: null },
+      p: { status: "error", started: true, costUsd: null },
+    },
+    errors: [
+      { nodeId: "b", code: "x402", paymentId: "inv-b", stage: "payment", message: "Cannot confirm the x402 transfer." },
+      { nodeId: "c", code: "x402", paymentId: "inv-c", stage: "completion", message: "NanoGPT x402 completion could not be verified." },
+      { nodeId: "p", code: "aborted", message: "run aborted" },
+    ],
+    payments: [
+      { nodeId: "a", paymentId: "inv-a", status: "callback-returned", stage: "completion" },
+      { nodeId: "b", paymentId: "inv-b", status: "callback-failed", stage: "payment" },
+      { nodeId: "c", paymentId: "inv-c", status: "callback-returned", stage: "completion" },
+      // Still in flight when the run record was taken: debited, so it may yet go out.
+      { nodeId: "p", paymentId: "inv-p", status: "callback-pending", stage: "payment" },
+    ],
+  };
+  const quoted = ["a", "b", "c", "p"].map((nodeId) => ({ nodeId, usdNano: LINE }));
+  const debited = new Set(["inv-a", "inv-b", "inv-c", "inv-p"]);
+  const m = meterRun({ runResult, quoted, graph, debited });
+  // b: this server never sent its payment, so the caller pays nothing for it (the operator absorbs a send
+  // that reported a failure but went out). c: paid, then the provider failed it: its line (S3 R8, unchanged).
+  assert.deepEqual(byId(m), { a: [BASIS.reported, 16_200n], b: [BASIS.not_billed, 0n], c: [BASIS.bound, LINE], p: [BASIS.bound, LINE] });
+  assert.deepEqual(compactNodes(m.nodes).find((n) => n[0] === "b"), ["b", "0", "w", "x402"]);
+  assert.equal(m.meteredNano, 16_200n + 2n * LINE);
+  // The same failure with an invoice the run never debited (refused before the send: at the quote's
+  // limit, or for want of funds) keeps its own rule: the provider_refused basis, nothing charged.
+  assert.deepEqual(byId(meterRun({ runResult, quoted, graph, debited: new Set(["inv-a", "inv-c", "inv-p"]) })).b, [BASIS.provider_refused, 0n]);
+  // Without wallet evidence (debited unknown), a callback that ran at all may have sent the money: its line, as before.
+  assert.deepEqual(byId(meterRun({ runResult, quoted, graph })).b, [BASIS.bound, LINE]);
 });

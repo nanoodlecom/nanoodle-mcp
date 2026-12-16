@@ -47,6 +47,8 @@ import { warnIfFfmpegMissing } from "../src/ffmpeg-check.mjs";
 import { serveMcp } from "../src/server.mjs";
 import { serveHttp } from "../src/http.mjs";
 import { redactUrl } from "../src/redact.mjs";
+// Every reader of --env-file: a value ends at its line's end (CR, LF, CRLF), and only spaces and tabs pad the "=".
+import { envFileEntry, envFileWord, envFileHasEntry } from "../src/env-file.mjs";
 import { startSweeper } from "../src/sweep.mjs";
 import { acquireWriterLocks, canonicalStatePath } from "../src/process-lock.mjs";
 import { createMaintenanceBarrier, maintenanceConfig } from "../src/maintenance.mjs";
@@ -415,14 +417,13 @@ async function main() {
   let workUrl = workRpcFlag || process.env.NANO_WORK_URL || null;
   let workKey = process.env.NANO_WORK_KEY || null;
   let nanoWs = nanoWsFlag || process.env.NANO_WS_URL || null;
+  // The terms new NEAR/USDC quotes are sold on: the environment, or --env-file, which wins.
+  let saleTermsText = process.env.NANOODLE_SALE_TERMS;
   let envText = null;
   if (envFile) {
     try { envText = await readFile(envFile, "utf8"); }
     catch (e) { console.error(`--env-file: cannot read ${envFile}: ${e.message}`); process.exit(1); }
-    const entry = (name) => {
-      const m = envText.match(new RegExp(`^${name}\\s*=\\s*"?([^"\\n]+)"?`, "m"));
-      return m ? m[1].trim() : undefined;
-    };
+    const entry = (name) => envFileEntry(envText, name);
     const fileKey = entry("NANOGPT_API_KEY");
     const fileBackupKey = entry("NANOGPT_FALLBACK_API_KEY");
     if (fileKey && keyFlag == null) apiKey = fileKey;
@@ -436,13 +437,25 @@ async function main() {
     if (nearUsdFlag == null) nearUsdText = entry("NEAR_USD") ?? nearUsdText;
     if (nearSpreadFlag == null) nearSpreadText = entry("NEAR_SWAP_SPREAD_BPS") ?? nearSpreadText;
     if (nearMode && nearUsdText != null) positive("--near-usd (NEAR_USD)", nearUsdText);
-    if (!fileKey && !fileBackupKey && entry("NANO_SEED") === undefined && entry("NANO_PRIVATE_KEY") === undefined && !(nearMode && /^\s*(?:export\s+)?NEAR_PRIVATE_KEY\s*=/m.test(envText))) {
+    saleTermsText = entry("NANOODLE_SALE_TERMS") ?? saleTermsText;
+    if (!fileKey && !fileBackupKey && entry("NANO_SEED") === undefined && entry("NANO_PRIVATE_KEY") === undefined && !(nearMode && envFileHasEntry(envText, "NEAR_PRIVATE_KEY"))) {
       console.error(`--env-file: no NanoGPT API key or wallet credential entry in ${envFile}`);
       process.exit(1);
     }
   }
   if (nearMode && nearSpreadText != null && !(/^\d{1,4}$/.test(String(nearSpreadText).trim()) && Number(String(nearSpreadText).trim()) <= 2000)) {
     console.error("--near-swap-spread-bps (NEAR_SWAP_SPREAD_BPS): the swap spread must be a whole number of basis points from 0 to 2000"); usage();
+  }
+  // The terms new NEAR/USDC quotes are sold on (src/sale/terms.mjs): deposit-1 unless the
+  // operator opts in to exact-1. Read once, here; every record keeps the terms it was sold on.
+  // A value that names no terms is a typo in this server's configuration, not a chain that is
+  // down: it stops the server before any RPC, with both rails on too (where a NEAR startup
+  // problem otherwise leaves the Nano rail serving with NEAR off).
+  let saleTerms = null;
+  if (nearMode) {
+    const { saleTermsSetting } = await import("../src/sale/terms.mjs");
+    try { saleTerms = saleTermsSetting(saleTermsText); }
+    catch (e) { console.error("nanoodle-mcp: " + e.message); process.exit(1); }
   }
 
   const resolvedOut = resolve(outDir || "./nanoodle-out");
@@ -754,7 +767,7 @@ async function main() {
           modelPayment: apiKey ? "api_key" : backupKey ? "wallet_with_key_backup" : wallet ? "wallet" : null,
           nanoOps: wallet?.ops,
           fundingSources, maintenance,
-          requireExistingState: requiredState?.requireExisting === true, probeInvoiceRate, marketRates,
+          requireExistingState: requiredState?.requireExisting === true, probeInvoiceRate, marketRates, saleTerms,
           assertWriter: () => writerLocks.assertHeld(),
           maxDepositUsd: nearMaxDeposit, outDir: resolvedOut, publicBase: nearPublicUrl?.replace(/\/+$/, "") || publicBase, dual: chargeUsd != null,
         });
@@ -939,7 +952,7 @@ async function main() {
         const { nanusdConfig, createNanusdDoor } = await import("../src/nanusd/host.mjs");
         const nanusdEnv = { ...process.env };
         if (envText) {
-          const entry = (name) => { const m = envText.match(new RegExp(`^${name}\\s*=\\s*"?([^"\\n]+)"?`, "m")); return m ? m[1].trim() : undefined; };
+          const entry = (name) => envFileEntry(envText, name);
           for (const name of ["NANUSD_RPC_URL", "NANUSD_MERCHANT_SEED", "NANUSD_MERCHANT_KEY", "NANUSD_MERCHANT", "NANOODLE_NANUSD_ENABLED", "NANUSD_OPENING_DEPOSIT_USD"]) {
             const v = entry(name); if (v !== undefined) nanusdEnv[name] = v;
           }
@@ -1047,7 +1060,7 @@ async function startNearMode({
   registry, merchant, network, rpcFlag, keyFile, envText, envFile, usdText, usdFlag, spreadText, spreadFlag, xnoUsdText,
   quoteTtlMin, paidRunMin = null, refreshS, modelPayment, nanoOps, fundingSources, maxDepositUsd, outDir, publicBase, dual, probeInvoiceRate, marketRates,
   rateMaxAgeMin = 30, quotesPerClient = 20,
-  requireExistingState = false, maintenance = null,
+  requireExistingState = false, maintenance = null, saleTerms = "deposit-1",
   assertWriter = () => {},
 }) {
   // With both rails on one server a NEAR problem must never stop the Nano rail:
@@ -1059,6 +1072,7 @@ async function startNearMode({
   };
   const [near, { createNearGate }] = await loadNearMods();
   if (!near.isNearAccountId(merchant)) fail(`--near-merchant: "${merchant}" is not a NEAR account id`);
+  // `saleTerms`: NANOODLE_SALE_TERMS, checked in main() (a bad value never gets this far).
   // One or more endpoints, comma-separated, tried in order with failover.
   const rpcUrls = near.parseRpcUrls(rpcFlag || process.env.NEAR_RPC_URL || near.NEAR_NETWORKS[network].rpcUrls);
   const archiveUrls = near.parseRpcUrls(process.env.NEAR_ARCHIVE_RPC_URL);
@@ -1137,10 +1151,8 @@ async function startNearMode({
     if (envFile) {
       try {
         const text = await readFile(envFile, "utf8");
-        const entry = (name) => {
-          const m = text.match(new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=\\s*"?([^"\\n]*)"?`, "m"));
-          return m && m[1].trim() !== "" ? m[1].trim() : null;
-        };
+        // As at startup (envFileEntry), and an entry may also be indented or start with `export`.
+        const entry = (name) => envFileEntry(text, name, { prefixed: true }) ?? null;
         values = {
           ...values,
           nearUsd: usdFlag ? values.nearUsd : entry("NEAR_USD") ?? process.env.NEAR_USD ?? null,
@@ -1156,7 +1168,9 @@ async function startNearMode({
     } catch (e) { log(`SIGHUP: rate settings not changed: ${e.message}`); }
   });
   const usdcToken = near.USDC_CONTRACTS[network];
-  const usdcSetting = envText?.match(/^\s*(?:export\s+)?NEAR_USDC\s*=\s*["']?([^\s"']+)/m)?.[1] ?? process.env.NEAR_USDC ?? "0";
+  // Line by line, spaces and tabs only around the "=", as envFileEntry: an empty NEAR_USDC= is no entry,
+  // never the next line. The value is its first word, in either kind of quotes.
+  const usdcSetting = (envText != null ? envFileWord(envText, "NEAR_USDC") : undefined) ?? process.env.NEAR_USDC ?? "0";
   let usdcEnabled = false;
   if (["1", "true"].includes(usdcSetting)) {
     try { await near.checkUsdcMerchant({ rpc, network, merchantId: merchant }); usdcEnabled = true; }
@@ -1183,7 +1197,8 @@ async function startNearMode({
     ...(paidRunMin != null && { paidRunWindowMs: paidRunMin * 60_000 }),
     canQuote: () => watcher?.status().listening === true && (!fundingSources || fundingSources.ready()),
     canFundQuote: fundingSources?.canFundQuote ?? null,
-    fundRun, fundDebited: fundRun ? nanoOps?.fundingDebited ?? null : null, refundFunding, maintenance, maxOpenQuotesPerClient: quotesPerClient,
+    fundRun, fundDebited: fundRun ? nanoOps?.fundingDebited ?? null : null, fundOverBudget: fundRun ? nanoOps?.fundingOverBudget ?? null : null,
+    refundFunding, maintenance, maxOpenQuotesPerClient: quotesPerClient, saleTerms,
   });
   fundingSources?.registerNear(gate.fundingLiabilitiesRaw, () => authorPayouts?.records() ?? []);
   const wrapped = gate.wrapRegistry(registry);
@@ -1211,6 +1226,8 @@ async function startNearMode({
     `XNO/USD ${rc.xnoUsd != null ? `static ${rc.xnoUsd}` : "NanoGPT x402 invoices, else CoinGecko"}${rc.xnoRequired ? " (required: runs are paid from the Nano wallet)" : " (informational)"}; ` +
     `swap margin ${rc.spreadBps} bps; quotes live ${quoteTtlMin} min; refund key ${signer.publicKey}`);
 
+  if (saleTerms !== "deposit-1") log(`NEAR and USDC quotes are sold on ${saleTerms} terms (NANOODLE_SALE_TERMS); stored quotes keep their own`);
+  const exactTerms = saleTerms === "exact-1";
   const ratesLine = ` Current NEAR/USD, XNO/USD and swap rates: ${publicBase}/rates.`;
   const instructions =
     (dual
@@ -1225,8 +1242,13 @@ async function startNearMode({
     "Alternatively, an agent paying directly can send ONE native NEAR transfer of exactly payment.amountYocto to payment.payTo " +
     "(one Transfer action, nothing else), then call the same tool again with identical arguments plus _payment_id, _payment_tx " +
     "(the transaction hash) and _payment_sender (the account you paid from). " +
-    "The amount you send is a deposit, the most you can be charged; you will most likely pay the estimated cost plus the 20% service fee, " +
-    "and the rest is refunded to the paying account automatically after the run. If the run fails, the whole deposit is refunded. " +
+    (exactTerms
+      // NANOODLE_SALE_TERMS=exact-1 (src/sale/terms.mjs): the quote's two numbers, and a failure after some steps ran.
+      ? "The amount you send is the most you can be charged plus a small tag that always comes back; you pay the model cost the run actually uses plus the 20% service fee, " +
+        "and the rest returns to the paying account automatically after the run. If the run fails after some steps ran, you pay only their model cost, with no service fee, " +
+        "and receive what they produced; if nothing ran, everything comes back. "
+      : "The amount you send is a deposit, the most you can be charged; you will most likely pay the estimated cost plus the 20% service fee, " +
+        "and the rest is refunded to the paying account automatically after the run. If the run fails, the whole deposit is refunded. ") +
     `Repeating the paying call returns the stored result and never charges again. Quotes expire after ${quoteTtlMin} minutes.` +
     (usdcEnabled ? ` This server also accepts Circle-issued USDC on NEAR: add _pay_with: "usdc" when quoting custom or predefined workflows. ` +
       `The quote names the exact USDC token contract, six-decimal amount and pay URL. Use one ft_transfer with 1 yoctoNEAR attached; gas is separate. ` +
@@ -1239,11 +1261,13 @@ async function startNearMode({
     "actual model cost plus a 20% service fee, and the rest of the deposit is refunded automatically. price_noodle " +
     "(free) shows the itemized estimate first; run_noodle also runs workflow graphs you compose yourself. " +
     "The quote also includes a wallet payment link and monitor, so human payers can connect a wallet and the agent resumes automatically." + ratesLine;
-  const nearInstructions = nearAgentGuide({ publicBase, usdc: usdcEnabled, network }) + "\n" + instructions.replace(`Paying in native NEAR on ${network}:`, `Tools on this server are paid per call in native NEAR on ${network};`);
+  const nearInstructions = nearAgentGuide({ publicBase, usdc: usdcEnabled, network, exact: exactTerms }) + "\n" + instructions.replace(`Paying in native NEAR on ${network}:`, `Tools on this server are paid per call in native NEAR on ${network};`);
   const nearPaymentNote = (usdcEnabled ? `Every paid call accepts NEAR or USDC on NEAR ${network}. ` : `Every call is paid in native NEAR on ${network}. `) +
     "Get a quote, pay directly from an authorized agent wallet or approve the wallet payment link, and continue the same call automatically. " +
     "You pay actual model cost plus a 20% service fee; unused funds return to the paying wallet in the same asset. " +
-    "Failed runs refund the whole deposit. price_noodle and noodle_guide are free; run_noodle runs workflows you compose yourself." +
+    (exactTerms ? "A run that fails after some steps ran is charged only their model cost, with no service fee, and returns what they produced. "
+      : "Failed runs refund the whole deposit. ") +
+    "price_noodle and noodle_guide are free; run_noodle runs workflows you compose yourself." +
     (usdcEnabled ? ` Choose _pay_with: "usdc" for Circle-issued USDC on NEAR, including USDC change and refunds; otherwise the quote is in native NEAR.` : "") + ratesLine;
   return { listTools, callTool, wrapped, gate, watcher, rates, usdc, creatorReservations, instructions: dual ? instructions : nearInstructions,
     paymentNote: dual ? paymentNote : nearPaymentNote, nearInstructions, nearPaymentNote, nearInfo: { network, merchant, funding: refundFunding.status }, usagePath, usageStatus: usageWriter.status, persistenceStatus: ledger.persistenceStatus };

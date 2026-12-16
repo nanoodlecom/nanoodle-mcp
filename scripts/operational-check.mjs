@@ -15,7 +15,7 @@ import { deriveAddress, derivePublicKey, checkAddress, hashBlock } from "nanocur
 import { createProbeFetch } from "../src/probe-http.mjs";
 import { waitForRecentAppStart } from "../src/probe-startup.mjs";
 import { paymentLiabilities, nearLiquidityChecks, nanoLiquidityCheck, paidNearRunFundingRaw, paidNanoRunFundingRaw,
-  marketRunFunding, recentPaidWorkflowFailures } from "../src/operational-state.mjs";
+  marketRunFunding, recentPaidWorkflowFailures, recentExactSaleSignals } from "../src/operational-state.mjs";
 import { findUnrecordedNanoPayments, nanoWatchDemand, NANO_SCAN_GRACE_MS } from "../src/operational-nano-watch.mjs";
 import { completeAnchoredNanoHistory, NANO_HISTORY_PAGE, NANO_RECEIVABLE_COUNT } from "../src/nano-payment-history.mjs";
 import { base58Encode, base58Decode, createNearRpcPool, loadNearSigner, checkUsdcMerchant, parseNearToYocto, USDC_CONTRACTS } from "../src/near/index.mjs";
@@ -505,6 +505,17 @@ export async function runOperationalCheck(config, deps = {}) {
     const ok = !repeated && failures.market === 0;
     checks.push({ stage: "paid-workflow-execution", ok, failures,
       ...(ok ? {} : { code: repeated ? "paid-workflow-failures-repeated" : "market-paid-workflow-failed", domains: [] }) });
+    // Exact-1 (NANOODLE_SALE_TERMS): every overrun or stop at a quote's limit is an estimator
+    // bug, and a payer whose runs mostly fail after paid steps may be dodging the fee. Advisory.
+    // Listed only once this ledger has sold on exact-1, so a deposit-1 server's report is unchanged.
+    const exact = recentExactSaleSignals({ near }, checkedAt);
+    if (exact.seen) {
+      const estimatorOk = exact.overruns === 0 && exact.limitStops === 0;
+      checks.push({ stage: "near-exact-estimator", ok: estimatorOk, overruns: exact.overruns, limitStops: exact.limitStops,
+        ...(estimatorOk ? {} : { code: "near-exact-estimate-exceeded", domains: [] }) });
+      checks.push({ stage: "near-exact-failed-partial", ok: exact.payersOverRatio === 0, payers: exact.payersOverRatio,
+        ...(exact.payersOverRatio === 0 ? {} : { code: "near-failed-partial-payer-ratio", domains: [] }) });
+    }
     return { liabilities, near, nano };
   });
   if (state) await check("near-payment-replay-coverage", () => {

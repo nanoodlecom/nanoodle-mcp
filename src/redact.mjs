@@ -31,3 +31,30 @@ export function redactUrl(value) {
     })
     .join(",");
 }
+
+/** Punctuation that ends a sentence after a URL, rather than belonging to it. */
+const SENTENCE_END = new Set([".", ",", ";", ":", "!", "?", ")", "]", "}"]);
+
+/**
+ * Free text with every http(s) URL in it cut to its origin ("https://host/…"),
+ * for a reply a caller reads. A failed download's error names the provider's
+ * media URL (nanoodle's "couldn't download media (404): <url>"); the caller
+ * is told which host failed, never the address of the file. Punctuation that
+ * ends a sentence after a URL is kept as text.
+ */
+export function urlOrigins(text) {
+  return String(text).replace(/\bhttps?:\/\/[^\s"'<>`]+/gi, (match) => {
+    // Counted from the end in one pass (a regex anchored at the end could take quadratic time on a long URL).
+    let end = match.length;
+    while (end > 0 && SENTENCE_END.has(match[end - 1])) end--;
+    const url = match.slice(0, end), trailing = match.slice(end);
+    let shown;
+    try {
+      const u = new URL(url);
+      shown = `${u.protocol}//${u.host}${u.pathname === "/" && !u.search && !u.hash ? "" : "/…"}`;
+    } catch {
+      shown = "(a URL)";
+    }
+    return shown + trailing;
+  });
+}

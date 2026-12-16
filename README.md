@@ -666,6 +666,19 @@ for the same graph, name and description to host without creator payouts. Editin
 the form or choosing another file resets that acknowledgment. Free checking never
 requires a payout address; malformed explicit metadata is still rejected.
 
+A failed run never pays the creator. On a server selling exact-1 terms
+(`NANOODLE_SALE_TERMS=exact-1`), a hosted run that fails after some steps ran
+returns only the workflow's finished final outputs, never its other steps'
+outputs, and its failure details name only the step that failed and the
+provider's HTTP status, never the provider's error text, which can quote the
+request. An output counts only when a model step's work went into it: a fixed
+text, or the customer's own input passed through, does not. If at least one
+comes back, the customer pays the model cost of the steps that ran, with no
+service fee. If none does, the customer is refunded in full. The same holds for
+an operator's saved tools (`--graphs`). On deposit-1 terms a failed run is
+refunded in full and returns no output, but its failure details still carry the
+provider's error message, which can quote the request it refused.
+
 Connected, named Text and Choice nodes become customer inputs automatically.
 Multiple inputs are mapped independently; no primary input selection is needed.
 Locked nodes, unnamed defaults, and saved optional prompts stay in the recipe.
@@ -975,8 +988,15 @@ usage: nanoodle-mcp --graphs <dir> [--graphs <dir> …] [--out dir] [--key K] [-
 
 Key precedence matches the nanoodle CLI: `--key` > `--env-file` >
 `NANOGPT_API_KEY`; wallet secrets come only from the environment or
-`--env-file`, never argv. The server refuses to start if no directory holds a
-runnable graph, and says why per file on stderr; stdout is protocol only.
+`--env-file`, never argv. An `--env-file` entry is `NAME=value` at the start of
+its line (quotes optional; only spaces and tabs may surround the `=`; a
+byte-order mark at the start of the file is ignored). A value ends where its
+line ends, whether the file uses LF, CRLF or CR line ends; a vertical tab, form
+feed, NEL (U+0085) or Unicode line or paragraph separator (U+2028, U+2029) also
+ends a line. An empty `NAME=` placeholder counts as no entry, so another entry
+of that name, or else the environment's value, applies, and the line after it
+is never read as its value. The server refuses to start if no
+directory holds a runnable graph, and says why per file on stderr; stdout is protocol only.
 
 ### Per-project graphs + a shared library
 
@@ -1327,6 +1347,7 @@ should send from its key.
 | `--near-max-deposit-usd <n>` | | `2` | Refuse any call whose deposit would exceed this. |
 | | `NEAR_USDC` | off | Set `1` to accept Circle USDC after contract metadata and merchant storage checks. Refunds use the same asset and signing queue. |
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origins allowed on the NEAR listener, for compatibility hostnames. |
+| | `NANOODLE_SALE_TERMS` (also `--env-file`, which wins) | `deposit-1` | Terms of new NEAR/USDC quotes: `deposit-1` (a failed run is refunded in full) or `exact-1` (charged the model cost actually used plus 20%; a run that fails after some steps ran is charged only those steps' model cost, with no fee, and returns what they produced; a hosted workflow or saved tool returns only its finished outputs, and is refunded in full when none of them holds a model step's work). Each quote keeps its own terms. Any other value stops the server at startup. Before going back to an older release, run `node scripts/rollback-check.mjs --out <out>` (add `--target post-fixes` for a release that already has this release's payment fixes) until it exits 0; a missing ledger is exit 2, not a pass. See [Sale terms](docs/near-payments.md#sale-terms-nanoodle_sale_terms). |
 
 NanoGPT is still paid by your API key or Nano wallet, exactly as in the other
 modes; NEAR only changes how callers pay you. Money events go to

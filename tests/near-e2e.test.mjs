@@ -267,6 +267,13 @@ test("NEAR mode refuses unsafe configurations at startup", { timeout: 60_000 }, 
     assert.equal(r.code, 1, flag);
     assert.match(r.stderr, msg, flag);
   }
+  // Sale terms (src/sale/terms.mjs): a value that names no terms stops the server before any quote, or any RPC.
+  for (const v of ["exact-2", "EXACT-1", "deposit"]) {
+    r = await runBin([...base, "--serve", "127.0.0.1:1", "--near-merchant", "merchant.testnet"], { NEAR_PRIVATE_KEY: key.secretKey, NANOODLE_SALE_TERMS: v,
+      NANOGPT_BASE_URL: "http://127.0.0.1:9", NANOODLE_WRITER_LOCK_DIR: join(outDir, "writer-locks") });
+    assert.equal(r.code, 1, v);
+    assert.match(r.stderr, /NANOODLE_SALE_TERMS must be/, v);
+  }
   r = await runBin([...base, "--serve", "127.0.0.1:1", "--near-swap-spread-bps", "100"]);
   assert.equal(r.code, 1);
   assert.match(r.stderr, /the --near-\* options need --near-merchant/);
@@ -326,6 +333,172 @@ test("a native wallet transfer is discovered automatically and unblocks the MCP 
       assert.equal((await fetch(base + path)).status, 404, "merchant setup is not exposed");
     }
   } finally { await srv.kill(); await chain.close(); await nano.close(); }
+});
+
+test("NANOODLE_SALE_TERMS: from the environment or --env-file (the file wins); a bad value stops the server, with both rails on too", { timeout: 120_000 }, async () => {
+  const { graphsDir, outDir } = await fixtureDirs();
+  const key = await throwawayNearKey();
+  const base = ["--graphs", graphsDir, "--out", outDir];
+  // Every endpoint is a closed local port: nothing here may reach a real host.
+  const closed = "http://127.0.0.1:9";
+  const lockDir = join(outDir, "writer-locks");
+  // Both rails on one server: a NEAR problem that is the chain's leaves the Nano rail serving with NEAR
+  // off, but a typo in the terms is this server's configuration. It used to turn NEAR off silently.
+  let r = await runBin([...base, "--serve", "127.0.0.1:1", "--charge-usd", "0.05", "--nano-rpc", closed, "--no-local-work",
+    "--near-merchant", "merchant.testnet", "--near-rpc", closed],
+  { NEAR_PRIVATE_KEY: key.secretKey, NANO_SEED: randomBytes(32).toString("hex"), NANOODLE_SALE_TERMS: "bogus",
+    NANOGPT_BASE_URL: closed, NANOODLE_WRITER_LOCK_DIR: lockDir });
+  assert.equal(r.code, 1, r.stderr);
+  assert.match(r.stderr, /NANOODLE_SALE_TERMS must be "deposit-1" or "exact-1", not "bogus"/);
+  assert.doesNotMatch(r.stderr, /NEAR PAYMENTS ARE OFF/);
+  // In --env-file it is read and checked the same way (it used to be ignored there).
+  const envFile = join(dirname(outDir), "server.env");
+  await writeFile(envFile, `NEAR_PRIVATE_KEY=${key.secretKey}\nNANOODLE_SALE_TERMS=exact-2\n`);
+  r = await runBin([...base, "--serve", "127.0.0.1:1", "--near-merchant", "merchant.testnet", "--near-rpc", closed, "--env-file", envFile],
+    { NANOGPT_BASE_URL: closed, NANOODLE_WRITER_LOCK_DIR: lockDir });
+  assert.equal(r.code, 1, r.stderr);
+  assert.match(r.stderr, /NANOODLE_SALE_TERMS must be "deposit-1" or "exact-1", not "exact-2"/);
+
+  const chain = createFakeChain();
+  chain.addAccount("merchant.testnet", parseNearToYocto("1"), key.publicKey);
+  const nano = nanoGptMock();
+  await chain.listen();
+  await nano.listen();
+  const args = { graph: WORKED_GRAPH, inputs: { Idea: "a lighthouse at dawn" } };
+  let srv = null;
+  try {
+    // exact-1 in the file: new quotes are sold on exact-1, and the server says so.
+    await writeFile(envFile, `NEAR_PRIVATE_KEY=${key.secretKey}\nNANOODLE_SALE_TERMS=exact-1\n`);
+    let port = await freePort();
+    srv = await startServer({ graphsDir, outDir, chainUrl: chain.url, nanoUrl: nano.url, secretKey: key.secretKey, port, envFile });
+    assert.match(srv.stderr, /NEAR and USDC quotes are sold on exact-1 terms/);
+    let q = await mcpClient(`http://127.0.0.1:${port}`).call("run_noodle", args);
+    assert.ok(!q.isError, JSON.stringify(q.content).slice(0, 2000));
+    assert.equal(q.structuredContent.terms, "exact-1");
+    await srv.kill();
+    // The file wins over the environment, as for the other values it holds.
+    await writeFile(envFile, `NEAR_PRIVATE_KEY=${key.secretKey}\nNANOODLE_SALE_TERMS=deposit-1\n`);
+    port = await freePort();
+    srv = await startServer({ graphsDir, outDir, chainUrl: chain.url, nanoUrl: nano.url, secretKey: key.secretKey, port, envFile, saleTerms: "exact-1" });
+    assert.doesNotMatch(srv.stderr, /sold on exact-1 terms/);
+    q = await mcpClient(`http://127.0.0.1:${port}`).call("run_noodle", args);
+    assert.equal(q.structuredContent.terms, undefined, "deposit-1");
+    assert.ok(q.structuredContent.payment.paymentId);
+  } finally {
+    await srv?.kill();
+    await chain.close();
+    await nano.close();
+  }
+});
+
+test("an empty NANOODLE_SALE_TERMS= in --env-file is no entry: the next line (a key) is never its value, the server sells on deposit-1, and no secret reaches stderr", { timeout: 120_000 }, async () => {
+  const { graphsDir, outDir } = await fixtureDirs();
+  const key = await throwawayNearKey();
+  const base = ["--graphs", graphsDir, "--out", outDir];
+  const closed = "http://127.0.0.1:9";
+  const lockDir = join(outDir, "writer-locks");
+  const envFile = join(dirname(outDir), "server.env");
+  // Throwaways typed here, never real keys: what must not be read as a value or printed.
+  const API_KEY = "sk-fake-0123456789abcdefghij";
+  const nearFragment = key.secretKey.slice(8, 24);
+  const leaked = (stderr) => stderr.includes("0123456789abcdef") || stderr.includes(nearFragment);
+
+  const chain = createFakeChain();
+  chain.addAccount("merchant.testnet", parseNearToYocto("1"), key.publicKey);
+  const nano = nanoGptMock();
+  await chain.listen();
+  await nano.listen();
+  const args = { graph: WORKED_GRAPH, inputs: { Idea: "a lighthouse at dawn" } };
+  let srv = null;
+  try {
+    // An empty placeholder, then a key line: the placeholder is unset (deposit-1), and the key is read as the key.
+    for (const next of [`NANOGPT_API_KEY=${API_KEY}`, `NEAR_PRIVATE_KEY=${key.secretKey}`]) {
+      await writeFile(envFile, `NANOODLE_SALE_TERMS=\n${next}\nNEAR_PRIVATE_KEY=${key.secretKey}\n`);
+      const port = await freePort();
+      srv = await startServer({ graphsDir, outDir, chainUrl: chain.url, nanoUrl: nano.url, secretKey: key.secretKey, port, envFile });
+      assert.doesNotMatch(srv.stderr, /sold on exact-1 terms|NANOODLE_SALE_TERMS must be/, next.split("=")[0]);
+      assert.equal(leaked(srv.stderr), false, "no secret in stderr");
+      const q = await mcpClient(`http://127.0.0.1:${port}`).call("run_noodle", args);
+      assert.ok(!q.isError, JSON.stringify(q.content).slice(0, 2000));
+      assert.equal(q.structuredContent.terms, undefined, "deposit-1");
+      assert.ok(q.structuredContent.payment.paymentId);
+      await srv.kill();
+      srv = null;
+    }
+    // No entry, so the name's next entry applies (CRLF line ends too).
+    await writeFile(envFile, `NANOODLE_SALE_TERMS=\r\nNANOGPT_API_KEY=${API_KEY}\r\nNANOODLE_SALE_TERMS=exact-1\r\nNEAR_PRIVATE_KEY=${key.secretKey}\r\n`);
+    const port = await freePort();
+    srv = await startServer({ graphsDir, outDir, chainUrl: chain.url, nanoUrl: nano.url, secretKey: key.secretKey, port, envFile });
+    assert.match(srv.stderr, /NEAR and USDC quotes are sold on exact-1 terms/);
+    assert.equal(leaked(srv.stderr), false, "no secret in stderr");
+    const q = await mcpClient(`http://127.0.0.1:${port}`).call("run_noodle", args);
+    assert.equal(q.structuredContent.terms, "exact-1", JSON.stringify(q.content).slice(0, 2000));
+  } finally {
+    await srv?.kill();
+    await chain.close();
+    await nano.close();
+  }
+
+  // A value that is not a plain word is refused, and not repeated: from the file (a key pasted on the
+  // same line, or a comment after the value) or from the environment.
+  for (const line of [`NANOODLE_SALE_TERMS=exact-1 ${API_KEY}`, `NANOODLE_SALE_TERMS="${key.secretKey}"`, "NANOODLE_SALE_TERMS=exact-1 # operator note"]) {
+    await writeFile(envFile, `NEAR_PRIVATE_KEY=${key.secretKey}\n${line}\n`);
+    const r = await runBin([...base, "--serve", "127.0.0.1:1", "--near-merchant", "merchant.testnet", "--near-rpc", closed, "--env-file", envFile],
+      { NANOGPT_BASE_URL: closed, NANOODLE_WRITER_LOCK_DIR: lockDir });
+    assert.equal(r.code, 1, line.slice(0, 24));
+    assert.match(r.stderr, /NANOODLE_SALE_TERMS must be "deposit-1" or "exact-1"; the value given is neither, and is not repeated here/);
+    assert.equal(leaked(r.stderr) || r.stderr.includes("operator note"), false, "the value is not printed");
+  }
+  const r = await runBin([...base, "--serve", "127.0.0.1:1", "--near-merchant", "merchant.testnet", "--near-rpc", closed],
+    { NEAR_PRIVATE_KEY: key.secretKey, NANOODLE_SALE_TERMS: key.secretKey, NANOGPT_BASE_URL: closed, NANOODLE_WRITER_LOCK_DIR: lockDir });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /NANOODLE_SALE_TERMS must be/);
+  assert.equal(leaked(r.stderr), false, "the environment's value is not printed either");
+});
+
+test("--env-file with CR-only or Unicode line ends: an empty NANOODLE_SALE_TERMS= is still no entry, the key on the next line is never its value, and the keys are read (S4 close)", { timeout: 120_000 }, async () => {
+  const { graphsDir, outDir } = await fixtureDirs();
+  const key = await throwawayNearKey();
+  const envFile = join(dirname(outDir), "server.env");
+  // A throwaway typed here, never a real key: what must not be read as a value or printed.
+  const API_KEY = "sk-fake-0123456789abcdefghij";
+  const nearFragment = key.secretKey.slice(8, 24);
+  const leaked = (stderr) => stderr.includes("0123456789abcdef") || stderr.includes(nearFragment);
+  const chain = createFakeChain();
+  chain.addAccount("merchant.testnet", parseNearToYocto("1"), key.publicKey);
+  const nano = nanoGptMock();
+  await chain.listen();
+  await nano.listen();
+  const args = { graph: WORKED_GRAPH, inputs: { Idea: "a lighthouse at dawn" } };
+  let srv = null;
+  try {
+    // A file saved with old Mac line ends (CR only) used to give the empty entry the rest of the file as its value.
+    for (const [label, end] of [["CR", "\r"], ["U+2028", " "]]) {
+      await writeFile(envFile, `NANOODLE_SALE_TERMS=${end}NANOGPT_API_KEY=${API_KEY}${end}NEAR_PRIVATE_KEY=${key.secretKey}${end}`);
+      let port = await freePort();
+      srv = await startServer({ graphsDir, outDir, chainUrl: chain.url, nanoUrl: nano.url, secretKey: key.secretKey, port, envFile });
+      assert.doesNotMatch(srv.stderr, /sold on exact-1 terms|NANOODLE_SALE_TERMS must be/, label);
+      assert.equal(leaked(srv.stderr), false, `${label}: no secret in stderr`);
+      let q = await mcpClient(`http://127.0.0.1:${port}`).call("run_noodle", args);
+      assert.ok(!q.isError, JSON.stringify(q.content).slice(0, 2000));
+      assert.equal(q.structuredContent.terms, undefined, `${label}: deposit-1`);
+      await srv.kill();
+      srv = null;
+      // The name's next entry, on its own line, applies.
+      await writeFile(envFile, `NANOODLE_SALE_TERMS=${end}NANOODLE_SALE_TERMS=exact-1${end}NEAR_PRIVATE_KEY=${key.secretKey}${end}`);
+      port = await freePort();
+      srv = await startServer({ graphsDir, outDir, chainUrl: chain.url, nanoUrl: nano.url, secretKey: key.secretKey, port, envFile });
+      assert.match(srv.stderr, /NEAR and USDC quotes are sold on exact-1 terms/, label);
+      q = await mcpClient(`http://127.0.0.1:${port}`).call("run_noodle", args);
+      assert.equal(q.structuredContent.terms, "exact-1", `${label}: ${JSON.stringify(q.content).slice(0, 2000)}`);
+      await srv.kill();
+      srv = null;
+    }
+  } finally {
+    await srv?.kill();
+    await chain.close();
+    await nano.close();
+  }
 });
 
 /** Start the bin with both rails and wait until it serves; resolves { stderr(), kill }. */

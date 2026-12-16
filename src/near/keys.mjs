@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import { assertNearAccountId } from "./account.mjs";
 import { base58Decode, base58Encode } from "./base58.mjs";
 import { NearError } from "./errors.mjs";
+import { envFileLines } from "../env-file.mjs";
 
 const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 
@@ -70,8 +71,10 @@ export function parseNearSecretKey(text) {
 
 function keyFromEnvText(text) {
   let found = null;
-  for (const line of String(text).split(/\r?\n/)) {
-    const m = line.match(/^\s*(?:export\s+)?NEAR_PRIVATE_KEY\s*=\s*(.*?)\s*$/);
+  // Lines end where every --env-file reader says (src/env-file.mjs), a lone CR included, and only
+  // spaces and tabs pad the "=": an empty NEAR_PRIVATE_KEY= never takes the next line as its value.
+  for (const line of envFileLines(text)) {
+    const m = line.match(/^[ \t]*(?:export[ \t]+)?NEAR_PRIVATE_KEY[ \t]*=[ \t]*(.*?)\s*$/);
     if (!m) continue;
     let v = m[1];
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);

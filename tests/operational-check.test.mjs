@@ -245,6 +245,29 @@ test("two recent paid workflow failures warn while checkout lanes stay open", as
   assert.equal(report.admission.market, true);
 });
 
+test("the exact-1 advisories are listed only once the NEAR ledger has sold on exact-1 terms", async t => {
+  const f = fixture();
+  t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+  const exactStages = report => report.checks.filter(c => c.stage.startsWith("near-exact-"));
+  // A deposit-1 server (NANOODLE_SALE_TERMS never set): its report has no new entries.
+  let report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(exactStages(report), []);
+  assert.ok(report.checks.some(c => c.stage === "paid-workflow-execution"));
+  // The first exact-1 quote marks the ledger (near-gate.mjs SALE_TERMS_SEEN): from then on both are listed.
+  const near = f.states["/state/near-state.json"];
+  near.meta = { saleTermsSeen: "exact-1" };
+  report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(exactStages(report), [
+    { stage: "near-exact-estimator", ok: true, overruns: 0, limitStops: 0 },
+    { stage: "near-exact-failed-partial", ok: true, payers: 0 },
+  ]);
+  // An exact-1 record alone (a ledger whose meta was lost) counts too.
+  delete near.meta;
+  near.quotes["exact-one"] = { status: "expired", terms: "exact-1", createdAt: NOW - 5000, expiresAt: NOW - 1000 };
+  report = await runOperationalCheck(f.config, f.deps);
+  assert.deepEqual(exactStages(report).map(c => c.stage), ["near-exact-estimator", "near-exact-failed-partial"]);
+});
+
 test("a Lightning-only chat provider makes wallet-funded Market listings unready", async t => {
   let schemes = ["lightning-l402"];
   const f = fixture(({ url, init }) => {

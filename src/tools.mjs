@@ -939,9 +939,11 @@ export function describeRunFailure(e) {
  *     on it.
  * A paid step's own error text is not shown, since it holds the wallet advice;
  * other failed steps are listed with theirs.
- * `error` is the sentence for the payer's receipt; `operatorNote` is for the log.
+ * `error` is the sentence for the payer's receipt (`why`, then that the full
+ * deposit comes back); `why` is what happened alone, for a sale that words
+ * its own refund; `operatorNote` is for the log.
  * Returns null when no provider payment was involved.
- * @returns {{ details: string, error: string, operatorNote: string, paymentIds: string[] } | null}
+ * @returns {{ details: string, error: string, why: string, operatorNote: string, paymentIds: string[] } | null}
  */
 export function providerPaymentFailure(e) {
   const afterPayment = (stage) => stage === "completion" || stage === "replay";
@@ -967,13 +969,17 @@ export function providerPaymentFailure(e) {
     const after = paid.filter(paidThen);
     const paymentIds = [...new Set(paid.flatMap((r) => [r.paymentId, ...paymentsOf(r).map((p) => p.paymentId)])
       .filter((id) => typeof id === "string" && id))];
+    // What happened, without what comes back: a sale on other terms says its own refund first (an
+    // exact-1 sale has no "deposit"), then this.
+    const why = !after.length
+      ? "A model step's payment to the provider did not complete, so the run stopped. That payment is the operator's and needs nothing from you."
+      : after.every(stopped)
+        ? "The run stopped while a model step the operator had paid for was still running at the provider. That cost is the operator's and needs nothing from you."
+        : "A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you.";
     return {
       details: `run stopped at ${steps.join("; ")}`,
-      error: !after.length
-        ? "A model step's payment to the provider did not complete, so the run stopped. That payment is the operator's and needs nothing from you. The full deposit is being returned."
-        : after.every(stopped)
-          ? "The run stopped while a model step the operator had paid for was still running at the provider. That cost is the operator's and needs nothing from you. The full deposit is being returned."
-          : "A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you. The full deposit is being returned.",
+      error: `${why} The full deposit is being returned.`,
+      why,
       operatorNote: `provider payment ${paymentIds.join(", ") || "(no id)"} ` +
         (after.length ? "was paid, then the step did not complete" : "did not complete") +
         "; the run stopped and the deposit is refunded",
@@ -1190,7 +1196,8 @@ export function readOnlyFetch(fetch) {
  *   - every finished sink first, with emitResult's labels;
  *   - with `deliver: "all"`, then the finished paid steps (engine network
  *     nodes that are not sinks), the first output of each, labelled
- *     `partial: <node name>`. A hosted recipe keeps its steps private, so a
+ *     `partial: <node name>` (`partial: <node name> (step <id>)` when another
+ *     step has the same name). A hosted recipe keeps its steps private, so a
  *     rail that salvages one should ask for "sinks" only.
  * `wf` names the sinks (the Workflow emitResult would be given) and `ran` is
  * the Workflow that ran: its graph holds the nodes `result` describes, and its
@@ -1199,6 +1206,8 @@ export function readOnlyFetch(fetch) {
  * the backup key), held to reading (readOnlyFetch). Downloads take the
  * deadline of the scope this is called in: none outside a hosted scope, and
  * none at all in one that has closed or timed out (every output then fails).
+ * Nodes whose outputs are all text are written before any media is read, so a
+ * read that stalls until that deadline fails only the nodes still to be read.
  *
  * The files it writes are listed in its own `files`, never on the list
  * callTool's discardResult removes, so the failure cleanup never deletes
@@ -1219,6 +1228,9 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
   }
   if (deliver === "all") {
     const sinks = new Set(wf.outputs.map((o) => o.nodeId));
+    // Two steps can share a name (two unnamed llm steps are both "LLM"): those are told apart by their step id.
+    const named = new Map();
+    for (const n of ran.graph.nodes) if (n) named.set(displayName(n), (named.get(displayName(n)) ?? 0) + 1);
     for (const n of ran.graph.nodes) {
       if (!n || sinks.has(n.id) || !NODE_TYPES[n.type]?.network) continue;
       const rec = result.nodes && result.nodes[n.id];
@@ -1227,13 +1239,14 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
       const raw = port && rec.out ? rec.out[port.name] : undefined;
       if (raw == null) continue;
       const media = port.type !== "text" && typeof raw === "string" && raw !== "";
-      items.push({ nodeId: n.id, key: `partial: ${displayName(n)}`, value: media ? new MediaRef(raw, { fetch: read }) : raw, partial: true });
+      const name = displayName(n), key = named.get(name) > 1 ? `partial: ${name} (step ${n.id})` : `partial: ${name}`;
+      items.push({ nodeId: n.id, key, value: media ? new MediaRef(raw, { fetch: read }) : raw, partial: true });
     }
   }
   const byNode = Map.groupBy(items, (item) => item.nodeId);
-  const content = notices.map((text) => ({ type: "text", text }));
-  const delivered = new Set(), failed = new Set(), files = [];
-  for (const [nodeId, group] of byNode) {
+  // Each node kept whole or not at all: its blocks and files, or null when it could not be kept.
+  const kept = new Map();
+  const keep = async (nodeId, group) => {
     const blocks = [], written = [];
     try {
       for (const { key, value, partial } of group) {
@@ -1246,12 +1259,25 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
         try { await unlink(path); }
         catch (err) { if (err.code !== "ENOENT") log(`cannot remove partial output ${basename(path)}: ${err.message}`); }
       }));
-      failed.add(nodeId);
       log(`cannot keep the output of node ${nodeId} of a failed run: ${String(e?.message || e)}`);
-      continue;
+      kept.set(nodeId, null);
+      return;
     }
-    content.push(...blocks);
-    files.push(...written);
+    kept.set(nodeId, { blocks, written });
+  };
+  // Text is already in hand; media must be read again. Nodes with text only go first, so a download
+  // that stalls until the scope's deadline costs only the nodes still waiting for one, never a
+  // finished step's text. The answer keeps the order above (sinks first) either way.
+  const needsRead = (group) => group.some(({ value }) => value instanceof MediaRef);
+  for (const [nodeId, group] of byNode) if (!needsRead(group)) await keep(nodeId, group);
+  for (const [nodeId, group] of byNode) if (needsRead(group)) await keep(nodeId, group);
+  const content = notices.map((text) => ({ type: "text", text }));
+  const delivered = new Set(), failed = new Set(), files = [];
+  for (const nodeId of byNode.keys()) {
+    const node = kept.get(nodeId);
+    if (!node) { failed.add(nodeId); continue; }
+    content.push(...node.blocks);
+    files.push(...node.written);
     delivered.add(nodeId);
   }
   return { content, delivered, failed, files };

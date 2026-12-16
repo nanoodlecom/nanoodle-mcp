@@ -10,11 +10,14 @@
 // refund. When the provider reports only part of the cost, the estimated cost
 // is charged instead. A failed run is refunded in full.
 //
-// Exact-1 (below; new records only, and for now only through the
-// createNearGate `saleTerms` option) charges the model cost the run used,
-// metered step by step (src/sale/meter.mjs), plus 20%, never more than the
-// most these models can cost plus 20%; the cap is the deposit, with no
-// headroom, no cent rounding and no $0.01 floor.
+// Exact-1 (below; new records only, sold when the operator sets
+// NANOODLE_SALE_TERMS=exact-1) charges the model cost the run used, metered
+// step by step (src/sale/meter.mjs), plus 20%, never more than the most these
+// models can cost plus 20%; the cap is the deposit, with no headroom, no cent
+// rounding and no $0.01 floor. A run that fails after billable steps ran is
+// charged their model cost with no fee, never more than the cap
+// (failed_partial); one where no step that ran cost anything is refunded in
+// full.
 //
 // Amounts are in a rail's atomic units (yoctoNEAR, micro-USDC) as integers;
 // a rail passes its own grid and minimum refund. Nothing here reads a store,
@@ -30,12 +33,30 @@ import { exactUsd, depositUsdFor } from "../custom-workflow.mjs";
 /**
  * The terms a record can carry. A record without `terms` is deposit-1. Only a
  * gate created with createNearGate({ saleTerms: "exact-1" }) writes exact-1
- * (tests, until the server flag), but any binary from this stage on settles
- * an exact-1 record it finds on its own terms, from the meter. A record that
- * names terms the binary does not know is refunded in full, never guessed at
- * (src/sale/workflow-sale.mjs).
+ * (the server's NANOODLE_SALE_TERMS=exact-1; deposit-1 by default), but any
+ * binary from exact-1's first stage on settles an exact-1 record it finds on
+ * its own terms, from the meter, and from partial settlement's stage on a
+ * failed one too. A record that names terms the binary does not know is
+ * refunded in full, never guessed at (src/sale/workflow-sale.mjs).
  */
 export const TERMS = Object.freeze({ LEGACY: "deposit-1", EXACT: "exact-1" });
+
+/**
+ * The server's NANOODLE_SALE_TERMS: the terms new NEAR/USDC quotes are sold
+ * on. Unset or empty is deposit-1; anything but the two names is refused at
+ * startup rather than guessed at. The refusal names the value only when it is
+ * a plain word (a typo such as "exact-2"): the value comes from the
+ * environment or an env file that also holds keys, and stderr goes to the
+ * service journal, so anything else is not repeated.
+ */
+export function saleTermsSetting(value) {
+  if (value == null || value === "") return TERMS.LEGACY;
+  if (value === TERMS.LEGACY || value === TERMS.EXACT) return value;
+  const must = `NANOODLE_SALE_TERMS must be "${TERMS.LEGACY}" or "${TERMS.EXACT}"`;
+  if (/^[\w.-]{1,20}$/.test(String(value))) throw new TypeError(`${must}, not ${JSON.stringify(String(value))}`);
+  throw new TypeError(`${must}; the value given is neither, and is not repeated here because it is not a plain word ` +
+    "(an env-file entry is NAME=value alone on its line, with no comment after it)");
+}
 
 /** What a deposit-1 quote record keeps of its pricing: the deposit and the estimated cost, as exact decimals. */
 export function legacyQuoteMoney(pricing) {
@@ -171,7 +192,8 @@ export const legacyDepositUsd = depositUsdFor;
 //   - the fallback charge of a run with no run record (workflow-sale.mjs
 //     settleMetered), and the receipt's overrun sentence when the metered cost
 //     passes E (near-gate.mjs withReceipt);
-//   - the words that call E a most: words.mjs ESTIMATE_PHRASE, overrunWords and
+//   - the words that call E a most: words.mjs ESTIMATE_PHRASE, overrunWords,
+//     limitWords (a run stopped at the cap: "our estimate was too low") and
 //     the maxTokens sentence; the priced-steps heading, the deposit "why" and
 //     the price_noodle summary in near-gate.mjs (exactPriceFigures); the exact-1
 //     vocabulary at the top of custom-workflow.mjs.

@@ -224,6 +224,27 @@ test("formatReceipt: run_failed, interrupted, wrong_amount, late_payment", () =>
   for (const t of [failed, intr, wrong, late]) assert.match(t, /Rate 3\.64 USD\/NEAR/);
 });
 
+test("formatReceipt: an exact-1 receipt never calls the payment a deposit; deposit-1 text is unchanged (S4 repair 2)", () => {
+  const full = { ...RECEIPT.refund, near: "0.008379", yocto: "8379000000000000000000" };
+  const nothing = { yocto: "0", near: "0", usd: "0" };
+  const base = { ...RECEIPT, actualCost: { usd: null, exact: false }, serviceFee: { usd: "0" }, charged: nothing, refund: full };
+  const exact = { terms: "exact-1" };
+  const failed = formatReceipt({ ...base, ...exact, outcome: "run_failed" }).text;
+  assert.ok(failed.startsWith("Paid 0.008379 NEAR (tx PAYHASH, https://testnet.nearblocks.io/txns/PAYHASH). The run failed, so nothing was charged and everything you sent is refunded. Refund 0.008379 NEAR"), failed);
+  const intr = formatReceipt({ ...base, ...exact, outcome: "interrupted" }).text;
+  assert.match(intr, /^Paid 0\.008379 NEAR \(tx PAYHASH, [^)]*\)\. The server restarted during the run, so nothing was charged and everything you sent is refunded\. The run was not repeated\./);
+  assert.match(formatReceipt({ ...RECEIPT, ...exact }).text, /^Paid 0\.008379 NEAR \(tx PAYHASH/);
+  for (const t of [failed, intr]) assert.doesNotMatch(t, /deposit/);
+  // The same receipts without terms (deposit-1) keep their words, byte for byte.
+  assert.ok(formatReceipt({ ...base, outcome: "run_failed" }).text.startsWith("Paid 0.008379 NEAR deposit (tx PAYHASH, https://testnet.nearblocks.io/txns/PAYHASH). The run failed, so nothing was charged and the whole deposit is refunded."));
+  assert.ok(formatReceipt({ ...base, terms: "deposit-1", outcome: "interrupted" }).text.includes("so nothing was charged and the whole deposit is refunded. The run was not repeated."));
+  // USDC on NEAR: a full refund names what was sent on exact-1 only.
+  const usdc = { rail: "near", asset: "USDC", network: "testnet", paymentId: "nq_u", tokenContract: "usdc.fakes.testnet", deposit: { amount: "0.05", txHash: "UPAY" },
+    actualCost: { usd: null }, charged: { amount: "0" }, refund: { amount: "0.05", to: "payer.testnet", status: "sent", txHash: "UREF" }, outcome: "run_failed" };
+  assert.match(formatReceipt({ ...usdc, ...exact }).text, /^Paid 0\.05 USDC on testnet \(tx UPAY\)\. The workflow did not run successfully\. Nothing was charged; everything you sent is refunded\.\n/);
+  assert.match(formatReceipt(usdc).text, /Nothing was charged; the whole received deposit is refunded\.\n/);
+});
+
 test("formatReceipt: a cost the provider did not fully report is billed at the estimate, and says so", () => {
   const est = formatReceipt({ ...RECEIPT, actualCost: { usd: "0.0096223", exact: false, billedAs: "estimate", reportedUsd: "0" } }).text;
   assert.match(est, /The provider reported only \$0 for this run, so you are charged the estimated cost \$0\.0096223 \+ 20% service fee = \$0\.011292/);

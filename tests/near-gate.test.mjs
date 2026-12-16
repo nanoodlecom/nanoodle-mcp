@@ -1276,7 +1276,10 @@ test("exact-1: a fixed-price graph at actual = E is charged exactly its price + 
     // The fee rounds down, so a dollar figure is within one unit of its charge either way (stage S3 repair 2).
     assert.ok(text(q).includes(`Dollar amounts convert to ${unit} at the locked rate in whole ${smallest}: the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure; the most in ${unit} shown here is rounded up and the least rounded down.`), text(q));
     assert.ok(text(q).includes(`The last ${shown[2]} ${unit} only identifies your payment and always comes back.`));
-    assert.ok(text(q).includes("If the run fails, everything you sent comes back."));
+    // S4: a run that fails after some steps ran is charged their model cost, with no fee (failed_partial).
+    assert.ok(text(q).includes("If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. If nothing ran, everything comes back."), text(q));
+    assert.ok(!text(q).includes("If the run fails, everything you sent comes back."));
+    assert.equal(sc.price.onFailure, "model cost of finished steps, no fee");
     if (asset === "near") assert.match(text(q), /Rate locked at \$3\.64 per NEAR until \d\d:\d\d UTC\./);
     assert.equal(sc.terms, TERMS.EXACT);
     assert.deepEqual([sc.price.minUsd, sc.price.maxUsd, sc.price.estimatedCost.usd], ["0.0108", "0.0108", "0.009"]);
@@ -1363,10 +1366,19 @@ test("exact-1, api_key: the spend meter stops new calls once the reported cost r
   const before = mock.runs();
   const result = await call(w, "run_noodle", { graph, inputs: INPUTS, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER });
   assert.equal(mock.runs(), before + 1, "the call after the limit was not sent");
-  const { outcome, refund } = result.structuredContent.receipt;
-  // S3 still refunds an exact-1 failure in full; S4 settles it failed_partial.
-  assert.equal(outcome, "run_failed");
-  assert.equal(refund.yocto, pay.amountYocto);
+  const { outcome, refund, charged } = result.structuredContent.receipt;
+  // S4 settles it failed_partial: the first step's reported model cost, capped at the most this
+  // quote allows, with no fee; its output is delivered; the reply says the quote's limit stopped it.
+  assert.equal(outcome, "failed_partial", text(result));
+  const rec = w.ledger.getQuote(pay.paymentId);
+  assert.deepEqual([rec.status, rec.settlement.kind, rec.settlement.feeYocto, rec.settlement.capped], ["failed", "failed_partial", "0", true]);
+  assert.equal(BigInt(charged.yocto), BigInt(rec.capYocto), "charged at most the cap");
+  assert.equal(BigInt(refund.yocto), BigInt(pay.amountYocto) - BigInt(rec.capYocto));
+  assert.deepEqual(rec.settlement.limitHit, { nodeId: "n4" });
+  assert.deepEqual(rec.settlement.nodes, [["n2", "410000", "r"], ["n4", "0", "s", "SPEND_LIMIT_REACHED"]]);
+  assert.match(text(result), new RegExp(`^We stopped this run before step n4 \\(llm\\) because its model costs reached this quote's limit of \\$${rec.depositUsd.replace(".", "\\.")}\\. Our estimate was too low; that is on us\\.`));
+  // Both steps are unnamed LLMs, so the output names its step.
+  assert.ok(text(result).includes(`partial: LLM (step n2): ${mock.REPLY}`), "the finished step's output is delivered");
 });
 
 test("exact-1: PRICE_ROSE refunds in full before any model work", async () => {

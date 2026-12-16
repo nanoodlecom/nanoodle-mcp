@@ -52,6 +52,15 @@ export async function withHostedRun(execute, timeoutMs = DEFAULT_HOSTED_RUN_MS) 
   }
 }
 
+/** A new top-level scope with its own deadline, whatever scope the caller is
+ * in. withHostedRun inside a scope reuses that scope, and one that has closed
+ * or timed out refuses every read: a paid rail that saves a failed run's
+ * outputs after its run's scope ended (src/sale/workflow-sale.mjs) gets a
+ * fresh deadline here instead. */
+export function withFreshHostedRun(execute, timeoutMs) {
+  return context.exit(() => withHostedRun(execute, timeoutMs));
+}
+
 // A nested tool can hand back a prepared result before the enclosing scope
 // finishes. Its artifacts and terminal progress commit at that scope's deadline check.
 export function deferHostedResult(commit, rollback) {
