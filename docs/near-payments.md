@@ -1523,7 +1523,14 @@ src/near/explorer.mjs    per-network defaults (RPC, explorer) and nearblocks.io 
 src/near/index.mjs       re-exports
 src/custom-workflow.mjs  graph args, safety allowlist + caps, itemized pricing,
                          deposit, pricing-vocabulary formatters, authoring guide
-src/near-gate.mjs        quote -> verify -> run once -> settle -> refund -> replay
+src/near-gate.mjs        quote -> verify -> run once -> settle -> refund -> replay: finds and
+                         verifies the payment, holds the lock per payment id, and gives the
+                         sale below a port over its ledger record
+src/sale/workflow-sale.mjs  the sale after payment, the same for every rail: the checks
+                         against the quote, the run, the settlement or refund, the order of
+                         those writes and sends, and what recovery does with a record
+src/sale/terms.mjs       the deposit terms in integers: the charge cap and the settlement
+src/sale/words.mjs       the sentences a failed, interrupted or abandoned paid run answers with
 src/rail-router.mjs      one server, both rails: picks the Nano or the NEAR gate per call
 scripts/near-simulate.mjs   whole flow offline: the real server binary against a local
                             chain stand-in and NanoGPT stand-in (npm run simulate:near)

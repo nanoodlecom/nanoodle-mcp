@@ -1,0 +1,370 @@
+// The sale core (src/sale/workflow-sale.mjs) against a fake rail: the order of
+// its writes and sends, one refund per sale, the port contract, and the whole
+// recover() decision table for each caller. The NEAR rail's own bytes are
+// pinned by tests/near-sale-golden.test.mjs; this file pins what every rail
+// gets from the core whatever its record looks like.
+//
+// The fake rail stores its record in the sale's own names, so read() is the
+// identity and every step of the core shows up in one ordered log.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createWorkflowSale, recover, pastRunDeadline, RUN_NOODLE, TERMS } from "../src/sale/workflow-sale.mjs";
+import { legacyBaseAtomic, legacyCapAtomic, settleLegacy } from "../src/sale/terms.mjs";
+import { runFailedWords, runningWords, RUN_FAILED, INTERRUPTED, abandonedWords } from "../src/sale/words.mjs";
+import { hashArgs } from "../src/gate.mjs";
+import { WORKED_GRAPH, WORKED_CATALOGS } from "./fixtures/near-fake-chain.mjs";
+
+const T = Date.UTC(2026, 11, 14, 12);
+const PAIR = { usdNano: "3640000000", atomic: (10n ** 24n).toString() }; // 1 NEAR = $3.64
+const GRID = 10n ** 18n;
+const ARGS = { graph: WORKED_GRAPH, inputs: { Idea: "a lighthouse at dawn" } };
+const OK_RESULT = { content: [{ type: "text", text: "a lighthouse" }], costUsd: 0.00941, costExact: true };
+
+function sale() {
+  return createWorkflowSale({ catalogsFor: async () => WORKED_CATALOGS, now: () => T });
+}
+
+/** A registry stand-in: run_noodle prepares the caller's graph against the worked catalogs. */
+function registry(log, { callTool = async () => OK_RESULT } = {}) {
+  return {
+    async prepareRunNoodle(args, { read }) { return { workflowGraph: read.graph, catalogs: WORKED_CATALOGS }; },
+    async prepareCall() {},
+    async callTool(call, ctx) {
+      log.push(["callTool"]);
+      return callTool(call, ctx);
+    },
+  };
+}
+
+/** A paid record as a rail would store it after quoting `call` and verifying its payment. */
+async function paidRecord(s, call, extra = {}) {
+  const prepared = await s.prepare(call);
+  const v = s.recordValues(prepared, call);
+  const base = legacyBaseAtomic({ depositUsd: prepared.pricing.depositUsd, pair: PAIR, grid: GRID });
+  return {
+    id: "fq_1", status: "paid", terms: v.terms, paidAtomic: (base + 7n * GRID).toString(), baseAtomic: base.toString(),
+    depositUsd: v.depositUsd, estimatedCostUsd: v.estimatedCostUsd, pair: PAIR, xnoUsd: "0.95", grid: GRID, minRefundAtomic: null,
+    author: v.author ?? null, bound: true, boundGraphHash: v.boundGraphHash, catalogDefaults: v.catalogDefaults,
+    savedWorkflowKey: v.savedWorkflowKey, settlement: null, finishedAt: null, outcome: null, refundId: null,
+    runBy: T + 60_000, expiresAt: T - 1, ...extra,
+  };
+}
+
+/**
+ * A rail whose record is already in the sale's names. Every port call lands
+ * in `log`, in order. `persistReturns` lets a test break the port contract.
+ */
+function fakePort(record, log, { persistReturns = null, ready = null, fund = null, sendFails = 0, storeFails = false } = {}) {
+  const store = { rec: structuredClone(record) };
+  let failsLeft = sendFails, refunds = 0;
+  const port = {
+    store,
+    read: (r) => r,
+    persist(patch) {
+      log.push(["persist", patch]);
+      store.rec = { ...store.rec, ...structuredClone(patch) };
+      return persistReturns ? persistReturns(store.rec) : structuredClone(store.rec);
+    },
+    ready: ready ? async () => { log.push(["ready"]); return ready(); } : null,
+    retryable: (e) => { log.push(["retryable", e?.code ?? null]); return { retryable: true }; },
+    fund,
+    storeText(parts) {
+      log.push(["storeText", parts.length]);
+      if (storeFails) throw new Error("disk full");
+      return { sha256: "00", expiresAt: T + 1 };
+    },
+    async send({ reason, amountAtomic }) {
+      log.push(["send", reason, amountAtomic.toString()]);
+      if (failsLeft > 0) { failsLeft--; throw Object.assign(new Error("rpc down"), { code: "RPC_UNAVAILABLE" }); }
+      refunds++;
+      return { refundId: `rf_${refunds}`, status: "sent", txHash: "tx" };
+    },
+    refundFields: (rf) => ({ refundId: rf.refundId, ...(rf.status === "none" && { refundWaived: true }) }),
+    settlementFields: (st, { resultRef }) => ({
+      ...(resultRef && { resultRef }),
+      settlement: { refundAtomic: st.refundAtomic.toString(), chargedAtomic: st.chargedAtomic.toString(), foldedAtomic: st.foldedAtomic.toString() },
+    }),
+    progress: {
+      workflow(state) { log.push(["workflow", state.finishedAt ?? null]); store.workflow = state; },
+      finished: () => (store.workflow?.finishedAt ? { workflow: store.workflow } : {}),
+      clear() { log.push(["clear"]); },
+    },
+    remember(body) { log.push(["remember", body.details ? "details" : "body"]); },
+    payout(r) { log.push(["payout", r.status]); },
+    pending(r, e) { log.push(["pending", e?.code ?? null]); return { pending: true }; },
+    settled(r, rf, body) { log.push(["settled", rf.refundId, body ? "body" : "replay"]); return { settled: r.status }; },
+    answer(r) { log.push(["answer", r.status]); return { answer: r.status, error: r.error }; },
+    note(text) { log.push(["note", text]); },
+  };
+  return port;
+}
+
+const at = (log, pred) => log.findIndex(pred);
+const sends = (log) => log.filter((e) => e[0] === "send");
+const persistOf = (key, value) => (e) => e[0] === "persist" && (value === undefined ? Object.hasOwn(e[1], key) : e[1][key] === value);
+
+test("running is durable before any model call", async () => {
+  const s = sale(), log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const port = fakePort(rec, log);
+  let statusAtCall = null;
+  call.registry = registry(log, { callTool: async () => { statusAtCall = port.store.rec.status; return OK_RESULT; } });
+  const announced = [];
+  await s.run(rec, call, port, { announce: (t) => announced.push(t) });
+  assert.equal(statusAtCall, "running");
+  assert.ok(at(log, persistOf("status", "running")) < at(log, (e) => e[0] === "callTool"));
+  assert.deepEqual(announced, [runningWords(RUN_NOODLE)]);
+});
+
+test("the settlement is durable before the payout and the change are sent", async () => {
+  const s = sale(), log = [];
+  const call = { registry: registry(log, { callTool: async () => ({ ...OK_RESULT, textOutput: true }) }), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const port = fakePort(rec, log);
+  const out = await s.run(rec, call, port, null);
+  assert.deepEqual(out, { settled: "settled" });
+  const order = [
+    at(log, (e) => e[0] === "callTool"), at(log, (e) => e[0] === "storeText"), at(log, persistOf("settlement")),
+    at(log, (e) => e[0] === "payout"), at(log, (e) => e[0] === "send"), at(log, persistOf("status", "settled")),
+    at(log, (e) => e[0] === "settled"),
+  ];
+  assert.ok(order.every((i) => i >= 0), JSON.stringify(order));
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  // The settlement's change is what goes back, after the payout intent.
+  assert.deepEqual(sends(log), [["send", "change", port.store.rec.settlement.refundAtomic]]);
+  assert.equal(port.store.rec.outcome, "succeeded");
+  assert.equal(port.store.rec.refundId, "rf_1");
+});
+
+test("a failed run is durable as failed before its refund is sent, and the refund is what was paid", async () => {
+  const s = sale(), log = [];
+  const call = { registry: registry(log, { callTool: async () => { throw new Error("provider 400"); } }), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const port = fakePort(rec, log);
+  const out = await s.run(rec, call, port, null);
+  assert.equal(out.answer, "failed");
+  assert.equal(out.error, RUN_FAILED.incomplete);
+  const failed = at(log, persistOf("status", "failed")), sent = at(log, (e) => e[0] === "send"), ref = at(log, persistOf("refundId"));
+  assert.ok(failed >= 0 && failed < sent && sent < ref, JSON.stringify([failed, sent, ref]));
+  assert.deepEqual(sends(log), [["send", "run_failed", rec.paidAtomic]]);
+  assert.equal(port.store.rec.outcome, "run_failed");
+  assert.equal(port.store.rec.notStarted, undefined);
+});
+
+test("one send per sale, whatever ends it", async () => {
+  const cases = [
+    ["settled", {}, {}, ["change"]],
+    ["run failed", { callTool: async () => { throw new Error("boom"); } }, {}, ["run_failed"]],
+    ["graph changed since the quote", {}, { boundGraphHash: "f".repeat(64) }, ["run_failed"]],
+    ["saved workflow changed", {}, { savedWorkflowKey: "old-key" }, ["run_failed"]],
+    ["result could not be saved", { callTool: async () => ({ ...OK_RESULT, textOutput: true }) }, {}, ["run_failed"], { storeFails: true }],
+    ["cannot return money right now", {}, {}, [], { ready: () => { throw new Error("no gas"); } }],
+  ];
+  for (const [label, reg, extra, want, portOpts = {}] of cases) {
+    const s = sale(), log = [];
+    const call = { registry: registry(log, reg), name: RUN_NOODLE, args: ARGS };
+    const rec = await paidRecord(s, call, extra);
+    const port = fakePort(rec, log, portOpts);
+    await s.run(rec, call, port, null);
+    assert.deepEqual(sends(log).map((e) => e[1]), want, label);
+    if (!want.length) {
+      // Readiness failed: no write at all, the record stays paid and nothing ran.
+      assert.equal(port.store.rec.status, "paid", label);
+      assert.equal(log.filter((e) => e[0] === "persist" || e[0] === "callTool").length, 0, label);
+      assert.ok(log.some((e) => e[0] === "retryable"), label);
+    }
+  }
+});
+
+test("a change send that fails leaves the settlement recorded; finishing it again asks for the same refund once more", async () => {
+  const s = sale(), log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const port = fakePort(rec, log, { sendFails: 1 });
+  assert.deepEqual(await s.run(rec, call, port, null), { pending: true });
+  assert.equal(port.store.rec.status, "running");
+  for (const caller of ["pay", "sweep", "resume"]) assert.equal(recover(port.store.rec, { caller, now: T }).kind, "finish", caller);
+  assert.deepEqual(await s.finish(port.store.rec, port), { settled: "settled" });
+  const all = sends(log);
+  assert.equal(all.length, 2);
+  assert.deepEqual(all[0], all[1]);
+  // Settled: nothing more to send for any caller.
+  assert.deepEqual(["pay", "sweep", "resume"].map((caller) => recover(port.store.rec, { caller, now: T }).kind), ["none", "none", "payout"]);
+});
+
+test("persist must return the updated record", async () => {
+  // A port that hands back the record as it was before the write would make
+  // the failure words and the refund depend on a stale status: refused loudly
+  // instead, before any model call or send.
+  const rows = [["the record before the write", (rec) => () => structuredClone(rec)], ["undefined", () => () => undefined], ["null", () => () => null]];
+  for (const [label, returns] of rows) {
+    const s = sale(), log = [];
+    const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+    const rec = await paidRecord(s, call);
+    const port = fakePort(rec, log, { persistReturns: returns(rec) });
+    await assert.rejects(s.run(rec, call, port, null), /port\.persist must return the updated record/, label);
+    assert.equal(sends(log).length, 0, label);
+    assert.equal(log.filter((e) => e[0] === "callTool").length, 0, label);
+  }
+});
+
+test("the failure words follow the record persist returned: a funding refusal before the run versus after it started", async () => {
+  const insufficient = () => Object.assign(new Error("wallet short"), { code: "FUNDING_INSUFFICIENT" });
+  const budget = { id: "b", maxUsd: "1", maxRaw: 5n };
+  const fundBefore = { checkEstimate: true, budget: () => budget, run: async () => { throw insufficient(); } };
+  const fundAfter = { checkEstimate: true, budget: () => budget, run: async (b, fn) => { await fn(); throw insufficient(); } };
+  const creatorOnly = { checkEstimate: false, budget: () => ({ ...budget, maxRaw: 0n }), run: async () => { throw insufficient(); } };
+  for (const [fund, words, notStarted] of [[fundBefore, RUN_FAILED.unfunded, true], [fundAfter, RUN_FAILED.incomplete, undefined],
+    [creatorOnly, RUN_FAILED.creatorUnfunded, true]]) {
+    const s = sale(), log = [];
+    const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+    const rec = await paidRecord(s, call);
+    const port = fakePort(rec, log, { fund });
+    const out = await s.run(rec, call, port, null);
+    assert.equal(out.error, words);
+    assert.equal(port.store.rec.notStarted, notStarted);
+    assert.deepEqual(sends(log).map((e) => e[1]), ["run_failed"]);
+  }
+});
+
+test("a wallet-funded run checkpoints its funding outcome before the funding scope ends", async () => {
+  const s = sale(), log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const fund = { checkEstimate: true, budget: () => ({ id: "b", maxUsd: "1", maxRaw: 5n }),
+    run: async (b, fn) => { const r = await fn(); log.push(["fund-released"]); return r; } };
+  const port = fakePort(rec, log, { fund });
+  await s.run(rec, call, port, null);
+  const ready = at(log, persistOf("fundingOutcomeReady", true)), released = at(log, (e) => e[0] === "fund-released");
+  assert.ok(at(log, (e) => e[0] === "callTool") < ready && ready < released, JSON.stringify([ready, released]));
+});
+
+test("abandon, interrupt, owed refund and expiry: what is written and sent, in order", async () => {
+  const s = sale();
+  const base = { id: "fq_2", status: "paid", paidAtomic: "5000", runBy: T - 1, expiresAt: T - 10, settlement: null };
+
+  let log = [], port = fakePort(base, log);
+  await s.abandon(base, port);
+  assert.deepEqual(log.map((e) => e[0]), ["persist", "note", "send", "persist"]);
+  assert.equal(port.store.rec.error, abandonedWords(new Date(T - 1).toISOString()));
+  assert.deepEqual(sends(log), [["send", "abandoned", "5000"]]);
+
+  const running = { ...base, status: "running" };
+  log = []; port = fakePort(running, log);
+  await s.interrupt(running, port, { at: T - 5 });
+  assert.deepEqual(log.map((e) => e[0]), ["persist", "send", "persist", "note"]);
+  assert.equal(port.store.rec.error, INTERRUPTED);
+  assert.equal(port.store.rec.finishedAt, T - 5);
+  assert.deepEqual(sends(log), [["send", "interrupted", "5000"]]);
+
+  const owed = { ...base, status: "rejected", outcome: "late_payment" };
+  log = []; port = fakePort(owed, log);
+  await s.oweRefund(owed, port, recover(owed, { caller: "sweep", now: T }).reason);
+  assert.deepEqual(log.map((e) => e[0]), ["send", "persist"]);
+  assert.deepEqual(sends(log), [["send", "late_payment", "5000"]]);
+
+  const pending = { ...base, status: "pending", paidAtomic: null };
+  log = []; port = fakePort(pending, log);
+  s.expire(pending, port);
+  assert.deepEqual(log, [["persist", { status: "expired" }]]);
+});
+
+test("recover(): the whole decision table for resume, sweep and pay", () => {
+  const paid = { status: "paid", paidAtomic: "5000", runBy: T, expiresAt: T - 100 };
+  const done = { status: "failed", paidAtomic: "5000", refundId: null };
+  // [state, record, resume, sweep, pay]; a reason is shown as kind:reason.
+  const rows = [
+    ["running with a settlement", { status: "running", settlement: { refundAtomic: "1" } }, "finish", "finish", "finish"],
+    ["running, no settlement", { status: "running", settlement: null }, "interrupted:interrupted", "none", "busy"],
+    ["failed run, refund not recorded", { ...done, outcome: "run_failed" }, "owe_refund:run_failed", "owe_refund:run_failed", "none"],
+    ["abandoned, refund not recorded", { ...done, outcome: "abandoned" }, "owe_refund:abandoned", "owe_refund:abandoned", "none"],
+    ["interrupted, refund not recorded", { ...done, outcome: "interrupted" }, "owe_refund:interrupted", "owe_refund:interrupted", "none"],
+    ["wrong amount", { ...done, status: "rejected", outcome: "wrong_amount" }, "owe_refund:wrong_amount", "owe_refund:wrong_amount", "none"],
+    ["late payment", { ...done, status: "rejected", outcome: "late_payment" }, "owe_refund:late_payment", "owe_refund:late_payment", "none"],
+    ["duplicate payment", { ...done, status: "rejected", outcome: "duplicate_payment" }, "owe_refund:duplicate_payment", "owe_refund:duplicate_payment", "none"],
+    ["unmatched payment", { ...done, status: "rejected", outcome: "unmatched_payment" }, "owe_refund:unmatched_payment", "owe_refund:unmatched_payment", "none"],
+    ["an outcome without its own reason", { ...done, outcome: "something_else" }, "owe_refund:run_failed", "owe_refund:run_failed", "none"],
+    ["failed, refund recorded", { ...done, outcome: "run_failed", refundId: "rf_1" }, "none", "none", "none"],
+    ["failed, refund waived", { ...done, outcome: "run_failed", refundWaived: true }, "none", "none", "none"],
+    ["failed, never paid", { ...done, outcome: "run_failed", paidAtomic: null }, "none", "none", "none"],
+    ["rejected, never paid", { status: "rejected", paidAtomic: null }, "none", "none", "none"],
+    ["paid, before its run deadline", { ...paid, runBy: T + 1 }, "none", "none", "none"],
+    ["paid, at its run deadline", paid, "none", "none", "none"],
+    ["paid, past its run deadline", { ...paid, runBy: T - 1 }, "abandon:abandoned", "abandon:abandoned", "abandon:abandoned"],
+    ["stray, past a run deadline", { ...paid, runBy: T - 1, stray: true }, "none", "none", "none"],
+    ["pending, unexpired", { status: "pending", expiresAt: T + 1 }, "none", "none", "none"],
+    ["pending, expired", { status: "pending", expiresAt: T - 1 }, "expire", "none", "none"],
+    ["settled", { status: "settled", settlement: { refundAtomic: "1" } }, "payout", "none", "none"],
+    ["expired", { status: "expired", expiresAt: T - 1 }, "none", "none", "none"],
+  ];
+  const show = (a) => (a.reason ? `${a.kind}:${a.reason}` : a.kind);
+  for (const [state, record, ...want] of rows) {
+    const got = ["resume", "sweep", "pay"].map((caller) => show(recover(record, { caller, now: T })));
+    assert.deepEqual(got, want, state);
+  }
+  // A resume counts expiry from when it began; the run deadline from now.
+  assert.equal(recover({ status: "pending", expiresAt: T }, { caller: "resume", now: T + 5, startedAt: T }).kind, "none");
+  assert.equal(recover({ status: "pending", expiresAt: T }, { caller: "resume", now: T, startedAt: T + 1 }).kind, "expire");
+  assert.equal(recover({ ...paid, runBy: T }, { caller: "resume", now: T + 1, startedAt: T }).kind, "abandon");
+  assert.equal(pastRunDeadline({ ...paid, runBy: T }, T + 1), true);
+  assert.throws(() => recover(paid, { now: T }), /caller/);
+});
+
+test("prepare binds the arguments and the bound call; the record values are deposit-1", async () => {
+  const s = sale(), log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const prepared = await s.prepare(call);
+  assert.equal(prepared.argsHash, hashArgs(RUN_NOODLE, ARGS));
+  assert.equal(prepared.boundGraphHash, hashArgs(RUN_NOODLE, prepared.run.arguments));
+  const v = s.recordValues(prepared, { tool: { costKey: "k1" } });
+  assert.equal(v.terms, TERMS.LEGACY);
+  assert.equal(v.savedWorkflowKey, "k1");
+  assert.equal(s.recordValues(prepared, {}).savedWorkflowKey, null);
+  assert.match(v.depositUsd, /^\d+(\.\d+)?$/);
+  assert.match(v.estimatedCostUsd, /^\d+(\.\d+)?$/);
+});
+
+test("deposit-1 arithmetic: the cap, and conservation of every settlement", () => {
+  // The cap: the stored base, else the base derived and rounded to the grid; never more than was sent.
+  const base = legacyBaseAtomic({ depositUsd: "0.03", pair: PAIR, grid: GRID });
+  assert.equal(base % GRID, 0n);
+  assert.equal(legacyCapAtomic({ paidAtomic: (base + 3n * GRID).toString(), baseAtomic: base.toString(), depositUsd: "0.03", pair: PAIR, grid: GRID }), base);
+  assert.equal(legacyCapAtomic({ paidAtomic: (base + 3n * GRID).toString(), depositUsd: "0.03", pair: PAIR, grid: GRID }), base);
+  assert.equal(legacyCapAtomic({ paidAtomic: "100", baseAtomic: base.toString(), depositUsd: "0.03", pair: PAIR, grid: GRID }), 100n);
+  assert.equal(legacyCapAtomic({ paidAtomic: "100", baseAtomic: "x", depositUsd: "not money", pair: PAIR, grid: GRID }), 100n);
+  assert.equal(legacyCapAtomic({ paidAtomic: "100", baseAtomic: "0", depositUsd: "0.03", pair: PAIR, grid: GRID }), 100n);
+
+  // Conservation on a bounded, seeded sample: paid = charged + refund, the
+  // charge beyond the fold never exceeds the cap, and change below the
+  // minimum is folded, never sent.
+  let seed = 7;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  for (let i = 0; i < 300; i++) {
+    const paidAtomic = BigInt(1 + rnd(9_000_000)) * 10n ** 16n;
+    const capAtomic = paidAtomic - BigInt(rnd(1000)) * 10n ** 15n;
+    const costUsd = rnd(10) === 0 ? null : rnd(50_000) / 1_000_000;
+    const minRefundAtomic = rnd(2) ? 1n : null;
+    const st = settleLegacy({ paidAtomic: paidAtomic.toString(), capAtomic: capAtomic > 0n ? capAtomic : paidAtomic,
+      estimatedCostUsd: "0.01", run: { costUsd, costExact: rnd(3) !== 0 }, pair: PAIR, minRefundAtomic });
+    const min = minRefundAtomic ?? 10n ** 19n;
+    assert.equal(st.chargedAtomic + st.refundAtomic, paidAtomic, `case ${i}`);
+    assert.ok(st.chargedAtomic - st.foldedAtomic <= (capAtomic > 0n ? capAtomic : paidAtomic), `case ${i}`);
+    assert.ok(st.refundAtomic === 0n || st.refundAtomic >= min, `case ${i}`);
+    assert.ok(st.foldedAtomic < min, `case ${i}`);
+    assert.equal(st.terms, TERMS.LEGACY);
+  }
+});
+
+test("the failure words: a check that refused the run speaks before what stopped it", () => {
+  const code = (c) => Object.assign(new Error(c), { code: c });
+  assert.equal(runFailedWords({ prepError: code("QUOTED_GRAPH_CHANGED"), error: code("QUOTED_GRAPH_CHANGED") }), RUN_FAILED.QUOTED_GRAPH_CHANGED);
+  assert.equal(runFailedWords({ prepError: code("QUOTED_WORKFLOW_CHANGED") }), RUN_FAILED.QUOTED_WORKFLOW_CHANGED);
+  assert.equal(runFailedWords({ prepError: code("QUOTE_BUDGET_EXCEEDED") }), RUN_FAILED.QUOTE_BUDGET_EXCEEDED);
+  assert.equal(runFailedWords({ prepError: code("GRAPH_REFUSED") }), RUN_FAILED.notStarted);
+  assert.equal(runFailedWords({ error: code("FUNDING_INSUFFICIENT"), started: false, creatorOnly: true }), RUN_FAILED.creatorUnfunded);
+  assert.equal(runFailedWords({ error: code("FUNDING_INSUFFICIENT"), started: false }), RUN_FAILED.unfunded);
+  assert.equal(runFailedWords({ error: code("FUNDING_INSUFFICIENT"), started: true }), RUN_FAILED.incomplete);
+  assert.equal(runFailedWords({ error: code("RESULT_WRITE_FAILED"), started: true }), RUN_FAILED.RESULT_WRITE_FAILED);
+  assert.equal(runFailedWords({ error: new Error("x"), started: true }), RUN_FAILED.incomplete);
+});
