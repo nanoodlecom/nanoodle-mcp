@@ -24,12 +24,12 @@ const CATS = {
   video: [{ id: "kling-v26-pro", pricing: { per_duration: { 5: 0.35, 10: 0.7 } } }],
 };
 const pricing = () => priceGraph(assertGraphSafe(WORKED), CATS, { inputs: { Idea: "a lighthouse at dawn" } });
-const NEAR = { network: "testnet", nearUsd: "3.64", rateSource: "coingecko", rateAt: "2026-11-09T12:00:00.000Z", likelyChargeNear: "0.003172", depositNear: "0.008379" };
+const NEAR = { network: "testnet", nearUsd: "3.64", rateSource: "coingecko", rateAt: "2026-11-09T12:00:00.000Z", likelyChargeNear: "0.003174", depositNear: "0.008379" };
 
-const DOC_SUMMARY_NEAR = "You will most likely pay about $0.0115 (0.003172 NEAR): the estimated cost plus a 20% service fee. You send 0.008379 NEAR as a deposit; that is the most you can be charged, even if the run costs more, and the rest is refunded to your account as soon as the run finishes.";
-const DOC_SUMMARY_USD = "You will most likely pay about $0.0115: the estimated cost plus a 20% service fee. The deposit is $0.03; that is the most you can be charged, even if the run costs more, and the rest is refunded automatically as soon as the run finishes.";
+const DOC_SUMMARY_NEAR = "You will most likely pay about $0.0116 (0.003174 NEAR): the estimated cost plus a 20% service fee. You send 0.008379 NEAR as a deposit; that is the most you can be charged, even if the run costs more, and the rest is refunded to your account as soon as the run finishes.";
+const DOC_SUMMARY_USD = "You will most likely pay about $0.0116: the estimated cost plus a 20% service fee. The deposit is $0.03; that is the most you can be charged, even if the run costs more, and the rest is refunded automatically as soon as the run finishes.";
 const DOC_WHY = "Text, video and audio steps bill by what they actually produce, so the deposit holds twice the likely charge as headroom, rounded up to the next cent ($0.03); image prices are fixed.";
-const LLM_BASIS = "up to 223 input + 2000 output tokens (maxTokens; usually less)";
+const LLM_BASIS = "up to 290 input + 2000 output tokens (maxTokens; usually less)";
 
 test("estUsd: three significant digits below $1, plain decimals, cents above $1", () => {
   assert.equal(estUsd(0), "0");
@@ -78,32 +78,32 @@ test("pricingVocabulary: structured field names exactly as documented", () => {
   assert.deepEqual(Object.keys(sp), ["currency", "estimatedCost", "serviceFee", "likelyCharge", "deposit", "refund", "summary", "safety", "unpriced"]);
   assert.equal(sp.currency, "USD");
   assert.deepEqual(Object.keys(sp.estimatedCost), ["usd", "fixedPrice", "items"]);
-  assert.equal(sp.estimatedCost.usd, "0.00962");
+  assert.equal(sp.estimatedCost.usd, "0.00963");
   assert.equal(sp.estimatedCost.fixedPrice, false);
   assert.deepEqual(sp.estimatedCost.items, [
-    { nodeId: "n2", node: "LLM", type: "llm", model: "z-ai/glm-5.3-flash", basis: LLM_BASIS, usd: "0.000622", fixedPrice: false },
+    { nodeId: "n2", node: "LLM", type: "llm", model: "z-ai/glm-5.3-flash", basis: LLM_BASIS, usd: "0.000629", fixedPrice: false },
     { nodeId: "n3", node: "Image", type: "image", model: "blackforestlabs/flux-3/klein/text-to-image", basis: "1 image at 1024x1024 (fixed price)", usd: "0.009", fixedPrice: true },
   ]);
-  assert.deepEqual(sp.serviceFee, { rate: "0.2", appliesTo: "actual model cost", likelyUsd: "0.00192" });
-  assert.deepEqual(sp.likelyCharge, { usd: "0.0115" });
+  assert.deepEqual(sp.serviceFee, { rate: "0.2", appliesTo: "actual model cost", likelyUsd: "0.00193" });
+  assert.deepEqual(sp.likelyCharge, { usd: "0.0116" });
   assert.deepEqual(sp.deposit, { usd: "0.03", headroom: "2", why: DOC_WHY });
-  assert.deepEqual(sp.refund, { likelyUsd: "0.0185", how: "returned automatically to the paying account after the run" });
+  assert.deepEqual(sp.refund, { likelyUsd: "0.0184", how: "returned automatically to the paying account after the run" });
   assert.equal(sp.summary, DOC_SUMMARY_NEAR);
   assert.deepEqual(sp.safety, { ok: true, refusals: [] });
   assert.deepEqual(sp.unpriced, []);
   assert.deepEqual(structured.near, {
     network: "testnet", rate: { nearUsd: "3.64", source: "coingecko", at: "2026-11-09T12:00:00.000Z" },
-    likelyChargeNear: "0.003172", depositNear: "0.008379",
+    likelyChargeNear: "0.003174", depositNear: "0.008379",
   });
   // text: summary first, then why, then itemized lines, fee, deposit, refund, rate
   const lines = text.split("\n");
   assert.equal(lines[0], DOC_SUMMARY_NEAR);
   assert.equal(lines[1], DOC_WHY);
   assert.ok(lines.includes("Estimated cost:"));
-  assert.ok(lines.includes(`- LLM (z-ai/glm-5.3-flash): $0.000622 — ${LLM_BASIS}`));
+  assert.ok(lines.includes(`- LLM (z-ai/glm-5.3-flash): $0.000629 — ${LLM_BASIS}`));
   assert.ok(lines.includes("- Image (blackforestlabs/flux-3/klein/text-to-image): $0.009 — 1 image at 1024x1024 (fixed price)"));
   assert.ok(lines.some((l) => l.startsWith("Service fee: 20% of the actual model cost")));
-  assert.ok(lines.includes("Likely charge: $0.0115 (0.003172 NEAR) (estimated cost + 20% service fee)"));
+  assert.ok(lines.includes("Likely charge: $0.0116 (0.003174 NEAR) (estimated cost + 20% service fee)"));
   assert.ok(lines.some((l) => l.startsWith("Deposit: 0.008379 NEAR (about $") && l.endsWith("the most you can be charged")));
   assert.ok(lines.some((l) => l.startsWith("Refund: the deposit minus what is actually charged, returned automatically")));
   assert.ok(lines.includes("Rate: 1 NEAR = $3.64 (coingecko, 2026-11-09T12:00:00.000Z), locked for this quote; network testnet"));
@@ -141,7 +141,7 @@ test("pricingVocabulary lists refusals and unpriced nodes", () => {
 const PAYMENT = {
   network: "testnet", paymentId: "nq_4kGm2b7XyQ1v", payTo: "merchant.testnet",
   amountYocto: "8379000000000000000000", amountNear: "0.008379", depositUsd: "0.03",
-  depositUsdSent: "0.0305", dustNear: "0.000137", likelyChargeNear: "0.003172",
+  depositUsdSent: "0.0305", dustNear: "0.000137", likelyChargeNear: "0.003174",
   rate: { nearUsd: "3.64", source: "coingecko", at: "2026-11-09T12:00:00.000Z" }, expiresAt: "2026-11-09T12:15:00.000Z",
 };
 
@@ -165,7 +165,7 @@ test("formatQuote: payment block, next line naming all three _payment_ args, amo
   assert.ok(t.includes("expires in about 15 minutes (2026-11-09T12:15:00.000Z)"));
   assert.ok(t.includes("If the run fails, the whole deposit is refunded."));
   assert.ok(t.includes(DOC_WHY));
-  assert.ok(t.includes("- LLM (z-ai/glm-5.3-flash): $0.000622"));
+  assert.ok(t.includes("- LLM (z-ai/glm-5.3-flash): $0.000629"));
   assert.ok(t.indexOf("Send exactly") < t.indexOf("Estimated cost:"));
   // the deposit line shows what is actually sent, in NEAR and USD, and where the extra comes from
   assert.ok(t.includes("Deposit: 0.008379 NEAR (about $0.0305 at the locked rate: the $0.03 deposit plus 0.000137 NEAR that makes the amount unique and comes back with the refund); the most you can be charged"), t);
@@ -229,8 +229,9 @@ test("formatReceipt: a cost the provider did not fully report is billed at the e
   assert.match(est, /The provider reported only \$0 for this run, so you are charged the estimated cost \$0\.0096223 \+ 20% service fee = \$0\.011292/);
   const none = formatReceipt({ ...RECEIPT, actualCost: { usd: "0.0096223", exact: false, billedAs: "estimate", reportedUsd: null } }).text;
   assert.match(none, /The provider reported no cost for this run, so you are charged the estimated cost/);
+  // A capped charge is not cost + 20%, so the text no longer says "= $X charged"; it names the fee collected.
   const capped = formatReceipt({ ...RECEIPT, charged: { ...RECEIPT.charged, capped: true } }).text;
-  assert.match(capped, /charged, capped at the deposit\./);
+  assert.match(capped, /\+ 20% service fee is more than the deposit, so the charge is capped at the deposit: \$0\.011292 \(≈0\.003102 NEAR\) charged, of which \$0\.001882 is service fee\./);
 });
 
 test("receipt USD figures reconcile: deposit.usd - charged.usd = refund.usd (to the nano-dollar)", () => {
@@ -280,7 +281,8 @@ test("authoringGuide: kind, search and limit filters", () => {
   const many = { chat: Array.from({ length: 80 }, (_, i) => ({ id: "m" + i, pricing: { prompt: i, completion: 1 } })) };
   assert.equal(authoringGuide({ catalogs: many, limit: 500 }).structured.models.length, 50);
   assert.equal(authoringGuide({ catalogs: many }).structured.models.length, 20);
-  const long = { video: [{ id: "v", pricing: { note: "x".repeat(300), per_second: 0.1 } }] };
+  // A per-second video model needs a duration to be priced (one the run sends, or the catalog's default).
+  const long = { video: [{ id: "v", pricing: { note: "x".repeat(300), per_second: 0.1, default_duration: 5 } }] };
   assert.ok(authoringGuide({ catalogs: long }).structured.models[0].unitPrice.length <= 120);
   assert.deepEqual(authoringGuide({}).structured.models, []);
 });
@@ -294,10 +296,11 @@ test("authoringGuide: only priceable models for advertised hosted operations", (
       { id: "live-priced", capabilities: { image_to_image: true }, pricing: { per_image: { square: 0.01 }, note: "price set by a live quote" } },
       { id: "unpriced", capabilities: { image_to_image: true }, pricing: { unknown_shape: 0.01 } },
     ],
+    // default_duration: a per-second video model needs a duration to be priced.
     video: [
-      { id: "video-only-edit", capabilities: { video_generation: true, video_to_video: true, text_to_video: false, image_to_video: false }, pricing: { per_second: 0.1 } },
-      { id: "extend", architecture: { input_modalities: ["text", "video"] }, capabilities: { text_to_video: true }, pricing: { per_second: 0.1, input_video_per_second: 0.02 } },
-      { id: "video-from-text", capabilities: { text_to_video: true, image_to_video: false }, pricing: { per_second: 0.1 } },
+      { id: "video-only-edit", capabilities: { video_generation: true, video_to_video: true, text_to_video: false, image_to_video: false }, pricing: { per_second: 0.1, default_duration: 5 } },
+      { id: "extend", architecture: { input_modalities: ["text", "video"] }, capabilities: { text_to_video: true }, pricing: { per_second: 0.1, input_video_per_second: 0.02, default_duration: 5 } },
+      { id: "video-from-text", capabilities: { text_to_video: true, image_to_video: false }, pricing: { per_second: 0.1, default_duration: 5 } },
     ],
   };
   const selected = authoringGuide({ catalogs, nodeType: "edit" }).structured.models;

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, openSync, fsyncSync, closeSync, renameSync } from "node:fs";
+import { readdirSync, statfsSync } from "node:fs";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { Workflow } from "nanoodle";
 import { authorAddress } from "./wallet.mjs";
@@ -7,6 +9,7 @@ import { buildInputSchema, keyedInputs, ParamsError } from "./tools.mjs";
 import { createWorkflowRunner } from "./market/runner.mjs";
 import { assertCreatorGraph, creatorPayoutAddress } from "./creator-format.mjs";
 import { recommendPrice, PROBE_BRIEF } from "./market/catalog.mjs";
+import { preloadCheck } from "./custom-workflow.mjs";
 
 export const WORKFLOW_ID = /^wf_[a-f0-9]{24}$/;
 const paymentKeys = new Set(["_pay_with", "_payment_id", "_payment_tx", "_payment_sender"]);
@@ -38,10 +41,139 @@ function inputShape(graph, inputNodeIds) {
   return { inputs, schema: { ...schema, required: schema.required || [], additionalProperties: false } };
 }
 
-/** Immutable hosted workflows. Graphs stay server-side. */
-export function createHostedWorkflows({ dir, callTool, publicBase, merchant, network, usdc, baseUrl, fetch = globalThis.fetch, maxWorkflows = 250, maxDepositUsd = 2 }) {
+/**
+ * A hosting request refused for volume, not for its content: too many from
+ * one client, or too many new workflows right now. `status` is the HTTP
+ * status (429 for one client, 503 for the whole server) and `retryAfterS`
+ * says when to come back.
+ */
+export class HostingLimitError extends Error {
+  constructor(message, { status = 429, retryAfterS = 60 } = {}) {
+    super(message);
+    this.name = "HostingLimitError";
+    this.status = status;
+    this.retryAfterS = Math.max(1, Math.ceil(retryAfterS));
+  }
+}
+
+/**
+ * One address as a limit key: IPv4 as is (IPv4-mapped IPv6 unwrapped), IPv6
+ * by its /64, anything else null. A port is dropped ("198.51.100.7:4444",
+ * "[2001:db8::1]:443"): some proxies write it, and it is not part of who asks.
+ */
+function addressKey(raw) {
+  let a = String(raw || "").trim();
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(a), v4port = /^(\d+\.\d+\.\d+\.\d+):\d+$/.exec(a);
+  a = (bracketed ? bracketed[1] : v4port ? v4port[1] : a).split("%")[0];
+  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(a)) a = a.slice(7);
+  const family = isIP(a);
+  if (family === 4) return a;
+  if (family !== 6) return null;
+  // One subscriber usually holds a whole /64, so a /64 is one client.
+  const [head, tail] = a.toLowerCase().split("::");
+  const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
+  const dotted = t.length && t.at(-1).includes(".") ? 1 : 0;
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length - dotted)).fill("0"), ...t];
+  return groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":") + "::/64";
+}
+
+/**
+ * Who is asking, for the creator intake's limits. Production runs behind a
+ * reverse proxy on loopback (docs/near-payments.md), which appends the real
+ * client as the rightmost X-Forwarded-For entry; entries to its left are
+ * whatever the client sent and are ignored. A peer that is not loopback
+ * connected directly, so its own address is used and the header is ignored:
+ * it cannot pick an identity. A proxy that passes the client's own header
+ * through instead of appending to it (nginx without proxy_set_header, an SSH
+ * tunnel) lets clients choose their identity, and so their network too; then
+ * only the server-wide limit holds.
+ */
+export function creatorClientKey({ remoteAddress, forwardedFor } = {}) {
+  const peer = String(remoteAddress || "").replace(/^::ffff:/i, "");
+  const loopback = peer === "::1" || /^127\./.test(peer);
+  if (loopback && forwardedFor) {
+    const proxied = addressKey(String(forwardedFor).split(",").map((s) => s.trim()).filter(Boolean).at(-1));
+    if (proxied) return proxied;
+  }
+  return addressKey(remoteAddress) || "unknown";
+}
+
+/**
+ * The network a client key belongs to: IPv4 by /24, IPv6 by /48. One party
+ * with many addresses usually holds them in one such block (a /48 holds
+ * 65,536 /64s), so the intake also limits each network.
+ */
+export function creatorNetworkKey(client) {
+  const c = String(client || "");
+  const v4 = /^(\d+\.\d+\.\d+)\.\d+$/.exec(c);
+  if (v4) return `${v4[1]}.0/24`;
+  const v6 = /^([0-9a-f]+:[0-9a-f]+:[0-9a-f]+):[0-9a-f]+::\/64$/.exec(c);
+  return v6 ? `${v6[1]}::/48` : c;
+}
+
+/** Sliding-window counts per client, in memory only: no client address is ever written to disk. */
+function clientLimiter({ max, windowMs, now }) {
+  const hits = new Map();
+  const live = (client) => {
+    const t = now(), list = (hits.get(client) || []).filter((at) => t - at < windowMs);
+    if (list.length) hits.set(client, list); else hits.delete(client);
+    return list;
+  };
+  return {
+    /** Seconds until this client may act again; 0 when it may act now. */
+    wait(client) { const list = live(client); return list.length < max ? 0 : (list[0] + windowMs - now()) / 1000; },
+    /** How many times this client acted in the window. */
+    count(client) { return live(client).length; },
+    record(client) {
+      if (hits.size >= 10_000) for (const key of [...hits.keys()]) live(key); // forget idle clients
+      while (hits.size >= 50_000) hits.delete(hits.keys().next().value); // a flood of addresses: oldest first
+      hits.set(client, [...live(client), now()]);
+    },
+  };
+}
+
+const DAY_MS = 24 * 3600_000;
+/** A flood must not flood the operator log: each kind of line is written at most this often. */
+const LOG_EVERY_MS = 10 * 60_000;
+const waitText = (s) => s < 90 ? `${Math.ceil(s)} seconds` : s < 5400 ? `${Math.ceil(s / 60)} minutes` : `${Math.ceil(s / 3600)} hours`;
+
+/**
+ * Immutable hosted workflows. Graphs stay server-side.
+ *
+ * Hosting is anonymous and immediate, so its limits are what keep one party
+ * from using it up, and none of them is permanent:
+ *   - maxPerClient new workflows per client and maxPerNetwork per network
+ *     (creatorNetworkKey) per clientWindowMs, and maxChecksPerClient checks
+ *     (each one prices a graph) per checkWindowMs;
+ *   - maxWorkflows new workflows per capacityWindowMs across all clients,
+ *     counted from each record's createdAt. Once they are used, a network
+ *     that has hosted fewer than minNetworkShare in the window still gets in,
+ *     from a reserve of reserveWorkflows per window; when that is used too,
+ *     everyone waits. A flood from a few networks therefore cannot stop every
+ *     other network from hosting, and no number of networks can take more
+ *     than maxWorkflows + reserveWorkflows in a window: using up the reserve
+ *     takes reserveWorkflows / minNetworkShare networks that had not hosted
+ *     that window, and it frees again as the window moves. The per-network
+ *     and reserve counts are in memory, so a restart forgets them;
+ *   - no limit on how many are stored. workflows.json keeps the newest
+ *     stateFileWorkflows records (it is held in memory and rewritten on every
+ *     new one, so it stays at the size the old 250-record cap allowed);
+ *     older records move to archive/<id>.json, one file each, read when asked
+ *     for and still live at the same URL. Nothing is ever deleted. New
+ *     hosting pauses only while the disk holding the store has less than
+ *     minFreeBytes free, so a flood never fills the disk the payment ledgers
+ *     live on.
+ */
+export function createHostedWorkflows({ dir, callTool, publicBase, merchant, network, usdc, baseUrl, fetch = globalThis.fetch, maxWorkflows = 250, maxDepositUsd = 2,
+  capacityWindowMs = DAY_MS, maxPerClient = 20, maxPerNetwork = 40, clientWindowMs = DAY_MS, maxChecksPerClient = 120, checkWindowMs = 3600_000,
+  minNetworkShare = 1, reserveWorkflows = maxWorkflows, stateFileWorkflows = 250, minFreeBytes = 512 * 1024 * 1024, freeBytes = null, now = Date.now, log = () => {} }) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, "workflows.json");
+  const archive = join(dir, "archive");
+  // The server-wide window is counted from workflows.json, so it must hold at least one window's records.
+  stateFileWorkflows = Math.max(stateFileWorkflows, maxWorkflows);
+  // Free space on the store's disk; unknown (no statfs) never blocks hosting.
+  const diskFree = freeBytes || (() => { try { const st = statfsSync(dir); return Number(st.bavail) * Number(st.bsize); } catch { return Infinity; } });
   let state;
   try { state = JSON.parse(readFileSync(file, "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; state = { v: 1, workflows: {} }; }
   if (state.v !== 1 || !state.workflows || typeof state.workflows !== "object" || Array.isArray(state.workflows)) throw new Error("Invalid hosted workflow state");
@@ -56,7 +188,37 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
     } catch (e) { state = JSON.parse(persisted); throw e; }
   }
   const runner = createWorkflowRunner({ apiKey: "pricing-only", budgetUsd: maxDepositUsd, baseUrl, fetch });
-  function get(id) { return WORKFLOW_ID.test(String(id)) && Object.hasOwn(state.workflows, id) ? structuredClone(state.workflows[id]) : null; }
+  /** An archived record, read from its own file; null when there is none. */
+  function archived(id) {
+    let record;
+    try { record = JSON.parse(readFileSync(join(archive, `${id}.json`), "utf8")); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
+    return record && record.id === id ? record : null;
+  }
+  function get(id) {
+    if (!WORKFLOW_ID.test(String(id))) return null;
+    return Object.hasOwn(state.workflows, id) ? structuredClone(state.workflows[id]) : archived(id);
+  }
+  /**
+   * Keep workflows.json to its newest stateFileWorkflows records: older ones
+   * are written to archive/ first (each fsync'd), then dropped from the state
+   * file. A crash in between leaves a record in both places; get() reads the
+   * state file first and the next pass rewrites the same archive file.
+   */
+  function archiveOldest() {
+    const ids = Object.keys(state.workflows);
+    if (ids.length <= stateFileWorkflows) return [];
+    const at = (id) => (Number.isFinite(state.workflows[id].createdAt) ? state.workflows[id].createdAt : -Infinity);
+    const moved = ids.sort((a, b) => at(a) - at(b)).slice(0, ids.length - stateFileWorkflows);
+    mkdirSync(archive, { recursive: true, mode: 0o700 });
+    for (const id of moved) {
+      const target = join(archive, `${id}.json`), tmp = target + ".tmp", fd = openSync(tmp, "w", 0o600);
+      try { writeFileSync(fd, JSON.stringify(state.workflows[id])); fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmp, target);
+    }
+    const d = openSync(archive, "r"); try { fsyncSync(d); } finally { closeSync(d); }
+    for (const id of moved) delete state.workflows[id];
+    return moved;
+  }
   function publicView(record) {
     if (!record) return null;
     const { schema } = inputShape(record.graph, record.inputNodeIds);
@@ -64,11 +226,35 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
       schema, url: `${publicBase}/workflows/${record.id}`, mcpUrl: `${publicBase}/workflows/${record.id}/mcp`,
       estimatedCostUsd: record.estimatedCostUsd, recommendedPriceUsd: record.recommendedPriceUsd };
   }
-  async function check(body) {
+  const checks = clientLimiter({ max: maxChecksPerClient, windowMs: checkWindowMs, now });
+  const publishes = clientLimiter({ max: maxPerClient, windowMs: clientWindowMs, now });
+  const networks = clientLimiter({ max: maxPerNetwork, windowMs: clientWindowMs, now });
+  // Each network's new workflows in the capacity window, and the reserve taken once the allowance is used.
+  const shares = clientLimiter({ max: Infinity, windowMs: capacityWindowMs, now });
+  const reserve = clientLimiter({ max: reserveWorkflows, windowMs: capacityWindowMs, now });
+  // Each kind of operator line at most once per LOG_EVERY_MS, with the count since the last one.
+  const lastLog = new Map();
+  function note(kind, add, line) {
+    const t = now(), seen = lastLog.get(kind) || { at: -Infinity, n: 0 };
+    seen.n += add;
+    if (t - seen.at >= LOG_EVERY_MS) { log(line(seen.n)); seen.at = t; seen.n = 0; }
+    lastLog.set(kind, seen);
+  }
+  async function check(body, { client = "local" } = {}) {
+    // Every check prices a graph, so a client's checks are bounded before any work.
+    const wait = checks.wait(client);
+    if (wait > 0) throw new HostingLimitError(`Too many workflow checks from this address. Please try again in ${waitText(wait)}.`, { retryAfterS: wait });
+    checks.record(client);
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new ParamsError("Expected a workflow submission");
     let graph = body.graph;
     if (typeof graph === "string") { try { graph = JSON.parse(graph); } catch { throw new ParamsError("The workflow is not valid JSON"); } }
     try { assertCreatorGraph(graph); } catch (e) { throw new ParamsError(e.message); }
+    // The engine's loader takes time that grows with the square of the node count,
+    // and this check answers anonymous callers: 9,000 tiny nodes fit the body limit
+    // and held the server for 38 s. A graph its price check would not load either
+    // (far over the node or link cap) is refused before the engine sees it.
+    const pre = preloadCheck(graph, { limits: runner.limits });
+    if (!pre.loadable) { const e = new ParamsError(pre.refusals.map(r => r.message).join("\n")); e.refusals = pre.refusals; throw e; }
     const wf = Workflow.fromJSON(JSON.stringify(graph), { quiet: true });
     // Explicit legacy clients selected one named Text for the pricing probe,
     // while publishing all formerly visible inputs. Preserve that contract;
@@ -111,13 +297,58 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
         ...(name === "run_workflow" ? Object.fromEntries(["_payment_id", "_payment_tx", "_payment_sender"].map(key => [key, { type: "string" }])) : {}) } } }));
   }
   return {
-    dir, publicBase, merchant, network, usdc, get, publicView: id => publicView(get(id)), check,
-    all: () => Object.values(state.workflows).map(r => structuredClone(r)),
-    async submit(body) {
-      const checked = await check(body), id = "wf_" + createHash("sha256").update(JSON.stringify(canonical({ graph: checked.graph, name: checked.name, description: checked.description, inputName: checked.inputName, inputNodeIds: checked.inputNodeIds }))).digest("hex").slice(0, 24);
+    dir, publicBase, merchant, network, usdc, get, publicView: id => publicView(get(id)), check, clientKey: creatorClientKey,
+    all: () => {
+      let names = [];
+      try { names = readdirSync(archive); } catch (e) { if (e.code !== "ENOENT") throw e; }
+      const old = names.map(n => /^(wf_[a-f0-9]{24})\.json$/.exec(n)?.[1]).filter(id => id && !Object.hasOwn(state.workflows, id)).map(archived).filter(Boolean);
+      return [...old, ...Object.values(state.workflows).map(r => structuredClone(r))];
+    },
+    /** `client` is creatorClientKey() of the request; resubmitting a hosted workflow never counts against a limit. */
+    async submit(body, { client = "local" } = {}) {
+      const checked = await check(body, { client }), id = "wf_" + createHash("sha256").update(JSON.stringify(canonical({ graph: checked.graph, name: checked.name, description: checked.description, inputName: checked.inputName, inputNodeIds: checked.inputNodeIds }))).digest("hex").slice(0, 24);
       if (!get(id)) {
-        if (Object.keys(state.workflows).length >= maxWorkflows) throw new ParamsError("Hosted workflow capacity is full. Please try again later.");
-        state.workflows[id] = { ...checked, id, createdAt: Date.now() }; save();
+        const t = now(), records = Object.values(state.workflows), net = creatorNetworkKey(client);
+        const mine = publishes.wait(client);
+        if (mine > 0) throw new HostingLimitError(`This address has hosted ${maxPerClient} new workflows recently, the most allowed. Please try again in ${waitText(mine)}. Workflows already hosted stay live.`, { retryAfterS: mine });
+        const ours = networks.wait(net);
+        if (ours > 0) throw new HostingLimitError(`This network has hosted ${maxPerNetwork} new workflows recently, the most allowed. Please try again in ${waitText(ours)}. Workflows already hosted stay live.`, { retryAfterS: ours });
+        // Only recent records count, so this cap frees up as the window moves on.
+        // workflows.json keeps at least maxWorkflows of the newest records, so a full window is always seen.
+        const recent = records.map((r) => r.createdAt).filter((at) => Number.isFinite(at) && t - at < capacityWindowMs).sort((a, b) => a - b);
+        let fromReserve = false;
+        if (recent.length >= maxWorkflows) {
+          // The window's allowance is used. Before, a few networks could take all
+          // of it every day and no one else could host at all; then it was shared
+          // out with no ceiling, so enough networks could add records without
+          // limit. Now a network that has hosted fewer than minNetworkShare in the
+          // window gets in from the reserve, and once that is used everyone waits.
+          const freesIn = (recent[recent.length - maxWorkflows] + capacityWindowMs - t) / 1000;
+          if (shares.count(net) >= minNetworkShare) {
+            note("share", 1, (n) => `hosted workflows: refused ${n} new workflow${n === 1 ? "" : "s"} since the last such line from networks that had already hosted ${minNetworkShare} in the window, once the server-wide allowance of ${maxWorkflows} was used`);
+            throw new HostingLimitError(`Hosted workflow capacity is full for now, and this network has had its share of it. Please try again in ${waitText(freesIn)}. Workflows already hosted stay live.`, { status: 503, retryAfterS: freesIn });
+          }
+          const wait = Math.min(freesIn, reserveWorkflows > 0 ? reserve.wait("server") : Infinity);
+          if (reserveWorkflows <= 0 || reserve.count("server") >= reserveWorkflows) {
+            note("reserve", 1, (n) => `hosted workflows: refused ${n} new workflow${n === 1 ? "" : "s"} since the last such line: the server-wide allowance of ${maxWorkflows} and the reserve of ${reserveWorkflows} for networks new to the window are both used`);
+            throw new HostingLimitError(`Hosted workflow capacity is full for now. Please try again in ${waitText(wait)}. Workflows already hosted stay live.`, { status: 503, retryAfterS: wait });
+          }
+          fromReserve = true;
+        }
+        const free = diskFree();
+        if (free < minFreeBytes) {
+          note("disk", 1, () => `hosted workflows: ${Math.floor(free / 1048576)} MiB free on the store's disk, under the ${Math.floor(minFreeBytes / 1048576)} MiB floor; new hosting is paused until there is room`);
+          throw new HostingLimitError("Hosted workflow capacity is full. Please try again later.", { status: 503, retryAfterS: 3600 });
+        }
+        state.workflows[id] = { ...checked, id, createdAt: t };
+        let moved;
+        try { moved = archiveOldest(); } catch (e) { delete state.workflows[id]; throw e; }
+        save();
+        publishes.record(client);
+        networks.record(net);
+        shares.record(net);
+        if (fromReserve) reserve.record("server");
+        if (moved.length) note("archive", moved.length, (n) => `hosted workflows: moved ${n} older workflow${n === 1 ? "" : "s"} from workflows.json to archive/ (still live)`);
       }
       return publicView(get(id));
     },

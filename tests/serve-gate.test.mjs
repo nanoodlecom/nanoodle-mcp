@@ -654,9 +654,17 @@ test("run_noodle is withdrawn in charge mode", async () => {
   const chain = fakeChain();
   const registry = fakeRegistry();
   const { callTool } = makeGate(chain, { registry }).wrapRegistry(registry);
-  const res = await callTool({ name: "run_noodle", arguments: { url: "https://nanoodle.com/#g=x" } });
-  assert.ok(res.isError);
-  assert.match(res.content[0].text, /not available on this paid server/);
+  // The refusal gives the real reason (this rail's policy) and where custom
+  // workflows are sold, for links and inline graphs alike (audit rails-6).
+  for (const args of [{ url: "https://nanoodle.com/#g=x" }, { graph: { v: 1, nodes: [], links: [] } }]) {
+    const res = await callTool({ name: "run_noodle", arguments: args });
+    assert.ok(res.isError);
+    assert.match(res.content[0].text, /^run_noodle is not sold for Nano \(XNO\) on this server/);
+    assert.match(res.content[0].text, /sold for NEAR or USDC on NEAR by nanoodle-mcp servers that take NEAR payments/);
+    // A self-hosted Nano-only server does not send its callers to the project's own NEAR host.
+    assert.doesNotMatch(res.content[0].text, /nanoodle\.com/);
+    assert.doesNotMatch(res.content[0].text, /can't be priced/);
+  }
 });
 
 test("failed run refunds the payer in full", async () => {
@@ -1867,8 +1875,10 @@ test("Nano, NEAR and USDC keep verified prices across a restart with stale or of
   const checkout = () => {
     const marketRates = createMarketRateReader({ fetch, now, stateFile });
     const common = { now, fetch, probeInvoiceRate: false, marketRates };
+    // NEAR quotes lock a last verified price only up to 30 minutes old by default
+    // (tests/near-rate-age.test.mjs); this operator accepts the day-old one below.
     return { nano: createChargeGate({ ...common, address: GATE_ADDR, ops: fakeChain().ops, usd: 0.05, monotonicNow: now }),
-      near: createNearRates({ ...common, xnoRequired: true, refreshMs: 0 }) };
+      near: createNearRates({ ...common, xnoRequired: true, refreshMs: 0, lastKnownMaxAgeMs: 2 * 86_400_000 }) };
   };
   const first = checkout();
   assert.equal((await first.near.current()).nearUsd, "3");

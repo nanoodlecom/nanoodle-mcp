@@ -102,7 +102,7 @@ test("image -> edit.image is fine; so are image -> llm.img1, image -> ivideo.ima
     { id: "e", type: "edit", fields: { ...IMG, prompt: "make it blue" } },
     { id: "v", type: "llm", fields: { model: "z-ai/glm-5.3-flash", prompt: "describe" } },
     { id: "iv", type: "ivideo", fields: { model: "vid", prompt: "move" } },
-    { id: "d", type: "decide", fields: { model: "z-ai/glm-5.3-flash", question: "best?" } },
+    { id: "d", type: "decide", fields: { model: "z-ai/glm-5.3-flash", mode: "yesno", question: "best?" } },
     { id: "e2", type: "edit", fields: { ...IMG, prompt: "again" } },
   ], [
     link("1", "i", "image", "e", "image"), link("2", "i", "image", "v", "img1"), link("3", "i", "image", "iv", "image"),
@@ -128,7 +128,7 @@ test("even a media output may not be wired into model (it is a setting, not a me
   assert.match(r.refusals[0].message, /not a media input/);
 });
 
-test("wires into pricing fields are refused; wires into prompt/system are fine", () => {
+test("wires into settings (pricing fields among them) are refused; wires into prompt/system are fine", () => {
   const assignments = [
     ["image", "size"], ["image", "variations"], ["image", "modelOpts"], ["image", "loraUrl"], ["image", "loras"],
     ["tvideo", "duration"], ["tvideo", "resolution"], ["llm", "maxTokens"],
@@ -140,7 +140,7 @@ test("wires into pricing fields are refused; wires into prompt/system are fine",
     assert.deepEqual(new Workflow(routed, { quiet: true }).warnings, [], `${type}.${port} must be an engine-supported assignment`);
     const r = checkGraphSafety(routed);
     assert.deepEqual(codes(r), ["UNSAFE_WIRING"], port);
-    assert.match(r.refusals[0].message, new RegExp(`targets "${port}", a pricing or URL setting`));
+    assert.match(r.refusals[0].message, new RegExp(`targets "${port}", which a wire may not set on a paid server`));
   }
   const ok = checkGraphSafety(graph(
     [{ id: "t", type: "text", fields: { text: "hi" } }, { id: "l", type: "llm", fields: { model: "m" } }],
@@ -155,7 +155,7 @@ test("an invalid routing assignment still refuses and preserves SDK wire diagnos
   const r = checkGraphSafety(invalid);
   assert.equal(r.ok, false);
   assert.ok(r.refusals.every(refusal => refusal.code === "UNSAFE_WIRING"));
-  assert.ok(r.refusals.some(refusal => refusal.message.includes('targets "url", a pricing or URL setting')));
+  assert.ok(r.refusals.some(refusal => refusal.message.includes('targets "url", which a wire may not set on a paid server')));
   for (const warning of new Workflow(invalid, { quiet: true }).warnings) {
     assert.match(warning, /undeclared target port "url"/);
     assert.ok(r.refusals.some(refusal => refusal.message === warning));
@@ -202,12 +202,13 @@ test("data:, file:, blob: and nested values are caught; URLs inside prose are no
 test("tvideo loraUrl https is fine, loraUrl http is refused; loras[i].url follows the same rule", () => {
   const ok = checkGraphSafety(graph([{ id: "v", type: "tvideo", fields: { model: "m", loraUrl: "https://cdn.example/l.safetensors" } }]));
   assert.equal(ok.ok, true, JSON.stringify(ok.refusals));
-  const okList = checkGraphSafety(graph([{ id: "v", type: "ivideo", fields: { model: "m", loras: [{ url: "https://cdn.example/a" }] } }]));
+  const frame = [{ id: "i", type: "image", fields: { ...IMG, prompt: "a cat" } }];
+  const okList = checkGraphSafety(graph([...frame, { id: "v", type: "ivideo", fields: { model: "m", loras: [{ url: "https://cdn.example/a" }] } }], [link("1", "i", "image", "v", "image")]));
   assert.equal(okList.ok, true, JSON.stringify(okList.refusals));
   const bad = checkGraphSafety(graph([{ id: "v", type: "tvideo", fields: { model: "m", loraUrl: "http://10.0.0.1/l" } }]));
   assert.deepEqual(codes(bad), ["UNSAFE_FIELD"]);
   assert.match(bad.refusals[0].message, /must start with https:\/\//);
-  const badList = checkGraphSafety(graph([{ id: "v", type: "ivideo", fields: { model: "m", loras: [{ url: "file:///x" }] } }]));
+  const badList = checkGraphSafety(graph([...frame, { id: "v", type: "ivideo", fields: { model: "m", loras: [{ url: "file:///x" }] } }], [link("1", "i", "image", "v", "image")]));
   assert.deepEqual(codes(badList), ["UNSAFE_FIELD"]);
   // The exception is for video nodes only.
   const notVideo = checkGraphSafety(graph([{ id: "i", type: "image", fields: { ...IMG, loraUrl: "https://cdn.example/l" } }]));
@@ -294,13 +295,17 @@ test("applyInputs writes matching inputs (case-insensitive, schema-safe keys) in
 
 const neverFetch = () => { throw new Error("fetch must not be called"); };
 
-test("readGraphArgs: both graph and url is GraphArgsError (-32602); so is neither", async () => {
-  for (const args of [{ graph: { nodes: [] }, url: "https://nanoodle.com/#g=x" }, {}, { inputs: {} }]) {
+test("readGraphArgs: both graph and url is GraphArgsError (-32602); so is neither, each with its own message", async () => {
+  for (const [args, message] of [
+    [{ graph: { nodes: [] }, url: "https://nanoodle.com/#g=x" }, 'pass either "graph" (a nanoodle graph object) or "url" (a share link), not both'],
+    [{}, 'pass "graph" (a nanoodle graph object) or "url" (a share link); neither was given'],
+    [{ inputs: {} }, 'pass "graph" (a nanoodle graph object) or "url" (a share link); neither was given'],
+  ]) {
     await assert.rejects(readGraphArgs(args, { fetch: neverFetch }), (e) => {
       assert.ok(e instanceof GraphArgsError);
       assert.equal(e.name, "GraphArgsError");
       assert.equal(e.mcpCode, -32602);
-      assert.equal(e.message, 'pass either "graph" (a nanoodle graph object) or "url" (a share link), not both');
+      assert.equal(e.message, message);
       return true;
     });
   }
@@ -378,9 +383,11 @@ test("llm maxTokens must be a whole number >= 1 when set; duration must be a num
     assert.equal(checkGraphSafety(graph([{ id: "l", type: "llm", fields }])).ok, true, String(v));
   }
   for (const type of ["tvideo", "ivideo", "music"]) {
-    const bad = checkGraphSafety(graph([{ id: "x", type, fields: { model: "m", duration: "5s" } }]));
+    // An ivideo runs only with a first frame wired in.
+    const frame = type === "ivideo" ? [[{ id: "i", type: "image", fields: { ...IMG, prompt: "a cat" } }], [link("1", "i", "image", "x", "image")]] : [[], []];
+    const bad = checkGraphSafety(graph([...frame[0], { id: "x", type, fields: { model: "m", duration: "5s" } }], frame[1]));
     assert.deepEqual(codes(bad), ["BAD_FIELD"], type);
-    assert.equal(checkGraphSafety(graph([{ id: "x", type, fields: { model: "m", duration: "5" } }])).ok, true, type);
+    assert.equal(checkGraphSafety(graph([...frame[0], { id: "x", type, fields: { model: "m", duration: "5" } }], frame[1])).ok, true, type);
   }
 });
 

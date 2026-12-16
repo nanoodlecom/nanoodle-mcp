@@ -104,9 +104,15 @@ test("USDC verification rejects wrong tokens, native transfers, missing events, 
 test("USDC wrong amount refunds in USDC, and a quote cannot consume a different asset or change arguments", async () => {
   const w = await world(), args = argsFor("poster");
   const p = (await w.call("poster", { ...args, _pay_with: "usdc" })).structuredContent.payment;
+  // A native transfer cannot pay a USDC quote. It is recorded as unused rather
+  // than silently kept (one yocto is below the refund minimum, so none is sent).
   const native = w.chain.transfer(P, M, 1n);
-  assert.ok((await w.gate.confirmPayment(p.paymentId, native, P)).error);
-  assert.equal(w.ledger.consumedBy(native), null);
+  assert.match((await w.gate.confirmPayment(p.paymentId, native, P)).error, /was not used/);
+  const unused = w.ledger.getQuote(w.ledger.consumedBy(native));
+  assert.equal(unused.stray, true);
+  assert.equal(unused.outcome, "unmatched_payment");
+  assert.equal(unused.paidYocto, "1");
+  assert.equal(w.gate.quote(p.paymentId).status, "pending", "the USDC quote can still be paid");
   const wrong = BigInt(p.amountAtomic) - 1n;
   const tx = w.chain.ftTransfer(TOKEN, P, M, wrong);
   const before = mock.runs();

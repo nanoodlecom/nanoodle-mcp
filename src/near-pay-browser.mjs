@@ -53,6 +53,7 @@ function render(state) {
     : canPay
     ? "Keep this page open for the live workflow, result and receipt. Your agent continues automatically after payment."
     : state.status === "paid" ? "Waiting for your agent to start this paid workflow. No further payment is needed."
+      + (state.runBy ? ` If it has not started by ${new Date(state.runBy).toLocaleString()}, the whole deposit is refunded automatically.` : "")
     : state.status === "running" ? "Follow each step here. Your result appears on this page when it is ready."
     : "This page shows the result and receipt for your original payment. Refreshing never starts another run.";
   runView.render({ payment: quote, workflow: state.workflow, receipt: state.receipt, result: paidResult });

@@ -5,7 +5,7 @@ import { readdirSync } from "node:fs";
 import { mkdtemp, readFile, readdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Workflow } from "nanoodle";
+import { Workflow, estimateGraphCost } from "nanoodle";
 import { withHostedRun, hostedRunOptions, hostedRunTimeout, hostedRunFetch } from "../src/hosted-run.mjs";
 import { createRunFunding } from "../src/run-funding.mjs";
 import { loadTools } from "../src/tools.mjs";
@@ -180,6 +180,93 @@ test("a funded workflow preflight refusal reports one terminal failure without e
   assert.deepEqual(snapshots.map(state => state.status), ["running", "failed"]);
   assert.ok(snapshots.at(-1).finishedAt);
   assert.ok(snapshots.at(-1).nodes.every(node => node.startedAt === undefined));
+});
+
+test("a funded saved workflow is checked against the forecast its quote came from, not the worst-case bound", async t => {
+  // The Nano rail quotes this tool off the catalog forecast ($0.0092). A 20,000-character idea
+  // is held at one token per byte by priceGraph ($0.0116), above this $0.011 budget, yet the
+  // forecast still fits: an honest long input must run, not be refunded after paying.
+  const nano = nanoGptMock(); await nano.listen(); t.after(() => nano.close());
+  const dir = await mkdtemp(join(tmpdir(), "hosted-preflight-forecast-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "poster.json"), JSON.stringify(WORKED_GRAPH));
+  const registry = await loadTools({ dirs: [dir], apiKey: "fixture", baseUrl: nano.url, outDir: dir, remote: true });
+  const result = await registry.callTool({ name: "poster", arguments: { Idea: "a river at dawn. ".repeat(1177) } }, { fundedMaxUsd: "0.011" });
+  assert.notEqual(result.isError, true, JSON.stringify(result.content));
+  assert.equal(nano.runs(), 1);
+  // A budget below the forecast itself is still refused before any model work.
+  await assert.rejects(registry.callTool({ name: "poster", arguments: { Idea: "a river" } }, { fundedMaxUsd: "0.009" }),
+    { code: "QUOTE_BUDGET_EXCEEDED" });
+  assert.equal(nano.runs(), 1);
+});
+
+test("a funded saved workflow is refused before model work when the call's inputs push the forecast past its budget", async t => {
+  // Doc → Digest → Polish, two 500-token answers on a $10 / $50 per 1M model. The Nano rail
+  // quotes the tool from the forecast with no inputs ($0.05405), a $0.13 budget. A
+  // 30,000-character document forecasts $0.134: its 7,500 tokens into Digest, and Digest's
+  // 500-token answer into Polish. Checked without the inputs, it ran Digest, was refused
+  // Polish's invoice by the run budget and failed with the operator $0.10 down.
+  const catalogs = { chat: [{ id: "x/pricey", pricing: { prompt: 10, completion: 50, currency: "USD", unit: "per_million_tokens" } }] };
+  const graph = { v: 1, nodes: [
+    { id: "t", type: "text", name: "Doc", fields: { text: "" } },
+    { id: "a", type: "llm", name: "Digest", fields: { model: "x/pricey", maxTokens: 500, system: "Summarize." } },
+    { id: "b", type: "llm", name: "Polish", fields: { model: "x/pricey", maxTokens: 500, system: "Polish." } },
+  ], links: [
+    { id: "1", from: { node: "t", port: "text" }, to: { node: "a", port: "prompt" } },
+    { id: "2", from: { node: "a", port: "text" }, to: { node: "b", port: "prompt" } },
+  ] };
+  const forecast = estimateGraphCost(graph, catalogs).usd;
+  assert.ok(Math.abs(forecast - 0.05405) < 1e-9, String(forecast));
+  const budget = String(Math.ceil(forecast * 1.2 * 2 * 100) / 100); // the Nano deposit (src/gate.mjs priceFor)
+  assert.equal(budget, "0.13");
+  const nano = nanoGptMock({ catalogs }); await nano.listen(); t.after(() => nano.close());
+  const dir = await mkdtemp(join(tmpdir(), "hosted-preflight-inputs-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "digest.json"), JSON.stringify(graph));
+  const registry = await loadTools({ dirs: [dir], apiKey: "fixture", baseUrl: nano.url, outDir: dir, remote: true });
+  const english = n => "The quick brown fox jumps over the lazy dog. ".repeat(Math.ceil(n / 45));
+  await assert.rejects(registry.callTool({ name: "digest", arguments: { Doc: english(30_000) } }, { fundedMaxUsd: budget }),
+    { code: "QUOTE_BUDGET_EXCEEDED" });
+  assert.equal(nano.runs(), 0, "no model work starts");
+  // An 18,000-character document forecasts $0.104 and runs.
+  const result = await registry.callTool({ name: "digest", arguments: { Doc: english(18_000) } }, { fundedMaxUsd: budget });
+  assert.notEqual(result.isError, true, JSON.stringify(result.content));
+  assert.equal(nano.runs(), 2);
+});
+
+test("a funded saved workflow forecasts an llm with no maxTokens at the limit its run sends, so it is refused before model work", async t => {
+  // Doc → Digest (maxTokens 300) → Polish (no maxTokens). The Nano deposit comes from the engine's
+  // forecast, which counts Polish at 500 output tokens: $0.04405, a $0.11 budget. The run sends Polish
+  // max_tokens 2000 (bindPaidGraph), whose invoice alone is about $0.10 against the $0.09 left after
+  // Digest: checked at 500 tokens, the call ran Digest and then failed at Polish's invoice, with the
+  // operator paying for Digest. Forecast at the 2,000 tokens sent ($0.119), it is refused up front.
+  const catalogs = { chat: [{ id: "x/pricey", pricing: { prompt: 10, completion: 50, currency: "USD", unit: "per_million_tokens" } }] };
+  const graph = polish => ({ v: 1, nodes: [
+    { id: "t", type: "text", name: "Doc", fields: { text: "" } },
+    { id: "a", type: "llm", name: "Digest", fields: { model: "x/pricey", maxTokens: 300, system: "Summarize." } },
+    { id: "b", type: "llm", name: "Polish", fields: { model: "x/pricey", system: "Polish.", ...polish } },
+  ], links: [
+    { id: "1", from: { node: "t", port: "text" }, to: { node: "a", port: "prompt" } },
+    { id: "2", from: { node: "a", port: "text" }, to: { node: "b", port: "prompt" } },
+  ] });
+  const forecast = estimateGraphCost(graph({}), catalogs).usd;
+  assert.ok(Math.abs(forecast - 0.04405) < 1e-9, String(forecast));
+  const budget = String(Math.ceil(forecast * 1.2 * 2 * 100) / 100); // the Nano deposit (src/gate.mjs priceFor)
+  assert.equal(budget, "0.11");
+  const nano = nanoGptMock({ catalogs }); await nano.listen(); t.after(() => nano.close());
+  const dir = await mkdtemp(join(tmpdir(), "hosted-preflight-maxtokens-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "digest.json"), JSON.stringify(graph({})));
+  // The same workflow with Polish limited to the 500 tokens its deposit was quoted at.
+  await writeFile(join(dir, "digest-short.json"), JSON.stringify(graph({ maxTokens: 500 })));
+  const registry = await loadTools({ dirs: [dir], apiKey: "fixture", baseUrl: nano.url, outDir: dir, remote: true });
+  await assert.rejects(registry.callTool({ name: "digest", arguments: { Doc: "Summarize the plan." } }, { fundedMaxUsd: budget }),
+    { code: "QUOTE_BUDGET_EXCEEDED" });
+  assert.equal(nano.runs(), 0, "no model work starts");
+  // A workflow that sends what it was quoted at still runs on the same budget.
+  const result = await registry.callTool({ name: "digest-short", arguments: { Doc: "Summarize the plan." } }, { fundedMaxUsd: budget });
+  assert.notEqual(result.isError, true, JSON.stringify(result.content));
+  assert.equal(nano.runs(), 2);
 });
 
 test("hosted saved and custom graphs use a backup key only after an unpaid provider quote", async t => {

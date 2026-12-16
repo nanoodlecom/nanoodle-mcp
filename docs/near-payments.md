@@ -72,7 +72,9 @@ agent                              nanoodle-mcp (NEAR mode)                NEAR 
    server reads the transaction from RPC at `FINAL` finality and checks it (see
    [On-chain verification](#on-chain-verification)). It records the transaction hash as
    consumed before anything runs, then runs the workflow once.
-4. **Settle.** The charge is `min(actual model cost + 20% service fee, deposit)`. It is
+4. **Settle.** The charge is `min(actual model cost + 20% service fee, deposit)`, where the
+   deposit is the quoted one without its dust, so the dust comes back with the change
+   (change below the 0.00001 NEAR minimum refund is added to the charge instead). It is
    converted at the NEAR/USD rate locked into the quote (with the swap margin, if the
    operator set one; see [Rates and the swap margin](#rates-and-the-swap-margin)). The graph that ran is the graph
    that was priced (see [The run is bound to the price](#the-run-is-bound-to-the-price)). The server returns the rest to the
@@ -82,7 +84,9 @@ agent                              nanoodle-mcp (NEAR mode)                NEAR 
    never runs, charges or refunds again.
 
 A run that fails refunds the **whole deposit**. This matches the Nano (XNO) charge mode.
-Provider costs already incurred are the operator's loss, never the caller's.
+Provider costs already incurred are the operator's loss, never the caller's. A paid call
+that the server's checks refuse when it is paid (for example a quote issued before an
+upgrade tightened them) never starts, and its receipt says no model work was done.
 
 ## NEAR endpoint and wallet payments
 
@@ -144,7 +148,14 @@ the server logs the error and keeps the primary paid endpoint serving.
    repeats the original tool call with **only `_payment_id` added**. The server
    runs once, pays models from the shared Nano pool, and returns unused NEAR
    to the actual transaction signer. The original arguments remain bound to
-   the quote, and accepted payments survive restarts.
+   the quote, and accepted payments survive restarts. A paid quote waits for
+   that call until its run deadline (`runBy` in the monitor and status: one
+   quote lifetime after the quote expires by default,
+   `--near-paid-run-window-min`). If the call has not started by then, the
+   workflow never runs and the whole deposit is refunded automatically.
+   Repeating the call before the payment is seen returns a retryable
+   "has not been seen yet" result with `payment.status: "pending"`, not a
+   protocol error.
 
 Agents with their own signing wallet can still pay directly with
 `_payment_id`, `_payment_tx` and `_payment_sender`. There is no automatic
@@ -162,6 +173,14 @@ need to paste a transaction hash. A payment must be in a block created after
 its quote for automatic matching. A late exact payment for a retained quote is
 refunded in full. An unmatched top-up is not treated as a workflow purchase.
 Wrong-amount payments can still be confirmed explicitly for a full refund.
+While a paid quote's payment window is open (until one hour after it
+expires, or until its run deadline if it is still waiting for its call) the
+watcher also returns a second transfer of its exact amount, and a batch of
+native Transfer actions that adds up to a watched quote's amount, in full to
+the signer. A transfer someone presented with another payment id still pays
+the quote whose exact amount it carries, but only as a contested payment that
+gives way to that quote's own exact payment (see
+[Transfers no quote can use](#transfers-no-quote-can-use)).
 
 The processed block cursor is durable. If an RPC returns malformed discovery
 data or lacks the requested receipt or historical block hash, the watcher
@@ -271,8 +290,10 @@ An arbitrary token with symbol USDC is never accepted.
 
 Repeat the original tool arguments with `_payment_id` after payment. The receipt
 uses `asset`, `amountAtomic` and `amount` for deposits, charges and refunds. The
-charge rounds down to six-decimal token precision; unused micro-USDC returns to
-the transaction signer. Native and USDC refunds share **one durable signing
+model cost rounds up to a whole micro-USDC, so the operator is never short of it,
+and the 20% fee rounds down: a $0.0094101 run is charged 9411 + 1882 = 11293
+micro-USDC. The charge is capped at the quoted deposit without its dust, and
+unused micro-USDC, including the dust, returns to the transaction signer. Native and USDC refunds share **one durable signing
 queue**, so they cannot race the same access-key nonce. Replays do not execute
 or refund again. A quote is bound to its asset and exact original request;
 wrong amounts or late matched payments refund in the payment asset. Disabling
@@ -371,12 +392,12 @@ Every price the server shows uses these terms, with the same meaning in
 
 | Term | Meaning |
 |---|---|
-| **estimated cost** | The model cost this run is expected to have, itemized per paid node: node, model, basis, USD. It comes from NanoGPT's public model catalog. Text steps are priced at their `maxTokens` and at the longest text that can reach them. |
-| **service fee** | 20% of the **actual** model cost. It is not a percentage of the estimate or of the deposit. |
+| **estimated cost** | The model cost this run is expected to have, itemized per paid node: node, model, basis, USD. It comes from NanoGPT's public model catalog. Text steps are priced at their `maxTokens` and at the longest text that can reach them, one input token per UTF-8 byte. |
+| **service fee** | 20% of the **actual** model cost. It is not a percentage of the estimate or of the deposit. On a receipt, `serviceFee.usd` is the fee collected: when the charge is capped at the deposit, only what the deposit left after the model cost (`0` when the cost alone exceeds it). |
 | **likely charge** | Estimated cost + 20% service fee: what the caller will most likely pay. |
 | **deposit** | The most you can be charged. It is held up front and is the amount you send. |
-| **charged** | Actual model cost + 20% service fee, capped at the deposit. When the provider does not report a run's full cost, the estimated cost is charged instead (see below). |
-| **refund** | The deposit minus what was charged. It is sent back to the paying account automatically. |
+| **charged** | Actual model cost + 20% service fee, capped at the deposit (without its dust). When the provider does not report a run's full cost, the estimated cost is charged instead (see below). Change below the 0.00001 NEAR minimum refund is added to the charge and named on the receipt. |
+| **refund** | The amount sent minus what was charged, dust included. It is sent back to the paying account automatically. |
 | **rate** | The NEAR/USD rate used, with its source and timestamp. When known, also the XNO/USD rate and the swap rate derived from the two ("1 NEAR = N XNO"), each with source and timestamp, and the swap margin when it is not zero. A quote locks all of it for its whole lifetime, so settlement uses the same rate. |
 
 In `structuredContent`, a figure named after its term is `usd` (`estimatedCost.usd`,
@@ -386,7 +407,7 @@ In `structuredContent`, a figure named after its term is `usd` (`estimatedCost.u
 Each quote and `price_noodle` answer includes a sentence like this one, which states what the
 caller will most likely pay, that the deposit is the cap, and that the rest comes back:
 
-> You will most likely pay about $0.0115 (0.003172 NEAR): the estimated cost plus a 20%
+> You will most likely pay about $0.0116 (0.003174 NEAR): the estimated cost plus a 20%
 > service fee. You send 0.008379 NEAR as a deposit; that is the most you can be charged,
 > even if the run costs more, and the rest is refunded to your account as soon as the run
 > finishes.
@@ -412,21 +433,51 @@ deposit (USD) = max($0.01, round up to the cent( likely charge × headroom ))
 headroom      = 1.25 when every priced node has a fixed price (image-only), else 2
 ```
 
-This formula is the same one the Nano charge mode uses for saved graphs (`priceFor` in
-`src/gate.mjs`), so both payment rails quote the same deposits. When a deposit would exceed
-the operator's configured maximum (`--near-max-deposit-usd`, default $2.00), the call is
-refused before a quote exists.
+The Nano charge mode's `priceFor` (in `src/gate.mjs`) uses the same expression, but for a
+saved tool it also honours the graph's `x402.usd` pin and the highest run cost it has
+observed, which the NEAR and USDC rails ignore. One server with both rails can therefore
+quote a saved tool at different deposits per rail; inline `run_noodle` graphs are not
+sold on the Nano rail. The NEAR side works the expression in exact arithmetic: the
+estimated cost × 1.2 × headroom is rounded to the nano-dollar before it is rounded up to
+the cent, so a sum such as 3 × $0.05 (0.15000000000000002 in floating point) gives $0.36,
+not $0.37, and less than half a nano-dollar over a cent never adds a cent. The Nano charge
+mode still multiplies in floating point, so for such a sum its deposit can also be one
+cent higher. When a deposit would exceed the operator's configured maximum
+(`--near-max-deposit-usd`, default $2.00), the call is refused before a quote exists.
 
-The NEAR and USDC gates check prices again before starting a paid run. They use
-catalog data cached for up to five minutes. If a refresh is required and fails,
-affected models are treated as unpriceable. If the new model estimate exceeds
-the wallet funding budget locked by the original quote, the service refunds
-the whole deposit before starting any model work.
+The NEAR and USDC gates check the call again before starting a paid run, whoever pays
+the model provider (API key or Nano wallet). They use catalog data cached for up to five
+minutes. If a refresh is required and fails, affected models are treated as unpriceable.
+If the presented call no longer binds to the graph the quote priced (see
+[The run is bound to the price](#the-run-is-bound-to-the-price)), the service refunds the
+whole deposit before starting any model work and asks the caller to request a new quote.
+When it is the quoted graph and only catalog prices moved, the quote is honoured at its
+quoted terms, whatever the rise: the run goes ahead, and the caller is charged the actual
+cost + 20% as usual, never more than the deposit. A rise beyond the deposit is the
+operator's to absorb. `--near-max-deposit-usd` bounds what a new quote may ask for, so it is
+not applied again to a paid quote (a new quote for the same graph is refused while the
+price stays up). On a server that pays the provider from its Nano wallet, the wallet funds
+such a run up to the deposit a quote for it would hold today, when that is more than the
+quote's; the reservation must still fit the wallet after every customer obligation, and
+when it does not, nothing runs and the whole deposit is refunded. Today's deposit comes
+from the catalog copy the check reads, which can be up to five minutes old: a rise that copy
+has not seen yet is not funded, so a provider invoice above the run's reservation stops the
+run at that step and the whole deposit is refunded (any earlier step's cost is the
+operator's). A paid run is also
+refused, with the whole deposit refunded before any model work, when a model it uses can no
+longer be priced at all (it left the catalog, or its catalog terms are ones the server
+cannot bound): every request of a paid run is held to what was priced, so that model's
+requests could not be sent. A quote issued before this check existed carries only a 64-bit
+argument binding, so it runs only if it needs no larger deposit than it paid.
 
 The deposit in NEAR is `ceil(deposit USD / rate)`, rounded up to a whole 0.000001 NEAR.
 Dust of 1 to 999 steps of 0.000001 NEAR is then added, chosen so the amount differs from
 every other open quote. The amount therefore has at most six decimals and can be typed into
-any wallet exactly. The dust is at most 0.000999 NEAR, and it comes back with the refund.
+any wallet exactly. The dust is at most 0.000999 NEAR, and it comes back with the refund,
+also when the charge is capped: the cap is the deposit without the dust. The exception is
+any run whose whole change, dust included, is below the 0.00001 NEAR minimum refund (a
+capped run with under 10 steps of dust, or a run whose cost + fee lands that close to the
+cap): that change is added to the charge and shown as such (see below).
 When all 999 amounts at one price are held by open quotes, the server answers "too many
 open quotes at this price; try again in a few minutes" instead of widening the dust.
 
@@ -434,7 +485,9 @@ The quote shows the deposit as what is actually sent: "Deposit: 0.008379 NEAR (a
 $0.0305 at the locked rate: the $0.03 deposit plus 0.000137 NEAR that makes the amount
 unique and comes back with the refund)". The receipt's `deposit.usd` is that sent value at
 the locked rate (`0.03049956`), next to `deposit.quotedUsd` (`0.03`), so
-`deposit.usd − charged.usd = refund.usd`.
+`deposit.usd − charged.usd = refund.usd`. Every USD figure on a receipt is a yocto amount
+that moved, converted at the locked rate and rounded to the nearest nano-dollar, so the
+three can differ by one nano-dollar in the last digit.
 
 ### How the charge is computed
 
@@ -446,17 +499,34 @@ With no swap margin `yocto` is 10^24 (one NEAR); with a margin of `b` basis poin
 ```
 cost    = ceil(actual model cost USD × yocto / usdNano)    // as reported by NanoGPT
 fee     = floor(cost / 5)                                   // 20% service fee
-charged = min(cost + fee, deposit)
-refund  = deposit − charged
+cap     = ceil(deposit USD × yocto / usdNano), rounded up to a whole 0.000001 NEAR
+charged = min(cost + fee, cap)                              // the quoted deposit, without dust
+refund  = sent − charged                                    // dust included
 ```
+
+The cap is computed once, when the quote is issued, and stored on it (`depositBaseYocto`):
+it is the amount the quote counted its dust from. A quote stored before that field existed
+has it computed again from its `depositUsd` and locked rate, as above.
+
+The cost rounds up so the operator is never short of it; the fee rounds down. A refund
+below 0.00001 NEAR is not sent (the transfer would cost more than it returns): it is added
+to the charge and shown as `charged.unsentRefund`, with its own `usd`, and the receipt text
+says "plus $U of change below the 0.00001 NEAR minimum refund (not sent)". It is neither
+model cost nor service fee, and it is not counted in the author's share.
 
 The cost used is the one NanoGPT reports for the run. When it reports only part of it
 (the engine marks the total as a lower bound) or nothing at all, the **estimated cost** is
 charged instead, if it is higher; the receipt then says "The provider reported only $X for
 this run, so you are charged the estimated cost $Y + 20% service fee" and carries
 `actualCost.billedAs: "estimate"`. Strangers choose the models on a NEAR server, so a lower
-bound is not charged as if it were the cost. When a run costs more than its deposit, the
-caller pays the deposit (`charged.capped: true`) and the operator absorbs the rest.
+bound is not charged as if it were the cost. The receipt's model leg still shows what
+NanoGPT reported ("at least $X", `lowerBound: true`), or `unknown` when it reported nothing,
+never the estimate. When a run costs more than its deposit, the caller pays the quoted
+deposit (`charged.capped: true`), the dust is refunded and the operator absorbs the rest.
+The receipt then says "Actual model cost $X + 20% service fee is more than the deposit, so
+the charge is capped at the deposit: $Y (N NEAR) charged, of which $F is service fee",
+and `serviceFee.usd` is that $F: what the deposit left after the model cost, `0` when the
+cost alone exceeds it.
 
 ## Worked example
 
@@ -486,18 +556,19 @@ Klein costs $0.009 per 1024×1024 image. The rate is 1 NEAR = $3.64.
 
 | Step | USD | NEAR |
 |---|---|---|
-| Estimated cost, `LLM` (z-ai/glm-5.3-flash): up to 223 input and 2,000 output tokens | $0.000622 | |
+| Estimated cost, `LLM` (z-ai/glm-5.3-flash): up to 290 input and 2,000 output tokens | $0.000629 | |
 | Estimated cost, `Image` (flux-3 klein): one 1024×1024 image, fixed price | $0.009 | |
-| **Estimated cost** | **$0.00962** | |
-| Likely charge (estimated cost + 20% service fee) | $0.0115 | 0.003172 |
+| **Estimated cost** | **$0.00963** | |
+| Likely charge (estimated cost + 20% service fee) | $0.0116 | 0.003174 |
 | **Deposit** (likely charge × 2, rounded up to the cent; the graph includes a text model) | **$0.03** | 0.008242 + dust 0.000137 = **0.008379** (8379000000000000000000 yocto; ≈ $0.0305 at the locked rate) |
 | Actual model cost reported by NanoGPT after the run | $0.00941 | 0.002585164835164835164836 |
 | Service fee (20% of actual) | $0.001882 | 0.000517032967032967032967 |
 | **Charged** | **$0.011292** | **0.003102197802197802197803** |
-| **Refund** (deposit − charged) | **$0.03049956 − $0.011292 = $0.019207559** | **0.005276802197802197802197** |
+| **Refund** (deposit − charged) | **$0.03049956 − $0.011292 = $0.01920756** | **0.005276802197802197802197** |
 
 The LLM row prices output at 2,000 tokens because this node sets no `maxTokens`; the run
-is then sent `max_tokens: 2000`. See [Pricing assumptions](#pricing-assumptions).
+is then sent `max_tokens: 2000`. Its input is the 70-byte system prompt and the 20-byte
+input at one token per byte, plus 200. See [Pricing assumptions](#pricing-assumptions).
 
 ## Tools and arguments
 
@@ -523,8 +594,10 @@ Payment arguments, used on the paying call only:
 | `_payment_tx` | The hash of your transfer transaction (base58). |
 | `_payment_sender` | The account you paid from. RPC uses it to locate the transaction. The payer the server refunds is always read from the chain, never taken from this argument. |
 
-A payment id is bound to the tool name and a hash of all other arguments. Changing any
-argument requires a new quote.
+A payment id is bound to the tool name and the SHA-256 of all other arguments (in
+canonical form: keys sorted, nothing dropped). Changing any argument requires a new quote.
+It is also bound to the exact call the quote priced; see
+[The run is bound to the price](#the-run-is-bound-to-the-price).
 
 ## Quote, receipt and price shapes
 
@@ -545,20 +618,20 @@ NEAR amounts with at most six decimals, marked `≈` when rounded.
   "pricing": {
     "currency": "USD",
     "estimatedCost": {
-      "usd": "0.00962",
+      "usd": "0.00963",
       "fixedPrice": false,
       "items": [
         { "nodeId": "n2", "node": "LLM", "type": "llm", "model": "z-ai/glm-5.3-flash",
-          "basis": "up to 223 input + 2000 output tokens (maxTokens; usually less)", "usd": "0.000622", "fixedPrice": false },
+          "basis": "up to 290 input + 2000 output tokens (maxTokens; usually less)", "usd": "0.000629", "fixedPrice": false },
         { "nodeId": "n3", "node": "Image", "type": "image", "model": "blackforestlabs/flux-3/klein/text-to-image",
           "basis": "1 image at 1024x1024 (fixed price)", "usd": "0.009", "fixedPrice": true }
       ]
     },
-    "serviceFee": { "rate": "0.2", "appliesTo": "actual model cost", "likelyUsd": "0.00192" },
-    "likelyCharge": { "usd": "0.0115" },
+    "serviceFee": { "rate": "0.2", "appliesTo": "actual model cost", "likelyUsd": "0.00193" },
+    "likelyCharge": { "usd": "0.0116" },
     "deposit": { "usd": "0.03", "headroom": "2", "why": "Text, video and audio steps bill by what they actually produce, so the deposit holds twice the likely charge as headroom, rounded up to the next cent ($0.03); image prices are fixed." },
-    "refund": { "likelyUsd": "0.0185", "how": "returned automatically to the paying account after the run" },
-    "summary": "You will most likely pay about $0.0115 (0.003172 NEAR): the estimated cost plus a 20% service fee. You send 0.008379 NEAR as a deposit; ...",
+    "refund": { "likelyUsd": "0.0184", "how": "returned automatically to the paying account after the run" },
+    "summary": "You will most likely pay about $0.0116 (0.003174 NEAR): the estimated cost plus a 20% service fee. You send 0.008379 NEAR as a deposit; ...",
     "safety": { "ok": true, "refusals": [] },
     "unpriced": []
   }
@@ -583,9 +656,13 @@ which network).
 A refused paid call returns `isError: true` with `structuredContent.refusals`
 (`[{ code, message, nodeId?, type?, model? }]`) and creates no quote. Codes:
 `NODE_NOT_ALLOWED`, `UNKNOWN_NODE`, `UNSAFE_WIRING`, `UNSAFE_FIELD`, `BAD_FIELD`, `BAD_GRAPH`,
-`GRAPH_TOO_LARGE`, `TOO_MANY_NODES`, `INPUTS_TOO_LARGE`, `SHORT_LINK`, `UNPRICED_NODE`,
+`GRAPH_TOO_LARGE`, `TOO_MANY_NODES`, `TOO_MANY_LINKS`, `INPUTS_TOO_LARGE`, `SHORT_LINK`, `CANNOT_RUN`, `UNPRICED_NODE`,
 `LIVE_PRICED_MODEL`, `CATALOG_UNAVAILABLE`, `DEPOSIT_TOO_HIGH`. Malformed arguments (both or neither of
 `url`/`graph`, an unknown or missing input, a missing `_payment_tx`) are JSON-RPC `-32602`.
+The graph checks list at most 100 refusals, and at most about 50,000 characters of them;
+past that, the last one counts the rest. A message names a node, type, field key or model
+by at most 200 characters (a longer one keeps its first 199 and ends in "…"), as do the
+pricing items, and a message longer than 1,000 characters keeps its start and end.
 
 ### Quote (the payment-required answer)
 
@@ -603,7 +680,7 @@ A refused paid call returns `isError: true` with `structuredContent.refusals`
     "depositUsd": "0.03",
     "depositUsdSent": "0.0305",
     "dustNear": "0.000137",
-    "likelyChargeNear": "0.003172",
+    "likelyChargeNear": "0.003174",
     "rate": { "nearUsd": "3.64", "source": "coingecko", "at": "2026-11-09T12:00:00.000Z",
               "xnoUsd": "0.95", "xnoSource": "nanogpt-x402", "xnoAt": "2026-11-09T12:00:01.000Z",
               "xnoPerNear": "3.831578947", "nearPerXno": "0.260989011", "spreadBps": 0 },
@@ -636,7 +713,7 @@ the same in its one rate line:
     "actualCost": { "usd": "0.00941", "exact": true, "billedAs": "reported", "reportedUsd": "0.00941" },
     "serviceFee": { "usd": "0.001882" },
     "charged": { "yocto": "3102197802197802197803", "near": "0.003102197802197802197803", "usd": "0.011292", "capped": false },
-    "refund": { "yocto": "5276802197802197802197", "near": "0.005276802197802197802197", "usd": "0.019207559",
+    "refund": { "yocto": "5276802197802197802197", "near": "0.005276802197802197802197", "usd": "0.01920756",
                 "to": "payer.testnet", "status": "sent", "txHash": "...", "explorerUrl": "https://testnet.nearblocks.io/txns/..." },
     "rate": { "nearUsd": "3.64", "source": "coingecko", "at": "2026-11-09T12:00:00.000Z",
               "xnoUsd": "0.95", "xnoSource": "nanogpt-x402", "xnoAt": "2026-11-09T12:00:01.000Z",
@@ -654,6 +731,17 @@ the same in its one rate line:
 }
 ```
 
+Every USD figure is a yocto amount that moved, at the locked rate. `serviceFee.usd` is the
+fee collected, which is less than 20% of the cost when the charge was capped. `charged`
+can carry two more fields:
+
+- `unsentRefund` (`yocto`, `near`, `usd`): change below the 0.00001 NEAR minimum refund
+  that was added to the charge instead of being sent. It is neither cost nor fee.
+- `marketUsd` and `swapMarginUsd`, when the operator set a swap margin: what the NEAR
+  charged is worth at the market NEAR/USD rate, and how much of that the margin added.
+  The text says "NEAR amounts include the 1.5% swap margin, so the NEAR charged is worth
+  $0.01146138 at the market rate of 1 NEAR = $3.64."
+
 `legs` shows the three money movements of one call separately, each with its own status;
 nothing is labelled settled that is not:
 
@@ -663,9 +751,12 @@ nothing is labelled settled that is not:
    it. On a server that pays from its Nano wallet, `xno` is that cost converted at the
    quote's locked XNO/USD rate, labelled as **derived**: the wallet pays NanoGPT per x402
    invoice and its blocks are not attributed to a single run. On an API-key server the
-   basis is "paid from the operator's NanoGPT balance" and `xno` is `null`. When the cost
-   is not known (a failed or interrupted run, or a provider that reported nothing) the
-   status is `unknown` and `usd` is `null`, never zero; when nothing ran it is `none`.
+   basis is "paid from the operator's NanoGPT balance" and `xno` is `null`. A run billed
+   at the estimate still shows what NanoGPT reported here, not the estimate: when some
+   calls reported no price the figure is a lower bound (`lowerBound: true`, "at least
+   $X"). When the cost is not known (a failed or interrupted run, or a provider that
+   reported nothing) the status is `unknown` and `usd` is `null`, never zero; when
+   nothing ran it is `none`.
 3. **refund**: the NEAR refund with its status (`sent`, `pending`, `none`,
    `failed_permanent`) and hash.
 
@@ -680,6 +771,8 @@ Leg 3, refund: ≈0.005277 NEAR, sent (tx 8yto…, https://testnet.nearblocks.io
 The result's own text replaces the engine's `cost: $X` line (model cost only) with what was
 charged, for example `charged: $0.011292 (≈0.003102 NEAR): model cost $0.00941 + 20% service
 fee; refund ≈0.005277 NEAR sent`, so a paid result never shows two different "cost" figures.
+The line adds ", capped at the deposit", "+ $U of change below the minimum refund" or
+", plus the 1.5% swap margin on the NEAR amount ($M at the market rate)" when they apply.
 
 `refund.status` is one of `sent` (the transfer executed at FINAL and its hash is known),
 `pending` (the first send failed and is queued for retry; its hash is shown once known),
@@ -687,7 +780,10 @@ fee; refund ≈0.005277 NEAR sent`, so a paid result never shows two different "
 with the payment id). A failed, rejected or interrupted call is returned with `isError: true`
 and the same `receipt`. `outcome` is `succeeded`, `run_failed` (whole deposit refunded),
 `wrong_amount` (no run; everything you sent was refunded), `late_payment` (no run; refunded),
-or `interrupted` (the server restarted during the run; whole deposit refunded).
+`interrupted` (the server restarted during the run; whole deposit refunded), or `abandoned`
+(the paid call did not come before its run deadline; no run, whole deposit refunded).
+A transaction presented with `_payment_tx` that the quote did not use is reported beside the
+quote's own answer in `structuredContent.unusedPayment` and in the text.
 
 ## Configuration
 
@@ -704,7 +800,10 @@ either rail per call (see [One server, both rails](#one-server-both-rails)).
 | `--xno-usd <n>` | | (live) | Static XNO/USD rate; the same flag the Nano charge mode uses. Without it, XNO/USD comes from NanoGPT's own x402 invoices, else CoinGecko. |
 | `--near-swap-spread-bps <n>` | `NEAR_SWAP_SPREAD_BPS` (also read from `--env-file`) | `0` | Swap margin, 0 to 2000 basis points. NEAR amounts are computed at a NEAR/USD rate that much worse for the caller, to cover the cost of swapping received NEAR to XNO. |
 | `--near-quote-ttl-min <n>` | `NEAR_QUOTE_TTL_MIN` | `30` | Quote lifetime in minutes, 1 to 120. The quote's rates stay locked for all of it. |
+| `--near-paid-run-window-min <n>` | `NEAR_PAID_RUN_WINDOW_MIN` | the quote lifetime | Minutes, 1 to 1440, that a paid quote waits for its bound call after the quote expires. Then it never runs and the whole deposit is refunded automatically (outcome `abandoned`). A recovery pass checks once a minute and at startup. |
 | `--near-rates-refresh-s <n>` | `NEAR_RATES_REFRESH_S` | `60` | Background refresh of the live rates every n seconds; `0` turns the timer off (quotes still refresh a rate older than 60 s). |
+| `--near-rate-max-age-min <n>` | `NEAR_RATE_MAX_AGE_MIN` | `30` | While the live feeds are down, new quotes use the last verified price only if it is at most n minutes old (5 to 1440; a live price may itself be up to five minutes old); then quoting stops until a fresh price arrives. Issued quotes keep their locked rate. See [Rates](#rates-and-the-swap-margin). |
+| `--near-quotes-per-client <n>` | `NEAR_QUOTES_PER_CLIENT` | `20` | Unpaid quotes one client may hold once the server is busy (0 to 1000; `0` turns every per-client limit off). See Quote spam under [Threat model](#threat-model). |
 | `--near-max-deposit-usd <n>` | | `2` | Refuse any call whose deposit would exceed this. |
 | | `NEAR_USDC` | off | Set `1` to accept verified Circle USDC, with token refunds. |
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origin aliases for the NEAR listener. |
@@ -721,7 +820,8 @@ account** whose key no other software uses. Refund nonces are managed by this se
 ### Reading the payments ledger
 
 Each settled NEAR call writes one `change` event. Besides `chargedYocto` and `refundYocto`
-it carries `paidYocto`, `chargedNear`, `refundNear`, `modelUsd` (the USD model cost),
+it carries `paidYocto`, `chargedNear`, `refundNear`, `modelUsd` (the USD model cost the
+run was settled at; the estimate when it was billed at the estimate),
 `modelPayment` (`wallet` or `api_key`), `modelXno` (on a wallet-funded server: the XNO
 the run cost, derived from `modelUsd` at the locked XNO/USD rate, with `modelXnoBasis:
 "derived"`) and `rate` (the locked `nearUsd`, `xnoUsd`, `xnoPerNear`, `nearPerXno` and
@@ -752,8 +852,10 @@ strings and BigInt); no float feeds an amount.
 With 150 bps and NEAR at $3.64 the worked example's $0.03 deposit is 0.008366 NEAR before
 dust instead of 0.008242, and the charge for the same $0.00941 run is
 3148730769230769230769 yocto instead of 3102197802197802197803. The rate line then adds
-"swap margin 1.5%: NEAR amounts use 1 NEAR = $3.586206897". With 0 every number is exactly
-as without a margin.
+"swap margin 1.5%: NEAR amounts use 1 NEAR = $3.586206897", and the receipt says what the
+NEAR charged is worth at the market rate (`charged.marketUsd`, $0.01146138 here, of which
+`charged.swapMarginUsd` $0.00016938 is the margin). With 0 every number is exactly as
+without a margin.
 
 **Refresh.** Live rates refresh on a background timer (`--near-rates-refresh-s`, 60 s), a
 quote refetches a live rate older than 60 s, and a forced refresh refetches now:
@@ -771,8 +873,22 @@ quote refetches a live rate older than 60 s, and a forced refresh refetches now:
 **Last verified rates.** A new observation must be less than five minutes old.
 A timestamp more than 30 seconds in the future is ignored. During an outage
 checkout uses the last verified observation with its original value and timestamp,
-even after a restart. A required pair without any usable observation blocks
-new quotes. On an API-key server XNO/USD is informational.
+even after a restart, but only while it is at most `--near-rate-max-age-min` minutes old
+(`NEAR_RATE_MAX_AGE_MIN`, default 30). After that new quotes are refused ("no current
+NEAR/USD rate") until a fresh price arrives, and after a restart the server waits for its
+first refresh rather than quote an older saved price. A refused quote does not refetch the
+feeds itself more than once a minute (an outage is often a rate limit), so quoting resumes
+at the next refresh after the feeds recover. Quotes already issued keep the rate
+they locked and still settle at it. A required pair without any usable observation blocks
+new quotes. The limit holds for NEAR/USD, and for XNO/USD only where it is required (the
+server pays its model provider from its Nano wallet). On an API-key server XNO/USD is
+informational and keeps its last verified value: a quote shows it, and an authored
+workflow's creator payout is computed at it, as the Market's creator payouts are.
+`GET /rates` shows the limit as `refresh.lastKnownMaxAgeSeconds`; `quoting` says whether a
+new quote can lock the rates now, and each source's `usable` whether the server holds a
+price it uses (NEAR/USD only for quotes, so it follows the limit; XNO/USD also for the
+Market, so it does not). The limit is for new quotes only: the NEAR Agent Market's creator
+payouts and wallet run funding keep using the last verified XNO/USD as before.
 
 ## One server, both rails
 
@@ -833,15 +949,31 @@ and to fit images wired into `decide`.
 
 ### Wiring and field rules
 
-- A link may feed a **media port** (`image`, `mask`, `audio`, `video`, `model`, or a
-  numbered `img*`, `ref*`, `clip*`, `vid*`, `frame*` port) only from a media output of
-  an allowed NanoGPT node. Text never flows into a media port, so a caller cannot smuggle a
-  URL into a fetch.
-- No link may target a **pricing or URL field**: `model`, `size`, `variations`,
-  `duration`, `resolution`, `maxTokens`, `modelOpts`, `loraUrl`, `loras`, `url`, `image`,
-  `mask`, `audio`, `video`. A wire into `model` would swap in an unpriced model at run time.
-- A media output may feed only a media port (an image wired into a prompt would be sent as
-  megabytes of text), and no audio may be wired into an `llm` (billed by its length).
+- A link may feed a **media port** only from an image generated by an allowed NanoGPT
+  node: `img1`, `img2`, ... on `llm` and `decide`; `image`, `image2`, ... on `edit`;
+  `ref1`, `ref2`, ... on `tvideo`; `image` and `endframe` on `ivideo`; `image` on
+  `model3d`, whose `model` port takes a generated 3D model instead. Text never flows into
+  a media port, so a caller cannot smuggle a URL into a fetch.
+- A link may feed a **text port** only on this list: `prompt` and `system` on `llm`;
+  `text`, `question`, `options` and `levels` on `decide` (priced at the longest text that
+  can reach them); `a` and `b` on `join`; `prompt` on `image`, `edit`, `tvideo`, `ivideo`,
+  `music`, `tts` and `model3d`; `negativePrompt` on `image` and `edit`, and `lyrics` and
+  `negative_prompt` on `music` (sent as written; no image or song price depends on them).
+  A wire replaces its field after the price is set, so every other port the engine
+  accepts is refused: `model`, `size`, `duration`, `maxTokens`, a decide's `mode`, an
+  audio node's `extraJson`, a `seed`, a `tts` node's `voice` and `instructions` (speech is
+  billed by the length of its text, and the price counts only the prompt), `timeoutMs`, a
+  text node's own `text`, a join's `sep`, and any port a newer engine adds. A wire into
+  `model` or `extraJson` would swap in an unpriced model or length at run time.
+- Only a text output may feed a text port. A media output, or an image node's `images`
+  list, would be sent as megabytes of text, and a decide's `decision` is an object the
+  price does not cover. No audio may be wired into an `llm` (billed by its length).
+- A node that cannot run as wired is refused (`CANNOT_RUN`), because it would stop the
+  run after the nodes before it were billed: an `edit` or `ivideo` with no image wired in
+  (a `decide` that is given no images passes an empty one on), an `edit` model that needs
+  more images than are wired, a `decide` in pick mode (the
+  default) with fewer than two images, one in choose or score mode without enough labels
+  or levels, or one with nothing to judge, and a `choice` with no options.
 - `fields.modelOpts` (video, 3D) and `fields.extraJson` (audio) are refused when not empty:
   the engine merges them into the provider request as-is, where they could replace the
   priced model or length.
@@ -849,9 +981,12 @@ and to fit images wired into `decide`.
   `fields.duration` on `tvideo`, `ivideo` and `music` must be a number of seconds, or absent.
 - No node field may hold a value starting with `http:`, `https:`, `data:`, `file:` or `blob:`.
   The exception is a LoRA URL on video nodes, which must be `https:`.
-- A `url` must be a full share link that carries its `#g=`, `#j=` or `#a=` fragment.
-  Fragment-less short links (da.gd, TinyURL) are refused, because resolving them makes the
-  server follow redirects to wherever they point.
+- A `url` must be a full share link whose first `#` fragment is `#g=`, `#j=` or `#a=`.
+  Short links (da.gd, TinyURL), and any url whose first fragment is something else, are
+  refused, because resolving them makes the server follow redirects to wherever they
+  point. The link is decoded on the server with no network request. A link damaged in
+  transit (not intact gzip, or not valid JSON) is refused rather than repaired; copy the
+  whole link again.
 - Every paid node must be priceable from the catalog. The refusal names each node and model
   the catalog cannot price. A model whose catalog entry says its exact price comes from a
   live quote at run time is refused (`LIVE_PRICED_MODEL`).
@@ -860,36 +995,102 @@ and to fit images wired into `decide`.
 
 | Limit | Default |
 |---|---|
-| Nodes (including comments) | 40 |
+| Nodes (including comments) | 40, counted before the graph is loaded |
+| Links | 400, counted before the graph is loaded; `links` must be a list |
 | Graph JSON size | 200,000 bytes |
 | Input keys | 32 |
 | One input value | 20,000 characters |
 | All input values together | 50,000 characters |
 | Deposit | `--near-max-deposit-usd` ($2.00) |
-| Share link | 2 × the graph cap in characters, and its gzip payload is inflated with an output limit of the graph cap, so a small link cannot expand to gigabytes |
+| Share link | 2 × the graph cap in characters, and its payload is decoded with an output limit of the graph cap however its gzip header is written, so a small link cannot expand to gigabytes |
 | Open (unpaid, unexpired) quotes | 1,000; more are answered "busy, try again in a few minutes" |
+| Unpaid quotes per client | `--near-quotes-per-client` (20), only once the server is busy (250 open quotes, or 250 deposit amounts held, with the defaults; a paid quote still waiting for its call holds its amount until its run deadline), and fewer as it fills: the room left is shared as if 64 more clients wanted it, down to 1 (with the defaults, below 20 from about 690 open quotes). An unpaid quote counts while its amount is reserved, an hour past expiry. One IPv6 /48 holds at most 4 clients' share. |
+| Quote requests in progress per client | 4 per address (IPv6: per /48), only once 8 are in progress |
+| Quote requests at the refund-funding check | 4 at once; up to 64 more wait in a fair line, one client at a time in turn. When the line is full, the newest waiting request of the client with the most in line gives way to a client with fewer. |
 
 Input values must be strings. Allowed graphs only ever derive text inputs (and `choice`
 selections), so no input is a file path or a URL.
 
+A graph up to four times over the node, link or input-key cap is still loaded and checked,
+so `price_noodle` can show what it would cost; one further over is refused unread. A node's
+`fields` must be an object, or left out.
+
 ### Pricing assumptions
+
+The estimated cost is an upper bound on what the graph that runs can be billed. Every
+quantity a price depends on is written into that graph (see the next section) and priced at
+the tier the request carries. A node whose cost the catalog does not bound is refused as
+unpriced (`UNPRICED_NODE`), with the reason. Each provider request is also held to what was
+priced as it is sent (see [Requests are held to the price](#requests-are-held-to-the-price)).
+One exception remains: text an `llm` writes and a later `llm` or `decide` reads is counted at
+four bytes a token (below); a tokenizer can pack more, and the server cannot count tokens
+before the provider does.
 
 - Prices come from NanoGPT's public catalog (`/api/v1/models?detailed=true`,
   `/api/v1/image-models`, `/api/v1/video-models`, `/api/v1/audio-models`,
-  `/api/v1/3d-models`). They are cached for an hour. A graph with a paid node is refused
-  when its catalog cannot load.
-- Each node is priced with the engine's own estimator (`estimateGraphCost`), one node at a
-  time, so the itemized lines add up to the engine's total. One shape the estimator reads
-  as a flat price, video `per_second` given per resolution, is priced here as rate ×
-  duration.
+  `/api/v1/3d-models`). They are cached for an hour; a quote, and the check before a paid
+  run, refresh any copy older than five minutes. A graph with a paid node is refused when
+  its catalog cannot load.
+- Each node is priced alone. The engine's estimator (`estimateGraphCost`) must be able to
+  price it, and the server then prices it from the catalog terms it knows, at the size,
+  resolution, duration and count the request carries. A catalog term it does not know (a
+  fee, a multiplier, a tier) refuses the model rather than being skipped. Terms that a paid
+  graph cannot reach are read as such: tiers chosen only through `modelOpts`, rates for
+  source or reference videos a node never sends, and cache-read prices.
+- **Chat** input is counted at one token per UTF-8 byte, plus 200. Every tokenizer in use
+  spends at least one byte per token, so this holds for digits, code, CJK and emoji, where
+  four characters per token does not. Output is priced at the node's `maxTokens`. The input
+  rate is the dearer of the input price and any cache-write price. Past a model's
+  long-context threshold the whole request is priced at the long-context rates, and a
+  per-request fee is added. A wired `audio` input is refused (it bills by its length).
+- **Images** are priced at the size the run sends: the node's `size`, or the 1024x1024 the
+  run sends when it sets none. When the listed sizes cost different amounts, a size the
+  catalog does not list is refused; when every listed size costs the same (many models list
+  only `auto`), any size is priced at that one price. 1024x1024 is priced alike whether it
+  is written or left empty, and when it is not listed the dearest listed size is held. An
+  `image` node is priced for every image
+  it asks for (`variations`, up to the model's maximum); an `edit` asks for one, and adds the
+  with-references price and each source image past the included ones. Models billed by the
+  tokens they use are refused.
+- **Video** is priced at the resolution and duration the request carries, raised to the
+  model's minimum billed duration, with its minimum price, per-request fee, audio
+  multiplier (audio counts as on when the model's audio switch defaults on, or has no
+  switch) and image-input fee. A duration outside the range a model's duration setting
+  allows is sent clamped into it, and priced at that. A model with no duration setting
+  renders its own length, so it is held at the longer of the duration sent and the length
+  its catalog says it renders; when its catalog states no length, a duration-priced model
+  is refused. A resolution or duration the catalog does not price (a duration missing from
+  the model's listed durations, unless its catalog bills the requested seconds from a
+  stated minimum), wired reference images, a LoRA on a model with LoRA prices, and models
+  billed by input media or by a provider's quote are refused. The refusal says which sizes,
+  resolutions or durations to pick instead.
+- **Music** is priced at the duration the run sends; a count multiplier (`num_samples`) is
+  held at its catalog default, else its maximum. A `tts` model billed by the length of the
+  speech it produces is refused. A model billed per character is priced for the prompt and
+  the other text its request carries (a `tts` node's `instructions`, a `music` node's
+  `lyrics` and `negative_prompt`).
+- **3D** models are priced at their default variant for the input the run sends (an image
+  when one is wired and the model takes images, else text), and a model billed per input
+  megapixel at its largest input.
+- A model whose catalog price is $0 is refused: a router bills the price of the model it
+  picks, which is not known up front.
 - Inputs are applied to the graph first, with the same key resolution the run uses.
 - **Wired text is priced at its longest.** Each node's text output gets an upper bound in
-  characters: a `text` node its value, a `choice` its longest option, a `join` the sum of
-  its two inputs plus the separator, an `llm` its `maxTokens` × 4, a `decide` 256. Every
-  consumer that bills by input is priced with that bound: an `llm`'s `system` and `prompt`
-  (plus 1,500 tokens per wired image), capped at the model's context length; the text a
-  `decide` judges, added to its question; a `tts` or `music` prompt, capped at the model's
-  `max_chars`. Output is priced at the node's `maxTokens`.
+  UTF-8 bytes. A text field is counted as the text the run makes of it, so an array counts
+  as its comma-joined text, not its element count. A wire into a field replaces that field
+  at run time, but leaves it in place when the wire brings nothing (a node skipped by
+  `onError: "skip"`, a branch not taken), so each field counts at the larger of its static
+  value and what is wired into it: a `text` node its value, a
+  `choice` its longest option, a `join` the sum of its two inputs plus the separator, an
+  `llm` its `maxTokens` × 4, a `decide` 256 or its longest option or level (or, as a branch,
+  the text it forwards). Every consumer that bills by input is priced with that bound: an
+  `llm`'s `system` and `prompt` (plus 1,500 tokens per wired image), capped at the model's
+  context length; the text a `decide` judges, added to its question, and its options and
+  levels (a wired `mode` is priced as `pick`, the mode that asks twice); a `tts` or `music`
+  prompt, capped at the model's `max_chars`. Four bytes a token is not a bound on what a
+  tokenizer emits (a line of hyphens can be one token), so a `tts` or `music` prompt is also
+  held to it when the run sends it; text an `llm` or `decide` reads is not (it is billed in
+  tokens, which the server cannot count before the provider does).
 - Video, audio and chat prices are estimates, so their deposit has twice the headroom.
   Image prices are exact.
 
@@ -899,10 +1100,55 @@ The graph a paid server runs is the priced graph, with every quantity the price 
 written into it before it runs (saved graphs too):
 
 - an `llm` without `maxTokens` is sent `max_tokens` = 2,000, or the model's
-  `max_output_tokens` when that is lower (the engine alone would send no limit);
+  `max_output_tokens` when that is lower (the engine alone would send no limit); a
+  `maxTokens` that is not a whole number from 1 to 2^53 − 1 is refused (`BAD_FIELD`),
+  since the run would send no limit;
 - a `tvideo`/`ivideo` without `duration` is sent the catalog's default duration, the one it
-  was priced at;
-- a `music` node without `duration` is sent 30 s, clamped to the model's range.
+  was priced at, and one without `resolution` is sent the model's default resolution when
+  the model takes one (otherwise the provider picks its own tier);
+- a `music` node without `duration` is sent 30 s, clamped to the model's range, and a
+  `duration` outside that range is sent clamped into it.
+
+### Requests are held to the price
+
+Some of what a request carries is only known when the run sends it: the text an `llm`
+writes. So the run checks each provider request as it leaves the server, against what the
+graph was priced for, whichever way the run is funded (operator API key or Nano wallet; an
+x402 invoice is only issued for a request that was sent). Each priced node allows one request
+(a `decide` that asks twice, two) to its model, carrying no more than was priced of the one
+quantity its price grows with: characters for a model billed per character (every text field
+of the request but the model, voice and format), `max_tokens` for chat, the image count, the
+duration. A request that fits none of them (more than was priced, a model or a request the
+run was not priced for, a body it cannot read) is refused before it is sent, with
+`REQUEST_EXCEEDS_QUOTE`; the node fails and nothing is billed for it. Downloads, catalog reads
+and the x402 completion call are not checked.
+
+A per-character `tts` or `music` model's `max_chars` is lowered, for the run, to the characters
+its prompt was priced for, so a longer prompt (an `llm` that wrote more than four bytes a
+token) is trimmed at a sentence boundary and the result says so ("this run was priced for at
+most N") instead of failing. A model whose catalog entry lists no supported parameters cannot
+be given that limit; its over-long request is refused.
+
+The quote stores the SHA-256 of that bound graph with its inputs, every value binding
+wrote into the graph (a default written into a blank field, a value clamped into the
+model's range; numbers and short strings from binding, and for a field the graph set only
+the SHA-256 of what it held, never the caller's text), and its estimated cost and deposit.
+Before a paid run the server binds the presented call again, first writing those same
+values back into each field that still holds what it held at quote time, and runs it only
+if it gives the same bound graph, on every server whether the API key or the Nano wallet
+pays the provider. Otherwise nothing runs, the whole deposit is refunded, and the answer
+asks for a new quote. So a catalog change to what binding writes between quote and run (a
+model's `max_output_tokens`, its default duration or resolution, its duration range) does
+not change what runs: the paid run is sent the values the quote priced and told the
+caller. The one exception is a quoted value the model no longer takes (a duration outside
+its new range): it would be sent clamped, which is not the graph quoted, so that run is
+refused and the whole deposit refunded (tests/near-quote-catalog-defaults.test.mjs). A
+field that holds anything else is never overwritten, so a different graph stays
+different and is refused. Catalog prices are not part of the bound graph: when they
+move between quote and run, the quote is honoured at its quoted terms (see
+[How the deposit is computed](#how-the-deposit-is-computed)). Nothing is fetched to
+rebuild the graph: share links are decoded from the arguments, the same way at quote and
+at run time.
 
 ## Durable state
 
@@ -915,7 +1161,7 @@ depends on it. Each write is synchronous: a temp file, `fsync`, then rename.
   "network": "testnet",
   "merchant": "merchant.testnet",
   "quotes": { "nq_...": { "...quote record..." } },
-  "consumedTx": { "<txHash>": "nq_..." },
+  "consumedTx": { "<txHash>": "nq_... or ns_..." },
   "refunds": { "rf_...": { "...refund record..." } }
 }
 ```
@@ -925,21 +1171,41 @@ Quote record:
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | `nq_` + 12 random base64url characters (72 bits); a bearer secret. |
-| `tool`, `argsHash` | string | Binds the quote to one call (`hashArgs` from `src/gate.mjs`). |
-| `status` | enum | `pending` → `running` → `settled` \| `failed`; `pending` → `expired` (marked at startup once past `expiresAt`; it can still be paid late and is then refunded); `pending`/`expired` → `rejected` (wrong amount or late: refunded, never run). |
+| `tool`, `argsHash` | string | Binds the quote to one call (`hashArgs` from `src/gate.mjs`): the full SHA-256, 64 hex characters. Quotes written by earlier releases hold its first 16 hex characters; those still match their own call (`argsMatch`), and are held to their stored deposit at run time. Releases before this one compare only 16 characters, so do not roll back to one while quotes written by this release are paid but not yet run: the older code answers their resume as "issued for a different call" and neither runs nor refunds them until this release is deployed again, which then refunds each in full once its run deadline has passed. |
+| `boundGraphHash` | string (optional) | SHA-256 of the bound graph and inputs the quote priced; a paid run must bind to the same value. Absent on quotes written by earlier releases. |
+| `catalogDefaults` | array (optional) | `[node index, { field: value }, { field: SHA-256 }?]` entries: every value binding wrote into the graph (such as `maxTokens`, `duration` or `resolution`), and for a field the graph set, the SHA-256 of what it held. Before a paid run each value is written back into a field that still holds what it held, so the run binds the quoted graph. Numbers and short strings from binding only, never the caller's text. Absent when binding wrote nothing, and on quotes written by earlier releases. |
+| `status` | enum | `pending` → `paid` → `running` → `settled` \| `failed`; `paid` → `failed` (outcome `abandoned`: the call did not come before `runBy`; refunded, never run); `pending` → `expired` (marked at startup once past `expiresAt`; it can still be paid late and is then refunded); `pending`/`expired` → `rejected` (wrong amount or late: refunded, never run). |
 | `amountYocto` | string | Exact deposit. |
-| `depositUsd` | string | |
+| `depositBaseYocto` | string (optional) | The deposit at the locked rate before the unique dust (micro-USDC for a USDC quote): the most a paid run is charged, so the dust comes back with the refund (unless the change is below the minimum refund). Absent on quotes written by earlier releases, which compute it from `depositUsd` and `rate`. |
+| `depositUsd` | string | The most a paid run is charged. A quote without `boundGraphHash` (earlier releases) runs only if it needs no larger deposit. |
 | `rate` | object | `{ usdNano: string, yocto: string, nearUsd: string, source, at }`, locked at quote time. |
 | `estimatedCostUsd` | string | Used when the provider does not report a run's full cost. |
 | `createdAt`, `expiresAt` | number (ms) | |
 | `payTx`, `payer`, `paidYocto`, `paidAtBlockMs` | | Set when a payment is verified. |
-| `outcome` | string \| null | `succeeded`, `run_failed`, `wrong_amount`, `late_payment` or `interrupted`. |
+| `matchedByAmount` | boolean (optional) | The watcher matched the payment by its amount; its holder may still replace it before the run (see [Transfers no quote can use](#transfers-no-quote-can-use)). |
+| `contestedBy` | string \| null (optional) | A matched payment that someone presented with this other payment id. The quote's own exact transfer, presented or seen by the watcher, replaces it before the run. |
+| `runBy` | number (ms) (optional) | Run deadline of a paid quote: when it was paid or when it expired, whichever is later, plus the paid run window. A quote paid before this field existed uses `expiresAt` plus the window. |
+| `outcome` | string \| null | `succeeded`, `run_failed`, `wrong_amount`, `late_payment`, `interrupted` or `abandoned`. |
 | `finishedAt` | number \| null | When the quote reached a final status. |
-| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto }`. Written while the quote is still `running`, before the refund intent. |
+| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. |
+| `notStarted` | `true` (optional) | Set on a `run_failed` quote whose paid call was refused while it was being prepared, before any model ran. |
 | `refundId` | string \| null | Links to the refund record. |
 | `workflow` | object (optional) | Completed execution graph for the payment page. Includes steps, links and status. Workflow input values and provider output stay out of the graph. |
 | `result` | object \| null | Media-only results (files and links, plus the receipt). Text output is never written to disk; see below. |
 | `error` | string \| null | The gate-authored failure sentence only, never upstream error text. |
+
+Unused transfer record (`ns_` id, in `quotes` beside the quotes, never a payment id): a
+verified transfer to the merchant that no quote could use. It has `stray: true`,
+`strayOf` (the quote it was presented for or matched to), `status: "rejected"`, `outcome`
+`duplicate_payment` or `unmatched_payment`, `payTx`, `payer`, `paidYocto`,
+`paidAtBlockMs`, `asset`/`tokenContract` for USDC, `refundId` and `error`. A token from any
+other contract is kept as `foreignToken: { contract, amount }` with `paidYocto: null`: it
+is never credited and this server does not send it back. The record and its
+`consumedTx` entry are written together, so each such transfer is refunded once, by the
+same refund rules as a rejected payment. `meta.presentedPayments` remembers transfers
+that were presented with one payment id but carry another open quote's amount, and
+second copies waiting for an amount-matched quote's holder (`seen: true`), until they
+are used or returned.
 
 Refund record: `{ id, paymentId, to, amountYocto, reason, status: "queued"|"signed"|"sent"|"failed_permanent", txHash, signedTxBase64, nonce, blockHash, signedAt, attempts, nextAttemptAt, lastError, createdAt, sentAt, finishedAt }`.
 The file also keeps `meta.lastNonce`, the last refund nonce this server signed.
@@ -957,6 +1223,12 @@ Rules that make restarts safe:
   (the run finished, the server stopped before the refund was recorded), it is settled
   instead and only the change is refunded.
 - A `failed` or `rejected` quote found at startup without a refund record gets one.
+- **A paid quote is never run after its `runBy` deadline.** At startup, once a minute
+  while serving, and when its call finally arrives, it moves to `failed` with outcome
+  `abandoned` and its whole deposit is refunded once.
+- A run whose settlement is written but whose change refund or final status hit an
+  error is finished by the next paying call or the once-a-minute recovery pass, in the
+  same process. It is never run again.
 - **A refund is signed and recorded, hash included, before it is broadcast.** After a
   restart, the server re-broadcasts the same signed bytes, which is idempotent because the
   hash is the same. It signs a new transaction only when the old one is provably dead (see
@@ -1002,14 +1274,69 @@ After these checks:
 - If the deposit equals `amountYocto` and the block time is no later than `expiresAt`, the
   quote is paid and the workflow runs.
 - If the amount equals the amount of **another open quote**, the transfer belongs to that
-  quote's payer: the call is refused and nothing is consumed (see the threat model).
+  quote's payer: the call is refused and nothing is consumed (see the threat model). The
+  presentation is remembered. If the watcher matches the transfer to the other quote by
+  its amount, that payment is contested: the other quote's own exact payment replaces it
+  before the run, and it is refunded in full to its signer. It is also refunded once no
+  open quote holds that amount, or when the quote it paid is not run by its deadline.
 - Otherwise, if the amount differs (underpaid or overpaid), the hash is consumed,
   **everything received is refunded**, and nothing runs (`wrong_amount`).
 - If the payment arrived after `expiresAt`, the hash is consumed, everything is refunded, and
   nothing runs (`late_payment`).
-- If the transaction is not found, not final, failed, or not a single transfer to the
-  merchant, the call returns an error and nothing is consumed. The caller can retry with
-  the right hash once it is final.
+- If the transaction is not found, not final, failed, or not a transfer to the merchant,
+  the call returns an error and nothing is consumed. The caller can retry with the right
+  hash once it is final.
+
+### Transfers no quote can use
+
+A verified transfer that is presented with a payment id, or that the watcher matches to a
+quote by its exact amount, either pays one quote or goes back to the account that signed
+it, and is recorded either way. A final, successful transfer to the merchant that the
+quote cannot use is consumed into an [unused transfer record](#durable-state) and refunded
+in full, in the asset received, and the reply says so (`unusedPayment`):
+
+- a second transfer presented for a quote that already has its payment, or seen by the
+  watcher with the exact amount of such a quote (`duplicate_payment`), also when it
+  arrives while another call is recording that quote's payment; the quote keeps its own
+  payment and its own outcome;
+- native NEAR presented for a USDC quote, USDC presented for a NEAR quote, or several
+  native Transfer actions or USDC `ft_transfer` calls in one transaction
+  (`unmatched_payment`); the quote stays payable.
+
+The watcher matches a transfer to a quote by its exact amount alone, so a stranger's
+mistyped amount can land on your quote. Until the run starts, presenting your own exact
+payment with your payment id (`_payment_tx`, or the pay page) replaces it: your transfer
+pays, and the matched one is refunded in full to its signer (`unmatched_payment`,
+`structuredContent.replacedPayment`). A second exact copy the watcher sees for such a
+quote waits, recorded, for the same reason and is refunded once the run starts. A payment
+that was presented with the payment id is never replaced.
+
+Anyone can present any transfer they see on chain, so presenting a transfer with another
+payment id never keeps it from the quote whose exact amount it carries: that would let a
+stranger block an honest wallet payment for free. It marks the matched payment as
+contested (`contestedBy`) instead. Your own exact transfer then replaces a contested
+payment before the run even if only the watcher sees it, and the contested one is
+refunded in full to its signer. If your quote runs on a contested payment because your
+own transfer had not arrived yet, your transfer is refunded in full as a second copy;
+whoever sent the contested one paid for that run and received its change. If the quote
+never runs, its deadline returns the contested payment in full.
+
+Some transfers to the merchant are not attributable to any quote, so this server does not
+record them or send them back: an operator top-up or any transfer whose amount matches no
+quote the watcher is watching; a payment in the other asset, or a batch whose total matches
+no watched quote, that nobody presents; and a copy that arrives after the quote's watch
+window (one hour after expiry, or its run deadline while it waits) has closed. The window
+is measured on the server's clock when the watcher processes the transfer, not when it was
+sent: a copy sent inside the window but first seen after a watcher outage longer than the
+window is also kept unrecorded. Present
+such a transfer with its payment id while the quote is retained to have it refunded;
+otherwise the operator sees it in the merchant account. A token transfer from any contract
+other than the configured USDC contract is recorded for the operator when presented, never
+credited as USDC, and not sent back. A transaction signed by the merchant, a transfer to
+another account, or a call that is not a transfer is not money this server can account
+for: nothing is recorded or consumed. Refunds go through the same outbox, refund-funding
+check and maintenance barrier as every other refund, and a transfer is recorded once
+however often or concurrently it is presented.
 
 The RPC returns some numbers as JSON numbers beyond 2^53, such as `header.timestamp`. The
 client parses integers exactly and uses `timestamp_nanosec`, which is a string.
@@ -1083,17 +1410,19 @@ and the amount counts toward `charged`.
 |---|---|
 | **Replay** of a paid call | The payment id maps to one stored outcome. Repeat calls return it and never run, charge or refund again. A different tool or different arguments with the same id are refused. |
 | **Reuse of a consumed transaction** | `consumedTx` is durable and checked under the same synchronous step that records it. A second quote presenting the same hash is refused, even after a restart. |
-| **Front-running a visible tx hash** | Anyone can see your transfer on chain. To use it, an attacker needs a quote whose exact amount matches (dust makes amounts unique among open quotes) **and** your payment id, which is a 72-bit secret only you received. A hash presented with another quote while its amount is still held by your open quote is refused **without consuming it**, so nobody can burn your payment with a free quote of their own. A transfer that matches no open quote is consumed and refunded to its signer, never to the presenter. Treat your payment id like a password. |
-| **Underpayment / overpayment** | Exact match only. Any other amount is consumed and refunded in full, and nothing runs. |
+| **Front-running a visible tx hash** | Anyone can see your transfer on chain. To use it, an attacker needs a quote whose exact amount matches (dust makes amounts unique among open quotes) **and** your payment id, which is a 72-bit secret only you received. A hash presented with another quote while its amount is still held by your open quote is refused **without consuming it**, so nobody can burn your payment with a free quote of their own. A transfer that matches no open quote is consumed and refunded to its signer, never to the presenter. A presentation with another payment id does not stop the watcher from paying your quote with your transfer; it only marks that payment as contested, so another exact transfer seen before your run would pay instead and yours would be refunded in full (whoever sent it pays for your run). Nobody but the signer can receive a refund. Treat your payment id like a password. |
+| **Duplicate or unusable payment** | A second transfer for a quote that already has its payment, a payment in the other asset, or a batch of transfers is consumed into its own record and refunded in full to its signer, once, in the asset received. The quote keeps its own payment. A look-alike token is recorded and never credited as USDC. |
+| **Paid but never run** | A paid quote runs only until its `runBy` deadline (one quote lifetime after expiry by default, `--near-paid-run-window-min`). After that it is refunded in full and never runs, so nobody can hold a paid quote to run later at its old locked rates. |
+| **Underpayment / overpayment** | Exact match only. Any other amount is consumed and refunded in full, and nothing runs. So is a payment in the wrong asset or split over several actions. |
 | **Wrong network** | The server only queries its configured network. A mainnet hash is not found on testnet, so the call errors and nothing is consumed. Every quote names the network. |
 | **Expired quote** | Before payment, the caller gets a fresh quote. A payment whose block time is after `expiresAt` is refunded in full (`late_payment`). |
 | **Restart mid-run** | The consumed hash and the `running` status are on disk before the run. On restart the quote becomes `interrupted` and is fully refunded, and it is never re-run. |
 | **Refund failure** | The signed refund is persisted with its hash and retried with the same bytes. It is re-signed only when the old transaction is provably dead. The receipt shows `pending` until it is sent. |
-| **Rate movement** | The quote locks NEAR/USD, XNO/USD and the swap rate for its whole lifetime (30 minutes by default, `--near-quote-ttl-min`). Settlement uses them even if NEAR or XNO moves, so the operator carries NEAR/XNO price movement for up to the quote lifetime, and on a wallet-funded server until the received NEAR is swapped by hand. The swap margin (`--near-swap-spread-bps`) is the operator's cushion for it. |
-| **Stale rate** | Checkout uses the last verified NEAR/USD and XNO/USD observations until fresh rates arrive. `GET /rates` identifies the fallback and preserves the observation time. |
+| **Rate movement** | The quote locks NEAR/USD, XNO/USD and the swap rate for its whole lifetime (30 minutes by default, `--near-quote-ttl-min`). Settlement uses them even if NEAR or XNO moves, so the operator carries NEAR/XNO price movement for up to the quote lifetime plus the paid run window (60 minutes in all by default), and on a wallet-funded server until the received NEAR is swapped by hand. The swap margin (`--near-swap-spread-bps`) is the operator's cushion for it. |
+| **Stale rate** | Checkout uses the last verified NEAR/USD and XNO/USD observations until fresh rates arrive. A new quote locks NEAR/USD, and XNO/USD where the server pays its provider in XNO, for at most `--near-rate-max-age-min` minutes (30); then new quotes stop until a fresh price arrives. On an API-key server XNO/USD stays informational, and a creator payout uses its last verified value, as the Market's do. Quotes already issued settle at their locked rate. `GET /rates` identifies the fallback and preserves the observation time. |
 | **Swap exposure** | The swap rate is derived from two USD prices, not quoted by a venue, and the server never swaps. The NEAR the operator receives and the XNO it spends are recorded separately in the ledger; a real swap can cost more than the derived rate (fees, slippage, delay). Size the swap margin for that. |
-| **Malicious graph** | Allowlisted nodes only, typed wiring, no URL or data fields, no `modelOpts`/`extraJson`, fragment-only share links, and caps on size (checked before a share link is inflated), nodes, inputs and deposit. The run is bound to the priced graph. Everything is checked before a quote exists, so nobody pays for a call that could not run. |
-| **Quote spam** | Quotes are free. At most 1,000 unpaid quotes are open at once; unpaid quotes are pruned an hour after expiry; a stored quote is a few hundred bytes. A flood can make the server answer "busy" for a while (denial of service), but it cannot grow the state file without bound or block payments already quoted. There is no per-client rate limit; put one in front of the server if that matters. |
+| **Malicious graph** | Allowlisted nodes only, typed wiring into allowlisted ports only, no URL or data fields, no `modelOpts`/`extraJson`, fragment-only share links decoded offline (damaged ones refused), no node that cannot run as wired, and caps on size (checked before a share link is inflated), nodes and links (checked before the graph is loaded), inputs and deposit. The run is bound to the priced graph: the quote stores the SHA-256 of its arguments and of the bound graph it priced, and a paid call that binds to a different graph is refunded in full without running, whoever pays the provider. A catalog price change alone is honoured at the quoted terms (never charged above the deposit). Everything is checked before a quote exists, so nobody pays for a call that could not run. |
+| **Quote spam** | Quotes are free. At most 1,000 unpaid quotes are open at once; unpaid quotes are pruned an hour after expiry; a stored quote is a few hundred bytes, up to about 5 kB for a graph at the node cap whose binding filled in a setting on every node. Once a quarter of the open quotes or of the deposit amounts is in use, a client that already holds `--near-quotes-per-client` (20) unpaid quotes is refused (a quote counts while its amount stays reserved, up to an hour past expiry), and that share shrinks as the server fills, down to one quote each, so the last quotes go to many clients. Once 8 quote requests are in progress a client may run only 4, and requests reach the refund-funding check (which turns a request away once 16 wait) through a fair line: 4 at a time, up to 64 waiting, one client at a time in turn, the client with the most waiting giving way to a newcomer when the line is full. So one address cannot fill the server-wide cap, every deposit amount at one price, or the quote admission queue, and filling them takes many addresses at once (with the defaults, about 96 to fill the open quotes, and more than 64 sending at once to keep a newcomer out of the line). A quiet server limits nobody, so callers who share an address (a NAT, a hosted MCP client's egress) are not turned away while there is room. The client is the TCP peer, or, behind a reverse proxy on the same host or a private network, the last `X-Forwarded-For` hop (the address the proxy saw, with or without a port; a non-address such as `unknown` is one client); IPv6 counts per /64, and the /64s of one /48 together hold at most 4 clients' share. Behind a proxy that sends no `X-Forwarded-For`, callers cannot be told apart: only the server-wide cap applies, and they share one place in the fair line. Behind a proxy or CDN that connects from a public address, every caller counts as that address; set `--near-quotes-per-client 0` there, which turns every per-client limit off. A flood from many addresses can still make the server answer "busy" for a while (denial of service), but it cannot grow the state file without bound or block payments already quoted. Put a rate limit in front of the server if that matters. |
 | **Lying RPC** | Out of scope. The configured RPC is trusted to report finality honestly. Use a provider you trust, or your own node. |
 
 ## Limitations
@@ -1105,17 +1434,18 @@ These are deliberate cuts for this version.
   generates it.
 - No local-media nodes (resize, trim, combine and the like), no `lipsync`, `inpaint` or
   custom `endpoint` in NEAR mode.
-- Fragment-less short links are refused in NEAR mode. Paste the long share link or pass
-  `graph`.
+- Fragment-less short links, and share links damaged in transit, are refused in NEAR mode.
+  Paste the long share link or pass `graph`.
 - Native NEAR and opt-in Circle-issued USDC only. Other tokens and meta-transactions
-  are refused; the verifier accepts only the exact action for the quoted asset.
+  are refused; the verifier accepts only the exact action for the quoted asset. A
+  presented transfer of another token is recorded for the operator but not sent back.
 - The configured RPC is trusted for finality. There is no light-client proof.
 - One server process per state file. There is no multi-instance coordination.
 - Deposits are bounds built from the public catalog, not guarantees. Text steps are bounded
   by `maxTokens`, but a provider can still bill more than the catalog suggests (for example
   a reasoning model's hidden tokens, if a provider does not count them against
-  `max_tokens`). A run that costs more than its deposit is capped at the deposit, and the
-  operator absorbs the overrun.
+  `max_tokens`). A run that costs more than its deposit is capped at the deposit without
+  its dust (the dust is refunded), and the operator absorbs the overrun.
 - Text results from releases before durable checkout replay may have a receipt
   without recoverable output. Replay never starts a second run.
 - Built-in tools (`sfw_check`, `humanize-comment`) are not sold in
@@ -1123,6 +1453,13 @@ These are deliberate cuts for this version.
 - The NEAR pay page connects a wallet rather than using a universal payment QR code.
   Exact transfers sent outside that page are detected by the shared RPC watcher;
   an unmatched amount needs explicit confirmation to associate it with a quote.
+  A transfer that nobody presents and whose amount matches no quote the watcher is
+  watching (including a payment in the other asset or a batch) is not recorded or
+  refunded automatically; see [Transfers no quote can use](#transfers-no-quote-can-use).
+- The watcher cannot tell a mistyped transfer someone presented with their own payment
+  id from someone else's honest payment presented by a stranger, so it pays the quote
+  whose amount it carries as a contested payment. If that quote runs before its holder's
+  own transfer arrives, the mistyped transfer pays for that run and gets its change.
 - With both rails on one server, a NanoGPT max-cost refund to the shared Nano wallet is a
   receive like any caller payment; the Nano gate matches receives by amount, so such a
   refund can in rare cases match an open Nano quote's amount. This is the same exposure the
@@ -1144,7 +1481,10 @@ These are deliberate cuts for this version.
 - Unpaid quotes are pruned one hour after they expire. A payment for a quote that was
   pruned is answered "unknown payment id"; the NEAR stays in the merchant account and the
   operator must return it by hand.
-- No per-client rate limit on free quotes and `price_noodle` (see Quote spam).
+- Free quotes are limited per client only by their count, and only once the server is busy
+  (see Quote spam); a flood from many IPv4 addresses or IPv6 /48s (about a hundred) can
+  still fill the server-wide cap, and more than 64 sending at once can keep a newcomer out
+  of the quote line. `price_noodle` has no per-client limit.
 - Reserve the merchant key for the refund signer. Another wallet using the
   same key can consume a nonce and require [refund reconciliation](#refunds).
 

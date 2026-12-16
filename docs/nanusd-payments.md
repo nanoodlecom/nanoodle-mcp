@@ -59,10 +59,27 @@ The NanoUSD gate is an instance of the shared payment route
 (`src/nanusd/adapter.mjs`) — the same lifecycle as the Nano and NEAR
 gates, its own route throughout:
 
-1. `price_noodle` (free) estimates the run in USD.
+1. `price_noodle` (free) estimates the run in USD and lists anything
+   that stops a quote, with this door's figures.
 2. `run_noodle` returns a quote: id `uq_…`, the merchant `usd_` account,
-   an exact NANUSD deposit (estimate at the locked 1:1 rate plus a unique
-   micro-unit tag — the amount is the memo), and a 30-minute expiry.
+   an exact NANUSD deposit (the graph's deposit at the locked 1:1 rate
+   plus a unique micro-unit tag — the amount is the memo), and a 30-minute
+   expiry. A custom workflow is checked and priced exactly as on the NEAR
+   rail: no short links, only the allowed node types (no endpoint, upload
+   or local-media nodes), text inputs, and a deposit no higher than $2;
+   anything else is refused and nothing is quoted. The paid run is
+   checked and bound again just before it runs. If that gives the run
+   its quote priced, it runs, even when a catalog price has moved since
+   the quote: the deposit still caps the charge. If the catalog changed
+   a limit the graph is bound to, so the run would differ from the one
+   quoted, or a catalog cannot be read to tell, it is not run and the
+   deposit is refunded in full. Each provider request of the paid run is
+   held to what was priced, as on the NEAR rail (see
+   [Requests are held to the price](near-payments.md#requests-are-held-to-the-price)):
+   a `tts` or `music` prompt an `llm` wrote is trimmed to the characters
+   priced, and a request that still carries more than was priced is
+   refused before it is sent, so the run fails and the deposit is
+   refunded in full.
 3. The payer sends that exact amount in one transfer (NanChat deep link
    or QR on the pay page for humans).
 4. The gate detects the confirmed transfer on its NanUSD node, runs the
@@ -78,7 +95,9 @@ gates, its own route throughout:
    its block hash.
 
 Repeating a paying call replays the stored outcome. A payment reference
-settles at most one quote, once.
+settles at most one quote, once, and a payment id runs only the tool and
+arguments it was quoted for: other arguments under the same id are
+refused, and nothing is run or charged for them.
 
 ## Recovery
 

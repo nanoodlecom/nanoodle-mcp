@@ -26,7 +26,17 @@ enqueuer's scope before entering the queue, so another caller's queue drainer
 cannot substitute its budget. Duplicate invoice identities, nested runs and
 detached work after scope closure are refused. Earlier queued payment attempts
 finish resolving before unused capital releases. Omitted saved-workflow token
-limits are bound consistently with pricing.
+limits are bound consistently with pricing. Before a funded Nano saved-workflow
+run starts, the catalog forecast its deposit was quoted from is checked again at
+current prices, for the graph the run sends and with this call's inputs carried
+along the wires (text at four UTF-8 bytes a token; an llm's output and answer at
+the maxTokens it is sent, which is 2,000 tokens or the model's lower limit when
+the workflow sets none, not the 500 the quote's forecast assumes, because the
+provider invoices a prepayment at that limit); a forecast above the
+budget refunds the deposit before any model work. The worst-case bound that
+prices custom graphs is not compared with this budget, because the deposit was
+not quoted from it. Input that is denser than four bytes a token (spaced digits,
+for example) can still pass this check and stop part way at the run budget.
 
 Live ledger owners supply customer refunds, in-flight Nano sends and creator
 debts. Completed work hands its earned creator claim to the ledger before its

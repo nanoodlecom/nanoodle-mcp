@@ -24,11 +24,12 @@
  */
 import { randomBytes } from "node:crypto";
 import { graphModelKinds } from "nanoodle";
-import { hashArgs } from "./gate.mjs";
+import { argsMatch, hashArgs } from "./gate.mjs";
 import {
   fetchCatalogs, computePrice, priceNoodleResult, ParamsError,
   PRICE_NOODLE_NAME, NOODLE_GUIDE_NAME,
 } from "./tools.mjs";
+import { providerPaymentFailure } from "./tools.mjs";
 import {
   DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, readGraphArgs, assertGraphSafe, checkGraphSafety,
   priceGraph, refusalsForQuote, formatQuote, formatReceipt, exactUsd, estUsd, shortNear, rateExtras,
@@ -42,7 +43,10 @@ import { knownUsd } from "./usd.mjs";
 import { formatUsdc, usdcDeposit } from "./near/ft.mjs";
 import {
   countOpenNearQuotes, heldNearQuoteAmounts, holdsNearQuoteAmount, MAX_OPEN_NEAR_QUOTES, RETAIN_NEAR_QUOTE_MS,
+  MAX_OPEN_NEAR_QUOTES_PER_CLIENT, MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT, NEAR_QUOTES_BUSY_SHARE, NEAR_QUOTE_REQUESTS_BUSY,
+  NEAR_QUOTES_ROOM_CLIENTS, NEAR_QUOTE_FUNDING_WINDOW, NEAR_QUOTE_LINE, nearQuoteScopes,
 } from "./near/quote-capacity.mjs";
+import { QUOTE_DUST_SLOTS } from "./near/amount.mjs";
 import { authorPayoutRaw } from "./author-payouts.mjs";
 import { rawToXno, authorAddress } from "./wallet.mjs";
 import { nearCreatorLiabilities, nearRunFundingBudget } from "./funding-liabilities.mjs";
@@ -52,6 +56,7 @@ import { nearRefundTerms, sameNearRefund } from "./near/refund-terms.mjs";
 import { sameCreatorPayout } from "./creator-payout-evidence.mjs";
 import { SETTLED_NEAR_QUOTE_RETENTION_MS } from "./near/ledger.mjs";
 import { createNearResultStore } from "./near/result-store.mjs";
+import { readMerchantDeposit } from "./near/verify.mjs";
 
 const RUN_NOODLE = "run_noodle";
 const refundReference = result => ({ refundId: result.refundId, ...(result.status === "none" && { refundWaived: true }) });
@@ -61,6 +66,76 @@ const TEXT_NOT_RETAINED = "The result text was not retained across a server rest
 const RESULT_UNAVAILABLE = "The saved result is temporarily unavailable. Keep your original payment ID for recovery.";
 const RESULT_EXPIRED = "The 24-hour result retention window has expired.";
 const ERROR_NOT_RETAINED = "Details: (error details not retained across restarts)";
+
+/** A paid server decodes share links offline; it never follows one to another server. */
+const refuseLinkFetch = async () => {
+  throw new Error("this server does not follow links; pass the full share link with its #g=, #j= or #a= fragment, or the graph itself");
+};
+
+/**
+ * True when a freshly priced USD figure is above the figure a quote stored
+ * (both as exactUsd text, compared in nano-USD), or either is unusable.
+ */
+function aboveQuoted(fresh, quoted) {
+  if (!Number.isFinite(fresh) || fresh < 0) return true;
+  try { return parseUsdNano(exactUsd(fresh)) > parseUsdNano(quoted); } catch { return true; }
+}
+
+/** A field name binding may write: plain names only, never a prototype key. */
+const BOUND_FIELD = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const blankField = (v) => v == null || String(v).trim() === "";
+/** A value binding wrote that a quote may keep: a number or a short string. */
+const keepable = (v) => (typeof v === "number" && Number.isFinite(v)) || (typeof v === "string" && v.length <= 32);
+/** What a field held before binding, without keeping it: null when blank, else its SHA-256. */
+const heldMark = (k, v) => (blankField(v) ? null : hashArgs(k, v));
+const own = (o, k) => (o && typeof o === "object" && Object.hasOwn(o, k) ? o[k] : undefined);
+
+/**
+ * Every field binding changed (see bindPaidGraph), with the catalog as it was
+ * at quote time: a model's default output limit, duration or resolution
+ * written into a blank field, a duration clamped into the model's range, a
+ * number normalised. As [node index, { field: value written }] entries, plus
+ * { field: SHA-256 of what it held } for fields that were not blank. Numbers
+ * and short strings from binding only: the quote never keeps the caller's text.
+ * Exported for tests.
+ */
+export function catalogDefaultsOf(graph, boundGraph) {
+  const out = [];
+  boundGraph.nodes.forEach((n, i) => {
+    const given = graph.nodes[i]?.fields, set = {}, held = {};
+    for (const [k, v] of Object.entries(n?.fields || {})) {
+      if (!BOUND_FIELD.test(k) || !keepable(v) || Object.is(own(given, k), v)) continue;
+      set[k] = v;
+      const mark = heldMark(k, own(given, k));
+      if (mark) held[k] = mark;
+    }
+    if (Object.keys(set).length) out.push(Object.keys(held).length ? [i, set, held] : [i, set]);
+  });
+  return out;
+}
+
+/**
+ * The graph with what a quote's binding wrote put back: each recorded field
+ * that still holds what it held at quote time (blank, or the same value) gets
+ * the value binding wrote then. So binding it again gives the graph the quote
+ * priced even if the catalog's defaults or ranges changed since. A field that
+ * holds anything else is left alone: a graph that differs from the quoted one
+ * stays different, and is refused. Exported for tests.
+ */
+export function withCatalogDefaults(graph, defaults) {
+  if (!Array.isArray(defaults) || !defaults.length) return graph;
+  const g = structuredClone(graph);
+  for (const entry of defaults) {
+    const [i, set, held = {}] = Array.isArray(entry) ? entry : [];
+    const n = Number.isSafeInteger(i) ? g.nodes[i] : null;
+    if (!n || typeof n !== "object" || !set || typeof set !== "object" || !held || typeof held !== "object") continue;
+    const f = n.fields = { ...(n.fields || {}) };
+    for (const [k, v] of Object.entries(set)) {
+      if (BOUND_FIELD.test(k) && keepable(v) && heldMark(k, own(f, k)) === (own(held, k) ?? null)) f[k] = v;
+    }
+  }
+  return g;
+}
 
 const errResult = (text, structuredContent) => ({
   content: [{ type: "text", text }],
@@ -79,12 +154,23 @@ function refusedResult(refusals) {
   return errResult(lines.join("\n"), { refusals: refusals.map((r) => ({ ...r })) });
 }
 
-/** Exact USD (9 decimals) for a yocto amount at a locked rate, floor. */
+/**
+ * USD (9 decimals) for a yocto amount at a locked rate, to the nearest
+ * nano-dollar. Settled amounts carry their rounding up or down at far below a
+ * nano-dollar, so the nearest one is the figure the arithmetic meant: a
+ * $0.001882 fee reads $0.001882, not $0.001881999, and deposit, charge and
+ * refund agree to the nano-dollar.
+ */
 function yoctoToUsd(yocto, usdNano, rateYocto) {
-  const nano = (yocto * usdNano) / rateYocto;
+  const nano = (yocto * usdNano * 2n + rateYocto) / (2n * rateYocto);
   const whole = nano / 1_000_000_000n;
   const frac = (nano % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
   return frac ? `${whole}.${frac}` : `${whole}`;
+}
+
+/** a − b for two receipt USD figures (a ≥ b), exact to the nano-dollar. */
+function usdDifference(a, b) {
+  return yoctoToUsd(parseUsdNano(a) - parseUsdNano(b), 1n, 1n);
 }
 
 function strip(res) {
@@ -112,8 +198,13 @@ function strip(res) {
  * @param {number} [opts.txTimeoutMs]  override the transaction lookup timeout
  * @param {(min: number, max: number) => number} [opts.randomInt]  dust source; tests pin it
  * @param {number} [opts.maxOpenQuotes]   unexpired unpaid quotes held at once (default 1000); more are refused as busy
+ * @param {number} [opts.maxOpenQuotesPerClient] unpaid quotes one client (ctx.client, see
+ *                                   nearQuoteClient) may hold while the server is busy (default 20;
+ *                                   0 = no per-client limits at all)
  * @param {number} [opts.expiredRetainMs] how long an expired, unpaid quote is kept so a late transfer is still refunded (1 h)
  * @param {string|null} [opts.publicBase] public origin for wallet pay pages and payment monitoring
+ * @param {number} [opts.paidRunWindowMs] how long a paid quote waits for its bound call after the quote
+ *                                   expires (default: one quote lifetime); then the whole deposit is refunded
  */
 export function createNearGate({
   merchantId,
@@ -134,7 +225,9 @@ export function createNearGate({
   txTimeoutMs,
   randomInt,
   maxOpenQuotes = MAX_OPEN_NEAR_QUOTES,
+  maxOpenQuotesPerClient = MAX_OPEN_NEAR_QUOTES_PER_CLIENT,
   expiredRetainMs = RETAIN_NEAR_QUOTE_MS,
+  paidRunWindowMs = quoteTtlMs,
   publicBase = null,
   usdcToken = null,
   usdcEnabled = false,
@@ -155,6 +248,7 @@ export function createNearGate({
   if (fundRun !== null && typeof fundRun !== "function") throw new TypeError("fundRun must be a function or null");
   if (maintenance !== null && typeof maintenance.run !== "function") throw new TypeError("maintenance must provide operation admission and accounting");
   if (refundFunding !== null && ["quote", "run"].some(k => typeof refundFunding[k] !== "function")) throw new TypeError("refundFunding needs quote and run checks");
+  if (!Number.isSafeInteger(paidRunWindowMs) || paidRunWindowMs < 0) throw new TypeError("paidRunWindowMs must be a whole number of milliseconds");
   const L = { ...DEFAULT_LIMITS, ...(limits || {}) };
   if (usdcEnabled && !isNearAccountId(usdcToken)) throw new TypeError("USDC needs a verified token contract");
   const assetOf = (q) => q.asset === "usdc" ? "usdc" : "near";
@@ -209,12 +303,19 @@ export function createNearGate({
    * The XNO figure is derived from the settled USD cost at the quote's locked
    * XNO/USD rate; the wallet's actual invoice blocks are not attributed to a
    * run. Unknown stays null, never zero.
+   *
+   * `reported` (the receipt's model leg) uses what the provider reported: a
+   * run billed at the estimate keeps the estimate only as the basis of its
+   * charge, and a total some calls did not price is marked as a lower bound.
+   * The operator ledger keeps the settled cost (without `reported`).
    */
-  function modelSpend(q) {
+  function modelSpend(q, { reported = false } = {}) {
     const s = q.settlement;
     const fundedBy = s?.modelPayment ?? (s && modelPayment === "wallet_with_key_backup" ? "wallet" : modelPayment);
     const ran = q.outcome === "succeeded" || q.outcome === "run_failed" || q.outcome === "interrupted";
-    const usd = s && s.costUsd != null ? exactUsd(s.costUsd) : null;
+    const spent = reported && s?.billedAs === "estimate" ? s.reportedUsd : s?.costUsd;
+    const lowerBound = reported && s?.costUsd != null && s.exact === false;
+    const usd = s && spent != null && !(lowerBound && knownUsd(spent) === 0) ? exactUsd(spent) : null;
     let xno = null;
     if (usd != null && fundedBy === "wallet" && q.rate && q.rate.xnoUsd) {
       try {
@@ -222,12 +323,12 @@ export function createNearGate({
         if (xnoNano > 0n) xno = ratioXno(parseUsdNano(usd), xnoNano);
       } catch { xno = null; }
     }
-    return { ran, usd, xno, fundedBy };
+    return { ran, usd, xno, fundedBy, lowerBound };
   }
 
   /** The three money legs of a receipt, each with its own honest status. */
   function receiptLegs(q, r) {
-    const m = modelSpend(q);
+    const m = modelSpend(q, { reported: true });
     const { fundedBy } = m;
     const caller = {
       leg: "caller payment", asset: symbol(q),
@@ -237,10 +338,12 @@ export function createNearGate({
       status: q.payTx ? "final" : "none",
     };
     let model;
+    if (q.notStarted === true) m.ran = false; // refused when it was paid, before any model ran (see pay())
     if (!m.ran) {
       model = { leg: "model payment", status: "none", usd: "0", xno: null, basis: "nothing ran", fundedBy };
     } else if (m.usd == null) {
-      model = { leg: "model payment", status: "unknown", usd: null, xno: null, basis: q.outcome === "succeeded" ? "the provider reported no cost" : "the run did not complete; any provider cost is unknown and the operator's", fundedBy };
+      const noPrice = q.settlement?.billedAs === "estimate" ? "the provider reported no price; the charge used the estimated cost" : "the provider reported no cost";
+      model = { leg: "model payment", status: "unknown", usd: null, xno: null, basis: q.outcome === "succeeded" ? noPrice : "the run did not complete; any provider cost is unknown and the operator's", fundedBy };
     } else {
       model = {
         leg: "model payment", status: "paid", usd: m.usd,
@@ -249,6 +352,8 @@ export function createNearGate({
           ? (m.xno != null ? "XNO derived from the reported cost at the locked XNO/USD rate" : "paid in XNO from the operator's Nano wallet; XNO amount unknown (no XNO/USD rate was locked)")
           : fundedBy === "api_key" ? "paid from the operator's NanoGPT balance" : "paid by the operator",
         fundedBy,
+        // Some calls reported no price: the provider was paid at least this much.
+        ...(m.lowerBound && { lowerBound: true }),
       };
     }
     const refund = {
@@ -301,18 +406,70 @@ export function createNearGate({
     return { status, txHash: r.txHash || null, amountYocto: r.amountYocto, to: r.to };
   }
 
+  /**
+   * The most a run can be charged: the quote's USD deposit at its locked rate,
+   * without the unique dust on top, so the dust comes back with the refund
+   * (unless the whole refund is below the minimum). A quote stores that base
+   * (depositBaseYocto) when it is issued, so the cap is the amount the quote
+   * counted its dust from, however the deposit is computed. A quote stored
+   * before that field existed has it derived from what every stored quote has
+   * (depositUsd and the rate pair), rounded up as the quote rounded it. One
+   * that cannot be read back is capped at what was sent, as before. Never
+   * more than was sent.
+   */
+  function quotedDepositYocto(q) {
+    const paid = BigInt(q.paidYocto);
+    try {
+      let cap;
+      if (typeof q.depositBaseYocto === "string" && /^[0-9]{1,40}$/.test(q.depositBaseYocto)) {
+        cap = BigInt(q.depositBaseYocto);
+      } else {
+        const usd = usdToYocto(q.depositUsd, { usdNano: BigInt(q.rate.usdNano), yocto: BigInt(q.rate.yocto) }, "ceil");
+        cap = assetOf(q) === "usdc" ? usd : stepUp(usd);
+      }
+      return cap > 0n && cap < paid ? cap : paid;
+    } catch {
+      return paid;
+    }
+  }
+
+  /**
+   * Change folded into a settled charge because it was below the minimum
+   * refund. A settlement recorded before `foldedYocto` was capped at
+   * everything sent, so its change could only have been folded into a charge
+   * of more than cost + fee.
+   */
+  function unsentRefundYocto(s) {
+    if (s.foldedYocto != null) return BigInt(s.foldedYocto);
+    if (s.costUsd == null || BigInt(s.refundYocto) !== 0n) return 0n;
+    const charged = BigInt(s.chargedYocto), formula = BigInt(s.costYocto) + BigInt(s.feeYocto);
+    return charged > formula ? charged - formula : 0n;
+  }
+
   /** The receipt for a quote as the ledger has it now (refund status included). */
   function receiptFor(q) {
     const paid = BigInt(q.paidYocto || "0");
     const usdNano = BigInt(q.rate.usdNano), rateYocto = BigInt(q.rate.yocto);
     const s = q.settlement;
-    let chargedYocto = 0n, refundYocto = paid;
-    if (s) { chargedYocto = BigInt(s.chargedYocto); refundYocto = BigInt(s.refundYocto); }
+    let chargedYocto = 0n, refundYocto = paid, unsentYocto = 0n;
+    if (s) { chargedYocto = BigInt(s.chargedYocto); refundYocto = BigInt(s.refundYocto); unsentYocto = unsentRefundYocto(s); }
     const rv = refundView(q);
     // A refund below the minimum is not sent; it counts toward the charge.
-    if (q.refundWaived && refundYocto > 0n && !s) { chargedYocto += refundYocto; refundYocto = 0n; }
+    if (q.refundWaived && refundYocto > 0n && !s) { chargedYocto += refundYocto; unsentYocto = refundYocto; refundYocto = 0n; }
     const costKnown = !!(s && s.costUsd != null);
-    const capped = !!(s && costKnown && BigInt(s.chargedYocto) < BigInt(s.costYocto) + BigInt(s.feeYocto));
+    const costYocto = costKnown ? BigInt(s.costYocto) : 0n, feeYocto = costKnown ? BigInt(s.feeYocto) : 0n;
+    // Every USD figure below is an amount that moved, at the locked rate; none is recomputed from the cost.
+    const usd = (yocto) => yoctoToUsd(yocto, usdNano, rateYocto);
+    // What the charge formula took, before change too small to send was added to it.
+    const formulaYocto = chargedYocto - unsentYocto;
+    const capped = costKnown && formulaYocto < costYocto + feeYocto;
+    // The service fee collected: a capped charge keeps only what the deposit left after the model cost.
+    const feeLeft = formulaYocto - costYocto;
+    const feeCollected = !costKnown || feeLeft <= 0n ? 0n : feeLeft < feeYocto ? feeLeft : feeYocto;
+    // With a swap margin, NEAR amounts use a worse rate than the market's: say what the NEAR charged is worth there.
+    const oneNear = 10n ** 24n;
+    const margin = assetOf(q) === "near" && rateYocto !== oneNear;
+    const marketUsd = margin ? yoctoToUsd(chargedYocto, usdNano, oneNear) : null;
     const receipt = {
       rail: "near",
       network,
@@ -332,15 +489,17 @@ export function createNearGate({
         billedAs: costKnown ? s.billedAs || "reported" : null,
         reportedUsd: s && s.reportedUsd != null ? exactUsd(s.reportedUsd) : null,
       },
-      serviceFee: { usd: costKnown ? assetOf(q) === "usdc" ? yoctoToUsd(BigInt(s.feeYocto), usdNano, rateYocto) : exactUsd(s.costUsd * 0.2) : "0" },
+      serviceFee: { usd: usd(feeCollected) },
       charged: {
         ...amountFields(q, chargedYocto),
-        usd: assetOf(q) === "near" && costKnown && !capped ? exactUsd(s.costUsd * 1.2) : yoctoToUsd(chargedYocto, usdNano, rateYocto),
+        usd: usd(chargedYocto),
         capped,
+        ...(unsentYocto > 0n && { unsentRefund: { ...amountFields(q, unsentYocto), usd: usd(unsentYocto) } }),
+        ...(margin && { marketUsd, swapMarginUsd: usdDifference(marketUsd, usd(chargedYocto)) }),
       },
       refund: {
         ...amountFields(q, refundYocto),
-        usd: yoctoToUsd(refundYocto, usdNano, rateYocto),
+        usd: usd(refundYocto),
         to: q.payer,
         status: refundYocto === 0n ? "none" : rv.status,
         txHash: rv.txHash,
@@ -362,7 +521,16 @@ export function createNearGate({
   function withReceipt(q, body, extraNote = null) {
     const rc = receiptFor(q);
     const r = rc.structured.receipt;
-    const charged = `charged: $${r.charged.usd} (${shortNear(r.charged.amount ?? r.charged.near)} ${symbol(q)}): model cost $${r.actualCost.usd ?? "0"} + 20% service fee; ` +
+    const ch = r.charged;
+    // What the charge is made of, so its figure adds up: a cap, change too small to send, a swap margin.
+    const costWord = r.actualCost.billedAs === "estimate" ? "estimated model cost" : "model cost";
+    let madeOf = `${costWord} $${r.actualCost.usd ?? "0"} + 20% service fee${ch.capped ? ", capped at the deposit" : ""}`;
+    if (ch.unsentRefund) madeOf += ` + $${ch.unsentRefund.usd} of change below the minimum refund`;
+    if (ch.marketUsd != null) {
+      const pct = r.rate.spreadBps ? `${Number(r.rate.spreadBps) / 100}% ` : "";
+      madeOf += `, plus the ${pct}swap margin on the NEAR amount ($${ch.marketUsd} at the market rate)`;
+    }
+    const charged = `charged: $${ch.usd} (${shortNear(ch.amount ?? ch.near)} ${symbol(q)}): ${madeOf}; ` +
       `refund ${shortNear(r.refund.amount ?? r.refund.near)} ${symbol(q)} ${r.refund.status}`;
     const content = (body.content || []).map((c) => (c && c.type === "text" && /^cost: \$/.test(c.text) ? { type: "text", text: charged } : c));
     if (extraNote) content.push({ type: "text", text: extraNote });
@@ -428,8 +596,107 @@ export function createNearGate({
     });
   }
 
+  /**
+   * A quote that already has its payment keeps watching for a second copy of
+   * its exact amount until its payment window closes, and while it still waits
+   * for its call, until its run deadline (which can be later). Its amount stays
+   * out of new quotes for as long, so such a copy is never matched to a
+   * stranger's quote.
+   */
+  const watchedUntil = (q) => Math.max(q.expiresAt + expiredRetainMs, q.status === "paid" ? runDeadline(q) : -Infinity);
+  const watchesDuplicates = (q, t) => !q.stray && typeof q.payTx === "string" && Number.isFinite(q.expiresAt)
+    && t <= watchedUntil(q);
+
+  function reservedAmounts(asset = "near") {
+    const taken = openAmounts(asset), t = now();
+    for (const q of ledger.quotes()) if (assetOf(q) === asset && watchesDuplicates(q, t)) taken.add(q.amountYocto);
+    return taken;
+  }
+
   function openQuoteCount() {
     return countOpenNearQuotes(ledger.quotes(), now());
+  }
+
+  /*
+   * One client's share of quote capacity (ctx.client, see nearQuoteClient), in
+   * memory only: a restart forgets it, and the server-wide caps still hold.
+   * While the server is quiet nobody is limited. Once it is busy (a quarter of
+   * the open quotes or of the deposit amounts in use), a client already holding
+   * its share of unpaid quotes, or an IPv6 /48 holding several clients' share,
+   * is refused first; the share shrinks as the server fills, down to one quote
+   * each. A quote counts while its deposit amount stays reserved, open or
+   * expired; once it is paid it never counts, and nothing is dropped.
+   */
+  const clientQuotes = new Map(); // scope -> ids of its quotes
+  const clientRequests = new Map(); // scope -> quote requests in progress
+  let quoteRequests = 0; // quote requests in progress, every client
+  const quoteScopes = (client) => maxOpenQuotesPerClient > 0 ? nearQuoteScopes(client) : [];
+  function heldBy(scope) {
+    const ids = clientQuotes.get(scope);
+    if (!ids) return 0;
+    const t = now(), covered = ledger.paymentWatchCoverage();
+    for (const id of ids) {
+      const q = ledger.getQuote(id);
+      if (!q || !holdsNearQuoteAmount(q, t, expiredRetainMs, covered)) ids.delete(id);
+    }
+    if (!ids.size) clientQuotes.delete(scope);
+    return ids.size;
+  }
+  function clientAtLimit(client, asset) {
+    const scopes = quoteScopes(client);
+    if (!scopes.length) return false;
+    // Deposit amounts in use: unpaid quotes' and those paid quotes still watch for a second copy (until their run deadline).
+    const open = openQuoteCount(), held = reservedAmounts(asset).size;
+    if (open * NEAR_QUOTES_BUSY_SHARE < maxOpenQuotes && held * NEAR_QUOTES_BUSY_SHARE < QUOTE_DUST_SLOTS) return false;
+    // The room left is shared as if NEAR_QUOTES_ROOM_CLIENTS more clients wanted it,
+    // so a few addresses cannot take the last quotes between them.
+    const room = Math.min((maxOpenQuotes - open) / maxOpenQuotes, (QUOTE_DUST_SLOTS - held) / QUOTE_DUST_SLOTS);
+    const each = Math.min(maxOpenQuotesPerClient, Math.max(1, Math.floor(room * NEAR_QUOTES_ROOM_CLIENTS)));
+    return scopes.some((s) => heldBy(s.key) >= s.share * each);
+  }
+  const CLIENT_AT_LIMIT = "This server is busy, and your address already holds too many unpaid quotes. Pay one of them or try again later. Nothing was quoted or charged.";
+  const REQUESTS_FROM_CLIENT = "This server is handling too many quote requests from your address at once. Wait for them to finish, then try again. Nothing was quoted or charged.";
+  const REQUESTS_BUSY = "This server is handling too many quote requests right now. Try again shortly. Nothing was quoted or charged.";
+
+  /*
+   * The refund-funding check (src/near/funding.mjs) takes quotes one at a time
+   * and turns a request away once 16 are waiting, whoever sent them. Requests
+   * reach it through a fair line: at most NEAR_QUOTE_FUNDING_WINDOW at once, the
+   * rest waiting per client and let through one client at a time in turn, so a
+   * client with many requests waits behind its own. When the line is full, the
+   * newest waiting request of the client with the most in line gives way to a
+   * client with fewer (nothing was quoted for it yet). Callers that cannot be
+   * told apart, or every caller when per-client limits are off, share one place.
+   */
+  const fundingLine = new Map(); // scope -> resolvers of its waiting requests, oldest first; Map order is the turn
+  let waitingTurns = 0, fundingTurns = 0;
+  function fundingTurn(scope) {
+    if (fundingTurns < NEAR_QUOTE_FUNDING_WINDOW && !waitingTurns) { fundingTurns++; return Promise.resolve("go"); }
+    if (waitingTurns >= NEAR_QUOTE_LINE) {
+      let most = null;
+      for (const [k, waiting] of fundingLine) if (most === null || waiting.length > fundingLine.get(most).length) most = k;
+      const theirs = fundingLine.get(most);
+      if (theirs.length <= (fundingLine.get(scope)?.length ?? 0) + 1) return Promise.resolve("busy");
+      theirs.pop()("yours");
+      waitingTurns--;
+      if (!theirs.length) fundingLine.delete(most);
+    }
+    return new Promise((resolve) => {
+      if (!fundingLine.has(scope)) fundingLine.set(scope, []);
+      fundingLine.get(scope).push(resolve);
+      waitingTurns++;
+    });
+  }
+  function nextFundingTurn() {
+    fundingTurns--;
+    const next = fundingLine.keys().next();
+    if (next.done) return;
+    const waiting = fundingLine.get(next.value);
+    fundingLine.delete(next.value);
+    if (waiting.length > 1) fundingLine.set(next.value, waiting); // to the back of the turn
+    waitingTurns--;
+    fundingTurns++;
+    waiting.shift()("go");
   }
 
   /** Drop unpaid quotes past retention and finished ones past a day, at most once a minute. */
@@ -439,6 +706,7 @@ export function createNearGate({
     if (t - lastPrune < 60_000) return;
     lastPrune = t;
     try { ledger.prune({ unpaidRetainMs: expiredRetainMs }); } catch (e) { log(`NEAR state prune failed: ${(e && e.message) || e}`); }
+    for (const scope of clientQuotes.keys()) heldBy(scope);
   }
 
   function pruneResults() {
@@ -459,12 +727,18 @@ export function createNearGate({
    * Everything a paid call is checked for before a quote (and again before a
    * paid run): argument shapes, graph safety, inputs, prices, caps. Returns
    * the pricing and the exact call to run: the bound graph and its inputs.
+   * `defaults` (a paid run) are what its quote's binding wrote into the graph.
+   * `paid`: the check before a paid run. The deposit cap is not applied again:
+   * it bounds what a quote may ask for, and this call's deposit is already
+   * paid (pay() holds the run to the quote; see there).
    * Throws GraphArgsError / ParamsError / GraphRefusedError.
    */
-  async function prepare(registry, name, args, tool) {
+  async function prepare(registry, name, args, tool, defaults = null, { paid = false } = {}) {
     let graph, inputs, catalogs, metadata;
     if (name === RUN_NOODLE) {
-      const read = await readGraphArgs(args, { allowShortLinks: false, fetch, limits: L });
+      // The graph comes from the arguments alone, at quote and at pay time. A
+      // link the server had to fetch could answer differently between the two.
+      const read = await readGraphArgs(args, { allowShortLinks: false, fetch: refuseLinkFetch, limits: L });
       assertGraphSafe(read.graph, { inputs: read.inputs, limits: L });
       const prep = await registry.prepareRunNoodle(args, { read, allowShortLinks: false, requireFreshCatalogs: true });
       graph = prep.workflowGraph;
@@ -479,19 +753,22 @@ export function createNearGate({
       catalogs = await catalogsFor(graph);
       metadata = tool.x402;
     }
+    graph = withCatalogDefaults(graph, defaults);
     const pricing = priceGraph(graph, catalogs, { inputs });
-    const refusals = refusalsForQuote(pricing, { maxDepositUsd: L.maxDepositUsd });
+    const refusals = refusalsForQuote(pricing, { maxDepositUsd: paid ? Infinity : L.maxDepositUsd });
     if (refusals.length) throw new GraphRefusedError(refusals);
     // The run executes exactly the priced graph, through run_noodle, for saved tools too.
     let author;
     try { author = authorAddress(metadata); } catch (e) { throw new GraphArgsError(e.message); }
-    return { pricing, author, run: { name: RUN_NOODLE, arguments: { graph: pricing.boundGraph, inputs } } };
+    return { pricing, author, run: { name: RUN_NOODLE, arguments: { graph: pricing.boundGraph, inputs } },
+      catalogDefaults: catalogDefaultsOf(graph, pricing.boundGraph) };
   }
 
-  async function quote(registry, name, args, tool, asset = "near", resumeTool = null) {
+  async function quote(registry, name, args, tool, asset = "near", resumeTool = null, client = null) {
     ledger.assertDurable();
     if (asset === "usdc" && !usdcEnabled) throw new GraphArgsError("USDC payments are not enabled on this server.");
-    const { pricing, author } = await prepare(registry, name, args, tool);
+    if (clientAtLimit(client, asset)) return errResult(CLIENT_AT_LIMIT);
+    const { pricing, author, run, catalogDefaults } = await prepare(registry, name, args, tool);
     if (await canQuote() !== true) {
       return errResult("Cannot accept a new payment right now: finalized-payment monitoring is temporarily unavailable. Try again shortly. Nothing was quoted or charged.");
     }
@@ -503,7 +780,7 @@ export function createNearGate({
 
     let r;
     try {
-      r = asset === "usdc" ? await rate.currentUsdc() : await rate.current();
+      r = asset === "usdc" ? await rate.currentUsdc({ forQuote: true }) : await rate.current();
     } catch (e) {
       if (e instanceof NearError && e.code === "RATE_UNAVAILABLE") {
         const quoteAsset = asset === "usdc" ? "USDC" : "NEAR";
@@ -514,8 +791,9 @@ export function createNearGate({
     }
     if (author && !(r.xnoUsd != null && parseUsdNano(r.xnoUsd) > 0n)) return errResult("Cannot quote this authored workflow without a current funding rate for its creator payout. Try again shortly. Nothing was charged.");
     const issue = () => {
+      if (clientAtLimit(client, asset)) return errResult(CLIENT_AT_LIMIT);
       if (openQuoteCount() >= maxOpenQuotes) return errResult("This server is holding too many open quotes right now; try again in a few minutes. Nothing was charged.");
-      const taken = openAmounts(asset);
+      const taken = reservedAmounts(asset);
       let amountYocto;
       try {
         const makeDeposit = asset === "usdc" ? usdcDeposit : depositYocto;
@@ -531,12 +809,23 @@ export function createNearGate({
       const id = "nq_" + randomBytes(9).toString("base64url");
       const createdAt = now();
       const expiresAt = createdAt + quoteTtlMs;
+      // The deposit at the locked rate before the unique dust, as the deposit was built from it:
+      // the quote tells the payer the dust above it, and settlement caps the charge at it.
+      const baseYocto = asset === "usdc" ? usdToYocto(pricing.depositUsd, r, "ceil") : stepUp(usdToYocto(pricing.depositUsd, r, "ceil"));
       // Only what payment and settlement need is stored; the itemized pricing is in the answer.
+      // argsHash binds the payment id to these arguments; boundGraphHash binds it
+      // to the exact call that was priced (the bound graph and its inputs),
+      // checked again before a paid run. catalogDefaults are what binding wrote
+      // into the graph from the catalog, so the paid run binds the same graph if
+      // the catalog's defaults or ranges change.
       const record = {
-        id, tool: name, ...(resumeTool ? { resumeTool } : {}), argsHash: hashArgs(name, args), status: "pending", author,
+        id, tool: name, ...(resumeTool ? { resumeTool } : {}), argsHash: hashArgs(name, args),
+        boundGraphHash: hashArgs(RUN_NOODLE, run.arguments), ...(catalogDefaults.length ? { catalogDefaults } : {}),
+        status: "pending", author,
         ...(tool?.costKey && { savedWorkflowKey: tool.costKey }),
         ...(asset === "usdc" ? { asset, tokenContract: usdcToken } : {}),
         amountYocto: amountYocto.toString(),
+        depositBaseYocto: baseYocto.toString(),
         depositUsd: exactUsd(pricing.depositUsd),
         estimatedCostUsd: exactUsd(pricing.estimatedCostUsd),
         rate: { usdNano: r.usdNano.toString(), yocto: r.yocto.toString(),
@@ -555,9 +844,9 @@ export function createNearGate({
         }
       }
       ledger.putQuote(record);
+      for (const s of quoteScopes(client)) clientQuotes.set(s.key, (clientQuotes.get(s.key) || new Set()).add(id));
       ev("quote", { paymentId: id, tool: name, depositUsd: record.depositUsd, amountYocto: record.amountYocto, nearUsd: r.nearUsd, rateSource: r.source, ...rateExtras(r) });
       const likelyCharge = usdToYocto(pricing.likelyChargeUsd, r, "ceil");
-      const baseYocto = asset === "usdc" ? usdToYocto(pricing.depositUsd, r, "ceil") : stepUp(usdToYocto(pricing.depositUsd, r, "ceil"));
       const q = formatQuote({
         pricing,
         now: createdAt,
@@ -583,10 +872,12 @@ export function createNearGate({
       return { content: [{ type: "text", text: q.text }], structuredContent: q.structured };
     };
     if (!refundFunding) return issue();
+    const turn = await fundingTurn(quoteScopes(client).at(-1)?.key ?? "");
+    if (turn !== "go") return errResult(turn === "yours" ? REQUESTS_FROM_CLIENT : REQUESTS_BUSY);
     try {
       return await refundFunding.quote(asset, issue, async () => {
         if (await canQuote() !== true) throw new NearError("NEAR_FUNDING_UNAVAILABLE", "Payment monitoring is unavailable");
-        r = asset === "usdc" ? await rate.currentUsdc() : await rate.current();
+        r = asset === "usdc" ? await rate.currentUsdc({ forQuote: true }) : await rate.current();
         if (author && !(r.xnoUsd != null && parseUsdNano(r.xnoUsd) > 0n)) throw new NearError("NEAR_FUNDING_UNAVAILABLE", "Creator funding rate is unavailable");
       });
     }
@@ -595,6 +886,7 @@ export function createNearGate({
       if (e.code === "NEAR_FUNDING_BUSY") return errResult("This server is handling too many quote requests right now. Try again shortly. Nothing was quoted or charged.");
       return errResult("Cannot quote right now: the operator's NEAR refund funding is temporarily unavailable. Try again shortly. Nothing was quoted or charged.");
     }
+    finally { nextFundingTurn(); }
   }
 
   /* ---------------- price_noodle with NEAR figures ---------------- */
@@ -641,11 +933,261 @@ export function createNearGate({
 
   const stepUp = (y) => ((y + DUST_STEP_YOCTO - 1n) / DUST_STEP_YOCTO) * DUST_STEP_YOCTO;
 
+  /* ---------------- transfers no quote can use ---------------- */
+
+  /**
+   * Every verified transfer to the merchant that is presented with a payment id
+   * or matched to a quote by its amount either pays one quote or goes back to
+   * its signer. One that cannot pay the quote it was presented for (or was
+   * matched to by its amount) is recorded beside the quotes with an `ns_` id,
+   * together with its replay entry in one write, and refunded in full in the
+   * asset received. A token from any other contract is recorded for the
+   * operator; it is never credited as USDC, and this server cannot send it back.
+   */
+  function strayRecord(q, t, outcome) {
+    const foreign = t.asset === "token";
+    return {
+      id: "ns_" + randomBytes(9).toString("base64url"), stray: true, strayOf: q?.id ?? null,
+      status: "rejected", outcome, createdAt: now(), finishedAt: now(),
+      ...(t.asset === "usdc" ? { asset: "usdc", tokenContract: t.tokenContract } : {}),
+      payTx: t.txHash, payer: t.payer, paidAtBlockMs: t.blockTimeMs,
+      paidYocto: foreign ? null : t.amountYocto.toString(),
+      ...(foreign ? { foreignToken: { contract: t.tokenContract, amount: t.amountYocto.toString() } } : {}),
+      settlement: null, refundId: null, result: null,
+      error: outcome === "duplicate_payment" ? "This transfer arrived for a quote that already had its payment."
+        : "This transfer cannot pay the quote it was meant for.",
+    };
+  }
+
+  async function returnUnusedTransfer(q, t, outcome) {
+    const stray = ledger.recordStray(t.txHash, strayRecord(q, t, outcome));
+    if (!stray) return null;
+    ledger.forgetPresentedPayment(t.txHash);
+    return refundStray(stray, t, outcome);
+  }
+
+  /** Log a recorded unused transfer and refund it in full, unless it is a foreign token. */
+  async function refundStray(stray, t, outcome) {
+    const foreign = t.asset === "token";
+    ev("paid", { paymentId: stray.id, quoteId: stray.strayOf, ok: false, outcome, from: t.payer, hash: t.txHash,
+      ...(foreign ? { tokenContract: t.tokenContract, amountAtomic: t.amountYocto.toString() }
+        : t.asset === "usdc" ? { asset: "USDC", amountAtomic: stray.paidYocto } : { amountYocto: stray.paidYocto }) });
+    if (foreign) {
+      log(`NEAR payment ${stray.strayOf ?? "(none)"}: transaction ${t.txHash} sent a token from ${t.tokenContract}, which this server does not accept or return; recorded for the operator`);
+      return stray;
+    }
+    return withLock(stray.id, async () => {
+      try {
+        const rf = await refundFor(stray, stray.payer, BigInt(stray.paidYocto), outcome);
+        return ledger.updateQuote(stray.id, refundReference(rf));
+      } catch (e) {
+        // The record is durable: the recovery sweep and restarts owe its refund.
+        if (e?.code === "STATE_DURABILITY_UNCERTAIN") throw e;
+        log(`NEAR transfer ${t.txHash}: its refund will be retried (${e?.code || "error"})`);
+        return ledger.getQuote(stray.id);
+      }
+    });
+  }
+
+  /** Until its refund is queued, an unused transfer's refund is still owed by the recovery sweep. */
+  const strayRefundView = (stray) => stray.refundWaived ? { status: "none", txHash: null }
+    : !stray.refundId && !ledger.refundForPayment(stray.id) ? { status: "pending", txHash: null } : refundView(stray);
+
+  /** What happened to a presented transaction that was not used, for the reply. */
+  function unusedResult(q0, stray) {
+    const txHash = stray.payTx;
+    if (stray.foreignToken) {
+      return errResult(`Transaction ${txHash} sent a token from ${stray.foreignToken.contract}, not ${assetOf(q0) === "usdc" ? `the quoted USDC contract ${q0.tokenContract}` : "native NEAR"}. ` +
+        `It cannot pay this quote and this server cannot return that token; the transfer is recorded for the operator. Nothing was charged.`,
+      { unusedPayment: { txHash, status: "recorded", tokenContract: stray.foreignToken.contract, amountAtomic: stray.foreignToken.amount } });
+    }
+    const rv = strayRefundView(stray);
+    const amount = `${amountText(stray, stray.paidYocto)} ${symbol(stray)}`;
+    const why = stray.outcome === "duplicate_payment"
+      ? `payment ${q0.id} already has its payment${q0.payTx && q0.payTx !== txHash ? ` (tx ${q0.payTx})` : ""}`
+      : `it is not the single ${symbol(q0)} transfer of exactly ${amountText(q0, q0.amountYocto)} ${symbol(q0)} this quote asks for`;
+    const refund = rv.status === "sent" ? `was refunded in full to ${stray.payer} (tx ${rv.txHash})`
+      : rv.status === "pending" ? `is being refunded in full to ${stray.payer}; the refund retries automatically`
+      : rv.status === "failed_permanent" ? `could not be refunded automatically; contact the operator with transaction ${txHash}`
+      : `is below the minimum refund, so it was not sent back`;
+    return errResult(`Transaction ${txHash} was not used: ${why}. Its ${amount} ${refund}. Do not send it again.`, {
+      unusedPayment: { txHash, outcome: stray.outcome, ...amountFields(stray, stray.paidYocto), to: stray.payer,
+        refund: { status: rv.status, txHash: rv.txHash, explorerUrl: rv.txHash ? explorerTxUrl(network, rv.txHash) : null } },
+    });
+  }
+
+  const presentedClaim = (q0, t) => ({ paymentId: q0.id, payer: t.payer, amountYocto: t.amountYocto.toString(),
+    asset: t.asset || "near", ...(t.tokenContract ? { tokenContract: t.tokenContract } : {}), blockTimeMs: t.blockTimeMs, at: now() });
+
+  const LEFT_FOR_ITS_QUOTE = "Nothing was consumed. If that quote's holder pays it with their own transfer, or no open quote takes it, " +
+    "it is refunded in full to the account that signed it.";
+  const contestedNote = (state) => !state ? ""
+    : state === "replaced" ? " It had been matched to that payment by its amount only, and that payment's own exact transfer has replaced it: " +
+      "it is refunded in full to the account that signed it."
+    : " It was matched to that payment by its amount only. If that payment's holder pays with their own exact transfer " +
+      "before the run starts, or the run is not started by its deadline, this one is refunded in full to the account that signed it.";
+
+  /**
+   * A verified transfer that `q0` cannot use. A single transfer carrying the
+   * exact amount of another open quote is left for that quote (consuming it
+   * here would let anyone burn a stranger's payment with a free quote). The
+   * presentation is remembered: if the watcher assigns the transfer to that
+   * quote by its amount, the payment is contested and that quote's own exact
+   * payment replaces it (see discoveredCopy). Anything else goes back to its signer.
+   */
+  async function refuseTransfer(q0, t, outcome) {
+    if (t.actions === 1 && t.asset !== "token" && openAmounts(t.asset).has(t.amountYocto.toString())) {
+      ledger.notePresentedPayment(t.txHash, presentedClaim(q0, t));
+      return errResult(`Transaction ${t.txHash} was not used: it carries the exact amount of a different open quote, so it is left for that quote. ` +
+        LEFT_FOR_ITS_QUOTE, { unusedPayment: { txHash: t.txHash, status: "not_consumed" } });
+    }
+    const stray = await returnUnusedTransfer(q0, t, outcome);
+    if (stray) return unusedResult(q0, stray);
+    const owner = ledger.consumedBy(t.txHash);
+    return owner?.startsWith("ns_") && ledger.getQuote(owner) ? unusedResult(q0, ledger.getQuote(owner))
+      : errResult(`Transaction ${t.txHash} was not used: it was already used for another payment.`, { unusedPayment: { txHash: t.txHash, status: "used" } });
+  }
+
+  /**
+   * Someone presented, for payment `presenterId`, a transfer that already pays
+   * another quote that the watcher matched by amount alone. Anyone can present
+   * any transfer they see on chain, so this cannot take the payment away; it
+   * marks it contested, so that quote's own exact payment, presented or seen by
+   * the watcher, replaces it before the run (see discoveredCopy). A copy the
+   * watcher already holds for that quote replaces it now.
+   */
+  async function contest(ownerId, presenterId, txHash) {
+    let owner = ownerId && !ownerId.startsWith("ns_") ? ledger.getQuote(ownerId) : null;
+    if (owner?.status !== "paid" || !owner.matchedByAmount || owner.payTx !== txHash || overdue(owner)) return false;
+    if (!owner.contestedBy) owner = ledger.updateQuote(owner.id, { contestedBy: presenterId });
+    const copy = ledger.presentedPayments().find((c) => c.seen && c.paymentId === owner.id && c.blockTimeMs <= owner.expiresAt);
+    if (copy && await swapPayment(owner, claimedTransfer(copy), true)) return "replaced";
+    return "contested";
+  }
+
+  const claimedTransfer = (claim) => ({ txHash: claim.txHash, payer: claim.payer, asset: claim.asset,
+    ...(claim.tokenContract && { tokenContract: claim.tokenContract }), amountYocto: BigInt(claim.amountYocto), blockTimeMs: claim.blockTimeMs });
+
+  /**
+   * A transaction presented with a quote that already has its payment can
+   * never pay it. Say so, and return it to its signer if it is a verified
+   * transfer to the merchant. Null when nothing else was presented.
+   */
+  async function presentedExtra(q0, tx, sender) {
+    if (!q0.payTx || typeof tx !== "string" || typeof sender !== "string" || tx.trim() === q0.payTx) return null;
+    const txHash = tx.trim(), senderId = sender.trim();
+    try { base58Decode(txHash, 32); } catch { return null; }
+    if (!isNearAccountId(senderId)) return null;
+    const not = (why, status) => errResult(`Transaction ${txHash} was not used: payment ${q0.id} already has its payment (tx ${q0.payTx}). ${why}`,
+      { unusedPayment: { txHash, status } });
+    const owner = ledger.consumedBy(txHash);
+    if (owner) {
+      return owner.startsWith("ns_") && ledger.getQuote(owner) ? unusedResult(q0, ledger.getQuote(owner))
+        : not(`That transaction was already used for another payment.${owner !== q0.id ? contestedNote(await contest(owner, q0.id, txHash)) : ""}`, "used");
+    }
+    let t;
+    try {
+      t = await readMerchantDeposit({ rpc, txHash, senderId, merchantId, usdcToken, ...(txTimeoutMs ? { txTimeoutMs } : {}) });
+    } catch (e) {
+      if (!(e instanceof NearError)) throw e;
+      return not(`It could not be read as a final transfer to ${merchantId} (${e.code}). Nothing was consumed; present it again once it is final to have it refunded.`, "unchecked");
+    }
+    if (t.blockTimeMs < q0.createdAt - skewMs) return not("It is also older than this quote. Nothing was consumed.", "not_consumed");
+    // While it was read, the watcher may have made this very transfer the quote's payment.
+    const paysIt = () => ledger.consumedBy(txHash) === q0.id;
+    if (paysIt()) return null;
+    q0 = ledger.getQuote(q0.id) ?? q0;
+    if (q0.status === "paid" && q0.matchedByAmount && !overdue(q0) && t.actions === 1 && t.asset === assetOf(q0)
+      && (t.asset !== "usdc" || t.tokenContract === q0.tokenContract)
+      && t.amountYocto.toString() === q0.amountYocto && t.blockTimeMs <= q0.expiresAt) {
+      const replaced = await replaceMatchedPayment(q0, t);
+      if (replaced) return replaced;
+      if (paysIt()) return null;
+    }
+    return refuseTransfer(q0, t, "duplicate_payment");
+  }
+
+  /**
+   * The watcher matched a transfer to this quote by its amount alone; nobody
+   * named this payment id for it. Before the run starts, the holder of the
+   * payment id presents their own exact payment: that one pays, and the
+   * matched transfer (for example someone else's mistyped amount) goes back
+   * to its signer in full. Only the payment-id holder can do this by
+   * presenting; the watcher does it only for a contested payment (discoveredCopy).
+   */
+  async function replaceMatchedPayment(q0, t) {
+    const swapped = await swapPayment(q0, t, false);
+    if (!swapped) return null;
+    const { old, stray } = swapped;
+    const rv = strayRefundView(stray);
+    return { content: [{ type: "text", text: `Transaction ${t.txHash} pays this quote. Transaction ${old.txHash}, which had been matched to it by amount only, ` +
+      `is ${rv.status === "sent" ? "refunded" : "being refunded"} in full to ${old.payer}.` }],
+    structuredContent: { replacedPayment: { txHash: old.txHash, to: old.payer, refund: { status: rv.status, txHash: rv.txHash } } } };
+  }
+
+  /**
+   * One atomic ledger write moves a paid, not yet running quote from its
+   * amount-matched payment to `t`, and records the old transfer as unused,
+   * owed back to its signer; then that refund is sent. Null if the quote
+   * changed meanwhile (it started running, or another swap won).
+   */
+  async function swapPayment(q0, t, matchedByAmount) {
+    // The caller decided on this payment; if it changed since, nothing is swapped.
+    if (ledger.getQuote(q0.id)?.payTx !== q0.payTx) return null;
+    q0 = ledger.getQuote(q0.id);
+    const old = { txHash: q0.payTx, payer: q0.payer, asset: assetOf(q0), ...(q0.tokenContract && { tokenContract: q0.tokenContract }),
+      amountYocto: BigInt(q0.paidYocto), blockTimeMs: q0.paidAtBlockMs };
+    const record = { ...strayRecord(q0.contestedBy ? { id: q0.contestedBy } : q0, old, "unmatched_payment"),
+      error: q0.contestedBy ? "This transfer was presented for another quote, and the quote whose amount it carries received its own payment."
+        : "This transfer was matched to a quote by its amount, and that quote's holder paid it with their own transfer." };
+    const done = ledger.replacePayment(q0.id, q0.payTx, t.txHash, {
+      payer: t.payer, paidYocto: t.amountYocto.toString(), paidAtBlockMs: t.blockTimeMs, matchedByAmount, contestedBy: null,
+    }, record);
+    if (!done) return null;
+    ledger.forgetPresentedPayment(t.txHash);
+    ledger.forgetPresentedPayment(old.txHash);
+    ev("paid", { paymentId: q0.id, tool: q0.tool, ok: true, from: t.payer, hash: t.txHash, replacesTx: old.txHash,
+      ...amountFields(q0, done.quote.paidYocto) });
+    log(`NEAR payment ${q0.id}: paid by ${matchedByAmount ? "its own exact transfer" : "presented transaction"} ${t.txHash}; returning ${old.txHash}, ` +
+      `${q0.contestedBy ? "presented for another quote" : "matched by amount only"}`);
+    return { old, stray: await refundStray(done.stray, old, "unmatched_payment") };
+  }
+
+  /** A paid quote waits for its bound call until this time; then the whole deposit goes back. */
+  const runDeadline = (q) => Number.isSafeInteger(q.runBy) ? q.runBy : q.expiresAt + paidRunWindowMs;
+  const overdue = (q) => q.status === "paid" && !q.stray && now() > runDeadline(q);
+
+  /** Under the payment's lock: never run a paid quote after its deadline; refund the whole deposit. */
+  async function abandon(q) {
+    const deadline = new Date(runDeadline(q)).toISOString();
+    q = ledger.updateQuote(q.id, { status: "failed", outcome: "abandoned", finishedAt: now(),
+      error: `The paid workflow was not started by ${deadline}, so it did not run and nothing was charged. The whole deposit is refunded. Request a new quote to run it.` });
+    log(`NEAR payment ${q.id}: not started by its run deadline; refunding the whole deposit, never running it`);
+    const rf = await refundFor(q, q.payer, BigInt(q.paidYocto), "abandoned");
+    return ledger.updateQuote(q.id, refundReference(rf));
+  }
+
   /* ---------------- pay → run → settle ---------------- */
 
-  async function acceptPayment(q0, tx, sender, ctx = null, { receiptDiscovered = false, verifiedTransfer = null } = {}) {
+  async function acceptPayment(q0, tx, sender, ctx = null, { receiptDiscovered = false, verifiedTransfer = null, contestedBy = null } = {}) {
     ledger.assertDurable();
+    if (overdue(q0)) {
+      await abandon(q0);
+      return null;
+    }
     if (q0.status === "paid" || q0.status === "running" || FINAL.has(q0.status)) return null;
+    if (tx == null && sender == null) {
+      // Resuming with only _payment_id is the wallet-page flow. Before the
+      // transfer is seen that is a retryable state, not a malformed call.
+      const view = paymentView(q0.id);
+      if (view.status !== "pending") return errResult(view.next, { payment: view });
+      const monitor = publicBase ? ` Keep monitoring ${publicBase}/near/watch/${q0.id} (or poll ${publicBase}/near/status/${q0.id}?wait=1) until it reports status paid,`
+        : " Keep monitoring this payment until it reports status paid,";
+      return errResult(`Payment ${q0.id} has not been seen yet; nothing was charged. This call returns the result once the deposit is paid and does not wait for payment.` +
+        `${monitor} then call again with the same arguments plus _payment_id. If you paid from your own wallet, add _payment_tx and _payment_sender.`,
+      { payment: { ...view, retryable: true,
+        ...(publicBase && { watchUrl: `${publicBase}/near/watch/${q0.id}`, statusUrl: `${publicBase}/near/status/${q0.id}` }) } });
+    }
     if (typeof tx !== "string" || !tx.trim() || typeof sender !== "string" || !sender.trim()) {
       throw new GraphArgsError("the paying call needs _payment_tx (your transfer's transaction hash) and _payment_sender (the account you paid from) together with _payment_id");
     }
@@ -654,8 +1196,10 @@ export function createNearGate({
     if (!isNearAccountId(senderId)) throw new GraphArgsError("_payment_sender must be a network account id, e.g. alice.testnet");
 
     const consumed = ledger.consumedBy(txHash);
+    if (consumed?.startsWith("ns_") && ledger.getQuote(consumed)) return unusedResult(q0, ledger.getQuote(consumed));
     if (consumed && consumed !== q0.id) {
-      return errResult("This transaction was already used for another payment. Send a new transfer for this quote, or ask for a new quote.");
+      return errResult("This transaction was already used for another payment. Send a new transfer for this quote, or ask for a new quote." +
+        contestedNote(await contest(consumed, q0.id, txHash)));
     }
     if (ledger.hasUnattachedPayment(q0.id) && consumed !== q0.id) {
       return errResult("A transfer is already recorded for this quote. Confirm that original transaction or contact the operator. Do not pay again.");
@@ -676,6 +1220,15 @@ export function createNearGate({
         tokenContract, ...(txTimeoutMs ? { txTimeoutMs } : {}) });
     } catch (e) {
       if (!(e instanceof NearError)) throw e;
+      if (!verifiedTransfer && ["NOT_A_SINGLE_TRANSFER", "WRONG_RECEIVER"].includes(e.code)) {
+        // Money that reached the merchant in a form this quote cannot take
+        // (another asset, a look-alike token, several actions) is not kept.
+        let unused = null;
+        try {
+          unused = await readMerchantDeposit({ rpc, txHash, senderId, merchantId, usdcToken, ...(txTimeoutMs ? { txTimeoutMs } : {}) });
+        } catch (e2) { if (!(e2 instanceof NearError)) throw e2; }
+        if (unused && unused.blockTimeMs >= q0.createdAt - skewMs) return refuseTransfer(q0, unused, "unmatched_payment");
+      }
       const why = {
         TX_NOT_FOUND: `Transaction ${txHash} was not found as final on ${network}. If you just sent it, wait 3 seconds and call again (finality takes about 2-3 s; retry for up to 30 s). If it still fails, check that _payment_tx is the hash your wallet printed, that _payment_sender is the account that signed it, and that you paid on ${network}. Nothing was consumed.`,
         TX_NOT_FINAL: `Transaction ${txHash} is not final on ${network} yet — wait a few seconds and call again. Nothing was consumed.`,
@@ -697,8 +1250,12 @@ export function createNearGate({
       // The transfer carries the exact amount of ANOTHER open quote: it belongs to
       // that quote's payer. Consuming it here would let anyone who sees a payment
       // on chain burn it against a free quote of their own, so it is left untouched.
+      // Remember who presented it: if the watcher assigns it to that other quote by
+      // its amount, that payment is contested and gives way to the quote's own exact
+      // payment; it is refunded once no open quote can take it.
+      if (!verifiedTransfer) ledger.notePresentedPayment(txHash, presentedClaim(q0, { ...t, asset: assetOf(q0) }));
       return errResult(`Transaction ${txHash} sent ${amountText(q0, t.amountYocto)} ${symbol(q0)}, the exact amount of a different quote, ` +
-        `so it was not used for this one (which asks for ${amountText(q0, q0.amountYocto)} ${symbol(q0)}). Nothing was consumed.`);
+        `so it was not used for this one (which asks for ${amountText(q0, q0.amountYocto)} ${symbol(q0)}). ${LEFT_FOR_ITS_QUOTE}`);
     }
 
     const reject = wrongAmount ? "wrong_amount" : t.blockTimeMs > q0.expiresAt ? "late_payment" : null;
@@ -707,7 +1264,8 @@ export function createNearGate({
       status: "rejected", outcome: reject, finishedAt: now(),
       error: wrongAmount ? `The quote asked for exactly ${amountText(q0, q0.amountYocto)} ${symbol(q0)}.`
         : `The quote expired at ${new Date(q0.expiresAt).toISOString()}.`,
-    } : { status: "paid" };
+    } : { status: "paid", runBy: Math.max(now(), q0.expiresAt) + paidRunWindowMs,
+      ...(verifiedTransfer && { matchedByAmount: true, ...(contestedBy && { contestedBy }) }) };
     const q = ledger.recordPayment(q0.id, txHash, { ...paidFields, ...outcome });
     if (!q) {
       if (!ledger.getQuote(q0.id)) {
@@ -715,6 +1273,7 @@ export function createNearGate({
       }
       return errResult("This transaction was already used for another payment. Send a new transfer for this quote, or ask for a new quote.");
     }
+    ledger.forgetPresentedPayment(txHash);
     if (reject) {
       ev("paid", { paymentId: q.id, tool: q.tool, ok: false, outcome: reject, from: t.payer, amountYocto: paidFields.paidYocto, hash: txHash });
       const rf = await refundFor(q, t.payer, t.amountYocto, reject);
@@ -728,7 +1287,7 @@ export function createNearGate({
   function paymentView(id) {
     ledger.assertDurable();
     const q = ledger.getQuote(id);
-    if (!q) return null;
+    if (!q || q.stray) return null;
     const status = q.status === "pending" && now() > q.expiresAt ? "expired" : q.status;
     const paid = status === "paid" || status === "running" || status === "settled";
     const checkingPayment = status === "expired" && !q.payTx
@@ -738,12 +1297,14 @@ export function createNearGate({
       ? "The quote expired while the watcher was checking for payments. Keep monitoring this quote or confirm the original transfer if you already paid."
       : "If you already paid, confirm the original transaction on this quote. Otherwise ask for a fresh quote.";
     else if (status === "pending") next = "Pay this deposit in your wallet; keep monitoring until payment is confirmed.";
-    else if (paid) next = `Payment confirmed. Call ${q.resumeTool || q.tool} now with the original arguments plus _payment_id: "${q.id}" to receive the result. Do not pay again.`;
+    else if (paid) next = `Payment confirmed. Call ${q.resumeTool || q.tool} now with the original arguments plus _payment_id: "${q.id}" to receive the result. Do not pay again.` +
+      (status === "paid" ? ` If it is not started by ${new Date(runDeadline(q)).toISOString()}, the whole deposit is refunded automatically.` : "");
     const workflow = q.workflow ?? workflows.get(id);
     return {
       paymentId: q.id, tool: q.resumeTool || q.tool, network, payTo: merchantId,
       ...(assetOf(q) === "usdc" ? amountFields(q, q.amountYocto) : { amountYocto: q.amountYocto, amountNear: formatYoctoAsNear(BigInt(q.amountYocto)) }),
       depositUsd: q.depositUsd, expiresAt: new Date(q.expiresAt).toISOString(), status,
+      ...(status === "paid" && { runBy: new Date(runDeadline(q)).toISOString() }),
       done: status !== "pending" && !checkingPayment,
       ...(checkingPayment && { checkingPayment: true }),
       ...(workflow && { workflow }),
@@ -757,12 +1318,15 @@ export function createNearGate({
   async function confirmPayment(id, tx, sender) {
     return withLock(id, async () => {
       const q = ledger.getQuote(id);
-      if (!q) return { error: "Unknown payment id. Ask your agent for a fresh quote." };
+      if (!q || q.stray) return { error: "Unknown payment id. Ask your agent for a fresh quote." };
       try {
-        const refused = await acceptPayment(q, tx, sender);
+        // A second transaction for a quote that already has its payment is not used; say so.
+        const unused = await presentedExtra(q, tx, sender);
+        const refused = unused ?? await acceptPayment(q, tx, sender);
         const view = paymentView(id);
         return refused?.isError
-          ? { ...view, error: refused.content.map((c) => c.text || "").join("\n") }
+          ? { ...view, error: refused.content.map((c) => c.text || "").join("\n"),
+            ...(refused.structuredContent?.unusedPayment && { unusedPayment: refused.structuredContent.unusedPayment }) }
           : view;
       } catch (e) {
         if (e instanceof GraphArgsError) return { ...paymentView(id), error: e.message };
@@ -774,19 +1338,46 @@ export function createNearGate({
   function pendingQuotes() {
     const t = now();
     const coverage = ledger.paymentWatchCoverage();
-    return ledger.quotes().filter(q => holdsNearQuoteAmount(q, t, expiredRetainMs, coverage) || ledger.hasUnattachedPayment(q.id));
+    return ledger.quotes().filter(q => holdsNearQuoteAmount(q, t, expiredRetainMs, coverage) || ledger.hasUnattachedPayment(q.id)
+      || watchesDuplicates(q, t));
   }
 
-  async function confirmDiscoveredPayment(id, txHash, senderId, verifiedTransfer = null) {
+  async function confirmDiscoveredPayment(id, txHash, senderId, verifiedTransfer = null, contestedBy = null) {
     return withLock(id, async () => {
       const q = ledger.getQuote(id);
       // Reuse a FINAL proof only after this private watcher has found the
       // matching quote. An older unattached claim still needs that proof.
-      const result = q && await acceptPayment(q, txHash, senderId, null, { receiptDiscovered: true, verifiedTransfer });
-      if (!q || (result?.isError && !ledger.getQuote(id)?.payTx)) {
+      const result = q && await acceptPayment(q, txHash, senderId, null, { receiptDiscovered: true, verifiedTransfer, contestedBy });
+      const current = ledger.getQuote(id);
+      // While this waited for the lock, another call recorded a different
+      // payment for the quote. This transfer is then a second copy: never dropped.
+      if (verifiedTransfer && current?.payTx && current.payTx !== txHash && !ledger.consumedBy(txHash)) {
+        await discoveredCopy(current, { ...verifiedTransfer, asset: verifiedTransfer.asset || "near", actions: 1 }, contestedBy);
+        return;
+      }
+      if (!q || (result?.isError && !current?.payTx)) {
         throw new NearError("WATCH_CONFIRM_FAILED", "The discovered payment could not yet be confirmed");
       }
     });
+  }
+
+  /**
+   * The watcher found another exact transfer for a quote that already has its
+   * payment. It is never dropped. While that quote waits for its run and its
+   * payment was matched by amount alone, the transfer may be the holder's own:
+   * it replaces a payment someone presented for another quote (contested), and
+   * otherwise waits, recorded, until the run starts (the recovery sweep then
+   * returns it). Everything else goes back to its signer in full. Each step is
+   * atomic on the hashes, so no lock on that quote (whose run may be in
+   * progress) is needed and the watcher never waits for a run.
+   */
+  async function discoveredCopy(paid, t, contestedBy) {
+    if (!contestedBy && paid.status === "paid" && paid.matchedByAmount && !overdue(paid)) {
+      if (paid.contestedBy && t.blockTimeMs <= paid.expiresAt && await swapPayment(paid, t, true)) return;
+      if (ledger.notePresentedPayment(t.txHash, { ...presentedClaim(paid, t), seen: true }) || ledger.presentedPayment(t.txHash)) return;
+    }
+    // Presented for another quote, so it cannot be this quote's own payment.
+    await returnUnusedTransfer(contestedBy ? { id: contestedBy } : paid, t, contestedBy ? "unmatched_payment" : "duplicate_payment");
   }
 
   /** Discovered receipts are only hints: verify FINAL, then match an exact quote. */
@@ -802,21 +1393,54 @@ export function createNearGate({
         ...(txTimeoutMs ? { txTimeoutMs } : {}) });
     } catch (e) {
       if (["NOT_A_SINGLE_TRANSFER", "WRONG_RECEIVER"].includes(e.code)) {
-        if (!usdcToken || !pendingQuotes().some((q) => q.asset === "usdc")) return;
-        try {
-          transfer = await readPaymentTransfer({ rpc, txHash, senderId, merchantId, tokenContract: usdcToken,
-            receiptDiscovered: true, ...(txTimeoutMs ? { txTimeoutMs } : {}) });
-        }
-        catch (ftError) {
-          if (["NOT_A_SINGLE_TRANSFER", "WRONG_RECEIVER", "TX_FAILED"].includes(ftError.code)) return;
-          throw ftError;
+        if (usdcToken && pendingQuotes().some((q) => q.asset === "usdc")) {
+          try {
+            transfer = await readPaymentTransfer({ rpc, txHash, senderId, merchantId, tokenContract: usdcToken,
+              receiptDiscovered: true, ...(txTimeoutMs ? { txTimeoutMs } : {}) });
+          }
+          catch (ftError) {
+            if (ftError.code === "TX_FAILED") return;
+            if (!["NOT_A_SINGLE_TRANSFER", "WRONG_RECEIVER"].includes(ftError.code)) throw ftError;
+          }
         }
       } else if (e.code === "TX_FAILED") return;
       else throw e;
     }
-    const q = pendingQuotes().find((q) => assetOf(q) === (transfer.asset || "near") && q.amountYocto === transfer.amountYocto.toString()
-      && transfer.blockTimeMs >= q.createdAt && transfer.blockTimeMs <= q.expiresAt + expiredRetainMs);
-    if (q && !ledger.hasUnattachedPayment(q.id)) await confirmDiscoveredPayment(q.id, txHash, senderId, transfer);
+    if (!transfer) return observeBatch(txHash, senderId);
+    const asset = transfer.asset || "near";
+    const matches = pendingQuotes().filter((q) => assetOf(q) === asset && q.amountYocto === transfer.amountYocto.toString()
+      && transfer.blockTimeMs >= q.createdAt && transfer.blockTimeMs <= watchedUntil(q));
+    const q = matches.find((m) => !m.payTx);
+    // Someone presented this transfer with another payment id. Anyone can do
+    // that with any transfer they see on chain, so it does not keep the
+    // transfer from the quote whose exact amount it carries (that would let
+    // anyone block an honest wallet payment for free). The payment is only
+    // marked contested, and that quote's own exact payment replaces it.
+    const presented = ledger.presentedPayment(txHash);
+    const contestedBy = presented && !presented.seen && presented.paymentId !== q?.id ? presented.paymentId : null;
+    if (q) {
+      if (!ledger.hasUnattachedPayment(q.id)) await confirmDiscoveredPayment(q.id, txHash, senderId, transfer, contestedBy);
+      return;
+    }
+    // A second copy of the exact amount of a quote that already has its payment.
+    const paid = matches.find((m) => m.payTx !== txHash);
+    if (paid) await discoveredCopy(paid, { ...transfer, asset, actions: 1 }, contestedBy);
+  }
+
+  /** Several native transfers that add up to a quote's exact amount were meant for it: return them. */
+  async function observeBatch(txHash, senderId) {
+    let t;
+    try {
+      t = await readMerchantDeposit({ rpc, txHash, senderId, merchantId, usdcToken, receiptDiscovered: true,
+        ...(txTimeoutMs ? { txTimeoutMs } : {}) });
+    } catch (e) {
+      if (["NOT_A_SINGLE_TRANSFER", "WRONG_RECEIVER", "TX_FAILED"].includes(e.code)) return;
+      throw e;
+    }
+    if (t.actions === 1 || t.asset === "token") return;
+    const q = pendingQuotes().find((q) => assetOf(q) === t.asset && q.amountYocto === t.amountYocto.toString()
+      && t.blockTimeMs >= q.createdAt && t.blockTimeMs <= watchedUntil(q));
+    if (q) await returnUnusedTransfer(q, t, "unmatched_payment");
   }
 
   function waitForPayment(id, timeoutMs = 25_000, { signal, previous } = {}) {
@@ -844,15 +1468,23 @@ export function createNearGate({
     });
   }
 
-  async function pay(registry, { name, args, argsHash, paymentId, tx, sender, ctx, tool }) {
+  async function pay(registry, { name, args, paymentId, tx, sender, ctx, tool }) {
     const q0 = ledger.getQuote(paymentId);
-    if (!q0) return errResult(`Unknown or expired payment id "${paymentId}" — call again without _payment_id and explicitly select your intended payment asset for a fresh quote.`);
-    if (q0.tool !== name || q0.argsHash !== argsHash) {
+    if (!q0 || q0.stray) return errResult(`Unknown or expired payment id "${paymentId}" — call again without _payment_id and explicitly select your intended payment asset for a fresh quote.`);
+    if (q0.tool !== name || !argsMatch(q0.argsHash, name, args)) {
       return errResult(`payment ${q0.id} was issued for a different call (tool/arguments changed) — ` +
         `call again without _payment_id and with _pay_with: "${assetOf(q0)}" to get a quote for these arguments.`);
     }
+    // A second transaction for a quote that already has its payment is never
+    // used for it. Answer for the quote as usual and say what became of it.
+    const unused = await presentedExtra(q0, tx, sender);
+    if (unused) return withNotice(await pay(registry, { name, args, paymentId, ctx, tool }), unused);
     if (FINAL.has(q0.status)) return replay(q0);
     if (q0.status === "running") {
+      // Under this payment's lock no other call is running it, so a recorded
+      // settlement only lost its last steps to an error: finish them now
+      // instead of waiting for a restart. Never runs the workflow again.
+      if (q0.settlement) return completeSettlement(q0);
       return errResult(`payment ${q0.id} is still being processed — call again in a moment with the same arguments.`);
     }
     if (!tx && !sender && now() > q0.expiresAt) {
@@ -872,9 +1504,35 @@ export function createNearGate({
       if (q.savedWorkflowKey != null && q.savedWorkflowKey !== tool?.costKey) {
         throw new NearError("QUOTED_WORKFLOW_CHANGED", "The saved workflow changed after this quote.");
       }
-      prepared = await prepare(registry, name, args, tool);
+      // Run only the graph this quote priced, whoever pays the model provider:
+      // the presented call, bound again with what the quote's binding
+      // wrote in, must give the same bound graph, or nothing runs and the whole
+      // deposit is refunded. When it does, the quote is honoured at its quoted
+      // terms even if catalog prices moved since, whatever the rise: the caller
+      // is charged as usual (actual cost + 20%, never more than the deposit),
+      // and the rise is the operator's to absorb. So the server's deposit cap is
+      // not applied again (prepare `paid`): it bounds what a new quote may ask
+      // for, and a new quote for this graph is held to it. On a wallet-funded
+      // server the Nano wallet funds the run up to the deposit a quote for it
+      // would hold today when that is more than the quote's (the reservation
+      // still has to fit the wallet after every customer obligation). Nothing
+      // runs only when the graph differs, or when a model it uses can no longer
+      // be priced at all (prepare still refuses that: the run would be refused
+      // request by request). A quote stored before boundGraphHash existed is
+      // bound only by a 64-bit argument hash, so it runs only if it needs no
+      // larger deposit than it paid.
+      const bound = q.boundGraphHash != null;
+      prepared = await prepare(registry, name, args, tool, bound ? q.catalogDefaults : null, { paid: true });
+      if (bound && hashArgs(RUN_NOODLE, prepared.run.arguments) !== q.boundGraphHash) {
+        throw new NearError("QUOTED_GRAPH_CHANGED", "The priced call differs from the quoted one.");
+      }
+      if (!bound && aboveQuoted(prepared.pricing.depositUsd, q.depositUsd)) {
+        throw new NearError("QUOTE_BUDGET_EXCEEDED", "The current model estimate needs a larger deposit than this quote's.");
+      }
       if (fundRun && (providerUsesWallet || q.author)) {
-        budget = nearRunFundingBudget(q, { providerUsesWallet });
+        const repriced = bound && providerUsesWallet && aboveQuoted(prepared.pricing.depositUsd, q.depositUsd)
+          ? exactUsd(prepared.pricing.depositUsd) : null;
+        budget = nearRunFundingBudget(q, { providerUsesWallet, ...(repriced ? { budgetUsd: repriced } : {}) });
         if (providerUsesWallet && parseUsdNano(prepared.pricing.estimatedCostUsd, { roundUp: true }) > parseUsdNano(budget.maxUsd)) {
           throw new FundingError("QUOTE_BUDGET_EXCEEDED", "The current model estimate exceeds the budget of this quote.");
         }
@@ -894,6 +1552,8 @@ export function createNearGate({
         const result = await registry.callTool(prepared.run, {
           ...ctx,
           xnoUsd: q.rate?.xnoUsd,
+          // Every provider request must fit what this graph was priced for (guardPricedRequests).
+          pricedRequests: prepared.pricing.requestLimits || [],
           workflow(state) { workflows.set(q.id, state); changed(q.id); ctx?.workflow?.(state); },
         });
         if (result.textOutput) {
@@ -911,22 +1571,45 @@ export function createNearGate({
       res = await withHostedRun(() => budget ? fundRun(budget, execute) : execute(), executionLimit);
     } catch (e) {
       const msg = String((e && e.message) || e);
-      let error = "The run did not complete. Provider costs already incurred are the operator's, not yours; you can try again with a new quote.";
+      // A call refused while it was being prepared (for example a quote from
+      // before this server's rules changed) never reached a model.
+      let error = prepError
+        ? "The run did not start, so no model work was done. The full deposit is being returned. Request a new quote to try again."
+        : "The run did not complete. Provider costs already incurred are the operator's, not yours; you can try again with a new quote.";
       if (prepError?.code === "QUOTE_BUDGET_EXCEEDED") {
         error = "The current model estimate exceeds this quote's budget. No model work started. The full deposit is being returned. Request a new quote to try again.";
       } else if (prepError?.code === "QUOTED_WORKFLOW_CHANGED") {
         error = "The saved workflow changed after this quote. The full deposit is being returned.";
+      } else if (prepError?.code === "QUOTED_GRAPH_CHANGED") {
+        error = "The workflow these arguments price to now is not the workflow this quote priced. No model work started. The full deposit is being returned. Request a new quote to try again.";
       } else if (q.status === "paid" && budget?.maxRaw === 0n && e?.code === "FUNDING_INSUFFICIENT") {
         error = "The shared Nano wallet cannot cover the creator payout. No model work started. The full deposit is being returned.";
+      } else if (q.status === "paid" && e?.code === "FUNDING_INSUFFICIENT") {
+        // The reservation was refused before execute() ran: no model was called.
+        error = "The shared Nano wallet that pays the model provider cannot fund this run right now. No model work started. The full deposit is being returned. Try again later with a new quote.";
       } else if (e?.code === "RESULT_WRITE_FAILED") {
         error = "The result could not be saved. The full deposit is being returned.";
       }
+      // The library words a provider-payment failure for the paying wallet's
+      // owner ("may already have sent a transfer… check <status URL> before
+      // paying again"). That wallet is the operator's: tell the payer what it
+      // means for them (a payment that never went through, or a step the
+      // provider failed after it was paid), and keep the provider's payment
+      // ids in the operator log.
+      const providerPayment = prepError ? null : providerPaymentFailure(e);
+      if (providerPayment) {
+        error = providerPayment.error;
+        log(`NEAR payment ${q.id}: ${providerPayment.operatorNote}`);
+      }
       // Persist the failure before the refund goes out, so a restart never re-runs it.
+      // A call refused while it was being prepared, or before its run started (a funding
+      // reservation refused), is marked notStarted: no model ran, so its receipt says none was paid.
+      const notStarted = Boolean(prepError) || q.status === "paid";
       q = ledger.updateQuote(q.id, {
-        status: "failed", outcome: "run_failed", error, finishedAt: now(), ...finishedWorkflow(q.id),
+        status: "failed", outcome: "run_failed", error, finishedAt: now(), ...finishedWorkflow(q.id), ...(notStarted ? { notStarted: true } : {}),
       });
       workflows.delete(q.id);
-      results.set(q.id, { details: `Details: ${msg}` });
+      results.set(q.id, { details: `Details: ${providerPayment ? providerPayment.details : msg}` });
       const rf = await refundFor(q, q.payer, BigInt(q.paidYocto), "run_failed");
       q = ledger.updateQuote(q.id, refundReference(rf));
       return replay(q);
@@ -945,12 +1628,15 @@ export function createNearGate({
     }
     const s = settleYocto({
       depositYocto: BigInt(q.paidYocto),
+      // The quoted deposit caps the charge; the unique dust on top of it comes back.
+      capYocto: quotedDepositYocto(q),
       costUsd: settleUsd,
       rate: { usdNano: BigInt(q.rate.usdNano), yocto: BigInt(q.rate.yocto) },
       ...(assetOf(q) === "usdc" ? { minRefundYocto: 1n } : {}),
     });
     const costUsd = s.known ? knownUsd(settleUsd) : null;
-    const authorRaw = q.author ? authorPayoutRaw(s, q.rate, parseUsdNano(q.rate.xnoUsd)) : 0n;
+    // The author gets the service fee collected; change too small to refund is neither cost nor fee.
+    const authorRaw = q.author ? authorPayoutRaw({ ...s, chargedYocto: s.chargedYocto - s.foldedYocto }, q.rate, parseUsdNano(q.rate.xnoUsd)) : 0n;
     // Record the durable result reference and terminal graph with the money
     // outcome, before sending the refund. Media-only links use the legacy field.
     const persisted = res.textOutput ? null : { content: (body.content || []).filter((c) => c && c.type === "text") };
@@ -963,15 +1649,18 @@ export function createNearGate({
         modelPayment,
         billedAs, reportedUsd: reportedUsd ?? null,
         costYocto: s.costYocto.toString(), feeYocto: s.feeYocto.toString(),
-        chargedYocto: s.chargedYocto.toString(), refundYocto: s.refundYocto.toString(),
+        chargedYocto: s.chargedYocto.toString(), refundYocto: s.refundYocto.toString(), foldedYocto: s.foldedYocto.toString(),
         ...(authorRaw > 0n ? { authorPayout: { to: q.author, amountRaw: authorRaw.toString() } } : {}),
       },
     });
     workflows.delete(q.id);
-    ensureAuthorPayout(q);
     if (!resultRef || body.content.some(part => part?.type !== "text")) results.set(q.id, body);
-    const rf = await refunder.refund({ paymentId: q.id, to: q.payer, amountYocto: s.refundYocto, reason: "change", ...refundAsset(q) });
-    q = ledger.updateQuote(q.id, { status: "settled", outcome: "succeeded", ...refundReference(rf), finishedAt: q.finishedAt ?? now() });
+    let rf;
+    try {
+      ({ q, rf } = await finishSettlement(q));
+    } catch (e) {
+      return settlementPending(q, e);
+    }
     ev("change", {
       paymentId: q.id, tool: name, to: q.payer, costUsd,
       chargedYocto: s.chargedYocto.toString(), refundYocto: s.refundYocto.toString(), status: rf.status, hash: rf.txHash || null,
@@ -980,7 +1669,105 @@ export function createNearGate({
     return withReceipt(q, body);
   }
 
+  /** The creator payout intent, the change refund and the settled status, after a recorded settlement. */
+  async function finishSettlement(q) {
+    ensureAuthorPayout(q);
+    const rf = await refunder.refund({ paymentId: q.id, to: q.payer, amountYocto: BigInt(q.settlement.refundYocto), reason: "change", ...refundAsset(q) });
+    return { q: ledger.updateQuote(q.id, { status: "settled", outcome: "succeeded", ...refundReference(rf), finishedAt: q.finishedAt ?? now() }), rf };
+  }
+
+  /** A recorded settlement whose last steps an error interrupted, finished in this process. */
+  async function completeSettlement(q) {
+    let rf;
+    try {
+      ({ q, rf } = await finishSettlement(q));
+    } catch (e) {
+      return settlementPending(q, e);
+    }
+    ev("change", { paymentId: q.id, tool: q.tool, to: q.payer, costUsd: q.settlement.costUsd,
+      chargedYocto: q.settlement.chargedYocto, refundYocto: q.settlement.refundYocto, status: rf.status, hash: rf.txHash || null,
+      ...accounting(q) });
+    log(`NEAR payment ${q.id}: settled after an interrupted settlement`);
+    return replay(q);
+  }
+
+  /**
+   * The run finished and its charge is recorded; only the payout intent, the
+   * change refund or the final status is missing. The next paying call or the
+   * recovery sweep finishes it in this process. A ledger that can no longer be
+   * written pauses checkout instead.
+   */
+  function settlementPending(q, e) {
+    if (e?.code === "STATE_DURABILITY_UNCERTAIN") throw e;
+    log(`NEAR payment ${q.id}: settled run is waiting for its last steps (${e?.code || "error"}); retrying in this process`);
+    return errResult(`Your run finished and its charge is recorded. The refund of the unused deposit is being finalized: call again with the same arguments and _payment_id to receive the result and receipt. Do not pay again.`,
+      { payment: { paymentId: q.id, status: "running", retryable: true } });
+  }
+
+  /** Say that a presented transaction was not used, beside the quote's own answer. */
+  function withNotice(result, unused) {
+    return { ...result, content: [...(result.content || []), ...unused.content],
+      structuredContent: { ...(result.structuredContent || {}), ...unused.structuredContent } };
+  }
+
   /* ---------------- startup recovery ---------------- */
+
+  const OWED_REASONS = new Set(["wrong_amount", "late_payment", "interrupted", "duplicate_payment", "unmatched_payment", "abandoned"]);
+  const owesRefund = (q) => (q.status === "failed" || q.status === "rejected") && q.paidYocto && !q.refundId && !q.refundWaived;
+
+  async function oweRefund(q) {
+    const reason = OWED_REASONS.has(q.outcome) ? q.outcome : "run_failed";
+    const rf = await refundFor(q, q.payer, BigInt(q.paidYocto), reason);
+    if (rf.refundId || rf.status === "none") ledger.updateQuote(q.id, refundReference(rf));
+  }
+
+  /**
+   * Presented transfers that no open quote can take any more go back to their
+   * signers. A held copy replaces its quote's payment once that payment is
+   * contested (for example after a restart between the two steps).
+   */
+  async function resolvePresentedPayments() {
+    for (const claim of ledger.presentedPayments()) {
+      if (ledger.consumedBy(claim.txHash)) {
+        ledger.forgetPresentedPayment(claim.txHash);
+        continue;
+      }
+      const held = ledger.getQuote(claim.paymentId);
+      if (claim.seen && held?.status === "paid" && held.matchedByAmount && !overdue(held)) {
+        if (held.contestedBy && claim.blockTimeMs <= held.expiresAt) await swapPayment(held, claimedTransfer(claim), true);
+        continue;
+      }
+      if (!claim.seen && openAmounts(claim.asset).has(claim.amountYocto)) continue;
+      await returnUnusedTransfer(held ?? { id: claim.paymentId }, claimedTransfer(claim), claim.seen ? "duplicate_payment" : "unmatched_payment");
+    }
+  }
+
+  /**
+   * Recovery while the server runs, about once a minute: refund a paid quote
+   * whose bound call did not come before its run deadline, finish a recorded
+   * settlement or an owed refund that an error interrupted, and return
+   * presented transfers no open quote can take. A quote with a call in
+   * progress is left alone. Never runs a workflow; every step is idempotent.
+   */
+  async function sweep() {
+    ledger.assertDurable();
+    for (const q of ledger.quotes()) {
+      if (locks.has(q.id) || !(overdue(q) || (q.status === "running" && q.settlement) || owesRefund(q))) continue;
+      try {
+        await withLock(q.id, async () => {
+          const current = ledger.getQuote(q.id);
+          if (!current) return;
+          if (overdue(current)) await abandon(current);
+          else if (current.status === "running" && current.settlement) await completeSettlement(current);
+          else if (owesRefund(current)) await oweRefund(current);
+        });
+      } catch (e) {
+        if (e?.code === "STATE_DURABILITY_UNCERTAIN") throw e;
+        log(`NEAR payment ${q.id}: recovery will retry (${e?.code || "error"})`);
+      }
+    }
+    await resolvePresentedPayments();
+  }
 
   async function resume() {
     if (!authorPayouts && ledger.payouts().some(p => p.status !== "sent")) throw new Error("Nano creator payouts are owed; configure the original Nano wallet before resuming");
@@ -990,10 +1777,8 @@ export function createNearGate({
       if (q.asset === "usdc" && q.tokenContract !== usdcToken) throw new NearError("STATE_MISMATCH", "A stored USDC quote belongs to a different token contract");
       if (q.status === "running") {
         if (q.settlement) {
-          ensureAuthorPayout(q);
           // The run finished and was settled; only the refund intent may be missing.
-          const rf = await refunder.refund({ paymentId: q.id, to: q.payer, amountYocto: BigInt(q.settlement.refundYocto), reason: "change", ...refundAsset(q) });
-          ledger.updateQuote(q.id, { status: "settled", outcome: "succeeded", ...refundReference(rf), finishedAt: q.finishedAt ?? t });
+          await finishSettlement(q);
           log(`NEAR payment ${q.id}: settled after a restart`);
         } else {
           const error = "The server restarted while this run was in progress.";
@@ -1002,16 +1787,17 @@ export function createNearGate({
           ledger.updateQuote(q.id, refundReference(rf));
           log(`NEAR payment ${q.id}: interrupted by a restart — whole deposit refunded (${rf.status}), not re-run`);
         }
-      } else if ((q.status === "failed" || q.status === "rejected") && q.paidYocto && !q.refundId && !q.refundWaived) {
+      } else if (owesRefund(q)) {
         // Stopped between recording the outcome and recording the refund: owe it now.
-        const reason = q.outcome === "wrong_amount" || q.outcome === "late_payment" || q.outcome === "interrupted" ? q.outcome : "run_failed";
-        const rf = await refundFor(q, q.payer, BigInt(q.paidYocto), reason);
-        if (rf.refundId || rf.status === "none") ledger.updateQuote(q.id, refundReference(rf));
+        await oweRefund(q);
+      } else if (overdue(q)) {
+        await abandon(q);
       } else if (q.status === "pending" && t > q.expiresAt) {
         ledger.updateQuote(q.id, { status: "expired" });
       }
       if (q.status === "settled") ensureAuthorPayout(q);
     }
+    await resolvePresentedPayments();
     await refunder.resume();
     await authorPayouts?.resume();
     ledger.prune({ unpaidRetainMs: expiredRetainMs });
@@ -1103,13 +1889,31 @@ export function createNearGate({
           if (_payment_tx != null || _payment_sender != null) {
             throw new GraphArgsError("_payment_tx and _payment_sender go with _payment_id: call without all three to get a quote first");
           }
-          return await quote(registry, name, args, tool, _pay_with || "near", /^[a-zA-Z0-9_-]{1,64}$/.test(ctx?.paymentTool || "") ? ctx.paymentTool : null);
+          // Once many quote requests are in progress, one client's (for IPv6, one
+          // /48's) are capped too, so it cannot crowd the others out on its own;
+          // the fair line in quote() lets them through to admission in turn.
+          const client = typeof ctx?.client === "string" && ctx.client ? ctx.client : null;
+          const scope = quoteScopes(client).at(-1)?.key ?? null;
+          if (scope != null && quoteRequests >= NEAR_QUOTE_REQUESTS_BUSY && (clientRequests.get(scope) || 0) >= MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT) {
+            return errResult(REQUESTS_FROM_CLIENT);
+          }
+          quoteRequests++;
+          if (scope != null) clientRequests.set(scope, (clientRequests.get(scope) || 0) + 1);
+          try {
+            return await quote(registry, name, args, tool, _pay_with || "near", /^[a-zA-Z0-9_-]{1,64}$/.test(ctx?.paymentTool || "") ? ctx.paymentTool : null, client);
+          } finally {
+            quoteRequests--;
+            if (scope != null) {
+              const left = clientRequests.get(scope) - 1;
+              if (left > 0) clientRequests.set(scope, left); else clientRequests.delete(scope);
+            }
+          }
         }
         const paymentId = String(_payment_id);
         const existing = ledger.getQuote(paymentId);
         if (_pay_with != null && existing && _pay_with !== assetOf(existing)) throw new GraphArgsError("The payment asset cannot change after quoting. Resume with the quoted asset or omit _pay_with.");
         return await withLock(paymentId, () => pay(registry, {
-          name, args, argsHash: hashArgs(name, args), paymentId, tx: _payment_tx, sender: _payment_sender, ctx, tool,
+          name, args, paymentId, tx: _payment_tx, sender: _payment_sender, ctx, tool,
         }));
       } catch (e) {
         if (e instanceof GraphRefusedError) return refusedResult(e.refusals);
@@ -1127,6 +1931,7 @@ export function createNearGate({
 
   return { wrapRegistry, resume: maintenance ? () => maintenance.run(resume, "background") : resume, authorPayouts,
     pruneResults,
+    sweep: maintenance ? () => maintenance.run(sweep, "background") : sweep,
     fundingLiabilitiesRaw: context => nearCreatorLiabilities({ quotes: ledger.quotes(), payouts: ledger.payouts() }, context),
     quote: paymentView,
     confirmPayment: maintenance ? (...args) => maintenance.run(() => confirmPayment(...args)) : confirmPayment,
@@ -1134,6 +1939,6 @@ export function createNearGate({
     waitForPayment, waitForUpdate, pendingQuotes,
     // The private payment URL is also the capability to read this paid result.
     // This getter never runs a workflow, accepts payment or changes settlement.
-    result(id) { const q = ledger.getQuote(id); return q && FINAL.has(q.status) ? replay(q) : null; },
+    result(id) { const q = ledger.getQuote(id); return q && !q.stray && FINAL.has(q.status) ? replay(q) : null; },
   };
 }

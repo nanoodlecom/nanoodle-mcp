@@ -26,7 +26,10 @@ import { signFtTransfer, hasFtTransfer, formatUsdc } from "./ft.mjs";
 import { NearError } from "./errors.mjs";
 import { conflictingNearRefunds, nearRefundHashes, nearRefundTerms, sameNearRefund } from "./refund-terms.mjs";
 
-const REASONS = new Set(["change", "run_failed", "wrong_amount", "late_payment", "interrupted"]);
+// duplicate_payment / unmatched_payment: a transfer no quote could use, returned in full.
+// abandoned: a paid quote whose bound call never came before its run deadline.
+const REASONS = new Set(["change", "run_failed", "wrong_amount", "late_payment", "interrupted",
+  "duplicate_payment", "unmatched_payment", "abandoned"]);
 
 function invalidTxKind(err) {
   if (err?.code !== "INVALID_TRANSACTION") return null;

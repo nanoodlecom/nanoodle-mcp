@@ -49,6 +49,7 @@ import { WORKFLOW_META_KEY, workflowMessage } from "./workflow-progress.mjs";
 import { nearShowcase } from "./near-showcase.mjs";
 import { creatorDiscovery, endpointDiscovery } from "./discovery.mjs";
 import { isExpiredPayment } from "./near/payment-view.mjs";
+import { nearQuoteClient } from "./near/quote-capacity.mjs";
 import { NANOODLE_BRAND, NANO_BRAND_HEAD, NANO_CONNECTOR, NANO_WORDMARK, NANO_SURFACE_CSS, NANO_PORT_CSS, PRODUCT_BAR, PRODUCT_HEAD, productBar, IDENTITY, previewTags, routeArt, MCP_LANDING_CSS } from "./brand.mjs";
 import { nearSitePage, nearWorkflowCopy, BRAND_BASE } from "./near-site.mjs";
 import { nanusdSitePage } from "./nanusd-site.mjs";
@@ -974,14 +975,20 @@ export async function serveHttp({
         let body = "";
         for await (const chunk of req) { body += chunk; if (Buffer.byteLength(body) > 256 * 1024) return send(413, JSON.stringify({ error: "Use a graph submission under 256 KiB" })); }
         res.setHeader("Cache-Control", "no-store");
+        // Anonymous intake: its limits are per client (src/hosted-workflows.mjs creatorClientKey).
+        const client = creators.clientKey?.({ remoteAddress: req.socket.remoteAddress, forwardedFor: req.headers["x-forwarded-for"] });
         try {
           const args = JSON.parse(body);
           if (url.pathname.endsWith("/check")) {
-            const result = await creators.check(args);
+            const result = await creators.check(args, { client });
             return send(200, JSON.stringify({ name: result.name, author: result.author, schema: result.schema, estimatedCostUsd: result.estimatedCostUsd, recommendedPriceUsd: result.recommendedPriceUsd }));
           }
-          return send(201, JSON.stringify(await creators.submit(args)));
+          return send(201, JSON.stringify(await creators.submit(args, { client })));
         } catch (e) {
+          if (e && e.name === "HostingLimitError") {
+            res.setHeader("Retry-After", String(e.retryAfterS));
+            return send(e.status, JSON.stringify({ error: e.message }));
+          }
           if (e instanceof SyntaxError || e.code === -32602 || e.mcpCode === -32602 || e.name === "ParamsError" || e instanceof TypeError) return send(400, JSON.stringify({ error: e instanceof SyntaxError ? "Invalid JSON" : e.message }));
           log("Hosted workflow validation is temporarily unavailable");
           return send(503, JSON.stringify({ error: "Workflow checking is temporarily unavailable. Please try again." }));
@@ -1019,6 +1026,8 @@ export async function serveHttp({
          * silent held-open POST is exactly what client timeouts kill.
          */
         const isCall = msg && typeof msg === "object" && msg.method === "tools/call" && msg.id !== null && msg.id !== undefined;
+        // Who a free quote counts against (src/near-gate.mjs admission); in memory only.
+        const client = nearQuoteClient(req.socket.remoteAddress, req.headers["x-forwarded-for"]);
         // At the held-connection cap we don't refuse the call — we drop to the
         // plain-JSON path below, which still answers correctly (a paid call just
         // returns its quote to relay instead of holding open). Graceful, not a 503.
@@ -1049,6 +1058,7 @@ export async function serveHttp({
            */
           const ctx = {
             streaming: true,
+            client,
             status: "working",
             report(s) { this.status = s; },
             announce(s) { this.status = s; return emitProgress(s); },
@@ -1085,7 +1095,7 @@ export async function serveHttp({
           return;
         }
 
-        const response = await requestDispatch(msg);
+        const response = await requestDispatch(msg, isCall ? { client } : undefined);
         if (!response) { res.writeHead(202, { "Access-Control-Allow-Origin": "*" }); return res.end(); }
         return send(200, JSON.stringify(response));
       }

@@ -255,7 +255,13 @@ test("NEAR mode refuses unsafe configurations at startup", { timeout: 60_000 }, 
     ["--near-swap-spread-bps", "2001", /swap spread must be a whole number of basis points from 0 to 2000/],
     ["--near-quote-ttl-min", "0", /--near-quote-ttl-min expects a whole number of minutes from 1 to 120/],
     ["--near-quote-ttl-min", "121", /--near-quote-ttl-min expects/],
+    ["--near-paid-run-window-min", "0", /--near-paid-run-window-min expects a whole number of minutes from 1 to 1440/],
+    ["--near-paid-run-window-min", "1441", /--near-paid-run-window-min expects/],
     ["--near-rates-refresh-s", "-1", /--near-rates-refresh-s expects/],
+    ["--near-rate-max-age-min", "0", /--near-rate-max-age-min expects a whole number of minutes from 5 to 1440/],
+    ["--near-rate-max-age-min", "4", /--near-rate-max-age-min expects/],
+    ["--near-rate-max-age-min", "1441", /--near-rate-max-age-min expects/],
+    ["--near-quotes-per-client", "-1", /--near-quotes-per-client expects a whole number from 0 to 1000/],
   ]) {
     r = await runBin([...base, "--serve", "127.0.0.1:1", "--near-merchant", "merchant.testnet", flag, v], { NEAR_PRIVATE_KEY: key.secretKey });
     assert.equal(r.code, 1, flag);

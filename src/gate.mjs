@@ -180,14 +180,44 @@ export async function probeX402Pair({ fetch, url, signal = AbortSignal.timeout(8
  */
 const FREE_DESIGN_TOOLS = new Set(["price_noodle", "noodle_guide"]);
 
-/** Deterministic hash of (tool, arguments) — a payment id is bound to exactly this call. */
+/**
+ * Canonical text of a call's arguments: object keys sorted. `strict` also
+ * spells out what JSON cannot carry (undefined, NaN, ±Infinity, -0; JSON.parse
+ * reads 1e999 as Infinity), so those never read the same as null or 0.
+ * Quotes stored before the full digest were hashed without `strict`.
+ */
+function canonicalArgs(v, strict) {
+  if (strict && typeof v === "number" && (!Number.isFinite(v) || Object.is(v, -0))) return Object.is(v, -0) ? "-0" : String(v);
+  if (strict && v === undefined) return "undefined";
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map((x) => canonicalArgs(x, strict)).join(",") + "]";
+  return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + canonicalArgs(v[k], strict)).join(",") + "}";
+}
+
+/**
+ * Deterministic hash of (tool, arguments) — a payment id is bound to exactly this call.
+ * The full SHA-256 (64 hex characters): a truncated hash let a precomputed
+ * colliding pair run one call on another call's payment.
+ */
 export function hashArgs(name, args) {
-  const stable = (v) => {
-    if (v === null || typeof v !== "object") return JSON.stringify(v);
-    if (Array.isArray(v)) return "[" + v.map(stable).join(",") + "]";
-    return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}";
-  };
-  return createHash("sha256").update(name + "\n" + stable(args)).digest("hex").slice(0, 16);
+  return createHash("sha256").update(name + "\n" + canonicalArgs(args, true)).digest("hex");
+}
+
+/** Quotes issued before the full digest stored its first 16 hex characters. */
+const LEGACY_ARGS_HASH = /^[0-9a-f]{16}$/;
+
+/**
+ * Whether a quote's stored argsHash names this call. A full digest must match
+ * exactly. A 16-hex value is a quote stored by an earlier release; it is
+ * compared as it was then, so a quote still open across the upgrade can be
+ * paid and run. New quotes never store one.
+ */
+export function argsMatch(stored, name, args) {
+  if (typeof stored !== "string") return false;
+  if (LEGACY_ARGS_HASH.test(stored)) {
+    return createHash("sha256").update(name + "\n" + canonicalArgs(args, false)).digest("hex").slice(0, 16) === stored;
+  }
+  return stored === hashArgs(name, args);
 }
 
 const fmtUsd = (n) => "$" + (n < 0.01 ? n.toFixed(4) : n.toFixed(2)).replace(/(\.\d\d\d*?)0+$/, "$1");
@@ -1643,8 +1673,14 @@ export function createChargeGate({
         // Malformed shells fall through to the registry for its usual ParamsError texts.
         if (params == null || typeof params !== "object" || Array.isArray(params)) return registry.callTool(params);
         if (params.name === runNoodleName) {
-          return errResult("run_noodle is not available on this paid server — arbitrary share links can't be " +
-            "priced up front. Use the listed tools, or run your own nanoodle-mcp (npx nanoodle-mcp) to run any link.");
+          // Policy, not a pricing limit: the Nano rail sells only the saved tools.
+          // Caller-composed workflows are sold on the NEAR / USDC rail.
+          // No host is named: this server has no NEAR endpoint of its own to point at (on a
+          // dual-rail server run_noodle goes to the NEAR gate and never reaches this text).
+          return errResult("run_noodle is not sold for Nano (XNO) on this server. Custom workflows (a graph you compose or a " +
+            "share link) are sold for NEAR or USDC on NEAR by nanoodle-mcp servers that take NEAR payments, where " +
+            "price_noodle prices them first; this server does not take NEAR. Or run one on your own NanoGPT key or " +
+            "Nano wallet with npx nanoodle-mcp. The saved tools listed here are paid in Nano.");
         }
         if (FREE_DESIGN_TOOLS.has(params.name)) {
           return errResult(`${params.name} is not available on this Nano-paid server — it does not run custom workflows. ` +
@@ -1725,7 +1761,7 @@ export function createChargeGate({
           if (!q || q.unpublished) {
             return errResult(`unknown or expired payment id "${_payment_id}" — call the tool again without _payment_id for a fresh quote.`);
           }
-          if (q.tool !== name || q.argsHash !== argsHash) {
+          if (q.tool !== name || !argsMatch(q.argsHash, name, args)) {
             return errResult(`payment ${q.id} was issued for a different call (tool/arguments changed) — ` +
               `call again without _payment_id to get a quote for these arguments.`);
           }

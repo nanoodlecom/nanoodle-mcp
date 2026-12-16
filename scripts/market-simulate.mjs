@@ -90,7 +90,7 @@ const md = row.versions[0]?.markdown || "";
 const costPart = md.slice(md.indexOf("## What this job consumed"), md.indexOf("<details>"));
 console.log("    The buyer's deliverable (cost section):");
 console.log(indent(costPart.trim()));
-check(/Total estimated cost: \$0\.00962/.test(md) && /Actual cost: \$0\.00941, as reported by NanoGPT/.test(md), "itemized estimated cost $0.00962 and actual cost $0.00941");
+check(/Total estimated cost: \$0\.00963/.test(md) && /Actual cost: \$0\.00941, as reported by NanoGPT/.test(md), "itemized estimated cost $0.00963 and actual cost $0.00941");
 
 /* 2 ─────────────────────────────────────────────────────────────── */
 step(2, "A graph with a node a paid server will not run (endpoint → any URL)");

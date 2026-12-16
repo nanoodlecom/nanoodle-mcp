@@ -26,6 +26,7 @@ import { createMockNanusdNode, createNanusdRpc } from "../src/nanusd/rpc.mjs";
 import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret, hashNanusdBlock } from "../src/nanusd/wallet.mjs";
 import { nanusdConfig, createNanusdDoor, createNanusdEstimator } from "../src/nanusd/host.mjs";
 import { RAW_PER_NANUSD } from "../src/nanusd/units.mjs";
+import { WORKED_GRAPH, WORKED_CATALOGS } from "./fixtures/near-fake-chain.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/nanoodle-mcp.mjs", import.meta.url));
 const SEED = "11".repeat(32);
@@ -45,7 +46,13 @@ function fakeRegistry() {
     tools, state, estimates: {}, costs: {},
     listTools: () => tools,
     prepareCall: () => {},
-    prepareRunNoodle: async () => ({ pricing: { estimatedCostUsd: 0.5 } }),
+    // The real prepareRunNoodle's shape (src/tools.mjs): the graph to run and
+    // its catalogs, no pricing. A fake that returned a `pricing` field once hid
+    // that the door never priced the graph (audit rails-2).
+    prepareRunNoodle: async (args, { read } = {}) => ({
+      graph: read.graph, workflowGraph: read.graph, inputs: read.inputs, wf: null,
+      catalogs: WORKED_CATALOGS, source: read.source, url: read.url ?? null,
+    }),
     quoteDeposit: () => null,
     callTool: async (params) => {
       if (params.name === "price_noodle") return { content: [{ type: "text", text: "priced" }] };
@@ -72,7 +79,8 @@ test("estimator: forecast signal prices the deposit; no signal falls back to the
   registry.estimates = { poster: { usd: 0.40, exact: true, unpriced: 0 } };
   const estimate = createNanusdEstimator({ registry });
   assert.equal(await estimate("poster", {}), "0.60"); // 0.40 × 1.2 markup-basis × 1.25 exact headroom
-  assert.equal(await estimate("run_noodle", {}), "0.60"); // graph estimate 0.50 × 1.2
+  // run_noodle: the graph's own deposit, as price_noodle and the NEAR gate compute it.
+  assert.equal(await estimate("run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "a lighthouse" } }), "0.03");
   const bare = createNanusdEstimator({ registry: fakeRegistry() });
   assert.equal(await bare("poster", {}), "0.50");
 });
@@ -144,7 +152,11 @@ test("flag ON with a mock node: quote → pay → run once → settle +20% → N
   assert.equal(health.status, 200);
   assert.equal((await health.json()).active, true);
 
-  const quote = await door.wrapped.callTool({ name: "run_noodle", arguments: { graph: {} } });
+  // A saved tool: the fake has no forecast for it, so the deposit is the
+  // opening $0.50 and the $0.30 run leaves change. (An empty run_noodle graph
+  // used to be quoted the flat $0.50 too; it is now refused unpriced.)
+  await assert.rejects(door.wrapped.callTool({ name: "run_noodle", arguments: { graph: {} } }));
+  const quote = await door.wrapped.callTool({ name: "poster", arguments: {} });
   const payment = quote.structuredContent.payment;
   assert.match(payment.paymentId, /^uq_/);
   assert.equal(payment.merchant, merchant);
@@ -154,7 +166,7 @@ test("flag ON with a mock node: quote → pay → run once → settle +20% → N
   const status = await (await fetch(`${base}/nanusd/status/${payment.paymentId}`)).json();
   assert.equal(status.status, "paid");
 
-  const done = await door.wrapped.callTool({ name: "run_noodle", arguments: { graph: {}, _payment_id: payment.paymentId } });
+  const done = await door.wrapped.callTool({ name: "poster", arguments: { _payment_id: payment.paymentId } });
   assert.equal(done.content[0].text, "ran");
   assert.equal(done.structuredContent.receipt.chargedUsd, "0.36");
   assert.equal(registry.state.runs, 1);
@@ -165,7 +177,7 @@ test("flag ON with a mock node: quote → pay → run once → settle +20% → N
   assert.equal(mock.outbound[0].amountRaw, changeLeg.amountAtomic);
   assert.equal(mock.outbound[0].hash, changeLeg.ref);
 
-  const replay = await door.wrapped.callTool({ name: "run_noodle", arguments: { graph: {}, _payment_id: payment.paymentId } });
+  const replay = await door.wrapped.callTool({ name: "poster", arguments: { _payment_id: payment.paymentId } });
   assert.equal(replay, done);
   assert.equal(registry.state.runs, 1);
   assert.equal(mock.outbound.length, 1);

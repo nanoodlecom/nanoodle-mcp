@@ -85,21 +85,26 @@ test("price_noodle: itemized pricing in the fixed vocabulary, nothing runs", asy
   assert.ok(!r.isError);
   const p = r.structuredContent.pricing;
   assert.equal(p.currency, "USD");
-  assert.equal(p.estimatedCost.usd, "0.00962");
+  assert.equal(p.estimatedCost.usd, "0.00963");
   assert.deepEqual(p.estimatedCost.items.map((i) => [i.nodeId, i.model, i.usd]), [
-    ["n2", "z-ai/glm-5.3-flash", "0.000622"],
+    ["n2", "z-ai/glm-5.3-flash", "0.000629"],
     ["n3", "blackforestlabs/flux-3/klein/text-to-image", "0.009"],
   ]);
   assert.equal(p.serviceFee.rate, "0.2");
   assert.equal(p.serviceFee.appliesTo, "actual model cost");
-  assert.equal(p.likelyCharge.usd, "0.0115");
+  assert.equal(p.likelyCharge.usd, "0.0116");
   assert.equal(p.deposit.usd, "0.03");
   assert.equal(p.deposit.headroom, "2");
-  assert.equal(p.refund.likelyUsd, "0.0185");
+  assert.equal(p.refund.likelyUsd, "0.0184");
   assert.equal(p.safety.ok, true);
-  assert.match(p.summary, /^You will most likely pay about \$0\.0115: the estimated cost plus a 20% service fee\./);
+  // A free server's caller pays no fee here, so the summary is the NEAR server's figure, labelled as such (rails-8),
+  // at the estimate that counts one input token per UTF-8 byte (pricing).
+  assert.match(p.summary, /^On a NEAR-paid nanoodle-mcp server you would most likely pay about \$0\.0116 \(the estimated cost plus a 20% service fee\)/);
   for (const term of ["Estimated cost", "Service fee", "Deposit", "Refund"]) assert.match(text(r), new RegExp(term));
-  assert.match(r.structuredContent.note, /free to call/);
+  // This registry is stdio: the caller is the operator and pays with their own
+  // key or wallet, so the note no longer claims "you are charged nothing" (audit rails-8).
+  assert.match(r.structuredContent.note, /your own NanoGPT balance/);
+  assert.doesNotMatch(r.structuredContent.note, /charged nothing/);
   assert.equal(mock.runs(), runs, "pricing never runs the graph");
 });
 

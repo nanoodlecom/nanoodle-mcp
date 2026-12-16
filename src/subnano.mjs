@@ -535,7 +535,8 @@ function destroyReq(req) {
   try { if (req.socket && typeof req.socket.destroy === "function") req.socket.destroy(); } catch { /* already closed */ }
 }
 
-function requestOnce(url, ip, { timeoutMs, register }) {
+/** One GET of `url`, sent to the checked address `ip`. Exported so tools.mjs can read the answer's media type. */
+export function requestOnce(url, ip, { timeoutMs, register }) {
   return new Promise((resolve, reject) => {
     const lib = url.protocol === "https:" ? https : http;
     const family = isIP(ip) === 6 ? 6 : 4;

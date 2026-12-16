@@ -193,7 +193,10 @@ test("lost Nano publish response does not delay change; restart retries the same
 test("recovery creates a missing payout intent from the durable settlement exactly once", async () => {
   const w = await world(), { p, pay } = await quoteAndPay(w, "near");
   w.payouts.enqueue = () => { throw new Error("stopped after settlement fsync"); };
-  await assert.rejects(pay(), /stopped after settlement/);
+  // The error no longer escapes the paying call: it answers retryably and the process then stops here.
+  const interrupted = await pay();
+  assert.equal(interrupted.structuredContent.payment.retryable, true);
+  assert.equal(w.ledger.getQuote(p.paymentId).status, "running");
   assert.ok(w.ledger.getQuote(p.paymentId).settlement.authorPayout); assert.equal(w.sends.length, 0);
   const restarted = w.make(); await restarted.gate.resume(); await restarted.payouts.tick();
   assert.equal(restarted.ledger.getQuote(p.paymentId).status, "settled");
@@ -209,7 +212,12 @@ test("failed runs and model-cost overruns never pay the author", async () => {
     const result = await pay(); await w.payouts.tick();
     assert.equal(w.sends.length, 0); assert.equal(w.ledger.payouts().length, 0);
     if (failure) assert.equal(result.structuredContent.receipt.refund.amountAtomic, p.amountAtomic);
-    else assert.equal(result.structuredContent.receipt.charged.amountAtomic, p.amountAtomic);
+    else {
+      // An overrun is charged the quoted deposit; the unique dust on top of it is refunded.
+      const dustAtomic = BigInt(Math.round(Number(p.dustAmount) * 1e6));
+      assert.equal(result.structuredContent.receipt.charged.amountAtomic, String(BigInt(p.amountAtomic) - dustAtomic));
+      assert.equal(result.structuredContent.receipt.refund.amountAtomic, String(dustAtomic));
+    }
   }
 });
 

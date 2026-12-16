@@ -187,7 +187,7 @@ export async function runSimulation({ print = console.log } = {}) {
     const price = await mcp.call("price_noodle", args);
     agentSees(price);
     expect(!price.isError && price.structuredContent.pricing.deposit.usd === "0.03", "price_noodle: $0.03 deposit, as in the worked example");
-    expect(price.structuredContent.near.likelyChargeNear === "0.003172", "price_noodle: likely charge 0.003172 NEAR");
+    expect(price.structuredContent.near.likelyChargeNear === "0.003174", "price_noodle: likely charge 0.003174 NEAR");
 
     step("5. Ask to run it without paying: run_noodle { graph, inputs } → a quote");
     const runsBefore = nano.runs();

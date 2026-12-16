@@ -33,8 +33,16 @@
  * end to end in tests; a production route supplies the durable store
  * behind the same shapes (compare src/near/ledger.mjs).
  */
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { parseUsdNano, usdNanoToAtomic, atomicToUsdNano, formatUsdNano } from "./money.mjs";
+
+/** JSON with sorted object keys, so the same arguments always give the same text. */
+export const canonicalJson = (v) => Array.isArray(v) ? `[${v.map(canonicalJson).join(",")}]`
+  : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(",")}}`
+  : JSON.stringify(v) ?? "null";
+
+/** The call a quote was priced for: a paid resume must repeat exactly this tool and these arguments. */
+const callKeyFor = (tool, args) => createHash("sha256").update(canonicalJson([tool, args])).digest("hex");
 
 export const MARKUP_NUM = 6n, MARKUP_DEN = 5n; // model cost + 20%
 export const REFUND_REASONS = new Set(["change", "run_failed", "wrong_amount", "late_payment", "interrupted"]);
@@ -46,9 +54,10 @@ export function createPaymentRoute({ adapter, now = Date.now }) {
 
   const quotes = new Map();
   const consumedRefs = new Set(); // a payment reference settles at most one quote, once
+  const preparedRuns = new WeakMap(); // quote → what its estimate prepared to run; in memory, like the quote
   const journal = [];             // owed-send journal; production: durable, fsync'd
 
-  async function issueQuote({ tool, usdEstimate }) {
+  async function issueQuote({ tool, usdEstimate, callKey = null }) {
     const pair = await adapter.rate.current(); // locked into the quote for its whole TTL
     const estNano = parseUsdNano(usdEstimate);
     const baseAtomic = usdNanoToAtomic(estNano, pair, "ceil");
@@ -65,6 +74,7 @@ export function createPaymentRoute({ adapter, now = Date.now }) {
       createdAt: new Date(now()).toISOString(),
       expiresAt: new Date(now() + adapter.ttlMs).toISOString(),
       payment: null, receipt: null,
+      ...(callKey ? { callKey } : {}),
     };
     quotes.set(id, q);
     return q;
@@ -169,9 +179,15 @@ export function createPaymentRoute({ adapter, now = Date.now }) {
    * is injected: `estimate(name, args)` prices a call in USD (the server
    * wires its pricing machinery), `execute(name, args, ctx)` runs it and
    * reports the metered cost on the result's `costUsd` sidecar (the
-   * convention both gates read). Free tools pass through untouched.
+   * convention both gates read). An estimate may return `{ usd, prepared }`
+   * instead of the USD string: the quote then keeps `prepared` (something
+   * small that identifies the run it priced) and the paid run gets it as
+   * execute's fourth argument, `{ prepared }`. Free tools pass through untouched.
    * A paid call without _payment_id is validated, priced and answered
-   * with a quote — never charged. Resuming with _payment_id detects (or,
+   * with a quote — never charged. `validate(name, args)` replaces the
+   * default validation (the registry's own prepareRunNoodle or prepareCall),
+   * for a route whose estimate already checks a call through the registry
+   * under its own, tighter limits first. Resuming with _payment_id detects (or,
    * for claim-mode adapters, verifies) the payment, runs the tool
    * exactly once, settles, and replays the stored result thereafter.
    */
@@ -180,6 +196,7 @@ export function createPaymentRoute({ adapter, now = Date.now }) {
     railOnly = ["run_noodle", "price_noodle", "noodle_guide"],
     paidTools = null,
     estimate,
+    validate = null,
     execute = (name, args, ctx) => registry.callTool({ name, arguments: args }, ctx),
     publicBase = "",
     paidLine = null,
@@ -242,18 +259,28 @@ export function createPaymentRoute({ adapter, now = Date.now }) {
 
       if (_payment_id == null) {
         // Validate through the same registry entry point that executes the request.
-        if (name === "run_noodle" && typeof registry.prepareRunNoodle === "function") {
+        if (typeof validate === "function") await validate(name, args);
+        else if (name === "run_noodle" && typeof registry.prepareRunNoodle === "function") {
           await registry.prepareRunNoodle(args, { allowShortLinks: false });
         } else if (typeof registry.prepareCall === "function") {
           await registry.prepareCall({ name, arguments: args });
         }
-        const usdEstimate = await estimate(name, args);
-        return quoteResult(await issueQuote({ tool: name, usdEstimate }));
+        const estimated = await estimate(name, args);
+        const prepared = estimated && typeof estimated === "object";
+        const q = await issueQuote({ tool: name, usdEstimate: prepared ? estimated.usd : estimated, callKey: callKeyFor(name, args) });
+        if (prepared) preparedRuns.set(q, estimated.prepared);
+        return quoteResult(q);
       }
       const paymentId = String(_payment_id);
       return withLock(paymentId, async () => {
         const q = quotes.get(paymentId);
         if (!q) throw new Error(`unknown payment id "${paymentId}" — call without _payment_id for a fresh quote`);
+        // The deposit was priced for one call. Running another tool, or other
+        // arguments (a costlier graph), under it would let a cheap quote pay
+        // for an expensive run, so the resume must repeat the quoted call.
+        if (q.tool !== name || (q.callKey && q.callKey !== callKeyFor(name, args))) {
+          throw new Error(`payment id "${paymentId}" was quoted for a different call. Repeat the exact tool and arguments you were quoted for, plus "_payment_id". Nothing was run or charged for this call.`);
+        }
         if (q.result) return q.result; // replay: never runs or charges again
         if (q.status === "pending") {
           if (adapter.detection === "watch") await detectPayments();
@@ -264,7 +291,7 @@ export function createPaymentRoute({ adapter, now = Date.now }) {
             structuredContent: { payment: paymentBlock(q) } };
         }
         let result, runError = null;
-        try { result = await execute(name, args, ctx); } catch (e) { runError = e; }
+        try { result = await execute(name, args, ctx, { prepared: preparedRuns.get(q) ?? null }); } catch (e) { runError = e; }
         if (runError) {
           const receipt = await settle(paymentId, { actualUsd: "0", runOk: false });
           return { content: [{ type: "text", text: `The run failed (${String(runError.message || runError)}). Your deposit of ${adapter.formatAtomic(BigInt(q.depositAtomic))} was refunded in full to ${q.payment.payer} in ${q.asset}.` }],

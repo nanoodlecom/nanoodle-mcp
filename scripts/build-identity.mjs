@@ -105,7 +105,7 @@ export const SKILLS = [
     id: "price-workflow",
     name: "Price a workflow before running it",
     description:
-      "Free, itemized per-node quote for a saved or composed workflow, with a 30-minute validity window on the NEAR rail. No payment is taken for a quote.",
+      "Free, itemized per-node price for a saved or composed workflow: the estimated cost, the service fee, the deposit and anything that would stop it from running. Pricing creates no quote and takes no payment; on the NEAR rail, run_noodle then returns a quote that holds its price for 30 minutes.",
     tags: ["pricing", "quote", "free"],
     examples: ["What would this workflow cost to run?", "Give me an itemized price for this graph"],
   },

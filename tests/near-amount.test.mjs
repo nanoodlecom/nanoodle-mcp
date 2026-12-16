@@ -119,6 +119,7 @@ test("settleYocto worked example (exact)", () => {
     feeYocto: 517032967032967032967n,
     chargedYocto: 3102197802197802197803n,
     refundYocto: 5276802197802197802197n,
+    foldedYocto: 0n,
   });
   assert.equal(formatYoctoAsNear(s.chargedYocto), "0.003102197802197802197803");
   assert.equal(formatYoctoAsNear(s.refundYocto), "0.005276802197802197802197");
@@ -129,7 +130,7 @@ test("settleYocto worked example (exact)", () => {
 test("settleYocto: unknown cost refunds everything", () => {
   for (const costUsd of [null, undefined, "", "abc", -1, NaN, false, []]) {
     assert.deepEqual(settleYocto({ depositYocto: 5n * 10n ** 21n, costUsd, rate: RATE }), {
-      known: false, costYocto: 0n, feeYocto: 0n, chargedYocto: 0n, refundYocto: 5n * 10n ** 21n,
+      known: false, costYocto: 0n, feeYocto: 0n, chargedYocto: 0n, refundYocto: 5n * 10n ** 21n, foldedYocto: 0n,
     });
   }
 });
@@ -156,11 +157,30 @@ test("settleYocto: a refund below the minimum is folded into the charge", () => 
   const s = settleYocto({ depositYocto: deposit, costUsd: "0.000829", rate });
   assert.equal(s.refundYocto, 0n);
   assert.equal(s.chargedYocto, deposit);
+  assert.equal(s.foldedYocto, 5_200_000_000_000_000_000n, "the folded change is reported, not hidden in cost + fee");
   // with a lower minimum it is refunded
   const t = settleYocto({ depositYocto: deposit, costUsd: "0.000829", rate, minRefundYocto: 1n });
   assert.equal(t.refundYocto, 5_200_000_000_000_000_000n);
   assert.equal(t.refundYocto, deposit - (829n * 10n ** 18n + 1658n * 10n ** 17n));
   assert.equal(t.chargedYocto + t.refundYocto, deposit);
+});
+
+test("settleYocto: the cap is the quoted deposit without its dust, so a capped run refunds the dust", () => {
+  const base = 8242000000000000000000n, dust = 137n * DUST_STEP_YOCTO;
+  const s = settleYocto({ depositYocto: base + dust, capYocto: base, costUsd: "5", rate: RATE });
+  assert.equal(s.chargedYocto, base);
+  assert.equal(s.refundYocto, dust);
+  assert.equal(s.foldedYocto, 0n);
+  // below the cap the charge is cost + fee, whatever the cap
+  const t = settleYocto({ depositYocto: base + dust, capYocto: base, costUsd: 0.00941, rate: RATE });
+  assert.equal(t.chargedYocto, 3102197802197802197803n);
+  // dust below the minimum refund is folded, and says so
+  const u = settleYocto({ depositYocto: base + 5n * DUST_STEP_YOCTO, capYocto: base, costUsd: "5", rate: RATE });
+  assert.equal(u.chargedYocto, base + 5n * DUST_STEP_YOCTO);
+  assert.equal(u.foldedYocto, 5n * DUST_STEP_YOCTO);
+  for (const capYocto of [base + dust + 1n, -1n, 1]) {
+    assert.throws(() => settleYocto({ depositYocto: base + dust, capYocto, costUsd: 0, rate: RATE }), { code: "BAD_AMOUNT" });
+  }
 });
 
 test("settleYocto rejects a non-bigint deposit", () => {

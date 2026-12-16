@@ -193,12 +193,16 @@ test("concurrent API-funded NEAR and USDC runs must fit the same creator payout 
   assert.equal(pool.snapshot().reservedRaw, "0");
 });
 
-test("an increased model price beyond the locked quote refunds NEAR and USDC before reserving or running", async () => {
+test("an increased model price beyond the locked quote is honoured in NEAR and USDC: the wallet funds today's deposit for the run, and the charge stays within the deposit paid", async () => {
+  // Owner decision (2026-12-14): a paid quote whose bound graph is unchanged is honoured when only
+  // the catalog price moved, and the operator absorbs the rise. This used to refund in full
+  // before reserving or running, because the run was funded only up to the quote's deposit.
   for (const [asset, name, inputs] of [["near", "idea-poster", INPUTS], ["usdc", "run_noodle", { graph: WORKED_GRAPH, inputs: INPUTS }]]) {
     const usdcToken = asset === "usdc" ? USDC_CONTRACTS.testnet : undefined;
     const baseUrl = `https://repriced-${asset}.example`;
     const rate = createNearRates({ nearUsd: "3.64", xnoUsd: "0.5", xnoRequired: true });
-    const w = await world({ rate, baseUrl, usdcToken, fundRun: () => assert.fail("No run reservation is needed if the quote cannot cover it") });
+    const fundings = [];
+    const w = await world({ rate, baseUrl, usdcToken, fundRun: (terms, execute) => { fundings.push(terms); return execute(); } });
     const args = { ...inputs, _pay_with: asset };
     const quote = await call(w, name, args);
     assert.ok(!quote.isError, text(quote));
@@ -209,19 +213,21 @@ test("an increased model price beyond the locked quote refunds NEAR and USDC bef
     const costlyImage = { ...WORKED_CATALOGS.image[0], pricing: { per_image: { "1024x1024": 0.08 }, currency: "USD" } };
     const refreshed = nanoGptMock({ catalogs: { ...WORKED_CATALOGS, image: [costlyImage] } });
     await fetchCatalogs(["image"], { baseUrl, fetch: refreshed.fetch, maxAgeMs: 0 });
+    // What a quote for the same call holds today.
+    const today = (await call(w, name, args)).structuredContent.payment.depositUsd;
+    assert.ok(Number(today) > Number(payment.depositUsd), `the price rose past the deposit: ${payment.depositUsd} then, ${today} now`);
     const before = mock.runs();
     const paidArgs = { ...args, _payment_id: payment.paymentId, _payment_tx: tx, _payment_sender: PAYER };
     const result = await call(w, name, paidArgs);
-    assert.equal(result.isError, true);
-    assert.match(text(result), /estimate exceeds this quote's budget. No model work started/);
+    assert.equal(result.isError, undefined, text(result));
     const { charged, refund, outcome } = result.structuredContent.receipt;
-    assert.equal(outcome, "run_failed");
-    assert.equal(charged.amountAtomic ?? charged.yocto, "0");
-    assert.equal(refund.amountAtomic ?? refund.yocto, amount.toString());
-    assert.equal(refund.status, "sent");
-    assert.deepEqual((await call(w, name, paidArgs)).structuredContent, result.structuredContent);
-    assert.equal(w.chain.sendTxCount, 1);
-    assert.equal(mock.runs(), before);
+    assert.equal(outcome, "succeeded");
+    assert.equal(BigInt(charged.amountAtomic ?? charged.yocto) + BigInt(refund.amountAtomic ?? refund.yocto), amount, "never more than the deposit");
+    assert.equal(mock.runs(), before + 1, "the quoted graph ran");
+    assert.equal(fundings.length, 1);
+    assert.equal(Number(fundings[0].maxUsd), Number(today), "the wallet funds the run up to today's deposit for it, not the quote's");
+    assert.deepEqual((await call(w, name, paidArgs)).structuredContent, result.structuredContent, "the outcome replays");
+    assert.equal(mock.runs(), before + 1);
   }
 });
 
@@ -655,13 +661,13 @@ test("price_noodle answers with the pricing vocabulary and NEAR figures, and cre
   const r = await call(w, "price_noodle", { graph: WORKED_GRAPH, inputs: INPUTS });
   assert.ok(!r.isError);
   const { pricing, near } = r.structuredContent;
-  assert.equal(pricing.estimatedCost.usd, "0.00962");
-  assert.equal(pricing.likelyCharge.usd, "0.0115");
+  assert.equal(pricing.estimatedCost.usd, "0.00963");
+  assert.equal(pricing.likelyCharge.usd, "0.0116");
   assert.equal(pricing.deposit.usd, "0.03");
   assert.equal(pricing.safety.ok, true);
-  assert.equal(near.likelyChargeNear, "0.003172");
+  assert.equal(near.likelyChargeNear, "0.003174");
   assert.equal(near.depositNear, "0.008242");
-  assert.match(text(r), /You will most likely pay about \$0\.0115 \(0\.003172 NEAR\)/);
+  assert.match(text(r), /You will most likely pay about \$0\.0116 \(0\.003174 NEAR\)/);
   assert.equal(w.ledger.quotes().length, 0);
 
   const bad = await call(w, "price_noodle", { graph: { nodes: [{ id: "u", type: "upload", fields: {} }], links: [] } });
@@ -683,7 +689,7 @@ test("a quote carries the exact deposit with dust, the locked rate and the itemi
   assert.equal(payment.amountYocto, DEPOSIT.toString());
   assert.equal(payment.amountNear, "0.008379");
   assert.equal(payment.depositUsd, "0.03");
-  assert.equal(payment.likelyChargeNear, "0.003172");
+  assert.equal(payment.likelyChargeNear, "0.003174");
   assert.equal(payment.rate.nearUsd, "3.64");
   assert.match(payment.paymentId, /^nq_[A-Za-z0-9_-]{12}$/);
   const rec = w.ledger.getQuote(payment.paymentId);
@@ -849,8 +855,16 @@ test("a transaction older than the quote is refused and not consumed; a missing 
   assert.ok(!ok.isError, text(ok));
   assert.equal(ok.structuredContent.receipt.outcome, "succeeded");
 
+  // Resuming with only the payment id before the transfer is seen is the
+  // wallet-page flow, not a malformed call: a retryable "not seen yet" answer.
   const fresh = await call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" } });
-  await assert.rejects(call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" }, _payment_id: fresh.structuredContent.payment.paymentId }), (e) => e.mcpCode === -32602, "tx and sender are required");
+  const early = await call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" }, _payment_id: fresh.structuredContent.payment.paymentId });
+  assert.equal(early.isError, true);
+  assert.match(text(early), /has not been seen yet; nothing was charged/);
+  assert.equal(early.structuredContent.payment.status, "pending");
+  assert.equal(early.structuredContent.payment.retryable, true);
+  // Half of the direct-payment pair is still a malformed call.
+  await assert.rejects(call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" }, _payment_id: fresh.structuredContent.payment.paymentId, _payment_sender: PAYER }), (e) => e.mcpCode === -32602, "tx and sender go together");
 });
 
 test("a run that fails refunds the whole deposit", async () => {
@@ -936,7 +950,8 @@ test("restart before the refund intent preserves the completed graph and media r
   w.refunder.refund = async () => { throw new Error("simulated stop before refund"); };
   const balance = w.chain.balance(PAYER);
   const runs = mock.runs();
-  await assert.rejects(pay(), /simulated stop before refund/);
+  // The error no longer escapes as a protocol error; the process then stops here.
+  assert.match(text(await pay()), /charge is recorded\. The refund of the unused deposit is being finalized/);
   const pending = w.ledger.getQuote(p.paymentId);
   assert.equal(pending.status, "running");
   assert.equal(pending.workflow.status, "succeeded");
@@ -1016,7 +1031,8 @@ test("restart before recording change still delivers the saved text and refunds 
   const { p, pay } = await quoteAndPay(w, "run_noodle", { graph: TEXT_GRAPH, inputs: INPUTS });
   w.refunder.refund = async () => { throw new Error("simulated stop before refund"); };
   const runs = mock.runs(), sends = w.chain.sendTxCount;
-  await assert.rejects(pay(), /simulated stop before refund/);
+  // The error no longer escapes as a protocol error; the process then stops here.
+  assert.match(text(await pay()), /charge is recorded\. The refund of the unused deposit is being finalized/);
   assert.ok(w.ledger.getQuote(p.paymentId).resultRef);
   const n = await w.restart();
   const r = n.gate.result(p.paymentId);

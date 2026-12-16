@@ -21,9 +21,10 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaRef } from "nanoodle";
 import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, extForMedia, ParamsError } from "../tools.mjs";
-import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd } from "../custom-workflow.mjs";
+import { guardCostReports } from "../provider-costs.mjs";
+import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd, guardPricedRequests, withPricedPromptCaps } from "../custom-workflow.mjs";
 import { runFundingBudget } from "../run-funding.mjs";
-import { withHostedRun, hostedRunTimeout, hostedRunOptions } from "../hosted-run.mjs";
+import { withHostedRun, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "../hosted-run.mjs";
 
 /** The operator's margin on a market job, on top of the estimated model cost. */
 export const MARKET_MARGIN_RATE = 0.2;
@@ -147,11 +148,14 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
       return withHostedRun(async () => {
         if (beforeInference !== null && typeof beforeInference !== "function") throw new TypeError("beforeInference must be a function or null");
         if (onRunComplete !== null && typeof onRunComplete !== "function") throw new TypeError("onRunComplete must be a function or null");
+        // Each provider request must fit what this job was priced for (guardPricedRequests).
+        const limits = Array.isArray(pricing.requestLimits) ? pricing.requestLimits : [];
         const { wf, inputs: resolved } = await prepareRunNoodle(
           { graph: pricing.boundGraph, inputs },
-          { ...funding, baseUrl, fetch, log, allowShortLinks: false },
+          { ...funding, baseUrl, fetch, log, allowShortLinks: false, executionFetch: guardPricedRequests(hostedRunFetch(fetch), limits) },
         );
-        const { onProgress, notices } = runNotices(wf);
+        wf.catalog = withPricedPromptCaps(wf.catalog, limits);
+        const { onProgress, notices } = runNotices(wf, { pricedRequests: limits });
         const execute = async () => {
           if (beforeInference) {
             hostedRunOptions(); // A slow funding reservation can outlast the execution window.
@@ -159,7 +163,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
           }
           let result;
           try {
-            result = await wf.run(resolved, hostedRunOptions({ onProgress }));
+            result = await guardCostReports(wf).run(resolved, hostedRunOptions({ onProgress }));
           } catch (e) {
             const d = describeRunFailure(e);
             // describeRunFailure returns a new error only when the engine reported per-step

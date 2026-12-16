@@ -449,9 +449,9 @@ test("a normal job: started, run once, outputs uploaded, Markdown with itemized 
   assert.equal(r.versions.length, 1);
   const md = r.versions[0].markdown;
   assert.match(md, /## What this job consumed/);
-  assert.match(md, /LLM \(z-ai\/glm-5\.3-flash\): \$0\.000622 — up to 223 input \+ 2000 output tokens/);
+  assert.match(md, /LLM \(z-ai\/glm-5\.3-flash\): \$0\.000629 — up to 290 input \+ 2000 output tokens/);
   assert.match(md, /Image \(blackforestlabs\/flux-3\/klein\/text-to-image\): \$0\.009 — 1 image at 1024x1024 \(fixed price\)/);
-  assert.match(md, /Total estimated cost: \$0\.00962/);
+  assert.match(md, /Total estimated cost: \$0\.00963/);
   assert.match(md, /Estimated cost \+ 20%: \$0\.02 \(rounded up to the cent\), checked against this agent's per-job budget/);
   assert.match(md, /per-job budget of \$0\.5/);
   assert.match(md, /Actual cost: \$0\.00941, as reported by NanoGPT\./);

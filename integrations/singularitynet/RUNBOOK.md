@@ -43,7 +43,20 @@ python3 daemon/generate_configs.py   # must be a no-diff regeneration
   (one-line forwarding shim per service); set
   `NANOODLE_MCP_URL` to the operator MCP endpoint where the wrap's
   run_noodle calls are funded; `NANOODLE_SNET_ENABLED=1 python -m
-  nanoodle_snet.server`.
+  nanoodle_snet.server`. That endpoint is a free `nanoodle-mcp --serve`
+  listener (no payment rail). By default every HTTP listener holds a
+  caller's graph to the NEAR-paid checks, which refuse upload, vision
+  and `vframes` nodes, so services 01, 02, 03 and 04 (the photo and video
+  services) are refused there; 05-11 run. To run 01-04, start that
+  listener with `--allow-unsafe-graphs` and bind it to `127.0.0.1` (or
+  an address only the wrap's host can reach), so the wrap, which sends
+  only the shipped share links, is its only caller. Never expose that
+  listener: the flag turns the graph checks off for whoever reaches it
+  (endpoint nodes included). SNET callers' media still gets the checks
+  every HTTP listener applies: the wrap sends it inline (`data:`), and the
+  server accepts only real image or video bytes. Services 01 (`decide`)
+  and 03 (`vframes`) hand the media to ffmpeg on the server, so they take
+  it only inline, never as an https URL.
 - **A5. Render daemon configs:** populate env, run
   `python3 daemon/render_daemon_configs.py` (fails closed on any
   unresolved token), start one snet-daemon v6.2.0 per service with its

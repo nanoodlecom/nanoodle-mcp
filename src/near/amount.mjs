@@ -109,14 +109,20 @@ export function depositYocto(depositUsd, rate, isTaken, randomInt = cryptoRandom
 
 /**
  * Settlement at the quote's locked rate:
- *   cost    = ceil(costUsd at rate)
- *   fee     = floor(cost / 5)                  (20% of the actual cost)
- *   charged = min(cost + fee, deposit)
+ *   cost    = ceil(costUsd at rate)            (rounded up, so the operator is never short of the cost)
+ *   fee     = floor(cost / 5)                  (20% of the actual cost, rounded down)
+ *   charged = min(cost + fee, cap)
  *   refund  = deposit - charged, folded into charged when below minRefundYocto
+ * `deposit` is everything that was sent; `cap` (default: the same) is the most
+ * a run can be charged. A quote's cap is its USD deposit without the unique
+ * dust, so the dust comes back with the refund unless the whole refund is
+ * below minRefundYocto. `foldedYocto` is the
+ * part of the charge that is change too small to send, never cost or fee.
  * An unknown cost charges nothing and refunds the whole deposit.
  */
-export function settleYocto({ depositYocto: deposit, costUsd, rate, minRefundYocto = MIN_REFUND_YOCTO }) {
+export function settleYocto({ depositYocto: deposit, capYocto: cap = deposit, costUsd, rate, minRefundYocto = MIN_REFUND_YOCTO }) {
   if (typeof deposit !== "bigint" || deposit < 0n) throw new NearError("BAD_AMOUNT", "depositYocto must be a non-negative bigint");
+  if (typeof cap !== "bigint" || cap < 0n || cap > deposit) throw new NearError("BAD_AMOUNT", "capYocto must be a bigint from 0 to the deposit");
   if (typeof minRefundYocto !== "bigint" || minRefundYocto < 0n) throw new NearError("BAD_AMOUNT", "minRefundYocto must be a non-negative bigint");
   checkRate(rate);
   const known = knownUsd(costUsd) != null;
@@ -127,12 +133,14 @@ export function settleYocto({ depositYocto: deposit, costUsd, rate, minRefundYoc
     costYocto = usdToYocto(typeof costUsd === "string" ? costUsd.trim() : costUsd, rate, "ceil");
     feeYocto = costYocto / 5n;
     chargedYocto = costYocto + feeYocto;
-    if (chargedYocto > deposit) chargedYocto = deposit;
+    if (chargedYocto > cap) chargedYocto = cap;
   }
   let refundYocto = deposit - chargedYocto;
+  let foldedYocto = 0n;
   if (refundYocto > 0n && refundYocto < minRefundYocto) {
     chargedYocto += refundYocto;
+    foldedYocto = refundYocto;
     refundYocto = 0n;
   }
-  return { known, costYocto, feeYocto, chargedYocto, refundYocto };
+  return { known, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto };
 }
