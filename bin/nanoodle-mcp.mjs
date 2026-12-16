@@ -1183,7 +1183,7 @@ async function startNearMode({
     ...(paidRunMin != null && { paidRunWindowMs: paidRunMin * 60_000 }),
     canQuote: () => watcher?.status().listening === true && (!fundingSources || fundingSources.ready()),
     canFundQuote: fundingSources?.canFundQuote ?? null,
-    fundRun, refundFunding, maintenance, maxOpenQuotesPerClient: quotesPerClient,
+    fundRun, fundDebited: fundRun ? nanoOps?.fundingDebited ?? null : null, refundFunding, maintenance, maxOpenQuotesPerClient: quotesPerClient,
   });
   fundingSources?.registerNear(gate.fundingLiabilitiesRaw, () => authorPayouts?.records() ?? []);
   const wrapped = gate.wrapRegistry(registry);

@@ -22,8 +22,13 @@
 //   persist(patch)          durable before it returns; returns the UPDATED
 //                           record. run() reads the record it returns (the
 //                           failure words depend on whether "running" was
-//                           written), so a port that returns anything else
-//                           is refused (persisted below).
+//                           written), so on every write each field of the
+//                           patch must read back from it as written (status
+//                           and outcome through read()); a port that returns
+//                           anything else is refused (persisted below).
+//   fund.debited()          optional, wallet mode: the provider invoices the
+//                           run drew so far, read inside its funding scope
+//                           (exact-1's meter: a step with none was not billed)
 //   ready()                 optional: throws when the rail cannot return money
 //                           right now; the sale then answers retryable(e) and
 //                           leaves the record paid
@@ -51,17 +56,23 @@
 // running, settled, failed, rejected, expired; succeeded, run_failed,
 // interrupted, abandoned, ...). A rail with other names maps them in persist.
 
+import { isDeepStrictEqual } from "node:util";
 import { hashArgs, parseUsdNano } from "../gate.mjs";
 import {
   DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, readGraphArgs, assertGraphSafe, priceGraph, refusalsForQuote,
-  exactUsd, MODEL_ID_FIELDS,
+  exactUsd, MODEL_ID_FIELDS, pricedLines,
 } from "../custom-workflow.mjs";
 import { providerPaymentFailure } from "../tools.mjs";
 import { authorAddress } from "../wallet.mjs";
 import { NearError } from "../near/errors.mjs";
 import { FundingError } from "../run-funding.mjs";
 import { withHostedRun } from "../hosted-run.mjs";
-import { TERMS, legacyCapAtomic, legacyQuoteMoney, settleLegacy } from "./terms.mjs";
+import {
+  TERMS, legacyCapAtomic, legacyQuoteMoney, settleLegacy, saleEstimate, exactRefusals, capNanoOf, usdOfNano, compactItems,
+  priceRose, settleExact,
+} from "./terms.mjs";
+import { meterRun, callsPerStep, BASIS } from "./meter.mjs";
+import { createSpendMeter, reportedNano } from "../provider-costs.mjs";
 import { runFailedWords, runningWords, CHECK_REFUSED, INTERRUPTED, abandonedWords } from "./words.mjs";
 
 export { TERMS };
@@ -194,13 +205,85 @@ export function recover(view, { caller, now, startedAt = now } = {}) {
   return { kind: "none" };
 }
 
-/** port.persist, held to its contract: the record it returns is the updated one. */
+/** Status and outcome are names a rail may store in its own words; read() gives them back in the sale's. */
+const NAMED_FIELDS = new Set(["status", "outcome"]);
+
+/** Two field values that read back alike once stored: undefined and key order do not count. */
+function readsBack(stored, written) {
+  try {
+    return isDeepStrictEqual(JSON.parse(JSON.stringify(stored) ?? "null"), JSON.parse(JSON.stringify(written) ?? "null"));
+  } catch {
+    return isDeepStrictEqual(stored, written);
+  }
+}
+
+/**
+ * port.persist, held to its contract on every write, not only those that set
+ * a status: the record it returns is the updated one. Every field of the
+ * patch reads back as written (status and outcome through read(), in the
+ * sale's names), and a promise is not a record. A port that returned the
+ * record from before a write would have the sale answer, refund or settle
+ * from it without the field it just wrote (the refund reference, the
+ * settlement), so it is refused loudly instead.
+ */
 function persisted(port, patch) {
   const updated = port.persist(patch);
-  if (!updated || typeof updated !== "object" || (patch.status !== undefined && port.read(updated).status !== patch.status)) {
-    throw new TypeError("port.persist must return the updated record");
-  }
+  const stale = !updated || typeof updated !== "object" || typeof updated.then === "function"
+    || Object.entries(patch).some(([k, v]) => (NAMED_FIELDS.has(k) ? v !== undefined && port.read(updated)[k] !== v : !readsBack(updated[k], v)));
+  if (stale) throw new TypeError("port.persist must return the updated record");
   return updated;
+}
+
+/** A whole positive number of a record's integer string, or null. */
+const positiveInt = (v) => (typeof v === "string" && /^[1-9][0-9]{0,59}$/.test(v) ? BigInt(v) : null);
+
+/**
+ * True when an exact-1 record carries everything its sale is settled from: the
+ * cap in USD and in the asset, E, the priced lines and the locked pair. A
+ * record that lacks any of it (a hand edit, a damaged write, another release's
+ * fields) is never run: everything paid comes back (QUOTE_UNREADABLE).
+ */
+function exactReadable(view) {
+  const big = (v) => typeof v === "bigint" && v > 0n;
+  return big(view.capNano) && big(view.estimateNano) && big(view.capAtomic) && Array.isArray(view.lines) && view.lines.length > 0
+    && positiveInt(view.pair?.usdNano) != null && positiveInt(view.pair?.atomic) != null;
+}
+
+/**
+ * An exact-1 success, settled from the meter (src/sale/meter.mjs): each step
+ * is charged its evidence, the rest their line, and the total M is charged
+ * at cost + 20%, never above the cap. A registry that kept no run record (an
+ * older one) cannot be metered, nor can a record the meter cannot read: the
+ * run is then charged its reported total when that is exact, and otherwise
+ * the whole estimate, both still capped, and the operator is told. A run that
+ * finished is always settled, so it never waits for a restart to be refunded.
+ */
+function settleMetered(view, prepared, res, { debited = null, requestsSent = null, note = null } = {}) {
+  const rr = res.runResult;
+  let meter = null;
+  if (rr) {
+    try {
+      meter = meterRun({
+        runResult: rr, quoted: view.lines, fresh: prepared.lines, debited, requestsSent,
+        calls: callsPerStep(prepared.pricing.requestLimits), graph: prepared.run.arguments.graph,
+      });
+    } catch (e) {
+      note?.(`its run record could not be metered (${String(e?.message || e).slice(0, 160)}); charged as an unmetered run`);
+    }
+  }
+  // M is the provider's own figure only when no step was charged its line and no estimate stood in for the run.
+  let exact = true;
+  if (!meter) {
+    const reported = res.costExact !== false ? reportedNano(res.costUsd) : null;
+    meter = { meteredNano: reported ?? view.estimateNano, nodes: [], limitHit: null };
+    exact = reported != null;
+  } else exact = !meter.nodes.some((n) => n.basis === BASIS.bound);
+  const s = settleExact({
+    kind: "success", paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: meter.meteredNano,
+    pair: view.pair, minRefundAtomic: view.minRefundAtomic, author: view.author, xnoUsd: view.xnoUsd,
+  });
+  return { ...s, nodes: meter.nodes, estimateNano: view.estimateNano, overrun: meter.meteredNano > view.estimateNano, exact,
+    reportedUsd: typeof res.costUsd === "number" && Number.isFinite(res.costUsd) ? res.costUsd : null };
 }
 
 /**
@@ -226,13 +309,18 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * it to the exact call that was priced (the bound graph and its inputs).
    * Throws GraphArgsError / ParamsError / GraphRefusedError.
    */
-  async function prepare({ registry, name, args, tool }, { defaults = null, paid = false } = {}) {
+  async function prepare({ registry, name, args, tool }, { defaults = null, paid = false, terms = TERMS.LEGACY } = {}) {
+    if (terms !== TERMS.LEGACY && terms !== TERMS.EXACT) throw new TypeError(`unknown sale terms ${terms}`);
+    const exact = terms === TERMS.EXACT;
     let graph, inputs, catalogs, metadata;
     if (name === RUN_NOODLE) {
       // The graph comes from the arguments alone, at quote and at pay time. A
       // link the server had to fetch could answer differently between the two.
       const read = await readGraphArgs(args, { allowShortLinks: false, fetch: refuseLinkFetch, limits: L });
-      assertGraphSafe(read.graph, { inputs: read.inputs, limits: L });
+      // Exact-1 sells a caller's graph on paid intake: no step deadline or
+      // onError of its own (custom-workflow.mjs checkGraphSafety `paid`). An
+      // operator's saved tool below is trusted with them.
+      assertGraphSafe(read.graph, { inputs: read.inputs, limits: L, ...(exact && { paid: true }) });
       const prep = await registry.prepareRunNoodle(args, { read, allowShortLinks: false, requireFreshCatalogs: true });
       graph = prep.workflowGraph;
       inputs = read.inputs;
@@ -248,33 +336,53 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     }
     graph = withCatalogDefaults(graph, defaults);
     const pricing = priceGraph(graph, catalogs, { inputs });
-    const refusals = refusalsForQuote(pricing, { maxDepositUsd: paid ? Infinity : L.maxDepositUsd });
+    // Exact-1 holds its cap, not the deposit-1 deposit, to the server's limit (below).
+    const refusals = refusalsForQuote(pricing, { maxDepositUsd: paid || exact ? Infinity : L.maxDepositUsd });
     if (refusals.length) throw new GraphRefusedError(refusals);
+    let lines = null, estimate = null;
+    if (exact) {
+      const priced = pricedLines(pricing);
+      lines = priced.lines;
+      estimate = saleEstimate(priced);
+      // A paid quote is honoured whatever today's limit (PRICE_ROSE guards a rise); a new one is held to it.
+      const capRefusals = exactRefusals({ estimateNano: estimate.estimateNano, maxDepositUsd: paid ? Infinity : L.maxDepositUsd });
+      if (capRefusals.length) throw new GraphRefusedError(capRefusals);
+    }
     // The run executes exactly the priced graph, through run_noodle, for saved tools too.
     let author;
     try { author = authorAddress(metadata); } catch (e) { throw new GraphArgsError(e.message); }
     const run = { name: RUN_NOODLE, arguments: { graph: pricing.boundGraph, inputs } };
     return { pricing, author, run, catalogDefaults: catalogDefaultsOf(graph, pricing.boundGraph),
-      argsHash: hashArgs(name, args), boundGraphHash: hashArgs(RUN_NOODLE, run.arguments) };
+      argsHash: hashArgs(name, args), boundGraphHash: hashArgs(RUN_NOODLE, run.arguments),
+      ...(exact && { terms, lines, estimate }) };
   }
 
   /**
    * What every rail's quote record keeps of a sale, in the sale's names; the
-   * rail writes them under its own (near-gate.mjs quoteRecord). Only what
+   * rail writes them under its own (near-gate.mjs quote(), in the order its
+   * stored quotes have them). Only what
    * payment and settlement need: the itemized pricing is in the answer.
    * catalogDefaults are what binding wrote into the graph from the catalog,
    * so the paid run binds the same graph if the catalog's defaults or ranges
    * change. savedWorkflowKey ties a saved tool's quote to the workflow it priced.
    */
   function recordValues(prepared, { tool } = {}) {
-    return {
-      terms: TERMS.LEGACY,
+    const common = {
       argsHash: prepared.argsHash,
       boundGraphHash: prepared.boundGraphHash,
       catalogDefaults: prepared.catalogDefaults,
       author: prepared.author,
       savedWorkflowKey: tool?.costKey ? tool.costKey : null,
-      ...legacyQuoteMoney(prepared.pricing),
+    };
+    if (prepared.terms !== TERMS.EXACT) return { terms: TERMS.LEGACY, ...common, ...legacyQuoteMoney(prepared.pricing) };
+    // Exact-1: the cap (E + 20%) is stored as the deposit, so the funding budget
+    // (funding-liabilities.mjs nearRunFundingBudget) and every reader of
+    // depositUsd keep meaning "the most the caller can be charged".
+    const { estimateNano, fixedNano } = prepared.estimate;
+    return {
+      terms: TERMS.EXACT, ...common,
+      depositUsd: usdOfNano(capNanoOf(estimateNano)), estimatedCostUsd: usdOfNano(estimateNano),
+      estimateNano, fixedNano, items: compactItems(prepared.lines),
     };
   }
 
@@ -288,10 +396,19 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
   async function run(record, call, port, ctx) {
     const { registry, name, tool } = call;
     const view = port.read(record);
+    // A rail that names no terms sells on the terms every record had before exact-1.
+    const terms = view.terms ?? TERMS.LEGACY;
+    const exact = terms === TERMS.EXACT;
     // The payment page accepts the deposit without executing or retaining inputs.
     // The bound MCP call is still checked before any model work can begin.
     let prepared = null, budget = null, prepError = null;
     try {
+      // A record is settled on the terms it names. Terms this binary does not know (a
+      // later release's), or an exact-1 record it cannot read, are never guessed at:
+      // nothing runs and everything paid comes back.
+      if ((terms !== TERMS.LEGACY && !exact) || (exact && !exactReadable(view))) {
+        throw new NearError("QUOTE_UNREADABLE", CHECK_REFUSED.QUOTE_UNREADABLE);
+      }
       // Saved-tool arguments carry no graph. An active quote must still refer to the same workflow after a restart.
       if (view.savedWorkflowKey != null && view.savedWorkflowKey !== tool?.costKey) {
         throw new NearError("QUOTED_WORKFLOW_CHANGED", CHECK_REFUSED.QUOTED_WORKFLOW_CHANGED);
@@ -313,18 +430,24 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       // request by request). A quote stored before boundGraphHash existed is
       // bound only by a 64-bit argument hash, so it runs only if it needs no
       // larger deposit than it paid.
-      prepared = await prepare(call, { defaults: view.bound ? view.catalogDefaults : null, paid: true });
+      prepared = await prepare(call, { defaults: view.bound ? view.catalogDefaults : null, paid: true, terms: exact ? TERMS.EXACT : TERMS.LEGACY });
       if (view.bound && prepared.boundGraphHash !== view.boundGraphHash) {
         throw new NearError("QUOTED_GRAPH_CHANGED", CHECK_REFUSED.QUOTED_GRAPH_CHANGED);
       }
-      if (!view.bound && aboveQuoted(prepared.pricing.depositUsd, view.depositUsd)) {
+      // Exact-1 has no headroom to absorb a rise: the same graph priced higher
+      // today is refused before any work, and everything paid comes back.
+      if (exact && priceRose(prepared.estimate.estimateNano, view.estimateNano)) {
+        throw new NearError("PRICE_ROSE", CHECK_REFUSED.PRICE_ROSE);
+      }
+      if (!exact && !view.bound && aboveQuoted(prepared.pricing.depositUsd, view.depositUsd)) {
         throw new NearError("QUOTE_BUDGET_EXCEEDED", CHECK_REFUSED.QUOTE_BUDGET_EXCEEDED);
       }
       if (port.fund) {
-        const repriced = view.bound && port.fund.checkEstimate && aboveQuoted(prepared.pricing.depositUsd, view.depositUsd)
+        const repriced = !exact && view.bound && port.fund.checkEstimate && aboveQuoted(prepared.pricing.depositUsd, view.depositUsd)
           ? exactUsd(prepared.pricing.depositUsd) : null;
         budget = port.fund.budget(record, repriced);
-        if (port.fund.checkEstimate && parseUsdNano(prepared.pricing.estimatedCostUsd, { roundUp: true }) > parseUsdNano(budget.maxUsd)) {
+        const freshNano = exact ? prepared.estimate.estimateNano : parseUsdNano(prepared.pricing.estimatedCostUsd, { roundUp: true });
+        if (port.fund.checkEstimate && freshNano > parseUsdNano(budget.maxUsd)) {
           throw new FundingError("QUOTE_BUDGET_EXCEEDED", CHECK_REFUSED.FUNDING_BUDGET_EXCEEDED);
         }
       }
@@ -335,7 +458,14 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       try { await port.ready(); }
       catch (e) { return port.retryable(e); }
     }
-    let res, resultRef;
+    let res, resultRef, debited = null;
+    // Exact-1 meters the run step by step. Paid through an API key (no wallet
+    // budget that refuses an invoice), its spend meter stops new calls once the
+    // reported cost reaches the most the caller can be charged. The provider
+    // requests that leave are counted (guardPricedRequests): a step that sent
+    // none was not billed.
+    const spend = exact && !prepError && !port.fund?.checkEstimate ? createSpendMeter(view.capNano) : null;
+    const sent = exact ? { count: 0 } : null;
     try {
       if (prepError) throw prepError;
       const execute = async () => {
@@ -347,7 +477,10 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
           // Every provider request must fit what this graph was priced for (guardPricedRequests).
           pricedRequests: prepared.pricing.requestLimits || [],
           workflow(state) { port.progress?.workflow?.(state); ctx?.workflow?.(state); },
+          ...(exact && { keepRunResult: true, requestsSent: sent, ...(spend && { spend }) }),
         });
+        // The wallet invoices this run drew, read inside its funding scope: evidence a step was billed.
+        if (exact && budget && port.fund.debited) debited = port.fund.debited();
         if (result.textOutput) {
           try {
             resultRef = port.storeText(result.content.filter(part => part?.type === "text"));
@@ -397,7 +530,9 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     // Settled at the quote's terms (src/sale/terms.mjs): the quoted deposit
     // caps the charge, and the unique dust on top of it comes back.
     const paid = port.read(record);
-    const settlement = settleLegacy({
+    const settlement = exact ? settleMetered(paid, prepared, res, {
+      debited, requestsSent: sent.counting ? sent.count : null, note: (text) => port.note(text),
+    }) : settleLegacy({
       paidAtomic: paid.paidAtomic, capAtomic: legacyCapAtomic(paid), estimatedCostUsd: paid.estimatedCostUsd, run: res,
       pair: paid.pair, minRefundAtomic: paid.minRefundAtomic, author: paid.author, xnoUsd: paid.xnoUsd,
     });

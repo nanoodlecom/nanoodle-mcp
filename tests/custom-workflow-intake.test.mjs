@@ -921,3 +921,28 @@ test("noodle_guide lists exactly the text ports a wire may feed on a paid server
     assert.deepEqual(t.textPorts, [...cw.TEXT_WIRE_PORTS[type]], type);
   }
 });
+
+test("paid intake: a static fields.timeoutMs or fields.onError is refused on paid trust and allowed on free trust", () => {
+  const g = (fields) => graph([
+    { id: "n1", type: "text", name: "Idea", fields: { text: "" } },
+    { id: "n2", type: "llm", fields: { model: "z-ai/glm-5.3-flash", ...fields } },
+  ], [link("l1", "n1", "text", "n2", "prompt")]);
+  const inputs = { Idea: "x" };
+  for (const fields of [{ timeoutMs: 20000 }, { timeoutMs: "1500" }, { onError: "skip" }, { onError: "stop" }]) {
+    const label = JSON.stringify(fields);
+    const paid = checkGraphSafety(g(fields), { inputs, paid: true });
+    assert.equal(paid.ok, false, label);
+    assert.deepEqual(codes(paid), ["UNSAFE_FIELD"], label);
+    assert.match(paid.refusals[0].message, new RegExp(`fields\\.${Object.keys(fields)[0]}`), label);
+    assert.equal(paid.refusals[0].nodeId, "n2", label);
+    // Free trust (and the operator's own saved tools) keep them.
+    assert.equal(checkGraphSafety(g(fields), { inputs }).ok, true, label);
+  }
+  // A timeout that sets no deadline (none, empty, zero) is not a deadline of its own.
+  for (const timeoutMs of [undefined, null, "", 0, "0", "0.0"]) {
+    assert.equal(checkGraphSafety(g({ timeoutMs, onError: "" }), { inputs, paid: true }).ok, true, JSON.stringify(timeoutMs));
+  }
+  // Both on one node: two refusals, each naming its field.
+  const both = checkGraphSafety(g({ timeoutMs: 20000, onError: "skip" }), { inputs, paid: true });
+  assert.equal(both.refusals.length, 2);
+});

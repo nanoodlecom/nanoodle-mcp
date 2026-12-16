@@ -9,8 +9,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createWorkflowSale, recover, pastRunDeadline, RUN_NOODLE, TERMS } from "../src/sale/workflow-sale.mjs";
-import { legacyBaseAtomic, legacyCapAtomic, settleLegacy } from "../src/sale/terms.mjs";
-import { runFailedWords, runningWords, RUN_FAILED, INTERRUPTED, abandonedWords } from "../src/sale/words.mjs";
+import { legacyBaseAtomic, legacyCapAtomic, settleLegacy, exactQuoteMoney, capNanoOf } from "../src/sale/terms.mjs";
+import { runFailedWords, runningWords, RUN_FAILED, INTERRUPTED, abandonedWords, CHECK_REFUSED } from "../src/sale/words.mjs";
 import { hashArgs } from "../src/gate.mjs";
 import { WORKED_GRAPH, WORKED_CATALOGS } from "./fixtures/near-fake-chain.mjs";
 
@@ -97,6 +97,21 @@ function fakePort(record, log, { persistReturns = null, ready = null, fund = nul
     note(text) { log.push(["note", text]); },
   };
   return port;
+}
+
+/** A paid exact-1 record, in the sale's names, for `call` (the worked graph: E is its two priced lines). */
+async function exactRecord(s, call, extra = {}) {
+  const prepared = await s.prepare(call, { terms: TERMS.EXACT });
+  const v = s.recordValues(prepared, call);
+  const money = exactQuoteMoney({ estimateNano: v.estimateNano, fixedNano: v.fixedNano, pair: PAIR, grid: GRID });
+  return {
+    id: "fq_x", status: "paid", terms: TERMS.EXACT, paidAtomic: (money.baseAtomic + 137n * GRID).toString(), baseAtomic: money.capAtomic.toString(),
+    capNano: capNanoOf(v.estimateNano), estimateNano: v.estimateNano, capAtomic: money.capAtomic, lines: prepared.lines,
+    depositUsd: v.depositUsd, estimatedCostUsd: v.estimatedCostUsd, pair: PAIR, xnoUsd: "0.95", grid: GRID, minRefundAtomic: null,
+    author: null, bound: true, boundGraphHash: v.boundGraphHash, catalogDefaults: v.catalogDefaults,
+    savedWorkflowKey: null, settlement: null, finishedAt: null, outcome: null, refundId: null,
+    runBy: T + 60_000, expiresAt: T - 1, ...extra,
+  };
 }
 
 const at = (log, pred) => log.findIndex(pred);
@@ -207,6 +222,54 @@ test("persist must return the updated record", async () => {
     assert.equal(sends(log).length, 0, label);
     assert.equal(log.filter((e) => e[0] === "callTool").length, 0, label);
   }
+});
+
+test("persist must return the updated record on every write, not only those that set a status", async () => {
+  // A port that hands back the record from before one write without a status
+  // (the refund reference, the settlement, the funding checkpoint) would have
+  // the sale answer or settle from a record without what it just wrote.
+  const stale = (key) => () => {
+    let before = null;
+    return (current) => {
+      if (before && JSON.stringify(current[key]) !== JSON.stringify(before[key])) return structuredClone(before);
+      before = structuredClone(current);
+      return structuredClone(current);
+    };
+  };
+  const cases = [
+    ["the refund reference after a failure", "refundId", { callTool: async () => { throw new Error("provider down"); } }],
+    ["the settlement", "settlement", {}],
+    ["the funding checkpoint", "fundingOutcomeReady", { fund: { checkEstimate: false, budget: () => ({ id: "b", maxUsd: "0", maxRaw: 0n, overheadRaw: 1n }), run: async (b, fn) => fn() } }],
+  ];
+  for (const [label, key, { callTool, fund }] of cases) {
+    const s = sale(), log = [];
+    const call = { registry: registry(log, callTool ? { callTool } : {}), name: RUN_NOODLE, args: ARGS };
+    const rec = await paidRecord(s, call);
+    const port = fakePort(rec, log, { persistReturns: stale(key)(rec), fund });
+    await assert.rejects(s.run(rec, call, port, null), /port\.persist must return the updated record/, label);
+    // Nothing is sent from a stale record after the write it lost.
+    if (key === "settlement") assert.equal(sends(log).length, 0, label);
+  }
+  // A promise is not a record, even one that would resolve to the right one.
+  const s = sale(), log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const rec = await paidRecord(s, call);
+  const port = fakePort(rec, log, { persistReturns: (current) => Object.assign(Promise.resolve(current), structuredClone(current)) });
+  await assert.rejects(s.run(rec, call, port, null), /port\.persist must return the updated record/);
+  assert.equal(log.filter((e) => e[0] === "callTool").length, 0);
+});
+
+test("no comment points at near-gate pay() for logic that lives in the sale core", async () => {
+  // run(), the price-rise budget and the notStarted marking moved to src/sale/workflow-sale.mjs (stage S1).
+  const { readFile } = await import("node:fs/promises");
+  for (const file of ["src/funding-liabilities.mjs", "src/near-gate.mjs", "src/provider-costs.mjs", "src/sale/workflow-sale.mjs"]) {
+    const src = await readFile(new URL(`../${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(src, /near-gate pay\(\)|\(see pay\(\)\)|quoteRecord|billed at its estimate \(src\/near-gate\.mjs\)/, file);
+  }
+  // The terms' own comment says who writes exact-1 (stage S3: the test option) and that this binary settles it.
+  const terms = await readFile(new URL("../src/sale/terms.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(terms, /nothing writes the field yet|settles nothing on it|reserved for the stage that adds it/);
+  assert.match(terms, /createNearGate\(\{ saleTerms: "exact-1" \}\)/);
 });
 
 test("the failure words follow the record persist returned: a funding refusal before the run versus after it started", async () => {
@@ -367,4 +430,131 @@ test("the failure words: a check that refused the run speaks before what stopped
   assert.equal(runFailedWords({ error: code("FUNDING_INSUFFICIENT"), started: true }), RUN_FAILED.incomplete);
   assert.equal(runFailedWords({ error: code("RESULT_WRITE_FAILED"), started: true }), RUN_FAILED.RESULT_WRITE_FAILED);
   assert.equal(runFailedWords({ error: new Error("x"), started: true }), RUN_FAILED.incomplete);
+});
+
+test("an exact-1 record it cannot read, or terms it does not know, is never run: everything paid comes back", async () => {
+  const s = sale();
+  const odd = [
+    ["no cap in USD", { capNano: null }], ["no estimate", { estimateNano: null }], ["no cap in the asset", { capAtomic: null }],
+    ["no lines", { lines: null }], ["no rate", { pair: { usdNano: undefined, atomic: undefined } }],
+    ["terms of a later release", { terms: "exact-9" }],
+  ];
+  for (const [label, extra] of odd) {
+    const log = [];
+    const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+    const rec = await exactRecord(s, call, extra);
+    const port = fakePort(rec, log);
+    const out = await s.run(rec, call, port, null);
+    assert.equal(log.some((e) => e[0] === "callTool"), false, `${label}: nothing ran`);
+    assert.deepEqual(sends(log), [["send", "run_failed", rec.paidAtomic]], `${label}: the whole payment comes back`);
+    assert.equal(out.error, RUN_FAILED.notStarted, label);
+    assert.equal(port.store.rec.notStarted, true, label);
+    assert.ok(log.some((e) => e[0] === "remember"), label);
+  }
+  assert.equal(CHECK_REFUSED.QUOTE_UNREADABLE, "This quote's stored terms could not be read, so it was not run.");
+  // A readable exact-1 record runs, and a rail that names no terms sells on deposit-1.
+  const log = [];
+  const call = { registry: registry(log), name: RUN_NOODLE, args: ARGS };
+  const ok = await exactRecord(s, call);
+  await s.run(ok, call, fakePort(ok, log), null);
+  assert.ok(log.some((e) => e[0] === "callTool"));
+  const legacyLog = [];
+  const legacyCall = { registry: registry(legacyLog), name: RUN_NOODLE, args: ARGS };
+  const { terms, ...termless } = await paidRecord(s, legacyCall);
+  assert.equal(terms, TERMS.LEGACY);
+  await s.run(termless, legacyCall, fakePort(termless, legacyLog), null);
+  assert.deepEqual(sends(legacyLog).map((e) => e[1]), ["change"]);
+});
+
+test("an exact-1 run that finished is always settled: an absurd reported cost is capped, an unreadable run record falls back", async () => {
+  const s = sale();
+  const record = (r) => ({ nodes: { n2: { status: "done", started: true, costUsd: r }, n3: { status: "done", started: true, costUsd: 0.009 } }, errors: [], payments: [] });
+  for (const costUsd of [1e21, Number.MAX_VALUE]) {
+    const log = [];
+    const result = { ...OK_RESULT, costUsd, costExact: true };
+    Object.defineProperty(result, "runResult", { value: record(costUsd), enumerable: false });
+    const call = { registry: registry(log, { callTool: async () => result }), name: RUN_NOODLE, args: ARGS };
+    const rec = await exactRecord(s, call);
+    const port = fakePort(rec, log);
+    const out = await s.run(rec, call, port, null);
+    assert.deepEqual(out, { settled: "settled" }, `$${costUsd}: settled, not left running`);
+    assert.equal(port.store.rec.settlement.chargedAtomic, rec.capAtomic.toString(), `$${costUsd}: charged the cap`);
+    assert.equal(BigInt(port.store.rec.settlement.refundAtomic), BigInt(rec.paidAtomic) - rec.capAtomic);
+  }
+  // A run record the meter cannot read: charged as a registry without one (the reported total when exact), and the operator is told.
+  const log = [];
+  const result = { ...OK_RESULT };
+  Object.defineProperty(result, "runResult", { value: { get nodes() { throw new Error("unreadable run record"); } }, enumerable: false });
+  const call = { registry: registry(log, { callTool: async () => result }), name: RUN_NOODLE, args: ARGS };
+  const rec = await exactRecord(s, call);
+  const port = fakePort(rec, log);
+  assert.deepEqual(await s.run(rec, call, port, null), { settled: "settled" });
+  const notes = log.filter((e) => e[0] === "note").map((e) => e[1]);
+  assert.ok(notes.some((n) => n.includes("could not be metered (unreadable run record)")), JSON.stringify(notes));
+  const cost = (9_410_000n * 10n ** 24n + 3_640_000_000n - 1n) / 3_640_000_000n; // C($0.00941)
+  assert.ok(BigInt(port.store.rec.settlement.chargedAtomic) <= cost + cost / 5n);
+  assert.ok(BigInt(port.store.rec.settlement.chargedAtomic) >= cost);
+});
+
+test("an exact-1 settlement says whether M is the provider's own figure, and meters each step on the calls it was priced for", async () => {
+  const KLEIN = WORKED_CATALOGS.image[0].id;
+  const catalogs = { ...WORKED_CATALOGS, decision: [{ id: "d/judge", pricing: { prompt: 10, completion: 0 } }] };
+  const s = createWorkflowSale({ catalogsFor: async () => catalogs, now: () => T });
+  const img = (id) => ({ id, type: "image", fields: { model: KLEIN, size: "1024x1024", prompt: id } });
+  // decide's pick mode asks twice: the pricing allows two requests for it.
+  const graph = { v: 1, nodes: [img("i1"), img("i2"), { id: "d", type: "decide", name: "Judge", fields: { model: "d/judge", question: "Which?" } }],
+    links: [{ id: "l1", from: { node: "i1", port: "image" }, to: { node: "d", port: "img1" } }, { id: "l2", from: { node: "i2", port: "image" }, to: { node: "d", port: "img2" } }] };
+  const settle = async (runResult) => {
+    const log = [];
+    const result = { content: [{ type: "text", text: "i2" }], costUsd: 0.0181, costExact: true };
+    Object.defineProperty(result, "runResult", { value: runResult, enumerable: false });
+    const reg = { ...registry(log, { callTool: async () => result }), async prepareRunNoodle(args, { read }) { return { workflowGraph: read.graph, catalogs }; } };
+    const call = { registry: reg, name: RUN_NOODLE, args: { graph, inputs: {} } };
+    const rec = await exactRecord(s, call);
+    assert.equal(rec.lines.length, 3);
+    const port = fakePort(rec, log);
+    let seen = null;
+    const fields = port.settlementFields;
+    port.settlementFields = (st, ctx) => { seen = st; return fields(st, ctx); };
+    assert.deepEqual(await s.run(rec, call, port, null), { settled: "settled" });
+    return { seen, line: BigInt(rec.lines.find((l) => l.nodeId === "d").usdNano) };
+  };
+  const images = { i1: { status: "done", started: true, costUsd: 0.009 }, i2: { status: "done", started: true, costUsd: 0.009 } };
+  // Every step reported: M is the provider's figure.
+  const all = await settle({ nodes: { ...images, d: { status: "done", started: true, costUsd: 0.0001 } }, errors: [], payments: [] });
+  assert.equal(all.seen.exact, true);
+  assert.deepEqual(all.seen.nodes.map((n) => n.basis), ["r", "r", "r"]);
+  // One ask stopped while the other had reported: the step is charged its line, and M is no longer the provider's figure.
+  const cut = await settle({ nodes: { ...images, d: { status: "error", started: true, costUsd: 0.0001 } }, errors: [{ nodeId: "d", code: "timeout", message: "x" }], payments: [] });
+  assert.ok(cut.line > 100_000n, "the line is above the one ask's report");
+  assert.deepEqual(cut.seen.nodes.find((n) => n.nodeId === "d"), { nodeId: "d", usdNano: cut.line, basis: "b", code: "timeout" });
+  assert.equal(cut.seen.exact, false);
+  // A run record the meter cannot read, with no exact total: the estimate stands in, and M is not the provider's figure either.
+  const unread = { get nodes() { throw new Error("unreadable run record"); } };
+  const log = [];
+  const result = { content: [{ type: "text", text: "i2" }], costUsd: 0.0181, costExact: false };
+  Object.defineProperty(result, "runResult", { value: unread, enumerable: false });
+  const reg = { ...registry(log, { callTool: async () => result }), async prepareRunNoodle(args, { read }) { return { workflowGraph: read.graph, catalogs }; } };
+  const call = { registry: reg, name: RUN_NOODLE, args: { graph, inputs: {} } };
+  const rec = await exactRecord(s, call);
+  const port = fakePort(rec, log);
+  let seen = null;
+  const fields = port.settlementFields;
+  port.settlementFields = (st, ctx) => { seen = st; return fields(st, ctx); };
+  await s.run(rec, call, port, null);
+  assert.deepEqual([seen.exact, seen.nodes.length, seen.meteredNano], [false, 0, rec.estimateNano]);
+});
+
+test("the terms' Q1 comment names every reader of E as a most, and keeps the operator's limits on the bound", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const terms = await readFile(new URL("../src/sale/terms.mjs", import.meta.url), "utf8");
+  const from = terms.indexOf("Nothing here knows how a line was estimated"), to = terms.indexOf("export const LINE_FIXED");
+  assert.ok(from > 0 && to > from, "the Q1 comment is there");
+  const q1 = terms.slice(from, to);
+  assert.match(q1, /owner question Q1/);
+  for (const reader of [/priceRose|PRICE_ROSE/, /exactRefusals/, /NOTHING_TO_SELL/, /PRICE_TOO_HIGH/, /capNanoOf\(E\)/, /exactPriceFigures|price_noodle summary/, /line\*/]) {
+    assert.match(q1, reader);
+  }
+  assert.match(q1, /\$2 limit/);
+  assert.match(q1, /stay on the bound|stays on the bound/);
 });

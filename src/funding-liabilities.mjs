@@ -155,8 +155,9 @@ export function nearRunFundingBudget(q, { providerUsesWallet = true, budgetUsd =
   if (!providerUsesWallet) {
     return { id, maxUsd: "0", maxRaw: 0n, overheadRaw: q.author ? nearCreatorMaximum(q) : 0n };
   }
-  // `budgetUsd`: a paid quote honoured after catalog prices rose (near-gate pay()) is
-  // funded up to today's deposit for it; the creator overhead stays the quote's.
+  // `budgetUsd`: a paid quote honoured after catalog prices rose (the sale core's run(),
+  // src/sale/workflow-sale.mjs) is funded up to today's deposit for it; the creator
+  // overhead stays the quote's.
   const terms = runFundingBudget({ id, budgetUsd: budgetUsd ?? q.depositUsd,
     pair: { usdNano: parseUsdNano(q.rate?.xnoUsd), raw: 10n ** 30n }, creator: !!q.author });
   if (q.author) terms.overheadRaw = nearCreatorMaximum(q);

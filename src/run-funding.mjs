@@ -166,8 +166,16 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
     return checkBalance;
   }
 
+  // The provider invoices debited to the current run's budget so far: the evidence
+  // that a step was billed through the wallet (src/sale/meter.mjs not_billed).
+  // A copy, read inside the run's scope; null outside one.
+  const debited = () => {
+    const scope = context.getStore();
+    return scope ? new Set(scope.invoices) : null;
+  };
+
   return {
-    run, capture: () => context.getStore() || null, authorize, authorizeBackup, requiredForPayment, requiredForTransfer, authorizeTransfer,
+    run, capture: () => context.getStore() || null, debited, authorize, authorizeBackup, requiredForPayment, requiredForTransfer, authorizeTransfer,
     snapshot: () => ({ activeRuns: active.size, reservedRaw: held().toString() }),
     report: () => ({ activeRuns: active.size, reservedRaw: held().toString(), liabilitiesRaw: obligations(null, true).toString(),
       oldestStartedAt: active.size ? Math.min(...[...active.values()].map(s => s.startedAt)) : null, enforced: requireScope }),

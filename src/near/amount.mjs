@@ -92,15 +92,23 @@ function roundUpToStep(v, step) {
  * a whole 0.000001 NEAR), plus 1-999 steps of random dust so the amount is
  * unique among open quotes. `isTaken(amount)` reports amounts already in use.
  */
-export function depositYocto(depositUsd, rate, isTaken, randomInt = cryptoRandomInt) {
+export function depositYocto(depositUsd, rate, isTaken, randomInt = cryptoRandomInt, { minDust = 1, baseYocto = null } = {}) {
   if (typeof isTaken !== "function") throw new TypeError("isTaken must be a function");
-  const base = roundUpToStep(usdToYocto(depositUsd, rate, "ceil"), DUST_STEP_YOCTO);
-  // Dust stays within 1-999 steps (at most 0.000999 NEAR), always.
+  if (!Number.isInteger(minDust) || minDust < 1 || minDust > QUOTE_DUST_SLOTS) throw new RangeError(`minDust must be a whole number of steps from 1 to ${QUOTE_DUST_SLOTS}`);
+  // An exact-1 quote passes its base in yocto (its cap on the grid), computed once in src/sale/terms.mjs.
+  if (baseYocto !== null && (typeof baseYocto !== "bigint" || baseYocto <= 0n || baseYocto % DUST_STEP_YOCTO !== 0n)) throw new RangeError("baseYocto must be a positive whole number of dust steps");
+  const base = baseYocto ?? roundUpToStep(usdToYocto(depositUsd, rate, "ceil"), DUST_STEP_YOCTO);
+  // Dust stays within 1-999 steps (at most 0.000999 NEAR), always. Exact-1
+  // quotes start it at 10 steps (src/sale/terms.mjs EXACT_MIN_DUST), so the
+  // dust that always comes back is never below the minimum refund.
   for (let tries = 0; tries < 200; tries++) {
-    const amount = base + BigInt(randomInt(1, QUOTE_DUST_SLOTS + 1)) * DUST_STEP_YOCTO;
+    const k = randomInt(minDust, QUOTE_DUST_SLOTS + 1);
+    // A raised floor is a promise (the tag comes back above the minimum refund): a draw outside it is not used.
+    if (minDust > 1 && !(Number.isInteger(k) && k >= minDust && k <= QUOTE_DUST_SLOTS)) continue;
+    const amount = base + BigInt(k) * DUST_STEP_YOCTO;
     if (!isTaken(amount)) return amount;
   }
-  for (let k = 1; k <= QUOTE_DUST_SLOTS; k++) {
+  for (let k = minDust; k <= QUOTE_DUST_SLOTS; k++) {
     const amount = base + BigInt(k) * DUST_STEP_YOCTO;
     if (!isTaken(amount)) return amount;
   }

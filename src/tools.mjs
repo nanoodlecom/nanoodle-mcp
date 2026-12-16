@@ -1488,7 +1488,7 @@ export async function priceSavedWorkflow(graph, { inputs, baseUrl, fetch, log, c
  * @returns {Promise<{ read: object|null, safety: {ok, refusals}, pricing: object|null, catalogs: object }>}
  */
 export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
-  allowShortLinks = true, limits = DEFAULT_LIMITS, requireFreshCatalogs = false, catalogMaxAgeMs, linkFetch = fetch } = {}) {
+  allowShortLinks = true, limits = DEFAULT_LIMITS, requireFreshCatalogs = false, catalogMaxAgeMs, linkFetch = fetch, paid = false } = {}) {
   let read;
   try {
     // A server that follows no short link answers strangers: their gzip links must be intact too.
@@ -1498,7 +1498,8 @@ export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, lo
     if (e instanceof GraphRefusedError) return { read: null, safety: { ok: false, refusals: e.refusals }, pricing: null, catalogs: {} };
     throw e;
   }
-  const check = checkGraphSafety(read.graph, { inputs: read.inputs, limits });
+  // `paid`: the paid intake an exact-1 sale applies (custom-workflow.mjs checkGraphSafety), so price_noodle agrees with its quote.
+  const check = checkGraphSafety(read.graph, { inputs: read.inputs, limits, ...(paid && { paid: true }) });
   // Only a server that follows short links repairs a damaged share link; a paid one refuses it, and says so here.
   const repaired = read.recovered ? [{ code: "BAD_GRAPH", message: "the share link is damaged or cut short and was repaired as best it could be, so check that this is the workflow you meant; a paid server does not repair damaged links, so copy the whole link again or pass the graph itself as \"graph\"" }] : [];
   const refusals = [...repaired, ...check.refusals];
@@ -2102,7 +2103,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         ran = { wf, sinks, prefix };
         try {
           // A negative or non-finite per-call price cannot lower the total that settles a paid run.
-          runResult = await guardCostReports(wf).run(inputs, hostedRunOptions({ onProgress: progress.onProgress }));
+          // An exact-1 sale paid through an API key also passes its spend meter (ctx.spend).
+          runResult = await guardCostReports(wf, { spend: ctx?.spend ?? null }).run(inputs, hostedRunOptions({ onProgress: progress.onProgress }));
           return runResult;
         } catch (error) {
           runResult = error?.result;
@@ -2117,15 +2119,20 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             // and the engine trims a generated tts or music prompt to the characters priced.
             // The guard wraps the fetch this registry runs with otherwise: over HTTP that is
             // runtimeFetch, which fetches a caller's media URLs from public addresses only.
+            // An exact-1 sale also has it count the provider requests that left (ctx.requestsSent).
             const limits = Array.isArray(ctx?.pricedRequests) ? ctx.pricedRequests : null;
             const { wf, inputs, recovered } = await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true,
-              ...(limits && { executionFetch: guardPricedRequests(backupKey || remote ? runtimeFetch : hostedRunFetch(), limits) }) });
+              ...(limits && { executionFetch: guardPricedRequests(backupKey || remote ? runtimeFetch : hostedRunFetch(), limits, { sent: ctx?.requestsSent ?? null }) }) });
             if (limits) wf.catalog = withPricedPromptCaps(wf.catalog, limits);
             progress = runNotices(wf, ctx);
             // Only a server that repairs damaged links (stdio) runs one; it says so, as its price_noodle does.
             if (recovered) progress.notices.push(REPAIRED_LINK_NOTICE);
             const result = await runWorkflow(wf, inputs, { prefix: RUN_NOODLE_NAME });
-            return emitResult(wf, result, RUN_NOODLE_NAME, outDir, { artifacts, publicBase, notices: progress.notices });
+            const output = await emitResult(wf, result, RUN_NOODLE_NAME, outDir, { artifacts, publicBase, notices: progress.notices });
+            // An exact-1 sale meters the run step by step (src/sale/meter.mjs): it asks for the
+            // engine's run record, kept out of the answer itself.
+            if (ctx?.keepRunResult && output && typeof output === "object") Object.defineProperty(output, "runResult", { value: result, enumerable: false });
+            return output;
           }
           if (params.name === PRICE_NOODLE_NAME) return priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote, checked: checkCallerGraphs });
           if (params.name === NOODLE_GUIDE_NAME) return noodleGuide(params.arguments, { baseUrl, log, catalogTimeoutMs });

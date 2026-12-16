@@ -16,6 +16,18 @@
 //   rate            NEAR/USD used, with source and timestamp; when known also
 //                   XNO/USD and the swap rate derived from the two ("1 NEAR = N
 //                   XNO"), and the swap margin when non-zero; locked by a quote
+//
+// Under exact-1 terms (src/sale/terms.mjs; only tests reach them for now) a
+// quote says these instead of "deposit" and "estimated cost":
+//   most these models can cost   the sum of the priced lines (E), each line the
+//                   most its step can cost; one number, computed in one place
+//   most you can be charged   E plus 20%: the cap on the charge, in USD and asset
+//   tag             the last digits of the amount to send; they only identify
+//                   the payment and always come back
+//   charged         the model cost the run used (metered per step; a step the
+//                   provider reported no price for, at the most it can cost, and
+//                   the receipt names it) plus 20%, never more than the most you
+//                   can be charged
 
 import {
   Workflow, NODE_TYPES, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, planBranches,
@@ -673,7 +685,7 @@ const MANY_NAMES_FROM = 4096;
  * every refusal (up to MAX_REFUSALS and MAX_REFUSAL_CHARS are listed, the last line counting the rest).
  * @returns {{ ok: boolean, refusals: Array, workflowGraph: object|null }}
  */
-export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS } = {}) {
+export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, paid = false } = {}) {
   const L = { ...DEFAULT_LIMITS, ...(limits || {}) };
   const refusals = [];
   const done = (workflowGraph) => {
@@ -874,6 +886,28 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
     }
   }
 
+  // 6b. paid intake: settings that decide what a failed step means. Only a
+  // caller's graph sold for money (`paid`): free runs and an operator's own
+  // saved tools keep them. Wired forms are refused above for every paid server.
+  if (paid) {
+    for (const n of g.nodes) {
+      const f = n.fields || {};
+      if (NODE_TYPES[n.type]?.note) continue;
+      if (!noDeadline(f.timeoutMs)) {
+        refusals.push({
+          code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: `${label(n)}: fields.timeoutMs sets a deadline of its own, and a step stopped after the provider accepted it is still billed; a paid server owns the run's deadline, so remove it`,
+        });
+      }
+      if (f.onError != null && String(f.onError).trim() !== "") {
+        refusals.push({
+          code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: `${label(n)}: fields.onError would let the run carry on past a failed step and hide that failure from the run's outcome, which a paid server settles on; remove it`,
+        });
+      }
+    }
+  }
+
   // 6. field values
   for (const n of g.nodes) {
     walkStrings(n.fields || {}, [], (v, path) => {
@@ -909,6 +943,13 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
   }
 
   return done(g);
+}
+
+/** A node timeout that sets no deadline: none, empty, or zero (the engine reads 0 as none). */
+function noDeadline(v) {
+  if (v == null) return true;
+  const t = String(v).trim();
+  return t === "" || /^[+]?0*(\.0*)?$/.test(t) && /0/.test(t);
 }
 
 /** The engine's graph for a safe caller graph; throws GraphRefusedError listing every problem otherwise. */
@@ -973,6 +1014,25 @@ export function depositUsdFor(estimatedCostUsd, fixedPrice) {
   const nanoUsd = (2n * top + bottom) / (2n * bottom); // to the nearest nano-dollar
   const cents = (nanoUsd + 9_999_999n) / 10_000_000n;
   return Math.max(0.01, Number(cents) / 100);
+}
+
+/**
+ * A price in USD as whole nano-dollars, rounded up: a priced line of an exact-1
+ * sale (src/sale/terms.mjs). A float a hair from a whole nano-dollar (within a
+ * millionth of one) is that nano-dollar: binary floats hold most decimal prices
+ * only approximately, and no catalog price has a fraction that small, so
+ * rounding that noise up would show "$0.020928001" for a $0.020928 line. Any
+ * other fraction rounds up. Not a finite, non-negative number: null.
+ */
+export function ceilNanoUsd(x) {
+  if (!(typeof x === "number" && Number.isFinite(x) && x >= 0)) return null;
+  const [m, k] = exactBinary(x);
+  let top = m * 1_000_000_000n, bottom = 1n;
+  if (k >= 0n) bottom <<= k; else top <<= -k;
+  const nearest = (2n * top + bottom) / (2n * bottom);
+  const off = top - nearest * bottom;
+  if ((off < 0n ? -off : off) * 1_000_000n <= bottom) return nearest;
+  return (top + bottom - 1n) / bottom;
 }
 
 /** A finite, non-negative float as the exact fraction it holds, [m, k] for m / 2^k (k may be negative). */
@@ -1875,7 +1935,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   const cats = catalogs || {};
   const bound = bindPaidGraph(workflowGraph, cats);
   const g = pricingCopy(bound.graph, inputs, cats);
-  const items = [], unpriced = [], requestLimits = [];
+  const items = [], unpriced = [], requestLimits = [], lines = [];
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
@@ -1912,6 +1972,10 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
       ...shown,
       basis: priced.basis || basisFor(n, n, entry || {}, g), usd, fixedPrice: !!e.exact,
     });
+    // The same line in whole nano-dollars, under the node's own id. An image or video
+    // tier is the exact price its request carries (the engine calls some catalog video
+    // prices "varies", as they vary by tier), so it counts as fixed.
+    lines.push({ nodeId: n.id, usdNano: ceilNanoUsd(usd), fixed: !!e.exact || kind === "image" || n.type === "tvideo" || n.type === "ivideo" });
     estimatedCostUsd += usd;
     // What this node's requests may carry (a node type a paid server refuses has none: its requests are refused).
     if (priced.request) {
@@ -1921,7 +1985,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   }
   const fixedPrice = items.length > 0 && items.every((i) => i.fixedPrice);
   const headroom = fixedPrice ? 1.25 : 2;
-  return {
+  const pricing = {
     estimatedCostUsd, fixedPrice, items, unpriced,
     ...(g.nodes.some(n => n.type === "decide" && n.fields.branch === true) ? { conditional: true } : {}),
     /** Refusals found while binding (models priced only by a live quote). */
@@ -1935,7 +1999,22 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     headroom,
     depositUsd: depositUsdFor(estimatedCostUsd, fixedPrice),
   };
+  // A gate or a branch can skip a step, and a skipped step costs nothing.
+  PRICED_LINES.set(pricing, { lines, skippable: g.nodes.some((n) => n.type === "decide") });
+  return pricing;
 }
+
+/**
+ * The priced lines of a pricing priceGraph returned: [{ nodeId, usdNano, fixed }]
+ * for each priced paid node, in nano-USD (ceilNanoUsd), and whether a gate or
+ * branch can skip a step. What an exact-1 sale's estimate is summed from
+ * (src/sale/terms.mjs saleEstimate). Kept beside the pricing, not in it, so no
+ * answer built from a pricing changes. null for any other object.
+ */
+export function pricedLines(pricing) {
+  return (pricing && typeof pricing === "object" && PRICED_LINES.get(pricing)) || null;
+}
+const PRICED_LINES = new WeakMap();
 
 /** Refusals that stop a quote: models priced only live, unpriced nodes, and a deposit above the server's maximum. */
 export function refusalsForQuote(pricing, { maxDepositUsd = DEFAULT_LIMITS.maxDepositUsd } = {}) {
@@ -2023,9 +2102,14 @@ const overQuote = (message) => Object.assign(new Error(`${message}; it was not s
  * before it is sent (an Error with code REQUEST_EXCEEDS_QUOTE, which fails the node). A
  * request answered 402 keeps its limit for its x402 replay (the same body, stamped with
  * the settled payment id), which is the same billed request.
+ *
+ * `sent` (optional, { count }) counts the billed requests that left: an exact-1 sale's
+ * meter (src/sale/meter.mjs) reads it as evidence of which steps reached the provider.
+ * The guard sets `sent.counting` so a count of 0 is known to mean none was sent.
  */
-export function guardPricedRequests(fetch, limits) {
+export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
   limits = Array.isArray(limits) ? limits : [];
+  if (sent) sent.counting = true;
   const open = limits.map((l) => ({ ...l }));
   const awaitingReplay = new Map(); // request body → limits held by its 402 answers, in order
   const take = (endpoint, model, body) => {
@@ -2058,6 +2142,8 @@ export function guardPricedRequests(fetch, limits) {
     try { replay = new Headers(init.headers || {}).has("x-x402-payment-id"); } catch { /* unreadable headers: not a replay */ }
     const held = replay && awaitingReplay.get(init.body);
     const limit = held && held.length ? held.shift() : take(billed[1], model, body);
+    // Counted as it leaves, before any answer: a request that fails in transit may still have arrived.
+    if (sent) sent.count = (sent.count || 0) + 1;
     const response = await fetch(input, init);
     if (!replay && response && response.status === 402) {
       if (!awaitingReplay.has(init.body)) awaitingReplay.set(init.body, []);
@@ -2363,6 +2449,20 @@ export function shortNear(near) {
 }
 
 /** Receipt text + the receipt object, for every outcome. */
+/**
+ * Exact-1 (src/sale/meter.mjs basis "b"): the steps a metered run charged at
+ * their line, the most each can cost, because the provider reported no price
+ * for them. A sentence that follows the charge, or "" when there are none.
+ */
+function boundStepsWords(cost) {
+  if (cost.billedAs !== "metered" || cost.exact !== false) return "";
+  const steps = Array.isArray(cost.bound) ? cost.bound : [];
+  if (!steps.length) return " The provider did not report every price, so the run is charged at the most its models can cost.";
+  const label = (st) => (st.name ? `"${clipName(st.name)}" (step ${clipName(st.nodeId)})` : `step ${clipName(st.nodeId)}`);
+  if (steps.length === 1) return ` The provider reported no price for ${label(steps[0])}, so it is charged at the most it can cost, $${steps[0].usd}.`;
+  return ` The provider reported no price for ${steps.length} steps, so each is charged at the most it can cost: ${steps.map((st) => `${label(st)}, $${st.usd}`).join("; ")}.`;
+}
+
 export function formatReceipt(receipt) {
   const r = receipt || {};
   const dep = r.deposit || {}, ref = r.refund || {}, ch = r.charged || {}, cost = r.actualCost || {}, rate = r.rate || {};
@@ -2373,7 +2473,7 @@ export function formatReceipt(receipt) {
     // The cost rounds up to a whole micro-USDC and the fee down (src/near/amount.mjs settleYocto).
     const charge = cost.usd == null ? "No model cost was reported, so nothing was charged."
       : `${billed}; charged ${ch.amount} USDC including the 20% service fee, the cost rounded up and the fee rounded down to whole micro-USDC` +
-        `${ch.capped ? `, capped at the deposit ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.`;
+        `${ch.capped ? `, capped at the deposit ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.${boundStepsWords(cost)}`;
     const outcome = r.outcome === "succeeded" ? charge : "The workflow did not run successfully. Nothing was charged; the whole received deposit is refunded.";
     return { text: [
       `Paid ${dep.amount} USDC on ${r.network} (tx ${dep.txHash}${dep.explorerUrl ? ", " + dep.explorerUrl : ""}). ${outcome}`,
@@ -2384,7 +2484,10 @@ export function formatReceipt(receipt) {
   }
   const paid = `Paid ${shortNear(dep.near)} NEAR deposit (tx ${dep.txHash}${dep.explorerUrl ? `, ${dep.explorerUrl}` : ""}).`;
   const refundLine = `Refund ${shortNear(ref.near)} NEAR to ${ref.to}: ${refundStatusText(ref, r.paymentId)}.`;
-  const rateLine = `Rate ${rate.nearUsd} USD/NEAR (${rate.source}, ${rate.at})${rateExtrasText(rateExtras(rate))}, locked when quoted.`;
+  // A record whose locked rate cannot be read has a receipt in NEAR alone (src/near-gate.mjs receiptFor).
+  const rateLine = r.rate
+    ? `Rate ${rate.nearUsd} USD/NEAR (${rate.source}, ${rate.at})${rateExtrasText(rateExtras(rate))}, locked when quoted.`
+    : "This quote's stored rate could not be read, so this receipt has no dollar figures.";
   const costKnown = knownUsd(cost.usd) != null;
   let body;
   switch (r.outcome) {
@@ -2396,7 +2499,10 @@ export function formatReceipt(receipt) {
         // and change below the minimum refund is named, not hidden in the total.
         const estimate = cost.billedAs === "estimate";
         const rep = knownUsd(cost.reportedUsd) != null ? `only $${cost.reportedUsd}` : "no cost";
-        const what = estimate ? `The provider reported ${rep} for this run, so you are charged the estimated cost $${cost.usd}` : `Actual model cost $${cost.usd}`;
+        // A metered cost with steps charged at their line is not all the provider's own figure.
+        const bounded = cost.billedAs === "metered" && cost.exact === false;
+        const what = estimate ? `The provider reported ${rep} for this run, so you are charged the estimated cost $${cost.usd}`
+          : `${bounded ? "Model cost" : "Actual model cost"} $${cost.usd}`;
         const amount = `$${ch.usd} (${shortNear(ch.near)} NEAR)${estimate ? "" : " charged"}`;
         const fee = `$${(r.serviceFee || {}).usd ?? "0"}`;
         const unsent = ch.unsentRefund ? `$${ch.unsentRefund.usd}` : null;
@@ -2413,7 +2519,7 @@ export function formatReceipt(receipt) {
         const pct = rate.spreadBps ? `${bpsPct(rate.spreadBps)}% ` : "";
         const margin = ch.marketUsd != null
           ? ` NEAR amounts include the ${pct}swap margin, so the NEAR charged is worth $${ch.marketUsd} at the market rate of 1 NEAR = $${rate.nearUsd}.` : "";
-        body = `${paid} ${what}${charge}${margin} ${refundLine}`;
+        body = `${paid} ${what}${charge}${margin}${boundStepsWords(cost)} ${refundLine}`;
       }
       break;
     case "run_failed":

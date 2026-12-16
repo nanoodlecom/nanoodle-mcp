@@ -20,8 +20,10 @@ export function formatUsdc(amount) {
   return `${n / USDC_SCALE}${fraction ? "." + fraction : ""}`;
 }
 
-export function usdcDeposit(usd, taken, rng = randomInt) {
-  const base = usdToYocto(usd, USDC_RATE, "ceil");
+export function usdcDeposit(usd, taken, rng = randomInt, { baseAtomic = null } = {}) {
+  // An exact-1 quote passes its base in micro-USDC (its cap), computed once in src/sale/terms.mjs.
+  if (baseAtomic !== null && (typeof baseAtomic !== "bigint" || baseAtomic <= 0n)) throw new RangeError("baseAtomic must be a positive bigint");
+  const base = baseAtomic ?? usdToYocto(usd, USDC_RATE, "ceil");
   for (let i = 0; i < 200; i++) {
     const amount = base + BigInt(rng(1, QUOTE_DUST_SLOTS + 1));
     if (!taken(amount)) return amount;
