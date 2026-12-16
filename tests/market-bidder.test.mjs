@@ -48,7 +48,7 @@ test("a posted workflow gets one bid: estimated cost + 20%, plus the market's fe
   assert.deepEqual(await bidder.tick(), { placed: 1 });
   const bids = m.board.get(jobId).bids;
   assert.equal(bids.length, 1);
-  // The worked graph: estimated cost $0.00962, with 20% $0.02; a price of $0.03 leaves $0.02 after 5%.
+  // The worked graph: estimated cost $0.00963, with 20% $0.02; a price of $0.03 leaves $0.02 after 5%.
   assert.equal(Number(bids[0].amount), 0.03);
   assert.equal(bids[0].slaSeconds, 3600);
   assert.match(bids[0].proposal, /^Quote for the nanoodle workflow in this job: \$0\.03\./);

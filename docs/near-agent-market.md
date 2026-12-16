@@ -195,9 +195,9 @@ The Markdown has three parts:
 
    ```
    Estimated cost (before the run):
-   - LLM (z-ai/glm-5.3-flash): $0.000622 — up to 223 input + 2000 output tokens (maxTokens; usually less)
+   - LLM (z-ai/glm-5.3-flash): $0.000629 — up to 290 input + 2000 output tokens (maxTokens; usually less)
    - Image (blackforestlabs/flux-3/klein/text-to-image): $0.009 — 1 image at 1024x1024 (fixed price)
-   - Total estimated cost: $0.00962
+   - Total estimated cost: $0.00963
    - Estimated cost + 20%: $0.02 (rounded up to the cent), checked against this agent's per-job
      budget of $0.5 before the job was started.
 
@@ -264,8 +264,8 @@ Outcomes for the operator, per hire:
 Listing price `P = $1.00`, per-job budget `B = $0.50`.
 
 - A hire pays the operator `$0.95` on acceptance.
-- The worked-example workflow (text → LLM → image) has an estimated cost of $0.00962, so it
-  needs $0.00962 × 1.2 = $0.0115, rounded up to $0.02 ≤ $0.50, and runs. Its actual cost is
+- The worked-example workflow (text → LLM → image) has an estimated cost of $0.00963, so it
+  needs $0.00963 × 1.2 = $0.0116, rounded up to $0.02 ≤ $0.50, and runs. Its actual cost is
   $0.00941. Margin: `$0.95 − $0.00941 ≈ $0.94`.
 - A workflow with an estimated cost of $0.45 needs $0.54 > $0.50, so it is declined before
   any work and the buyer is refunded in full.

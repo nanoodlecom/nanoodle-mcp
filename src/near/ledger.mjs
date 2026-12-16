@@ -20,6 +20,7 @@ import { sameCreatorPayout } from "../creator-payout-evidence.mjs";
 
 const FINAL_QUOTE = new Set(["settled", "failed", "expired", "rejected"]);
 const RECORDED_PAYMENT = new Set(["paid", "running", "settled", "failed", "rejected"]);
+const PRESENTED_META = "presentedPayments";
 export const SETTLED_NEAR_QUOTE_RETENTION_MS = 86_400_000;
 
 function awaitingPayment(quote) {
@@ -192,6 +193,79 @@ export function openNearLedger({ file, network, merchant, now = Date.now, requir
       });
       unattachedPayments.delete(id);
       return copy(state.quotes[id]);
+    },
+    /**
+     * Record a verified transfer that cannot pay the quote it was presented
+     * for (or matched by amount) together with its replay entry, in one write.
+     * It is kept beside the quotes as a rejected payment with an `ns_` id, so
+     * the refund, restart recovery, liability and pruning rules for rejected
+     * payments owe its refund until it is sent. Null when the hash is taken.
+     */
+    recordStray(txHash, record) {
+      if (typeof txHash !== "string" || !txHash || !isPlainObject(record) || typeof record.id !== "string" || !/^ns_/.test(record.id)
+        || record.stray !== true || record.status !== "rejected" || record.payTx !== txHash) {
+        throw new TypeError("recordStray needs a stray payment record for this tx hash");
+      }
+      assertJsonSafe(record, "stray");
+      if (Object.hasOwn(state.consumedTx, txHash) || Object.hasOwn(state.quotes, record.id)) return null;
+      mutate(() => {
+        state.consumedTx[txHash] = record.id;
+        state.quotes[record.id] = copy(record);
+      });
+      return copy(state.quotes[record.id]);
+    },
+    /**
+     * A paid quote whose transfer the watcher matched by amount alone takes
+     * the exact transfer its payment-id holder presents instead, before it
+     * runs. The matched transfer becomes an unused-transfer record owed back
+     * to its signer. All of it is one write. Null if anything changed.
+     */
+    replacePayment(id, oldTx, newTx, patch, record) {
+      if (typeof newTx !== "string" || !newTx || !isPlainObject(patch) || !isPlainObject(record) || typeof record.id !== "string"
+        || !/^ns_/.test(record.id) || record.stray !== true || record.status !== "rejected" || record.payTx !== oldTx) {
+        throw new TypeError("replacePayment needs the new tx, payment fields and a stray record for the old tx");
+      }
+      assertJsonSafe(patch, "payment");
+      assertJsonSafe(record, "stray");
+      const quote = state.quotes[id];
+      if (quote?.status !== "paid" || quote.payTx !== oldTx || state.consumedTx[oldTx] !== id
+        || Object.hasOwn(state.consumedTx, newTx) || Object.hasOwn(state.quotes, record.id)) return null;
+      mutate(() => {
+        state.consumedTx[oldTx] = record.id;
+        state.quotes[record.id] = copy(record);
+        state.consumedTx[newTx] = id;
+        state.quotes[id] = { ...quote, ...copy(patch), id, payTx: newTx };
+      });
+      return { quote: copy(state.quotes[id]), stray: copy(state.quotes[record.id]) };
+    },
+    // A transfer whose amount belongs to another open quote is not consumed
+    // when someone presents it with a different payment id. The presentation is
+    // remembered so the watcher never assigns it to that other quote, and so
+    // it is returned to its signer once no open quote can claim its amount.
+    presentedPayment(txHash) {
+      const claims = state.meta[PRESENTED_META];
+      return isPlainObject(claims) && Object.hasOwn(claims, txHash) ? copy(claims[txHash]) : null;
+    },
+    presentedPayments() {
+      const claims = state.meta[PRESENTED_META];
+      return isPlainObject(claims) ? Object.entries(claims).map(([txHash, claim]) => ({ ...copy(claim), txHash })) : [];
+    },
+    notePresentedPayment(txHash, claim) {
+      if (typeof txHash !== "string" || !txHash || !isPlainObject(claim) || typeof claim.paymentId !== "string") {
+        throw new TypeError("notePresentedPayment needs a tx hash and the presenting payment id");
+      }
+      assertJsonSafe(claim, "presented payment");
+      if (ledger.presentedPayment(txHash) || Object.hasOwn(state.consumedTx, txHash)) return false;
+      mutate(() => { state.meta[PRESENTED_META] = { ...(isPlainObject(state.meta[PRESENTED_META]) ? state.meta[PRESENTED_META] : {}), [txHash]: copy(claim) }; });
+      return true;
+    },
+    forgetPresentedPayment(txHash) {
+      if (!ledger.presentedPayment(txHash)) return;
+      mutate(() => {
+        const claims = { ...state.meta[PRESENTED_META] };
+        delete claims[txHash];
+        state.meta[PRESENTED_META] = claims;
+      });
     },
 
     putRefund(refund) {

@@ -73,8 +73,11 @@ nanusd.nanoodle.com will take NanoUSD (NANUSD): a USD-pegged asset on its own
 Nano-protocol network (accounts start with `usd_`), issued by Nanswap against
 USDC reserves — not a token on Nano, and not USDC. Its gate is an instance of
 the shared payment route (`src/pay/route-core.mjs`) with its own adapter
-(`src/nanusd/`), the same quote → settle → change lifecycle as the other
-rails, with the rate locked at the 1:1 peg so no oracle is involved. Design:
+(`src/nanusd/`) and a durable store, the same quote → settle → change lifecycle as
+the other rails, with the rate locked at the 1:1 peg so no oracle is involved;
+`run_noodle` is sold through the same sale core as on NEAR and Nano. The rail flag
+turns it on only after the operator has recorded a live 0.01 NANUSD transfer that
+proves the raw unit (`scripts/nanusd-unit-check.mjs`). Design:
 [docs/nanusd-payments.md](docs/nanusd-payments.md).
 
 **Status.**
@@ -402,6 +405,104 @@ at most 24 hours). Saved/custom workflows and Market jobs use the same rule;
 nested tools share their parent's deadline. See [execution and payment
 cancellation](docs/hosted-execution.md).
 
+Every HTTP listener treats its callers as strangers, whether or not it
+charges. A media input must be an `https:` or `data:` URL: a path would name
+a file on the server, so it is refused (only stdio reads local files). The
+media itself must be an image, audio or video file the server recognises by
+its first bytes (PNG, JPEG, GIF, WebP, AVIF or HEIC; WAV, MP3, AAC, M4A, Ogg
+or FLAC; MP4, MOV, WebM or MKV; a binary glTF for a 3D model input), whether
+it comes inline or is downloaded. Anything else, such as a playlist, SVG,
+HTML or text, is refused, and a downloaded file is given the type its bytes
+show, not the one its server claims. When a run needs the bytes of
+a caller's media URL, this machine downloads it only from a public address:
+each redirect is checked again, the connection goes to the address that was
+checked, and a URL that is, or redirects to, loopback, the LAN, link-local or
+cloud metadata fails the run without being fetched. Such downloads stop at
+200 MB and 5 minutes. A saved tool whose graph processes a media input on
+this machine (`decide` judging an image, `lipsync` trimming audio a model
+refused as too long, resize, video frames, combine, soundtrack, trim,
+extract-audio, inpaint, the 3D and sprite nodes) takes that input only as a
+`data:` URL: the executor names the file it hands ffmpeg after
+a URL's extension, so a URL ending `.m3u8` could make ffmpeg read it as a
+playlist of other files on the server. Share
+links decode only when they carry their `#g=`, `#j=` or `#a=` fragment and
+their gzip data is intact; short links are refused rather than fetched, and a
+link's graph is size-checked before it is inflated. `run_noodle` holds a
+caller's graph to the same node, wiring and field checks as a NEAR-paid
+server ([What a paid server will run](#what-a-paid-server-will-run)), on a
+free listener exactly as on a paid one: no endpoint, upload, `vision` or
+local-media nodes and no `modelOpts` / `extraJson`, so this machine never
+POSTs to an address a caller picked, fetches a URL written into a caller's
+graph, or reads its own disk for them. The graph-size limit applies
+everywhere; the node-count and input-length limits, which bound a deposit,
+apply where a deposit is quoted. A free listener still loads at most 400
+nodes of a caller's graph (also with `--allow-unsafe-graphs`): loading takes
+time that grows with the square of the node count, and one graph of thousands
+of tiny nodes held every caller's requests for seconds. For the same reason
+every HTTP listener refuses more than 4,000 input names unread (a paid one
+accepts 32, see its caps), and any `tools/call` whose `arguments` (or `params`)
+hold more than 4,000 names, or whose `params` hold more than 250,000 names and
+list items in all or nest more than 64 levels deep, is refused (`-32602`)
+before a tool or payment check reads them. `price_noodle` on a free listener reports
+what a NEAR-paid server would charge and refuse, and lists separately
+(`thisServer`) the problems that stop a run on this server.
+
+`--allow-unsafe-graphs` turns those graph checks off, on a free `--serve`
+listener only (it is refused with `--charge-usd`, NEAR payments or the NanoUSD
+door, `--nanusd-serve`, which sells runs from the same tools). It is
+**dangerous**: any caller can then run endpoint nodes, which make this machine
+POST to any address it can reach (loopback services, your LAN, cloud metadata)
+and return the reply, and upload nodes, which fetch any URL written into
+them. Use it only on a network where you trust every caller, such as a
+listener on `127.0.0.1` that only your own service calls; the server prints a
+warning at startup. Local paths and short links stay refused, and media
+inputs are checked as above, either way.
+
+A free listener's `run_noodle` goes through the same sale core a paid server
+uses, with nothing to pay: the checks above decide what runs, as before, and
+no quote, settlement or ledger is made or written. The run sends the graph
+**bound** the way a paid server binds it, so the limits sent are the ones
+written into the graph. What a caller of a free listener sees change:
+
+- an `llm` step that names no `maxTokens`, or leaves it empty, is sent the
+  model's default output limit, 2,000 tokens or the model's own maximum if
+  lower (before, it was sent no limit), whether or not the catalog lists the
+  model;
+- where the model catalog gives them: a video step with no duration or
+  resolution is sent the model's defaults, and a duration outside the model's
+  range is moved into it; a music step with no duration is sent 30 seconds,
+  and one outside the model's range is moved into it;
+- a model id written with spaces around it is now matched to its catalog
+  entry, so the catalog's defaults and limits above apply to it too (it was
+  already sent without the spaces);
+- a `maxTokens` above 9,007,199,254,740,991 is refused before any model work;
+  before, it was sent as written (or, past what a number can hold, not at
+  all). With `--allow-unsafe-graphs`, which lets values past the safety check,
+  a `maxTokens` that is not a whole number from 1 up is refused too; before,
+  it was sent as written (`-5`), cut to a whole number (`1.5` and `true` were
+  sent as 1) or not sent at all (`0`, a word). A listener without that flag
+  already refused those in its safety check;
+- a run that fails after some of its steps finished returns what they
+  produced, then the error that was the whole answer before (see below).
+
+A step's own `timeoutMs` and `onError` stay the caller's to set: the paid
+intake that refuses them applies only where a deposit is quoted. A run whose
+graph already names its limits answers exactly as before.
+
+**A failed run returns what finished.** On stdio and on a free listener, a
+`run_noodle` that fails after some of its steps finished answers with a first
+line that says so, every finished step's output (a step that is not a final
+output is labelled `partial: <name>`), and then the run's error, unchanged. A
+saved tool returns only its finished final outputs, never its other steps'.
+Media at a web address is fetched again only when one of the run's model steps
+produced it: a caller's own media, an address written into the graph and an
+output whose download already failed are left out, so a failure caused by one
+of them answers as quickly as before. When nothing finished, the answer is the
+error alone. Nothing is
+charged on either: a free listener's model provider is its operator's, and a
+stdio user's is their own. stdio is otherwise unchanged: it reads local files,
+follows short links and sends the graph as written.
+
 Callers connect with one command — no key, no signup:
 
 ```bash
@@ -448,8 +549,8 @@ your box, every line checkable in this repo:
 - **No accounts, no API keys, no sign-ins.** In charge mode, paying is the only
   thing that authorizes a call.
 - **Prompts and inputs are never written to disk or logs.** Input media rides
-  in memory only — it is never stored. In charge mode the gate keeps only a
-  short hash binding a payment to its call (`hashArgs`), never the arguments.
+  in memory only — it is never stored. In charge mode the gate keeps only
+  SHA-256 digests binding a payment to its call (`hashArgs`), never the arguments.
 - **Generated media auto-deletes after `--out-ttl` hours** (default 24h in
   `--serve`, off for local stdio), served at unguessable `/out/…` URLs until
   then. Set `--out-ttl 0` to keep everything.
@@ -515,9 +616,18 @@ Nano has no payment memo, so each quote's amount carries a few raw of random
 dust — **the amount is the memo**. Quotes expire after 15 minutes; a payment
 that arrives late is bounced straight back, and **a run that fails after
 payment is refunded automatically**. Arguments are validated *before* a quote
-is issued (nobody pays for a typo), and `run_noodle` is withdrawn in Nano charge
-mode; NEAR mode prices and sells it, custom graphs included — see
-[Pay with NEAR](#pay-with-near--run-custom-workflows).
+is issued (nobody pays for a typo). By default `run_noodle` is not sold for Nano: custom
+workflows (composed graphs and share links) are sold for NEAR or USDC on NEAR,
+by servers that run the NEAR rail (such as `https://near.nanoodle.com/mcp`),
+and the Nano server's refusal says so — see
+[Pay with NEAR](#pay-with-near--run-custom-workflows). With
+`NANOODLE_CUSTOM_RAILS=nano` the Nano rail sells them too, through the same sale
+core and on the same exact-1 terms as NEAR: the quote is the most the graph's
+models can cost plus 20%, in XNO at the locked rate, plus a tag; a run is charged
+the model cost it actually used plus 20% and the rest comes back; a run that fails
+after some steps ran is charged only those steps' model cost, with no fee, and
+returns what they produced. Saved tools keep the deposit terms above. See
+[Custom workflows paid in Nano](docs/nano-custom-workflows.md).
 
 For unpinned tools, the Nano deposit uses the higher of the catalog forecast
 and the observed cost high-water mark used for pricing. The gate adds 20%,
@@ -611,6 +721,19 @@ for the same graph, name and description to host without creator payouts. Editin
 the form or choosing another file resets that acknowledgment. Free checking never
 requires a payout address; malformed explicit metadata is still rejected.
 
+A failed run never pays the creator. On a server selling exact-1 terms
+(`NANOODLE_SALE_TERMS=exact-1`), a hosted run that fails after some steps ran
+returns only the workflow's finished final outputs, never its other steps'
+outputs, and its failure details name only the step that failed and the
+provider's HTTP status, never the provider's error text, which can quote the
+request. An output counts only when a model step's work went into it: a fixed
+text, or the customer's own input passed through, does not. If at least one
+comes back, the customer pays the model cost of the steps that ran, with no
+service fee. If none does, the customer is refunded in full. The same holds for
+an operator's saved tools (`--graphs`). On deposit-1 terms a failed run is
+refunded in full and returns no output, but its failure details still carry the
+provider's error message, which can quote the request it refused.
+
 Connected, named Text and Choice nodes become customer inputs automatically.
 Multiple inputs are mapped independently; no primary input selection is needed.
 Locked nodes, unnamed defaults, and saved optional prompts stay in the recipe.
@@ -640,7 +763,31 @@ result components as the main service. `/workflows/wf_…/llms.txt` explains
 automatic payment continuation for that endpoint.
 
 Hosting is immediate after automated graph, price and Nano-address checks.
-There is **no Nanoodle review or approval step**. Share the run page with people,
+There is **no Nanoodle review or approval step**, so the intake has limits
+that keep one party from using it up, and none of them is permanent: each
+client (by address; behind the reverse proxy, the proxy's rightmost
+`X-Forwarded-For` entry, with any port dropped; IPv6 by /64) may host 20 new
+workflows a day and run 120 checks an hour, each network (IPv4 /24, IPv6 /48)
+may host 40 a day, and the server takes 250 new workflows a day in all.
+Past 250 in a day, a network that has not hosted that day still gets one,
+from a reserve of another 250, so a flood from a few networks cannot stop
+everyone else from hosting; once the reserve is used too, everyone waits
+until the day's window moves on. A day never takes more than 500 new
+workflows however many networks ask, so a party would need 250 networks that
+had not hosted that day to use the reserve up. The per-network and reserve
+counts are kept in memory, so a restart forgets them. Over a limit the routes
+answer 429 (one client or network) or 503 (the day's capacity) with
+`Retry-After`. Resubmitting a hosted workflow never counts. The
+proxy must append the client to `X-Forwarded-For` (Caddy and cloudflared do;
+nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`);
+one that passes the client's own header through lets clients choose their
+address, and so their network, leaving only the server-wide limit. Hosted workflows
+are never deleted and there is no cap on how many are stored:
+`workflows.json` keeps the newest 250 and older ones move to
+`archive/<id>.json` in the same directory, still live at the same URL. New
+hosting pauses (503) only while the store's disk has less than 512 MiB free,
+and the operator log says so (during a flood it writes each kind of line at
+most once every ten minutes, with a count). No client address is written to disk. Share the run page with people,
 or connect an agent to the uploaded workflow's `/workflows/wf_…/mcp` endpoint.
 The page supplies the MCP URL, client connection command and copyable payment
 instructions. Users pay the execution quote in NEAR/USDC before the workflow
@@ -816,7 +963,7 @@ Every readable `*.json` graph in `--graphs` becomes one MCP tool:
 | `name` | filename minus `.json`, sanitized to `[a-z0-9_-]` (duplicates get `-2`, `-3`, …) |
 | `description` | the graph's first comment (if any), its node chain in dependency order with node names (e.g. `text:Feature -> llm -> image:Mockup`), a `returns …` contract (output kinds with the sink's model/size and the saved-to-disk note), a spend warning, and — once the tool has run — its last observed cost (`last run $0.018`) |
 | `inputSchema` | one string property per unwired field, exactly like the nanoodle CLI's `inspect`; dropdown fields become `enum`s; only inputs without a baked-in default are `required` |
-| media inputs | image / audio / video inputs take a **file path or https URL** — local files ride inline as base64 |
+| media inputs | image / audio / video inputs take a **file path or https URL** over stdio — local files ride inline as base64. Over HTTP (`--serve`) they take an **https or data: URL** holding a real image, audio or video file; a path is refused, never read from the server's disk, and a tool that processes the media on the server (ffmpeg) takes it only as a data: URL |
 | result | text outputs as text blocks; media outputs saved into `--out` (default `./nanoodle-out`) with the absolute path returned; a final text block reports the run's cost; a leading `note:` block whenever the run changed something the caller asked for (see below) |
 
 **When the run does not use your prompt verbatim, the result says so.** Many
@@ -896,8 +1043,15 @@ usage: nanoodle-mcp --graphs <dir> [--graphs <dir> …] [--out dir] [--key K] [-
 
 Key precedence matches the nanoodle CLI: `--key` > `--env-file` >
 `NANOGPT_API_KEY`; wallet secrets come only from the environment or
-`--env-file`, never argv. The server refuses to start if no directory holds a
-runnable graph, and says why per file on stderr; stdout is protocol only.
+`--env-file`, never argv. An `--env-file` entry is `NAME=value` at the start of
+its line (quotes optional; only spaces and tabs may surround the `=`; a
+byte-order mark at the start of the file is ignored). A value ends where its
+line ends, whether the file uses LF, CRLF or CR line ends; a vertical tab, form
+feed, NEL (U+0085) or Unicode line or paragraph separator (U+2028, U+2029) also
+ends a line. An empty `NAME=` placeholder counts as no entry, so another entry
+of that name, or else the environment's value, applies, and the line after it
+is never read as its value. The server refuses to start if no
+directory holds a runnable graph, and says why per file on stderr; stdout is protocol only.
 
 ### Per-project graphs + a shared library
 
@@ -967,16 +1121,23 @@ inputs. For a link starting with `#example=`, `#library=` or `#field=`, choose
 **Share workflow** to copy the complete graph. The name alone can only open
 the example in the editor.
 
-Pass the copied link as `url` to `price_noodle` for a free estimate. To make
-a **paid generation**, call `run_noodle` with the same `url` and any overrides
-in `inputs`. For example, the
+Pass the copied link as `url` to `price_noodle` for a free estimate. To run
+it, call `run_noodle` with the same `url` and any overrides in `inputs`: on
+your own stdio server the run spends your NanoGPT key or Nano wallet, and a
+NEAR-paid server answers with a quote first. For example, the
 [song workflow](https://nanoodle.com/guide/examples/sing) accepts
-`{"Song idea": "A slow song about a lighthouse at dawn"}`. Media inputs can
-use a local file path or an HTTPS URL.
+`{"Song idea": "A slow song about a lighthouse at dawn"}`. On a stdio server,
+media inputs can use a local file path or an HTTPS URL. A server reached over
+HTTP never reads a path on its own disk. Every server reached over HTTP, free
+or NEAR-paid, holds `run_noodle` to the NEAR-paid checks, which refuse upload
+nodes, so a custom workflow there takes text inputs only (unless its operator
+turned the checks off for a trusted network). Nano-paid servers do not sell
+`run_noodle`.
 
 The server accepts `#g=` and `#j=` workflow links, `#a=` app links and short
-links to them. It decodes a complete link locally. Resolving a short link
-requires a network request without credentials.
+links to them. It decodes a complete link locally. Over stdio, resolving a
+short link requires a network request without credentials; a server reached
+over HTTP refuses short links, so pass the complete link there.
 
 From version 0.7.0, `run_noodle` also takes a workflow you composed yourself: pass the graph JSON as
 `graph` instead of `url`. Two free helpers sit next to it: `noodle_guide` explains
@@ -1052,12 +1213,12 @@ descriptions:
 
 | Term | Meaning |
 |---|---|
-| **estimated cost** | The model cost the run is expected to have, itemized per paid node (node, model, basis, USD), from NanoGPT's public catalog. Text steps are priced at their `maxTokens` and at the longest text that can reach them. |
-| **service fee** | 20% of the **actual** model cost. |
+| **estimated cost** | The model cost the run is expected to have, itemized per paid node (node, model, basis, USD), from NanoGPT's public catalog. Text steps are priced at their `maxTokens` and at the longest text that can reach them, one input token per UTF-8 byte. |
+| **service fee** | 20% of the **actual** model cost. A receipt shows the fee collected, which is less when the charge is capped. |
 | **likely charge** | Estimated cost + 20% service fee: what you will most likely pay. |
 | **deposit** | The most you can be charged. It is held up front and is the amount you send: the likely charge × 2 (× 1.25 when every model has a fixed price), rounded up to the next cent, minimum $0.01. |
-| **charged** | Actual model cost + 20% service fee, capped at the deposit. If the provider does not report the full cost of a run, the estimated cost is charged instead. |
-| **refund** | The deposit minus what was charged, sent back to the paying account automatically. Exact in yoctoNEAR. |
+| **charged** | Actual model cost + 20% service fee, capped at the deposit (without its dust). If the provider does not report the full cost of a run, the estimated cost is charged instead. |
+| **refund** | The amount sent minus what was charged, dust included, sent back to the paying account automatically. Exact in yoctoNEAR. |
 | **rate** | The NEAR/USD rate used, with its source and time; when known also XNO/USD and the swap rate derived from the two ("1 NEAR = N XNO"), and the swap margin when it is not zero. A quote locks all of it for its lifetime; settlement uses the locked rate. |
 
 In `structuredContent.pricing`, a figure named after its term is `usd`
@@ -1067,7 +1228,7 @@ known after the run is `likelyUsd` (`serviceFee.likelyUsd`, `refund.likelyUsd`).
 Each quote says, in one sentence, what you will most likely pay and that the
 rest comes back, and in another why the deposit is larger:
 
-> You will most likely pay about $0.0115 (0.003172 NEAR): the estimated cost plus a 20%
+> You will most likely pay about $0.0116 (0.003174 NEAR): the estimated cost plus a 20%
 > service fee. You send 0.008379 NEAR as a deposit; that is the most you can be charged,
 > even if the run costs more, and the rest is refunded to your account as soon as the run
 > finishes.
@@ -1080,20 +1241,23 @@ The worked example (`text → llm → image`, 1 NEAR = $3.64, illustrative catal
 
 | Step | USD | NEAR |
 |---|---|---|
-| Estimated cost, `LLM` (z-ai/glm-5.3-flash): up to 223 input and 2,000 output tokens | $0.000622 | |
+| Estimated cost, `LLM` (z-ai/glm-5.3-flash): up to 290 input and 2,000 output tokens | $0.000629 | |
 | Estimated cost, `Image` (flux-3 klein): one 1024×1024 image, fixed price | $0.009 | |
-| **Estimated cost** | **$0.00962** | |
-| Likely charge (estimated cost + 20% service fee) | $0.0115 | 0.003172 |
+| **Estimated cost** | **$0.00963** | |
+| Likely charge (estimated cost + 20% service fee) | $0.0116 | 0.003174 |
 | **Deposit** (likely charge × 2, rounded up to the cent) | **$0.03** | 0.008242 + dust 0.000137 = **0.008379** (≈ $0.0305) |
 | Actual model cost reported by NanoGPT after the run | $0.00941 | 0.002585164835164835164836 |
 | Service fee (20% of actual) | $0.001882 | 0.000517032967032967032967 |
 | **Charged** | **$0.011292** | **0.003102197802197802197803** |
-| **Refund** (deposit − charged) | **$0.0305 − $0.011292 ≈ $0.019208** | **0.005276802197802197802197** |
+| **Refund** (deposit − charged) | **$0.03049956 − $0.011292 = $0.01920756** | **0.005276802197802197802197** |
 
 The *dust* (here 0.000137 NEAR, at most 0.000999) makes each open quote's amount
 unique, so the amount identifies the quote; it comes back with the refund, which
-is why the refund is a little more than $0.03 − $0.011292. All on-chain math is
-exact integer yoctoNEAR. A run that fails refunds the whole deposit.
+is why the refund is a little more than $0.03 − $0.011292. A run that costs more
+than its deposit is charged the $0.03 deposit, and the dust still comes back. All
+on-chain math is exact integer yoctoNEAR, and every USD figure on a receipt is an
+amount that moved, at the locked rate. A refund below 0.00001 NEAR is not sent;
+the receipt shows it as part of the charge. A run that fails refunds the whole deposit.
 
 The quote's rate line reads, for example, `Rate: 1 NEAR = $3.64 (coingecko, …); 1 XNO =
 $0.95 (nanogpt-x402, …), so 1 NEAR = 3.831578947 XNO, locked for this quote`. The swap
@@ -1111,8 +1275,9 @@ Leg 3, refund: ≈0.005277 NEAR, sent (tx 8yto…, https://testnet.nearblocks.io
 ```
 
 On a server that pays NanoGPT from its Nano wallet, leg 2 also gives the XNO amount,
-derived from the reported cost at the locked XNO/USD rate. An unknown cost stays
-"unknown", never zero.
+derived from the reported cost at the locked XNO/USD rate. Leg 2 is what NanoGPT
+reported, even when the charge used the estimated cost; if some calls reported no
+price it reads "at least $X". An unknown cost stays "unknown", never zero.
 
 ### The agent's side
 
@@ -1144,7 +1309,11 @@ derived from the reported cost at the locked XNO/USD rate. An unknown cost stays
 
 If the transaction is not final yet, the call says so and nothing is consumed:
 call again 3 seconds later (finality takes 2–3 s). A wrong amount or a payment
-after expiry is refunded in full and nothing runs.
+after expiry is refunded in full and nothing runs. So is a second payment for a quote
+that already has one, a payment in the other asset, or a batch of transfers; the reply
+says the transaction was not used. A paid quote whose call does not come within one
+quote lifetime after it expires (`--near-paid-run-window-min`) never runs and is
+refunded in full.
 
 ### Prove it on testnet (turnkey)
 
@@ -1222,14 +1391,20 @@ should send from its key.
 | `--near-rpc <url[,url]>` | `NEAR_RPC_URL` | fastnear's public RPC, then near.org's | RPC endpoint(s) you trust to report finality, tried in order with failover. The shared watcher detects exact transfers through finalized account changes and receipt-to-transaction lookup; no node or indexer is needed. |
 | | `NEAR_ARCHIVE_RPC_URL` | off | Optional comma-separated archival peers for transaction hashes, historical block hashes and receipt discovery. Choose peers you trust for finality. The primary pool handles broadcasts, current account reads and the finalized chain tip. |
 | `--near-key-file <path>` | `NEAR_PRIVATE_KEY` (env or `--env-file`) | required | The merchant's full-access key: `ed25519:…` in the env, or a JSON key file with `account_id`, `public_key` and `private_key` (legacy near-cli credentials, or what `scripts/near-testnet-accounts.mjs` writes). near-cli-rs key files have no `account_id`; use `NEAR_PRIVATE_KEY` for those. Never accepted on argv, never logged. |
-| `--near-usd <n>` | `NEAR_USD` (env or `--env-file`) | live (CoinGecko, Kraken, or CoinPaprika, 60 s cache) | Pin the NEAR/USD rate. The last verified price is used when a live feed cannot update it. |
+| `--near-usd <n>` | `NEAR_USD` (env or `--env-file`) | live (CoinGecko, Kraken, or CoinPaprika, 60 s cache) | Pin the NEAR/USD rate. The last verified price is used when a live feed cannot update it, for at most `--near-rate-max-age-min` minutes; then new quotes stop until a fresh price arrives. |
 | `--xno-usd <n>` | | live (NanoGPT x402 invoices, then public market feeds) | Pin the XNO/USD rate (the same flag the Nano charge mode uses). Required to quote when the server pays NanoGPT from its Nano wallet. Informational with an API key. |
 | `--near-swap-spread-bps <n>` | `NEAR_SWAP_SPREAD_BPS` (env or `--env-file`) | `0` | Swap margin, 0–2000 basis points: NEAR amounts are computed at a NEAR/USD rate that much worse for the caller, to cover swapping NEAR to XNO. |
 | `--near-quote-ttl-min <n>` | `NEAR_QUOTE_TTL_MIN` | `30` | Quote lifetime, 1–120 minutes; the quote's rates stay locked for all of it. |
+| `--near-paid-run-window-min <n>` | `NEAR_PAID_RUN_WINDOW_MIN` | quote lifetime | How long, 1–1440 minutes, a paid quote waits for its call after it expires; then it never runs and the whole deposit is refunded. |
 | `--near-rates-refresh-s <n>` | `NEAR_RATES_REFRESH_S` | `60` | Background refresh of live rates; `0` turns the timer off. |
+| `--near-rate-max-age-min <n>` | `NEAR_RATE_MAX_AGE_MIN` | `30` | Oldest last verified NEAR/USD (and required XNO/USD) price a new quote may lock while the live feeds are down, 5–1440 minutes (a live price may itself be up to 5 minutes old). Issued quotes keep their locked rate. |
+| `--near-quotes-per-client <n>` | `NEAR_QUOTES_PER_CLIENT` | `20` | Unpaid quotes one client may hold once the server is busy (a quarter of its open quotes or deposit amounts in use), fewer as it fills, down to 1; a quiet server limits nobody. The client is the TCP peer, or behind a local reverse proxy the last `X-Forwarded-For` hop; IPv6 per /64, and one /48 holds at most 4 clients' share. `0` turns every per-client limit off (this one and 4 quote requests in progress per client); use it behind a proxy or CDN that connects from a public address. |
 | `--near-max-deposit-usd <n>` | | `2` | Refuse any call whose deposit would exceed this. |
 | | `NEAR_USDC` | off | Set `1` to accept Circle USDC after contract metadata and merchant storage checks. Refunds use the same asset and signing queue. |
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origins allowed on the NEAR listener, for compatibility hostnames. |
+| | `NANOODLE_CUSTOM_RAILS` (also `--env-file`, which wins) | none | Set `nano` to sell custom workflows (`run_noodle`, with `price_noodle` and `noodle_guide`) for Nano too, on exact-1 terms whatever `NANOODLE_SALE_TERMS` says; needs `--charge-usd`. Unset, nothing about the Nano rail changes. In `--env-file` the **last** entry wins, an empty one included: `NANOODLE_CUSTOM_RAILS=` on a line after `NANOODLE_CUSTOM_RAILS=nano` turns it off, over the environment too. On a server with the Nano rail any other value stops the server at startup; a server without it (stdio, a free `--serve` listener, NEAR alone) ignores the setting, whatever its value, and says so once. Before going back to a release without it, unset it, restart, and run `node scripts/rollback-check.mjs --nano --out <out>` until it exits 0. See [Custom workflows paid in Nano](docs/nano-custom-workflows.md). |
+| | `NANOODLE_PROVIDER_REFUND_SOURCES` (also `--env-file`, last entry wins) | none | With `NANOODLE_CUSTOM_RAILS=nano` and `--charge-usd`: Nano accounts, separated by commas, that you know the model provider sends refunds from. A send from one never pays a custom quote, though the wallet never paid it (the wallet's own payees are known without this). At most 64; anything that is not a Nano address stops the server at startup, without repeating it. Ignored, and said so, without the flag. See [the provider's refunds](docs/nano-custom-workflows.md#in-wallet-mode-the-providers-refunds-are-the-operators). |
+| | `NANOODLE_SALE_TERMS` (also `--env-file`, which wins) | `deposit-1` | Terms of new NEAR/USDC quotes: `deposit-1` (a failed run is refunded in full) or `exact-1` (charged the model cost actually used plus 20%; a run that fails after some steps ran is charged only those steps' model cost, with no fee, and returns what they produced; a hosted workflow or saved tool returns only its finished outputs, and is refunded in full when none of them holds a model step's work). Each quote keeps its own terms. Any other value stops the server at startup. Before going back to an older release, run `node scripts/rollback-check.mjs --out <out>` (add `--target post-fixes` for a release that already has this release's payment fixes) until it exits 0; a missing ledger is exit 2, not a pass. See [Sale terms](docs/near-payments.md#sale-terms-nanoodle_sale_terms). |
 
 NanoGPT is still paid by your API key or Nano wallet, exactly as in the other
 modes; NEAR only changes how callers pay you. Money events go to
@@ -1253,7 +1428,10 @@ node bin/nanoodle-mcp.mjs --graphs ./noodles --serve 0.0.0.0:8402 --public-url h
 
 Each call is paid in Nano by default, exactly as with `--charge-usd` alone. A saved tool
 the NEAR gate also sells says so in its description and takes `"_pay_with": "near"` for a
-NEAR quote; `run_noodle`, `price_noodle` and `noodle_guide` are NEAR-side tools. A Nano
+NEAR quote; `run_noodle`, `price_noodle` and `noodle_guide` are NEAR-side tools (with
+`NANOODLE_CUSTOM_RAILS=nano` they stay NEAR's by default, and `"_pay_with": "nano"` quotes
+them in Nano instead; a NEAR quote's `nq_` id with `"_pay_with": "nano"` is refused, naming
+that NEAR quote, which stays payable and is refunded at its run deadline if paid and not run). A Nano
 payment id starts with `pay_`, a NEAR one with `nq_`, and the server routes the paying
 call by it. The two rails keep separate state and ledgers (`usage.jsonl` and
 `near-usage.jsonl`). `npm run simulate:dual` shows it offline: a tool quoted in Nano, the
@@ -1342,18 +1520,42 @@ processing (resize, trim, combine…), `lipsync`, `inpaint`, custom `endpoint` n
 billed by the length of an input clip (`vedit`, `remix`, `transcribe`,
 `cleanvoice`). Also refused: fields that hold URLs or inline data, `modelOpts` and
 `extraJson` (they are sent to the provider unpriced), a non-numeric `maxTokens` or
-`duration`, wires into pricing fields, media wired into text fields, and
-fragment-less short links. No caller-chosen file, URL or local-media node runs;
+`duration`, wires into any setting (a wire may feed only a prompt-like text port
+or a media input), media or image lists wired into text fields, nodes that cannot
+run as wired (such as an `edit` or `ivideo` with no image wired in), more than 400
+links, short links, and share links damaged in transit. No caller-chosen file, URL or local-media node runs;
 `ffmpeg` may still run on images NanoGPT generated (to shrink one that is too
 large to send to the next model, or to fit an image into a `decide` request).
 
 The graph that runs is the graph that was priced: an `llm` without `maxTokens` is
-sent `max_tokens` = 2,000 (or the model's lower maximum), and a video without a
-duration is sent the catalog default it was priced at. Every paid node must be
-priced by the catalog, and models whose catalog price is set by a live quote at
-run time are refused (the refusal names the node and model). Caps: 40 nodes,
+sent `max_tokens` = 2,000 (or the model's lower maximum), a video without a
+duration or resolution is sent the catalog defaults it was priced at, and a video or
+music duration outside the model's range is sent clamped into it. The estimated cost is
+an upper bound on what that graph can be billed (chat input at one token per UTF-8
+byte, each image, video and audio node at the tier its request carries), with one
+exception: text an `llm` writes and a later `llm` or `decide` reads is counted at four
+bytes a token. An image wired into an `llm` is counted at 1,500 tokens, an allowance
+rather than a bound: a model that counts a large image in tiles can bill it at more.
+Each provider request is checked against what was priced as it is sent,
+in both funding modes: a `tts` or `music` prompt an `llm` wrote is trimmed to the
+characters priced (with a notice), and a request that still carries more than was
+priced (characters, `max_tokens`, images, seconds, or a model or request the run was
+not priced for) is refused before it is sent, so the node fails and nothing is billed
+for it. Every paid
+node must be priced by the catalog: models whose catalog price is set by a live
+quote at run time, priced at $0 (routers), or carrying price terms the server does
+not know are refused (the refusal names the node and model). See
+[Pricing assumptions](docs/near-payments.md#pricing-assumptions). Caps: 40 nodes,
 200 kB of graph JSON (checked before a share link is inflated), 32 inputs of at
-most 20,000 characters (50,000 in total), the deposit cap, and 1,000 open quotes.
+most 20,000 characters (50,000 in total), the deposit cap, and 1,000 open quotes
+(20 per client once the server is busy, fewer as it fills). A paid call runs only the bound
+graph its quote priced; a call that binds to a different graph is refunded in full and the
+caller is asked for a new quote. A catalog price change since the quote is honoured at the
+quoted terms, whatever the rise: the run goes ahead and is never charged more than the
+deposit, and the operator absorbs the rest (`--near-max-deposit-usd` limits new quotes, not
+paid ones; a server that pays the provider from its Nano wallet funds the run up to
+today's deposit for it, if its wallet can). A paid run that uses a model the catalog no
+longer prices is refunded in full before any model work.
 Everything is checked before a quote exists, so nobody pays for a call that could
 not run. Saved graphs that fail these checks are not offered in NEAR mode, and
 neither are the built-in tools.
@@ -1373,10 +1575,13 @@ neither are the built-in tools.
 - Wallet payments have a pay page and monitoring stream. Exact transfers are
   detected automatically through RPC; unmatched payments need explicit confirmation.
 - A transfer for a quote that expired more than an hour earlier is not refunded
-  automatically (the quote is gone); the operator sees it in the merchant account.
+  automatically (the quote is gone); the operator sees it in the merchant account. Nor is
+  a transfer nobody presents whose amount matches no watched quote (a top-up, a payment in
+  the other asset, a batch). A presented transfer of a token other than the configured
+  USDC is recorded for the operator but not sent back.
 - The NEAR→XNO swap rate is derived from two USD rates and the server never swaps; the
-  operator carries NEAR/XNO price movement for up to the quote lifetime (30 minutes by
-  default) and until it swaps by hand. The swap margin is the cushion for that.
+  operator carries NEAR/XNO price movement for up to the quote lifetime plus the paid run
+  window (60 minutes in all by default) and until it swaps by hand. The swap margin is the cushion for that.
 
 The full list is in [docs/near-payments.md](docs/near-payments.md#limitations).
 
@@ -1417,12 +1622,16 @@ Honest list — most of these are inherited from the executor:
 
 - **Feed-forward DAGs only.** nanoodle graphs are stateless pipelines; there
   are no loops, no conversations, no memory between calls.
-- **One run per call, no streaming.** A `tools/call` blocks until the whole
-  workflow finishes — video graphs can take minutes. No MCP progress
-  notifications yet.
+- **One run per call.** A `tools/call` returns when the whole workflow
+  finishes — video graphs can take minutes. Send a `progressToken` (a string
+  of at most 1,000 characters or a number; over HTTP, with `Accept:
+  text/event-stream`) to receive `notifications/progress` while it runs;
+  clients reset their tool timeout on these.
 - **Graphs load once at startup.** Adding or editing files in `--graphs`
-  needs a restart; the tool list doesn't change mid-session (no
-  `listChanged` notifications).
+  needs a restart; the set of tools doesn't change mid-session. The server
+  advertises `tools.listChanged`, and over stdio sends
+  `notifications/tools/list_changed` only when a run's observed cost changes a
+  tool's description.
 - **Headless coverage follows `nanoodle` 0.9.0** (this package's dependency).
   Local-media graphs (resize, combine, trim, extract-audio, video-frames,
   soundtrack) run on your machine — pure JS where possible, ffmpeg on `PATH`

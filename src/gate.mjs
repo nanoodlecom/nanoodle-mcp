@@ -29,7 +29,8 @@
  */
 import { NANOGPT_API_ORIGIN } from "./nanogpt-origin.mjs";
 import { createMarketRateReader, marketRateFresh, marketRateTimestamp, RAW_PER_XNO } from "./market-rates.mjs";
-import { randomBytes, randomInt, createHash } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
+import { hashArgs, argsMatch } from "./args-hash.mjs";
 import { readFileSync, constants } from "node:fs";
 import { open, rename, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -37,7 +38,7 @@ import { performance } from "node:perf_hooks";
 import { checkAddress } from "nanocurrency";
 import { rawToXno, authorAddress } from "./wallet.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
-import { fmtDur, formatCostUsd, ParamsError } from "./tools.mjs";
+import { fmtDur, formatCostUsd, ParamsError, computePrice, priceNoodleResult, NOODLE_GUIDE_NAME, PRICE_NOODLE_NAME } from "./tools.mjs";
 import { observedQuoteHighWater } from "./cost-sidecar.mjs";
 import { runFundingBudget } from "./run-funding.mjs";
 import { nanoFundingCoverage, nanoFundingLiabilities, nanoQuoteClaim } from "./funding-liabilities.mjs";
@@ -50,6 +51,15 @@ import { NANO_STANDBY_BUDGET_MS } from "./nano-read-pool.mjs";
 import { nanoReadFailureCode } from "./funding-report.mjs";
 import { readBoundedText } from "./bounded-response.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
+import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, pricedLines } from "./custom-workflow.mjs";
+import { createWorkflowSale, refusedResult, RUN_NOODLE } from "./sale/workflow-sale.mjs";
+import { TERMS, exactQuoteMoney, usdOfNano, linesOfItems, saleEstimate, exactRefusals, nanoOfAtomic } from "./sale/terms.mjs";
+import { compactNodes } from "./sale/meter.mjs";
+import { exactQuoteLines, rateLockedWords, onFailureTerms, overrunWords, RUN_FAILED, INTERRUPTED, PARTIAL_PENDING,
+  partialStepsWords, partialStepsOf, partialStepView, partialOverrunWords, everythingSentWords } from "./sale/words.mjs";
+import { exactPriceFigures, quotedSteps } from "./sale/price.mjs";
+import { nearQuoteScopes, MAX_OPEN_NEAR_QUOTES, MAX_OPEN_NEAR_QUOTES_PER_CLIENT, MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT,
+  NEAR_QUOTES_BUSY_SHARE, NEAR_QUOTES_ROOM_CLIENTS, NEAR_QUOTE_REQUESTS_BUSY } from "./near/quote-capacity.mjs";
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
 const FAST_WATCH_MS = 20_000;
@@ -64,7 +74,7 @@ const QUOTE_FUNDING_UNAVAILABLE = "Cannot accept a new payment right now: fundin
  * (it can quote user content), so any reason outside this set is coerced to
  * "run_failed" before it can reach usage.jsonl.
  */
-const REFUND_REASONS = new Set(["run_failed", "late_payment", "interrupted"]);
+const REFUND_REASONS = new Set(["run_failed", "late_payment", "interrupted", "abandoned"]);
 // Retain only fixed internal codes. Provider error text can contain user input.
 const RETAINED_RUN_ERROR_CODES = new Set([
   "HUMANIZE_CONSTRAINT", "HUMANIZE_REVIEW_UNAVAILABLE", "HUMANIZE_REVIEW_REJECTED", "HUMANIZE_REVIEW_BUDGET",
@@ -175,19 +185,125 @@ export async function probeX402Pair({ fetch, url, signal = AbortSignal.timeout(8
 }
 
 /**
- * Free custom-workflow helpers (src/tools.mjs). This rail does not run custom
- * graphs, so it withdraws them along with run_noodle.
+ * Free custom-workflow helpers (src/tools.mjs). Unless this rail sells custom
+ * graphs (customWorkflows), it withdraws them along with run_noodle.
  */
-const FREE_DESIGN_TOOLS = new Set(["price_noodle", "noodle_guide"]);
+const FREE_DESIGN_TOOLS = new Set([PRICE_NOODLE_NAME, NOODLE_GUIDE_NAME]);
 
-/** Deterministic hash of (tool, arguments) — a payment id is bound to exactly this call. */
-export function hashArgs(name, args) {
-  const stable = (v) => {
-    if (v === null || typeof v !== "object") return JSON.stringify(v);
-    if (Array.isArray(v)) return "[" + v.map(stable).join(",") + "]";
-    return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}";
-  };
-  return createHash("sha256").update(name + "\n" + stable(args)).digest("hex").slice(0, 16);
+/**
+ * Custom graphs sold on this rail (customWorkflows, NANOODLE_CUSTOM_RAILS=nano)
+ * go through the sale core (src/sale/workflow-sale.mjs) on exact-1 terms. A
+ * paid one nobody claims is refunded once this long has passed after its quote
+ * expired (the same window the NEAR rail gives a paid quote).
+ */
+const PAID_RUN_WINDOW_MS = QUOTE_TTL_MS;
+/** How long a paid custom quote's refund waits before it is tried again (watchRunDeadline). */
+const SALE_SWEEP_RETRY_MS = 30_000;
+/** A refund of everything paid, by the outcome that ended the sale (REFUND_REASONS). */
+const SALE_REFUND_REASON = { abandoned: "abandoned", interrupted: "interrupted" };
+/**
+ * A sale's first line as it may be written to disk: only these fixed sentences (as this rail says
+ * them, everythingSentWords); any other is replaced by SALE_FAILED_KEPT. Built on first use, not
+ * when this module loads: src/sale/words.mjs can be a process's first import, and the modules it
+ * loads may reach this one before words.mjs has finished loading.
+ */
+let saleFixedWords = null;
+const saleFixedWord = (w) => (saleFixedWords ??= new Set([...Object.values(RUN_FAILED), INTERRUPTED].flatMap((x) => [x, everythingSentWords(x)]))).has(w);
+const SALE_FAILED_KEPT = "The run did not complete, so nothing is charged and everything you sent is being returned. You can try again with a new quote.";
+/**
+ * A custom quote's word on sends the watcher does not match to it (pre-existing for every Nano
+ * quote, said for custom ones), as one rule: a payment is recognized by its amount, to the grain
+ * (1e-8 XNO), so the amount is the quote's only reference, and an amount one grain off is another
+ * quote's. Such a send is not returned automatically (the owner's open question).
+ */
+const STRAY_SEND_WORDS = "Send exactly this amount, in one transfer: less than 0.00000001 XNO over it still pays it, and that extra is kept; " +
+  "any other amount, or a second transfer, is not this payment. Such a send is not returned automatically (contact the operator to recover it), " +
+  "and an amount off by even 0.00000001 XNO may pay another caller's quote instead.";
+/** A run_noodle quote with no sale record (one an older release rewrote): never run, everything paid comes back. */
+const SALE_UNSUPPORTED = "This quote's terms were not kept, so the workflow did not run and nothing was charged. Everything you sent is being returned. Request a new quote to run it.";
+
+/**
+ * Addresses the operator's wallet paid model-provider invoices to (the wallet's
+ * ops.providerPayees, read when this rail sells custom graphs). NanoGPT sends an
+ * invoice's unused amount back to the wallet that paid it, which is the address
+ * callers pay their quotes to, so a send from one of these is the provider's
+ * refund to the operator and never a caller's payment, whatever quote's amount
+ * it lands on. NanoGPT may give each invoice its own address, so each is kept
+ * for a day after it was last paid (a refund comes within minutes), at most
+ * PROVIDER_SOURCES_MAX. "Last paid" is as the wallet told it: the wallet tells
+ * an address again when it pays it an hour or more after it last did, so the
+ * time kept is at most an hour behind the address's latest invoice and an
+ * address paid all day is never forgotten. All of them are written to the
+ * state file, each with
+ * when it was last paid (`providerSources`, the addresses, oldest first, as
+ * before; `providerSourcesAt`, the times in the same order), so a refund that
+ * arrives after a restart is still known, for the rest of its day and no
+ * longer. A file written before the times were kept (addresses only) counts
+ * its addresses' day from the restart. A release that reads only the
+ * addresses (stage S6) reads the newest 512 and ignores the times.
+ * Only while the rail sells custom graphs: with NANOODLE_CUSTOM_RAILS off, a
+ * file's addresses are not read (nor written again), so a provider's refund is
+ * matched as it was before the flag existed.
+ * The operator may also name provider refund addresses the wallet never paid
+ * (createChargeGate providerRefundSources, NANOODLE_PROVIDER_REFUND_SOURCES):
+ * those hold for as long as they are configured, and are never written.
+ */
+const PROVIDER_SOURCE_MS = 24 * 60 * 60 * 1000;
+const PROVIDER_SOURCES_MAX = 4096;
+/** The most accounts NANOODLE_PROVIDER_REFUND_SOURCES may name. */
+const PROVIDER_REFUND_SOURCES_MAX = 64;
+
+/**
+ * NANOODLE_PROVIDER_REFUND_SOURCES: the Nano accounts the operator knows the
+ * model provider refunds from, separated by commas or spaces (none: unset or
+ * empty). A send from one of them never pays a custom quote. Anything that is
+ * not a Nano address is refused, by position, so a pasted secret is never
+ * repeated in the log.
+ * @returns {string[]}
+ */
+export function providerRefundSourcesSetting(value) {
+  if (value == null) return [];
+  const names = String(value).split(/[\s,]+/).filter(Boolean);
+  if (names.length > PROVIDER_REFUND_SOURCES_MAX) {
+    throw new TypeError(`NANOODLE_PROVIDER_REFUND_SOURCES names ${names.length} accounts; at most ${PROVIDER_REFUND_SOURCES_MAX}`);
+  }
+  const bad = names.findIndex((a) => !checkAddress(a));
+  if (bad !== -1) {
+    throw new TypeError(`NANOODLE_PROVIDER_REFUND_SOURCES must be Nano addresses (nano_...) separated by commas; entry ${bad + 1} is not one, and is not repeated here`);
+  }
+  return [...new Set(names.map(accountKey))];
+}
+/** A Nano account as one string whichever prefix a node wrote it with. */
+const accountKey = (a) => (typeof a === "string" ? a.replace(/^xrb_/, "nano_") : null);
+
+/**
+ * Custom quotes held at once (customWorkflows): open ones (unpaid, not expired), and all
+ * held ones (unpaid, open or expired), which keep their amounts and their sale records in
+ * the state file for a day (RETAIN_MS) so a late payment is still recognized and returned.
+ * Every write rewrites that file, so these bound it. Admission is the NEAR rail's
+ * (src/near/quote-capacity.mjs): a quiet server limits nobody; once it is busy (a quarter
+ * of either cap in use) each client may hold its share of unpaid custom quotes, fewer as
+ * the server fills, and once many quote requests are in progress each client may run only
+ * a few. Saved tools' quotes are not counted or limited (their terms are unchanged).
+ */
+const MAX_HELD_CUSTOM_QUOTES = 4_000;
+const CUSTOM_BUSY = "This server is holding too many open custom-workflow quotes right now. Try again in a few minutes. Nothing was quoted or charged.";
+const CUSTOM_CLIENT_AT_LIMIT = "This server is busy, and your address already holds too many unpaid quotes. Pay one of them or try again later. Nothing was quoted or charged.";
+const CUSTOM_REQUESTS_FROM_CLIENT = "This server is handling too many quote requests from your address at once. Wait for them to finish, then try again. Nothing was quoted or charged.";
+
+// The call digest (hashArgs, argsMatch) lives in src/args-hash.mjs, away from this GPL-loading
+// module, so the sale core can use it on a free listener; re-exported here for every rail.
+export { hashArgs, argsMatch } from "./args-hash.mjs";
+
+/**
+ * A restored quote's custom sale record has the shape a custom quote writes.
+ * Its figures are read by the sale core, which refuses to run a record it
+ * cannot read (QUOTE_UNREADABLE) and returns everything paid instead.
+ */
+function savedSale(sale) {
+  return sale !== null && typeof sale === "object" && !Array.isArray(sale) && typeof sale.terms === "string"
+    && Number.isSafeInteger(sale.runBy) && sale.runBy >= 0 && (sale.author == null || typeof sale.author === "string")
+    && (sale.outcome == null || typeof sale.outcome === "string");
 }
 
 const fmtUsd = (n) => "$" + (n < 0.01 ? n.toFixed(4) : n.toFixed(2)).replace(/(\.\d\d\d*?)0+$/, "$1");
@@ -238,6 +354,15 @@ function settlementReceipt(q, journaled = false) {
  *                                        money lifecycle events only (quote, paid, refund,
  *                                        change, author_payout) — never run telemetry or
  *                                        error strings, which can quote user content
+ * @param {number} [opts.maxOpenCustomQuotes]  custom quotes open at once (customWorkflows; default 1,000)
+ * @param {number} [opts.maxHeldCustomQuotes]  custom quotes held unpaid, open or expired (default 4,000)
+ * @param {number} [opts.maxCustomQuotesPerClient]  unpaid custom quotes one client (ctx.client, see
+ *                                        src/near/quote-capacity.mjs nearQuoteClient) may hold once the
+ *                                        server is busy (default 20; 0 turns per-client limits off)
+ * @param {string[]} [opts.providerRefundSources]  Nano accounts the operator knows the model provider
+ *                                        refunds from (NANOODLE_PROVIDER_REFUND_SOURCES): a send from one
+ *                                        never pays a quote (as for the addresses the wallet paid, above
+ *                                        PROVIDER_SOURCE_MS). Read only with customWorkflows.
  */
 export function createChargeGate({
   address,
@@ -265,8 +390,23 @@ export function createChargeGate({
   verifyPaymentReads = false,
   maintenance = null,
   runTimeoutMs = undefined,
+  customWorkflows = false,
+  customLimits = undefined,
+  catalogBase = null,
+  fundDebited = null,
+  fundOverBudget = null,
+  fundRateMoved = null,
+  maxOpenCustomQuotes = MAX_OPEN_NEAR_QUOTES,
+  maxHeldCustomQuotes = MAX_HELD_CUSTOM_QUOTES,
+  maxCustomQuotesPerClient = MAX_OPEN_NEAR_QUOTES_PER_CLIENT,
+  providerRefundSources = [],
 }) {
   const executionLimit = hostedRunTimeout(runTimeoutMs);
+  if (typeof customWorkflows !== "boolean") throw new TypeError("customWorkflows must be a boolean");
+  if (![maxOpenCustomQuotes, maxHeldCustomQuotes].every((n) => Number.isSafeInteger(n) && n > 0)
+    || !Number.isSafeInteger(maxCustomQuotesPerClient) || maxCustomQuotesPerClient < 0) {
+    throw new TypeError("custom quote caps must be whole numbers (the per-client one may be 0: off)");
+  }
   if (typeof requireExistingState !== "boolean" || (requireExistingState && !stateFile)) throw TypeError("required Nano state needs a state file");
   if (!address || !ops) throw new Error("charge gate needs a funded Nano wallet (address + ops)");
   if (!Number.isFinite(usd) || usd <= 0) throw new Error("charge gate needs a positive default price");
@@ -277,9 +417,19 @@ export function createChargeGate({
     throw new TypeError("verifying Nano payment reads requires a wallet checkpoint");
   }
   if (maintenance !== null && (typeof maintenance.run !== "function" || typeof maintenance.accepting !== "function" || typeof maintenance.assertAdmitted !== "function")) throw new TypeError("maintenance must provide operation admission and accounting");
+  if (!Array.isArray(providerRefundSources) || !providerRefundSources.every((a) => typeof a === "string" && checkAddress(a))) {
+    throw new TypeError("provider refund sources must be Nano addresses (nano_...)");
+  }
 
   /** @type {Map<string, object>} paymentId → quote */
   const quotes = new Map();
+  /** paymentId → the timer that refunds a paid custom quote nobody claims (watchRunDeadline). */
+  const saleTimers = new Map();
+  /** Model providers' refund addresses → when the wallet last paid one (PROVIDER_SOURCE_MS); block hashes of their sends already logged. */
+  const providerSources = new Map();
+  /** The operator's own list of the provider's refund accounts (providerRefundSources): as long as configured. */
+  const configuredProviderSources = new Set(customWorkflows ? providerRefundSources.map(accountKey) : []);
+  const providerRefundsLogged = new Set();
   const refundsNeedingReview = new Set();
   const interruptedRuns = new Set();
   let restoredStateNeedsWrite = false;
@@ -390,7 +540,14 @@ export function createChargeGate({
   function tagAmount(usdPrice, pair) {
     // exact conversion, ceiled so the deposit always covers its USD figure,
     // then ceiled again to a whole 1e-8 XNO…
-    const base = (usdToRaw(usdPrice, pair, "ceil") + GRAIN - 1n) / GRAIN;
+    return tagGrain((usdToRaw(usdPrice, pair, "ceil") + GRAIN - 1n) / GRAIN);
+  }
+
+  /**
+   * A free amount at or above `base` whole grains (1e-8 XNO), in raw. A custom
+   * sale builds its base from its cap in raw (exactQuoteMoney baseAtomic).
+   */
+  function tagGrain(base) {
     // The payment matcher compares at this resolution against every quote
     // it still remembers, including expired and settled records.
     const taken = new Set();
@@ -422,6 +579,7 @@ export function createChargeGate({
       (q.source ? ` from ${q.source}` : "") + ` (${q.tool})`);
     usage("paid", { paymentId: q.id, tool: q.tool, amountRaw: q.amountRaw, usd: q.usd, source: q.source, via, settleMs: q.paidAt - q.createdAt });
     resolveWaiters(q);
+    watchRunDeadline(q);
   }
 
   async function commitDeposits() {
@@ -573,7 +731,10 @@ export function createChargeGate({
       for (const q of interruptedRuns) {
         if (q.error) continue;
         queueRefund(q, "interrupted");
-        recordRunFailure(q, INTERRUPTED_RUN, INTERRUPTED_RUN);
+        // A custom sale's run a restart cut off (the sale core's recover(): interrupted) is
+        // never run again and comes back whole, in the sale's words.
+        if (q.sale) saleFailed(q, { outcome: "interrupted", error: INTERRUPTED });
+        else recordRunFailure(q, INTERRUPTED_RUN, INTERRUPTED_RUN);
         q.running = Promise.resolve();
       }
       // Persist the failure and its refund together before allowing the queue
@@ -641,6 +802,8 @@ export function createChargeGate({
             ...(q.transferReceipts && Object.keys(q.transferReceipts).length > 0 && { transferReceipts: q.transferReceipts }),
             result,
             error,
+            // A custom sale's terms (customWorkflows): money figures, hashes and step ids only.
+            ...(q.sale && { sale: q.sale }),
           };
         }),
         owed: owed.filter(o => !o.completing).map((o) => ({
@@ -648,6 +811,12 @@ export function createChargeGate({
           createdAt: o.createdAt, tries: o.tries, held: o.held === true,
           ...(o.journaled && { journaled: true, prepared: o.prepared, nextAttemptAt: Number.isFinite(o.at) ? o.at : null }),
         })),
+        // Only once a provider was paid while this rail sold custom graphs; older releases ignore them.
+        // Every address still within its day, with when it was last paid (oldest first).
+        ...(dropOldProviderSources() > 0 && {
+          providerSources: [...providerSources.keys()],
+          providerSourcesAt: [...providerSources.values()],
+        }),
       });
       const parent = dirname(stateFile);
       await mkdir(parent, { recursive: true });
@@ -690,6 +859,29 @@ export function createChargeGate({
       try { syncPrivateStateParentSync(stateFile); }
       catch (cause) { throw new Error("cannot synchronize the restored Nano payment state", { cause }); }
       historyScan = readNanoPaymentHistory(data.historyScan);
+      if (data.providerSources != null) {
+        if (!Array.isArray(data.providerSources)) throw new Error("invalid provider refund addresses in gate state");
+        // Read only while this rail sells custom graphs (see PROVIDER_SOURCE_MS). Each address keeps
+        // when it was last paid; one written without (an older file) counts from now.
+        if (customWorkflows) {
+          const t = now(), times = Array.isArray(data.providerSourcesAt) && data.providerSourcesAt.length === data.providerSources.length
+            ? data.providerSourcesAt : null;
+          const sources = data.providerSources.slice(-PROVIDER_SOURCES_MAX), offset = data.providerSources.length - sources.length;
+          sources.forEach((a, i) => {
+            if (!checkAddress(a ?? "")) return;
+            const at = times?.[offset + i], key = accountKey(a);
+            // The wallet may already have reported paying it in this process (its payees replay
+            // when the gate is made): the later of the two times holds.
+            const read = Number.isSafeInteger(at) && at >= 0 && at <= t ? at : t;
+            providerSources.set(key, Math.max(read, providerSources.get(key) ?? -Infinity));
+          });
+          // Oldest first, as noteProviderPayee keeps them, whatever order the file had.
+          const sorted = [...providerSources].sort((x, y) => x[1] - y[1]);
+          providerSources.clear();
+          for (const [k, at] of sorted) providerSources.set(k, at);
+          dropOldProviderSources();
+        }
+      }
       // A pre-v2 file predates content stripping: its results may be full tool
       // output (text included) and its errors may be free-text upstream messages
       // — both can quote user content. We can't prove any legacy field is clean,
@@ -704,7 +896,8 @@ export function createChargeGate({
             || (s.historyUnproven != null && typeof s.historyUnproven !== "boolean")
             || (s.runDeadlineAt != null && (!Number.isSafeInteger(s.runDeadlineAt) || s.runDeadlineAt < 0))
             || (s.executionNeedsReconciliation != null && typeof s.executionNeedsReconciliation !== "boolean")
-            || (s.refundExpected != null && typeof s.refundExpected !== "boolean")) {
+            || (s.refundExpected != null && typeof s.refundExpected !== "boolean")
+            || (s.sale != null && !savedSale(s.sale))) {
           throw new Error("invalid quote in gate state");
         }
         const q = { ...s, source: checkAddress(s.source ?? "") ? s.source : null,
@@ -789,6 +982,12 @@ export function createChargeGate({
         }
       }
       for (const q of quotes.values()) {
+        // A custom sale settled before a restart whose last label was not written (the sale core's
+        // recover(): finish). Its change and payout are already in the journal above.
+        if (q.sale && q.settled && !q.sale.outcome) {
+          q.sale = { ...q.sale, outcome: q.settleReceipt?.kind === "failed_partial" ? "failed_partial" : "succeeded" };
+          restoredStateNeedsWrite = true;
+        }
         if (!["paid", "consumed"].includes(q.status) || q.settled || q.result || q.error
           || q.settlementNeedsReconciliation || q.refundOwed || q.executionNeedsReconciliation) continue;
         if (q.status === "paid" && q.runDeadlineAt === null) continue;
@@ -844,6 +1043,41 @@ export function createChargeGate({
   }
 
   /**
+   * The wallet paid a model provider's invoice to `address` (ops.providerPayees): for a day from
+   * now a send from it is that provider's refund (matchAmount). The wallet tells an address again
+   * when it pays it an hour or more after it last told it (src/provider-payees.mjs), so the time
+   * kept moves with the provider's latest invoices. With `persistNow`, a new address or a new time
+   * is written at once (writes queued together are one), so a restart before any other write still
+   * knows it until a day after that time; the wallet's own replay of what it already told waits for
+   * the next write.
+   */
+  function noteProviderPayee(address, persistNow = true) {
+    if (!checkAddress(address ?? "")) return;
+    const key = accountKey(address), known = providerSources.has(key);
+    if (!known && providerSources.size === 0) log("sends from the addresses this wallet pays model-provider invoices to are the provider's refunds; they never pay a quote");
+    providerSources.delete(key); // newest last
+    providerSources.set(key, now());
+    dropOldProviderSources();
+    if (persistNow) persist();
+  }
+  /** Forgets addresses past their day, and the oldest beyond PROVIDER_SOURCES_MAX; returns how many are left. */
+  function dropOldProviderSources() {
+    const t = now();
+    for (const [key, at] of providerSources) {
+      if (providerSources.size <= PROVIDER_SOURCES_MAX && t - at <= PROVIDER_SOURCE_MS) break;
+      providerSources.delete(key);
+    }
+    return providerSources.size;
+  }
+  /** Whether `source` sent a model provider's refund to this wallet (noteProviderPayee, or the operator's list). */
+  function providerRefund(source) {
+    if (configuredProviderSources.size > 0 && configuredProviderSources.has(accountKey(source))) return true;
+    if (providerSources.size === 0) return false;
+    dropOldProviderSources();
+    return providerSources.has(accountKey(source));
+  }
+
+  /**
    * An incoming amount either settles a pending quote or, on a dead quote,
    * bounces back. Matching is at GRAIN (1e-8 XNO) resolution — quotes are exact
    * multiples of it, so this accepts the exact send AND a send some wallet
@@ -856,6 +1090,18 @@ export function createChargeGate({
     const bucket = BigInt(amt) / GRAIN;
     for (const q of quotes.values()) {
       if (BigInt(q.amountRaw) / GRAIN !== bucket) continue;
+      // A model provider's refund to the operator's wallet (providerSources) is the operator's
+      // money: it never pays a quote, never names a quote's payer, and is never sent on as a
+      // late payment's refund, whatever amount it lands on.
+      if (providerRefund(meta.source)) {
+        const seen = meta.hash ?? amt;
+        if (!providerRefundsLogged.has(seen)) {
+          if (providerRefundsLogged.size >= 256) providerRefundsLogged.clear();
+          providerRefundsLogged.add(seen);
+          log(`a send of ${rawToXno(amt, 30)} XNO from the model provider (${meta.source}) is its refund to this wallet, not the payment of quote ${q.id}`);
+        }
+        return;
+      }
       if (q.unpublished || q.depositPending || q.payHash || q.refundOwed || !["pending", "expired"].includes(q.status)) return;
       const observedAt = now();
       if (meta.history) {
@@ -1293,7 +1539,7 @@ export function createChargeGate({
 
   const watchUrl = (q) => `${publicBase}/x402/watch/${q.id}`;
 
-  function paymentRequiredResult(q) {
+  function paymentRequiredResult(q, lead = null) {
     // Three sequential phases — never parallel:
     //   1) this tools/call HANGS UP with pay instructions (payUrl for the human)
     //   2) agent opens watchUrl SSE (agent-only) until it closes with paid
@@ -1320,7 +1566,7 @@ export function createChargeGate({
       address,
       amountRaw: q.amountRaw,
       amountXno: rawToXno(q.amountRaw),
-      amountUsd: q.usd,
+      amountUsd: amountUsdOf(q),
       expiresAt: new Date(q.expiresAt).toISOString(),
     };
     // Agents relay this text to humans — keep the payUrl line user-safe. The
@@ -1328,9 +1574,11 @@ export function createChargeGate({
     // so the agent has a concrete URL to open without mistaking it for the link
     // to hand over.
     const expMin = Math.max(1, Math.round((q.expiresAt - now()) / 60_000));
+    // A custom sale (lead) states its own exact terms and failure terms instead of the deposit's.
     const text =
-      `PAYMENT REQUIRED — this tool takes a ${exactUsd(q.usd)} deposit (exactly ${rawToXno(q.amountRaw)} XNO), paid in Nano. No account needed. ` +
-      `The actual price is the run's metered model cost + 20%; everything above that comes back to the paying wallet as change after the run.\n\n` +
+      (lead != null ? `${lead}\n\n` :
+        `PAYMENT REQUIRED — this tool takes a ${exactUsd(q.usd)} deposit (exactly ${rawToXno(q.amountRaw)} XNO), paid in Nano. No account needed. ` +
+        `The actual price is the run's metered model cost + 20%; everything above that comes back to the paying wallet as change after the run.\n\n`) +
       `This call is done — hang up. On this payment link, do BOTH of these now:\n` +
       `1. Show your user ONLY this payment link (QR to scan; green check when paid). Do not show them any other URL or the wallet address:\n` +
       `   ${pUrl}\n` +
@@ -1340,13 +1588,25 @@ export function createChargeGate({
       `3. ONLY AFTER the watch stream closes paid: call this tool again with the SAME arguments plus "_payment_id": "${q.id}". That call is the RESULTS stream` +
       (q.etaMs ? ` (typically ~${fmtDur(q.etaMs)})` : "") + ` — it runs and returns the result. Do not open the results call while still watching for payment.\n\n` +
       `Manual-pay fallback (only if the user can't use the link): send exactly ${rawToXno(q.amountRaw)} XNO (${q.amountRaw} raw) to ${address} — ` +
-      `the exact amount is how the payment is recognized (URI: ${nanoUri(q)}).\n` +
-      `This quote expires in about ${expMin} minute${expMin === 1 ? "" : "s"} (${x402.expiresAt}). ` +
-      `If the run fails after payment, the payment is refunded automatically.`;
+      `the exact amount is how the payment is recognized (URI: ${nanoUri(q)}).` +
+      // A custom quote says what an amount the watcher does not match comes to (it is not returned
+      // by itself), and when a paid quote must be run by (watchRunDeadline).
+      (lead != null ? ` ${STRAY_SEND_WORDS}` : "") + `\n` +
+      `This quote expires in about ${expMin} minute${expMin === 1 ? "" : "s"} (${x402.expiresAt}).` +
+      (lead != null ? (q.sale?.runBy ? ` ${runByWords(q)}` : "") : ` If the run fails after payment, the payment is refunded automatically.`);
     return { content: [{ type: "text", text }], structuredContent: { x402 } };
   }
 
   const errResult = (text) => ({ content: [{ type: "text", text }], isError: true });
+
+  /**
+   * What a quote's amount is worth at its locked rate: a custom quote's amount is its cap plus
+   * a tag that always comes back, so it is a little more than its cap (q.usd, price.maxUsd).
+   * A saved tool's is its deposit, as before.
+   */
+  const amountUsdOf = (q) => (q.sale ? Number(usdOfNano(nanoOfAtomic(BigInt(q.amountRaw), { usdNano: q.pair.usdNano, atomic: q.pair.raw }))) : q.usd);
+  /** A paid custom quote's run deadline (watchRunDeadline), as its quote and its watch stream state it. */
+  const runByWords = (q) => `Once paid, it must be started by ${new Date(q.sale.runBy).toISOString()}: if it is not, it does not run and everything you sent is refunded automatically.`;
 
   /* ---------------- public surface ---------------- */
 
@@ -1366,11 +1626,16 @@ export function createChargeGate({
       return "Payment already settled before restart. Result text was not retained and this payment will not run the workflow again. Request a new quote to generate another result.";
     }
     if (!q || q.status === "pending") return undefined;
+    if (q.status === "paid" && !customWorkflows && q.tool === RUN_NOODLE && !q.settled && !q.error) {
+      return `Payment received — this watch stream is done; hang it up. ${soldBeforeFlagOffWords(q, "paid")}`;
+    }
     if (q.status === "paid" || q.status === "consumed") {
       return `Payment received — this watch stream is done; hang it up. ` +
         `NOW open the RESULTS stream: call the SAME tool with identical arguments plus "_payment_id": "${q.id}". ` +
         `That tools/call runs the workflow (progress heartbeats on a streaming transport) and returns the result. ` +
-        `Do not open a results tools/call before the watch closes, and do not keep this watch open in parallel with the results call.`;
+        `Do not open a results tools/call before the watch closes, and do not keep this watch open in parallel with the results call.` +
+        (q.status === "paid" && q.sale?.runBy && !q.settled && !q.error
+          ? ` If it is not started by ${new Date(q.sale.runBy).toISOString()}, everything you sent is refunded automatically.` : "");
     }
     if (q.status === "expired") {
       if (q.payHash) return q.refundOwed && !q.refundOwed.held
@@ -1383,6 +1648,530 @@ export function createChargeGate({
     }
     return undefined;
   }
+
+  /* ---------------- custom graphs, sold through the sale core ---------------- */
+  //
+  // With customWorkflows (NANOODLE_CUSTOM_RAILS=nano) this rail sells run_noodle as the NEAR
+  // rail does: the sale core (src/sale/workflow-sale.mjs) checks and binds the graph, prices it
+  // on exact-1 terms (the most these models can cost + 20%), runs the bound graph once, meters
+  // it, settles it (or, for a run that fails after billable steps ran, charges their model cost
+  // and returns what they produced), and decides what a record still needs. This gate keeps
+  // only what is Nano's: the amount tag, payment matching, the state file, and the owed-send
+  // journal that every send of a sale goes through (salePort). A custom quote keeps its terms
+  // in `q.sale` (savedSale). Saved tools keep their deposit terms (priceFor, settlement()).
+  //
+  // A custom quote's record never leaves the statuses every reader knows (pending, paid,
+  // consumed, expired, refunded): a settled run is `settled` with a settleReceipt whose `kind`
+  // says success or failed_partial, a refund is the journal's `refund` and the quote's error,
+  // and `q.sale.outcome` names how the sale ended.
+
+  const sale = createWorkflowSale({
+    limits: customLimits,
+    // Saved tools keep their deposit terms here, so the core never prices one on this rail.
+    catalogsFor: async () => { throw new Error("saved tools are not sold through the sale core on the Nano rail"); },
+    runLimitMs: executionLimit, now,
+  });
+  const SALE_LIMITS = { ...DEFAULT_LIMITS, ...(customLimits || {}) };
+  /** A quote of a custom sale, or a run_noodle quote whose sale record an older release dropped (refundUnsupported). */
+  const saleQuote = (q) => Boolean(q.sale) || q.tool === RUN_NOODLE;
+
+  /*
+   * Admission of new custom quotes (MAX_HELD_CUSTOM_QUOTES above). A client is the key the HTTP
+   * layer gives (ctx.client), kept on the quote it was given in memory only (q.clientScopes, never
+   * written): a restart forgets who holds what, and the server-wide caps still hold. A held quote
+   * is an unpaid custom quote, open or expired; once paid it never counts against anyone.
+   */
+  const heldCustom = (q, t = now()) => Boolean(q.sale) && !q.unpublished && !q.payHash && !q.depositPending
+    && (q.status === "pending" || q.status === "expired") && t - q.createdAt <= RETAIN_MS;
+  /** Open and held custom quotes, and how many each client scope holds (bounded by the quotes kept). */
+  function customQuoteCounts() {
+    const t = now();
+    let open = 0, held = 0;
+    const byScope = new Map();
+    for (const q of quotes.values()) {
+      if (!heldCustom(q, t)) continue;
+      held++;
+      if (q.status === "pending" && t <= q.expiresAt) open++;
+      for (const key of q.clientScopes ?? []) byScope.set(key, (byScope.get(key) || 0) + 1);
+    }
+    return { open, held, byScope };
+  }
+  const clientCustomRequests = new Map(); // client scope -> its quote requests in progress
+  let customQuoteRequests = 0;
+  const customScopes = (client) => (maxCustomQuotesPerClient > 0 ? nearQuoteScopes(client) : []);
+  /** Why a new custom quote for `client` is refused now, or null. A request in progress holds its place in the server-wide caps. */
+  function customQuoteRefusal(client) {
+    const counted = customQuoteCounts();
+    const open = counted.open + customQuoteRequests, held = counted.held + customQuoteRequests;
+    if (open >= maxOpenCustomQuotes || held >= maxHeldCustomQuotes) return CUSTOM_BUSY;
+    const scopes = customScopes(client);
+    if (!scopes.length) return null;
+    if (open * NEAR_QUOTES_BUSY_SHARE < maxOpenCustomQuotes && held * NEAR_QUOTES_BUSY_SHARE < maxHeldCustomQuotes) return null;
+    // The room left is shared as if NEAR_QUOTES_ROOM_CLIENTS more clients wanted it.
+    const room = Math.min((maxOpenCustomQuotes - open) / maxOpenCustomQuotes, (maxHeldCustomQuotes - held) / maxHeldCustomQuotes);
+    const each = Math.min(maxCustomQuotesPerClient, Math.max(1, Math.floor(room * NEAR_QUOTES_ROOM_CLIENTS)));
+    return scopes.some((s) => (counted.byScope.get(s.key) || 0) >= s.share * each) ? CUSTOM_CLIENT_AT_LIMIT : null;
+  }
+  /** A new custom quote, admitted (customQuoteRefusal) and counted against the client that asked for it. */
+  async function admitCustomQuote(ctx, quoteIt) {
+    const client = typeof ctx?.client === "string" && ctx.client ? ctx.client : null;
+    const scopes = customScopes(client);
+    const scope = scopes.at(-1)?.key ?? null;
+    if (scope != null && customQuoteRequests >= NEAR_QUOTE_REQUESTS_BUSY && (clientCustomRequests.get(scope) || 0) >= MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT) {
+      return errResult(CUSTOM_REQUESTS_FROM_CLIENT);
+    }
+    const refused = customQuoteRefusal(client);
+    if (refused) return errResult(refused);
+    customQuoteRequests++;
+    if (scope != null) clientCustomRequests.set(scope, (clientCustomRequests.get(scope) || 0) + 1);
+    try {
+      const result = await quoteIt();
+      const q = !result?.isError ? quotes.get(result?.structuredContent?.x402?.paymentId) : null;
+      if (q && scopes.length) q.clientScopes = scopes.map((s) => s.key);
+      return result;
+    } finally {
+      customQuoteRequests--;
+      if (scope != null) {
+        const left = clientCustomRequests.get(scope) - 1;
+        if (left > 0) clientCustomRequests.set(scope, left); else clientCustomRequests.delete(scope);
+      }
+    }
+  }
+  /** XNO/USD of a pair, as a decimal (nano-USD, floored): the rate a quote's amounts use. */
+  const xnoUsdText = (pair) => usdOfNano(pair.usdNano * RAW_PER_XNO / pair.raw);
+  const exactXno = (raw) => `${rawToXno(raw, 30)} XNO`;
+
+  /**
+   * How the sale sees a custom quote's status. `consumed` is a claimed quote whose run has not
+   * been written as started: the core's first write ("running") says it started.
+   */
+  function saleStatus(q) {
+    const outcome = q.sale?.outcome;
+    if (outcome === "succeeded") return "settled";
+    if (outcome || q.error || q.status === "refunded") return "failed";
+    if (q.settled) return "running";
+    return q.status === "consumed" ? "paid" : q.status;
+  }
+
+  /**
+   * A custom quote in the sale's names (the RailPort's read). Never throws: what an odd record
+   * lacks is null, and the sale refuses to run such a record (QUOTE_UNREADABLE).
+   */
+  function saleView(q) {
+    const s = q.sale ?? {};
+    const nano = (v) => { try { return parseUsdNano(v); } catch { return null; } };
+    const r = q.settleReceipt;
+    return {
+      id: q.id, status: saleStatus(q), terms: s.terms ?? null,
+      paidAtomic: q.amountRaw, baseAtomic: s.capRaw ?? null,
+      capNano: nano(s.depositUsd), estimateNano: nano(s.estimatedCostUsd),
+      capAtomic: typeof s.capRaw === "string" && /^[0-9]{1,40}$/.test(s.capRaw) ? BigInt(s.capRaw) : null,
+      lines: linesOfItems(s.items),
+      depositUsd: s.depositUsd, estimatedCostUsd: s.estimatedCostUsd,
+      pair: { usdNano: q.pair.usdNano.toString(), atomic: q.pair.raw.toString() }, xnoUsd: rateDisplay(q.pair),
+      // Nano has no fee and no minimum: change goes back down to 1 raw.
+      grid: GRAIN, minRefundAtomic: 1n,
+      // The fee is paid to the author in raw as it was charged (settleSale): the core converts nothing.
+      author: null,
+      bound: true, boundGraphHash: s.boundGraphHash ?? null, catalogDefaults: Array.isArray(s.catalogDefaults) ? s.catalogDefaults : [],
+      savedWorkflowKey: null, deliver: "all",
+      settlement: q.settled && r?.terms === TERMS.EXACT
+        ? { refundAtomic: r.change, kind: r.kind === "failed_partial" ? "failed_partial" : "success" } : null,
+      finishedAt: q.completedAt ?? null, outcome: s.outcome ?? (q.error ? "run_failed" : null),
+      refundId: q.refundOwed || q.transferReceipts?.refund ? `${q.id}:refund` : null,
+      // A payer this rail cannot name cannot be refunded by it: the operator settles it (recordRunFailure's words).
+      refundWaived: !checkAddress(q.source ?? ""),
+      stray: false, runBy: s.runBy, expiresAt: q.expiresAt,
+    };
+  }
+
+  /**
+   * A sale ended without a result and everything paid comes back: the refund intent and the
+   * failure, recorded together (the caller persists them before anything is sent). Only this
+   * server's fixed sentences are written to disk; the step it failed at and the details stay in
+   * memory, as every failure's details do on this rail.
+   */
+  function saleFailed(q, { outcome, error, notStarted = false, absorbed = null, at = now() }) {
+    queueRefund(q, SALE_REFUND_REASON[outcome] ?? "run_failed");
+    q.error = error;
+    const fixed = saleFixedWord(error);
+    q.errorPersist = outcome === "abandoned" || outcome === "interrupted" || error === SALE_UNSUPPORTED ? error
+      : `${fixed ? error : SALE_FAILED_KEPT}\n\nDetails: (error details not retained across restarts)`;
+    q.completedAt ??= at;
+    if (q.sale) q.sale = { ...q.sale, outcome, ...(notStarted && { notStarted: true }), ...(absorbed && { absorbed }) };
+  }
+
+  /**
+   * A recorded settlement (the core's settlementFields), with its change and the author's fee
+   * queued in the same write. A failed_partial one follows design 4.5: settled, `kind`, the rest
+   * sent as change, never a refund, no author payout.
+   */
+  function settleSale(q, st, stash) {
+    const success = st.kind !== "failed_partial";
+    const author = success ? q.sale?.author ?? null : null;
+    q.settleReceipt = {
+      terms: TERMS.EXACT, kind: st.kind, known: true, costUsd: Number(st.meteredUsd), meteredUsd: st.meteredUsd, exact: st.exact,
+      capped: st.capped, take: st.takeRaw, change: st.refundAtomic, author: Boolean(author), authorAddress: author,
+      costRaw: st.costRaw, chargedRaw: st.chargedRaw, nodes: st.nodes,
+      ...(st.limitHit && { limitHit: st.limitHit }), ...(st.overrun && { overrun: true }),
+    };
+    q.settled = true;
+    q.completedAt = now();
+    // A failed run's outputs are never written to disk; a success's text never is either (persist()).
+    q.textOutput = success ? Boolean(stash?.res?.textOutput) : true;
+    if (success && stash?.body) {
+      const body = stash.body;
+      q.result = { ...body, content: [...(body.content || []), { type: "text", text: saleReceipt(q) }],
+        structuredContent: { ...(body.structuredContent || {}), receipt: saleReceiptView(q) } };
+    }
+    const fields = { paymentId: q.id, tool: q.tool };
+    const take = BigInt(st.takeRaw), change = BigInt(st.refundAtomic);
+    if (author && take > 0n) queueOwed(author, take, "author_payout", { ...fields, costUsd: q.settleReceipt.costUsd });
+    if (checkAddress(q.source ?? "") && change > 0n) queueOwed(q.source, change, "change", fields);
+  }
+
+  /** A sale's money as the receipt states it: every figure is raw that moved. A failed_partial one lists each step (saleSteps). */
+  function saleReceiptView(q) {
+    const r = q.settleReceipt, charged = BigInt(r.chargedRaw), cost = BigInt(r.costRaw);
+    return { terms: TERMS.EXACT, kind: r.kind, paidRaw: q.amountRaw, chargedRaw: r.chargedRaw, costRaw: r.costRaw,
+      feeRaw: (charged > cost ? charged - cost : 0n).toString(), changeRaw: r.change, modelCostUsd: r.meteredUsd,
+      ...(r.kind === "failed_partial" && { nodes: saleSteps(q).map(partialStepView), ...(r.limitHit && { limitHit: { nodeId: r.limitHit.nodeId ?? null } }) }),
+      ...(r.author && { authorPayout: { to: r.authorAddress, amountRaw: r.take } }) };
+  }
+
+  /**
+   * A failed_partial settlement's steps (src/sale/words.mjs partialStepsOf), named as the run's
+   * progress view named them while this process has it (q.saleStepNames: step names are the
+   * caller's text, so they are never written to the state file), else by step id.
+   */
+  function saleSteps(q) {
+    const r = q.settleReceipt;
+    if (r?.kind !== "failed_partial") return [];
+    return partialStepsOf(r.nodes, { names: q.saleStepNames ?? new Map(), limitNodeId: r.limitHit?.nodeId ?? null,
+      limitRate: r.limitHit?.rateMoved === true });
+  }
+
+  /**
+   * What each step of a failed_partial run costs the caller and why (design 4.6), as NEAR says it,
+   * and our estimate's error when the steps that ran cost more than the quote's bound for the whole
+   * graph. A capped charge is the charge in raw at the locked rate: all of the rest goes back on this rail.
+   */
+  function salePartialWords(q) {
+    const r = q.settleReceipt;
+    const chargedUsd = usdOfNano(nanoOfAtomic(BigInt(r.chargedRaw), { usdNano: q.pair.usdNano, atomic: q.pair.raw }));
+    const capped = r.capped ? { modelUsd: r.meteredUsd, chargedUsd } : null;
+    const estimateUsd = q.sale?.estimatedCostUsd;
+    let above = false;
+    try { above = parseUsdNano(r.meteredUsd) > parseUsdNano(estimateUsd); } catch { above = false; }
+    return partialStepsWords(saleSteps(q), { capped })
+      + (above ? ` ${partialOverrunWords({ modelUsd: r.meteredUsd, estimateUsd, chargedUsd: capped ? chargedUsd : null, capped: r.capped === true })}` : "");
+  }
+
+  /** " (sent in block <hash>)" once a sale's send has gone out (transferReceipts), else nothing. */
+  const sentBlock = (receipt) => (typeof receipt?.hash === "string" && /^[0-9A-Fa-f]{64}$/.test(receipt.hash) ? ` (sent in block ${receipt.hash})` : "");
+
+  function saleReceipt(q) {
+    const r = q.settleReceipt;
+    const paid = BigInt(q.amountRaw), charged = BigInt(r.chargedRaw), cost = BigInt(r.costRaw), change = BigInt(r.change);
+    const sent = `Receipt: you sent ${exactXno(paid)}${q.payHash ? ` (block ${q.payHash})` : ""}.`;
+    const capped = r.capped ? ", capped at the most this quote allows" : "";
+    let charge;
+    if (r.kind === "failed_partial") {
+      charge = `Charged ${exactXno(charged)}: the model cost of the steps that ran, $${r.meteredUsd}, with no service fee${capped}.`;
+    } else {
+      charge = `Charged ${exactXno(charged)}: the model cost this run used, $${r.meteredUsd} (${exactXno(cost < charged ? cost : charged)}), ` +
+        `plus the 20% service fee (${exactXno(charged > cost ? charged - cost : 0n)})${capped}.` +
+        (r.author && BigInt(r.take) > 0n ? " The service fee goes to this workflow's author." : "");
+      if (r.overrun) {
+        charge += " " + overrunWords({ modelUsd: r.meteredUsd, estimateUsd: q.sale?.estimatedCostUsd ?? "?",
+          chargedUsd: usdOfNano(nanoOfAtomic(charged, { usdNano: q.pair.usdNano, atomic: q.pair.raw })), capped: r.capped });
+      }
+    }
+    // One tense with the reply's first line ("is being returned"); a transfer already sent names its block.
+    const back = change === 0n ? "Nothing was left to return."
+      : q.source ? `${exactXno(change)} is being returned to ${q.source}${sentBlock(q.transferReceipts?.change)}.`
+          : `${exactXno(change)} is held until the paying account is known; contact the operator.`;
+    return `${sent} ${charge} ${back}`;
+  }
+
+  function saleRefundLine(q) {
+    const amount = exactXno(q.amountRaw);
+    if (q.transferReceipts?.refund) return `Refund: all ${amount} you sent is being returned to ${q.transferReceipts.refund.to ?? q.source}${sentBlock(q.transferReceipts.refund)}.`;
+    if (q.refundOwed) return `Refund: all ${amount} you sent is being returned to ${q.source}. Contact the operator if it does not arrive.`;
+    return `Refund: the ${amount} you sent could not be returned because the paying account is unknown. Contact the operator to be made whole.`;
+  }
+
+  /** What a custom quote answers once its sale has an outcome, in this process or after a restart. */
+  function saleReply(q) {
+    if (q.result) return q.result;
+    if (q.error) {
+      return { content: [{ type: "text", text: [q.error, ...(q.saleDetails ? [q.saleDetails] : []), saleRefundLine(q)].join("\n\n") }],
+        structuredContent: { receipt: { terms: TERMS.EXACT, outcome: q.sale?.outcome ?? "run_failed", paidRaw: q.amountRaw,
+          refundRaw: q.amountRaw, refunded: Boolean(q.transferReceipts?.refund) } }, isError: true };
+    }
+    if (q.settled) {
+      return errResult(q.settleReceipt?.kind === "failed_partial"
+        ? `This run failed after some steps ran. What they produced was not retained across a server restart, and the run is not repeated.\n\n${salePartialWords(q)}\n\n${saleReceipt(q)}`
+        : `This workflow finished and its payment was settled before the server restarted. The result text was not retained, and this payment will not run the workflow again. Request a new quote to generate another result.\n\n${saleReceipt(q)}`);
+    }
+    return errResult(`payment ${q.id} is still being processed — call again in a moment with the same arguments.`);
+  }
+
+  /**
+   * The Nano RailPort over one custom quote (the sale core's port contract). Its record is in
+   * the sale's own names (`start`, then each write's fields); `q` is where they are kept.
+   * Every send is the owed-send journal's: a write queues the intent with the outcome, and
+   * nothing is sent until that write is durable (recordOutcome; the next tick retries it).
+   */
+  function salePort(q, { fund = null } = {}) {
+    let stash = null;
+    let record = {};
+    const debt = (event) => (event === "refund" ? q.refundOwed : owed.find((o) => o.fields?.paymentId === q.id && o.event === event));
+    return {
+      start: record,
+      persistsAsync: true,
+      read: (r) => ({ ...saleView(q), ...r }),
+      async persist(patch) {
+        record = { ...record, ...patch };
+        // "running" and the funding checkpoint change nothing this rail keeps (the claim already
+        // wrote `consumed` and its run deadline), and a refund's fields are the journal's: no write.
+        if (!Object.keys(patch).some((k) => !["status", "fundingOutcomeReady", "finishedAt"].includes(k)) && patch.status !== "failed") return record;
+        if (patch.settlement) settleSale(q, patch.settlement, stash);
+        if (patch.settlement && patch.error) q.saleWords = patch.error;
+        stash = null;
+        if (patch.status === "failed" && patch.outcome !== "failed_partial") {
+          saleFailed(q, { outcome: patch.outcome, error: everythingSentWords(patch.error), notStarted: patch.notStarted === true, absorbed: patch.absorbed ?? null,
+            at: patch.finishedAt ?? now() });
+        } else if (patch.outcome === "succeeded" || patch.outcome === "failed_partial") {
+          q.sale = { ...q.sale, outcome: patch.outcome };
+        }
+        await recordOutcome(q);
+        return record;
+      },
+      ready: null,
+      retryable: () => errResult(`payment ${q.id} is still being processed — call again in a moment with the same arguments.`),
+      fund,
+      // Text results are never written to disk on this rail (persist()): no durable copy, none needed.
+      storeText: () => null,
+      async send({ reason, amountAtomic }) {
+        const o = debt(q.settled ? "change" : "refund");
+        if (o && BigInt(o.amountRaw) !== BigInt(amountAtomic)) throw new Error("a sale's send does not match its journaled amount");
+        if (!o) return { refundId: null, status: q.transferReceipts?.change || q.transferReceipts?.refund ? "sent" : "none" };
+        if (q.outcomePending) return { refundId: `${q.id}:${o.event}`, status: "queued" };
+        // A success's change goes out in the background, as a saved tool's does; a refund is
+        // waited for, so the answer can say it was sent.
+        if (reason === "change") { startOwed(o); return { refundId: `${q.id}:change`, status: "queued" }; }
+        return { refundId: `${q.id}:${o.event}`, status: await startOwed(o) ? "sent" : "queued" };
+      },
+      refundFields: () => ({}),
+      settlementFields(s, { res = null, body = null } = {}) {
+        stash = { res, body };
+        // The fee collected, in raw as charged (nothing is folded on this rail): the author's, else the operator's.
+        const collected = s.chargedAtomic - s.foldedAtomic - s.costAtomic;
+        const take = s.kind === "success" && collected > 0n ? (collected < s.feeAtomic ? collected : s.feeAtomic) : 0n;
+        return { settlement: {
+          kind: s.kind, terms: TERMS.EXACT, refundAtomic: s.refundAtomic.toString(), chargedRaw: s.chargedAtomic.toString(),
+          costRaw: s.costAtomic.toString(), takeRaw: take.toString(), meteredUsd: usdOfNano(s.meteredNano), exact: s.exact !== false,
+          capped: s.capped, nodes: compactNodes(s.nodes ?? []),
+          ...(s.limitHit && { limitHit: { nodeId: s.limitHit.nodeId, ...(s.limitHit.rateMoved && { rateMoved: true }) } }),
+          ...(s.overrun && { overrun: true }),
+        } };
+      },
+      // The step names the run's progress view gives them (workflow-progress.mjs), for a failed_partial
+      // reply's steps (saleSteps): in memory only. Nothing of the view goes into the record.
+      progress: {
+        workflow(state) {
+          if (q.saleStepNames || !Array.isArray(state?.nodes)) return;
+          q.saleStepNames = new Map(state.nodes.filter((n) => n && typeof n.id === "string").map((n) => [n.id, { name: n.name ?? null, type: n.type ?? null }]));
+        },
+        finished: () => ({}),
+        clear() {},
+      },
+      remember(body) { if (body?.details && !body.content) q.saleDetails = body.details; },
+      payout() {
+        const o = debt("author_payout");
+        if (o && !q.outcomePending) startOwed(o);
+      },
+      pending: () => errResult(q.settleReceipt?.kind === "failed_partial" ? PARTIAL_PENDING
+        : "Your run finished and its charge is recorded. The return of the rest of your payment is being finalized: call again with the same arguments and _payment_id to receive the result and receipt. Do not pay again."),
+      settled(r, refund, body) {
+        if (q.settleReceipt?.kind === "failed_partial" && body) {
+          q.result = { content: [{ type: "text", text: q.saleWords ?? "The run failed." }, ...(body.content || []),
+            ...(body.details ? [{ type: "text", text: body.details }] : []),
+            { type: "text", text: salePartialWords(q) }, { type: "text", text: saleReceipt(q) }],
+          structuredContent: { receipt: saleReceiptView(q) }, isError: true };
+        }
+        return saleReply(q);
+      },
+      answer: () => saleReply(q),
+      note(text) { log(`payment ${q.id}: ${text}`); },
+    };
+  }
+
+  /**
+   * The flag is off (customWorkflows false) and `params` names, by its `_payment_id` and the
+   * arguments it was quoted for, a custom quote this server sold while it was on: what became of
+   * it, in place of the bare refusal. Nothing runs. An ended sale answers its stored outcome
+   * (saleReply); a paid one is refunded whole at its run deadline (abandonOverdue), and says so.
+   * Null for anything else.
+   */
+  function soldBeforeFlagOff(params) {
+    const raw = params.arguments;
+    if (raw == null || typeof raw !== "object" || Array.isArray(raw) || raw._payment_id == null) return null;
+    const { _payment_id, _pay_with, ...graphArgs } = raw;
+    const q = quotes.get(String(_payment_id));
+    if (!q || q.unpublished || q.tool !== RUN_NOODLE || !saleQuote(q) || !argsMatch(q.argsHash, RUN_NOODLE, graphArgs)) return null;
+    if (refundsNeedingReview.has(q.id) || q.settlementNeedsReconciliation || q.executionNeedsReconciliation || interruptedRuns.has(q)) {
+      return errResult(nextFor(q));
+    }
+    if (q.error || q.settled) return saleReply(q);
+    if (q.status === "refunded") return errResult(`payment ${q.id} was refunded${q.source ? ` to ${q.source}` : ""}. This server no longer sells custom workflows for Nano.`);
+    const status = statusOf(q);
+    if (status === "expired") return errResult(nextFor(q));
+    return errResult(soldBeforeFlagOffWords(q, status));
+  }
+  /** What a custom quote sold before the flag was turned off comes to, unpaid or paid (soldBeforeFlagOff, nextFor). */
+  function soldBeforeFlagOffWords(q, status = statusOf(q)) {
+    const runBy = Number.isSafeInteger(q.sale?.runBy) ? ` after ${new Date(q.sale.runBy).toISOString()}` : "";
+    if (status === "pending") {
+      return `This server no longer sells custom workflows for Nano, so quote ${q.id} will not run. Do not pay it. ` +
+        `If you already sent its amount, everything you sent is returned automatically${runBy}.`;
+    }
+    return `This server no longer sells custom workflows for Nano, so this paid quote will not run. ` + (checkAddress(q.source ?? "")
+      ? `Everything you sent (${exactXno(q.amountRaw)}) is returned to ${q.source} automatically${runBy}.`
+      : `The ${exactXno(q.amountRaw)} you sent cannot be returned automatically because the paying account is unknown. Contact the operator to be made whole.`);
+  }
+
+  /** Whether a paid custom quote can still be claimed, or refunded in its place. */
+  const claimable = (q) => q.status === "paid" && !q.running && !q.depositPending && !q.settled && !q.error && !q.refundOwed
+    && !refundsNeedingReview.has(q.id) && !q.settlementNeedsReconciliation && !q.executionNeedsReconciliation;
+
+  /**
+   * A paid custom quote nobody claimed by its run deadline (the sale core's recover(): abandon):
+   * never run; everything paid comes back. `q.running` is taken before any await, so a claim
+   * from here on answers this refund instead of running it, and a claim before it ran.
+   */
+  function abandonSale(q) {
+    if (!q.sale || !claimable(q)) return null;
+    const port = salePort(q);
+    if (sale.recover(port.read(port.start), { caller: "sweep", now: now() }).kind !== "abandon") return null;
+    q.running = sale.abandon(port.start, port).then(() => null, (e) => {
+      log(`payment ${q.id}: its refund will retry (${String(e?.message || e).slice(0, 200)})`);
+      return null;
+    });
+    return q.running;
+  }
+
+  /**
+   * A run_noodle quote with no sale record (an older release rewrote the state file and dropped
+   * it): its terms cannot be read, so it is never run and everything paid comes back.
+   */
+  function refundUnsupported(q) {
+    if (q.sale || q.tool !== RUN_NOODLE || !claimable(q)) return null;
+    q.running = (async () => {
+      saleFailed(q, { outcome: "refund_unsupported", error: SALE_UNSUPPORTED });
+      if (await recordOutcome(q) && q.refundOwed) await startOwed(q.refundOwed);
+      return null;
+    })();
+    return q.running;
+  }
+
+  /**
+   * Refunds every custom quote that may no longer run: paid and past its run deadline, or a
+   * run_noodle quote without its terms. Whether or not this server sells custom graphs now, so
+   * a quote from before the flag was turned off is never kept. Idempotent.
+   */
+  async function abandonOverdue() {
+    const work = [];
+    for (const q of quotes.values()) {
+      const w = q.sale ? abandonSale(q) : refundUnsupported(q);
+      if (w) work.push(w);
+    }
+    await Promise.all(work);
+  }
+
+  function sweepSales() {
+    return (maintenance ? maintenance.run(abandonOverdue, "background") : abandonOverdue()).catch((e) => {
+      if (e?.code !== "SERVICE_DRAINING") log(`custom sale refunds will retry (${String(e?.message || e).slice(0, 200)})`);
+    });
+  }
+
+  /**
+   * Arms the refund of a paid custom quote at its run deadline (unref'd: an idle server may still
+   * exit; a restart arms it again). A refund that could not start yet (a drain, storage) is tried
+   * again `retryMs` later, never in a tight loop.
+   */
+  function watchRunDeadline(q, retryMs = 0) {
+    if (stopped || saleTimers.has(q.id) || !saleQuote(q) || !claimable(q)) return;
+    const due = q.sale && Number.isSafeInteger(q.sale.runBy) ? q.sale.runBy - now() + 1 : 0;
+    const timer = setTimeout(() => {
+      saleTimers.delete(q.id);
+      sweepSales().then(() => { if (quotes.get(q.id) === q) watchRunDeadline(q, SALE_SWEEP_RETRY_MS); });
+    }, Math.min(Math.max(due, retryMs, 0), 2 ** 31 - 1));
+    timer.unref?.();
+    saleTimers.set(q.id, timer);
+  }
+
+  /** The paid run of a custom quote this call just claimed, through the sale core. */
+  async function runSale(q, { registry, name, args, ctx, fund }) {
+    const port = salePort(q, { fund });
+    try {
+      await sale.run(port.start, { registry, name, args, tool: null }, port, ctx);
+    } catch (e) {
+      // The core refused this port or could not record an outcome: nothing unrecorded is kept.
+      log(`payment ${q.id}: the sale could not finish (${String(e?.message || e).slice(0, 200)}); refunding what is not settled`);
+      if (!q.settled && !q.error) {
+        saleFailed(q, { outcome: "run_failed", error: SALE_FAILED_KEPT });
+        if (await recordOutcome(q) && q.refundOwed) await startOwed(q.refundOwed);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * A custom quote's answer: the exact-1 price (src/sale/words.mjs exactQuoteLines) in XNO,
+   * the payment phases every Nano quote has, and the priced steps, each at the most it can cost.
+   */
+  function saleQuoteAnswer(q, { prepared, money }) {
+    const s = q.sale, pricing = prepared.pricing;
+    const { estimateNano, fixedNano } = prepared.estimate;
+    // Shown on the grain grid: the most rounds up, the least rounds down.
+    const up = (a) => ((a + GRAIN - 1n) / GRAIN) * GRAIN, down = (a) => (a / GRAIN) * GRAIN;
+    const amount = BigInt(q.amountRaw), tag = amount - money.baseAtomic;
+    const allFixed = fixedNano === estimateNano;
+    const floorUsd = !allFixed && fixedNano > 0n ? usdOfNano(money.floorUsdNano) : null;
+    const fixedUsd = usdOfNano(money.fixedUsdNano);
+    const xno = (a) => rawToXno(a, 30);
+    const words = exactQuoteLines({
+      header: "Nano (XNO)", unit: "XNO", amount: xno(amount), payTo: address,
+      capUsd: s.depositUsd, capAmount: xno(up(money.capAtomic)), capAmountExact: up(money.capAtomic) === money.capAtomic, fixedUsd,
+      estimateUsd: s.estimatedCostUsd, floorUsd, floorAmount: floorUsd ? xno(down(money.floorAtomic)) : null,
+      allFixed, textSteps: pricing.items.some((i) => i.type === "llm" || i.type === "decide"), tag: xno(tag),
+      returnTo: "the wallet that paid, in XNO", partialOnFailure: true, sinksOnly: false, smallestUnit: "raw (10^-30 XNO)",
+      rateLine: rateLockedWords({ usdPerUnit: xnoUsdText(q.pair), unit: "XNO", until: q.expiresAt }),
+    });
+    const { items, lines } = quotedSteps(prepared, { allFixed, estimateUsd: s.estimatedCostUsd, capUsd: s.depositUsd });
+    const lead = [...words, "", ...lines].join("\n");
+    const result = paymentRequiredResult(q, lead);
+    result.structuredContent = {
+      ...result.structuredContent,
+      terms: TERMS.EXACT,
+      price: {
+        minUsd: allFixed ? fixedUsd : floorUsd ?? "0", maxUsd: s.depositUsd,
+        estimatedCost: { usd: s.estimatedCostUsd, items },
+        serviceFee: { rate: "0.2", appliesTo: "actual model cost" },
+        onFailure: onFailureTerms(),
+      },
+      payment: {
+        paymentId: q.id, asset: "XNO", amountRaw: q.amountRaw, maxChargeRaw: money.capAtomic.toString(),
+        minChargeRaw: money.floorAtomic.toString(), tagRaw: tag.toString(), xnoUsd: xnoUsdText(q.pair),
+        runBy: new Date(s.runBy).toISOString(),
+        ...(s.author && { authorPayout: { asset: "XNO", to: s.author, basis: "the 20% service fee collected, in XNO" } }),
+      },
+    };
+    return result;
+  }
+
 
   const gate = {
     address,
@@ -1409,7 +2198,7 @@ export function createChargeGate({
       if (!q || q.unpublished) return null;
       const status = statusOf(q);
       const out = {
-        id: q.id, tool: q.tool, status, usd: q.usd,
+        id: q.id, tool: q.tool, status, usd: amountUsdOf(q),
         amountRaw: q.amountRaw, amountXno: rawToXno(q.amountRaw),
         address, uri: nanoUri(q), expiresAt: new Date(q.expiresAt).toISOString(),
         ...(q.depositPending && q.status === "paid" && { checkingPayment: true }),
@@ -1562,7 +2351,14 @@ export function createChargeGate({
         catch { log(`ignoring x402.author on ${tool.name}: not a valid Nano address`); return null; }
       };
       const authors = new Map(registry.tools.map((t) => [t.name, authorFor(t)]));
-      const fundingTerms = q => runFundingBudget({ id: `nano:${q.id}`, budgetUsd: q.usd, pair: q.pair, creator: !!authors.get(q.tool) });
+      // A custom sale keeps its author and its cap (the most it can charge) on its own record.
+      const fundingTerms = q => runFundingBudget({ id: `nano:${q.id}`, budgetUsd: q.sale?.depositUsd ?? q.usd, pair: q.pair,
+        creator: !!(q.sale?.author ?? authors.get(q.tool)) });
+      /** The run's funding when the Nano wallet pays the model provider (the sale core's port.fund). */
+      const saleFund = (q) => (fundRun ? { checkEstimate: true, budget: () => fundingTerms(q), run: fundRun,
+        ...(fundDebited && { debited: fundDebited }), ...(fundOverBudget && { overBudget: fundOverBudget }),
+        // The invoices refused only because the XNO price fell since the quote (a stop that is not the estimate's).
+        ...(fundRateMoved && { rateMoved: fundRateMoved }) } : null);
 
       /**
        * Settle a completed call against what it ACTUALLY cost — the quote was
@@ -1599,10 +2395,28 @@ export function createChargeGate({
         return { known, take, change, author, costUsd: known ? parsed : null };
       }
 
+      // Custom graphs (customWorkflows): run_noodle and its free helpers are offered too.
+      const offeredCustom = new Set(customWorkflows ? [runNoodleName, ...FREE_DESIGN_TOOLS] : []);
+      // run_noodle's own description speaks of spending the operator's credit: here it is the caller's sale.
+      const customTool = (t) => {
+        if (t.name !== runNoodleName) return t;
+        const description = "Run a workflow graph you composed as `graph` (or a nanoodle.com share link as `url`), plus any workflow " +
+          "inputs as `inputs`, paid in Nano (XNO); no account needed. Design with noodle_guide and check the price with price_noodle " +
+          "(free) first. You pay the model cost the run actually uses plus a 20% service fee, never more than the quote's most; the " +
+          "rest comes back to the paying wallet right after the run. If the run fails after some steps ran, you pay only those " +
+          "steps' model cost, with no service fee, and you receive what they produced; if nothing ran, everything comes back. " +
+          "This server follows no short link and runs only graphs that pass its safety checks (price_noodle lists what stops a run " +
+          "here; allowed node types: see noodle_guide).";
+        return { ...t, description, inputSchema: { ...t.inputSchema, properties: { ...(t.inputSchema.properties || {}),
+          _payment_id: { type: "string", description: "Payment id from this tool's previous payment-required response. " +
+            "Phase 3 only: after /x402/watch closes with status paid, call again with the same arguments plus this id to open the " +
+            "RESULTS stream. Do not pass it while payment is still pending — monitor the watch SSE first." } } } };
+      };
       const listTools = () =>
         registry.listTools()
-          .filter((t) => t.name !== runNoodleName && !FREE_DESIGN_TOOLS.has(t.name))
+          .filter((t) => offeredCustom.has(t.name) || (t.name !== runNoodleName && !FREE_DESIGN_TOOLS.has(t.name)))
           .map((t) => {
+            if (offeredCustom.has(t.name)) return customTool(t);
             const full = registry.tools.find((x) => x.name === t.name);
             const price = priceFor(t.name);
             // Per-request tools have no single figure to advertise. The quote
@@ -1639,24 +2453,155 @@ export function createChargeGate({
         return rec && Number.isFinite(rec.ms) && rec.ms >= 2500 ? rec.ms : null;
       };
 
+      /**
+       * The checks and the committed write every Nano quote goes through once its price is known:
+       * payment reads ready, a free amount (`amountFor(pair)`, raw, or null), funding, and the quote
+       * durable before it is shown. `saleOf(q)`: a custom quote's sale record.
+       */
+      async function openQuote({ name, argsHash, usd: price, etaMs, amountFor, saleOf = null }) {
+        const { pair, source: rateSource } = await rateRecord();
+        if (verifyPaymentReads) {
+          if (!await paymentReadsReady()) return { refused: errResult(QUOTE_READ_UNAVAILABLE) };
+          if (await canQuote() !== true) return { refused: errResult(QUOTE_FUNDING_UNAVAILABLE) };
+          if (recentPaymentRead() !== true) return { refused: errResult(QUOTE_READ_UNAVAILABLE) };
+        }
+        const amountRaw = amountFor(pair);
+        if (amountRaw === null) {
+          return { refused: errResult("This server is holding too many Nano quotes at this price right now. Try again later. Nothing was quoted or charged.") };
+        }
+        const confirmedHeight = ops.checkpoint?.()?.confirmed?.blockCount;
+        if (verifyPaymentReads && !isNanoHistoryHeight(confirmedHeight)) {
+          return { refused: errResult(QUOTE_READ_UNAVAILABLE) };
+        }
+        const q = {
+          id: "pay_" + randomBytes(9).toString("base64url"),
+          tool: name, argsHash, usd: price,
+          pair, // settle math must use the exact pair the deposit was priced at
+          amountRaw,
+          createdAt: now(), expiresAt: now() + QUOTE_TTL_MS,
+          ...(isNanoHistoryHeight(confirmedHeight) && { historyAfter: confirmedHeight }),
+          status: "pending", unpublished: true, waiters: [],
+          etaMs,
+        };
+        if (saleOf) q.sale = saleOf(q);
+        if (fundRun && canFundQuote) {
+          const { maxRaw, overheadRaw } = fundingTerms(q);
+          if (canFundQuote(maxRaw + overheadRaw) !== true) return { refused: errResult(QUOTE_FUNDING_UNAVAILABLE) };
+        }
+        quotes.set(q.id, q);
+        let committed = false;
+        try { committed = await persist(); }
+        finally { if (!committed) quotes.delete(q.id); }
+        if (!committed) {
+          ensureWatching();
+          return { refused: errResult("Cannot issue a Nano quote while payment storage is unavailable. Try again shortly.") };
+        }
+        delete q.unpublished;
+        watchNow();
+        usage("quote", { paymentId: q.id, tool: name, usd: q.usd, amountRaw: q.amountRaw, xnoUsd: rateDisplay(pair), rateSource });
+        return { q };
+      }
+
+      /** A custom graph's quote: prepared, bound and priced by the sale core on exact-1 terms, in XNO at the locked rate. */
+      async function quoteSale(name, args) {
+        let prepared;
+        try {
+          prepared = await sale.prepare({ registry, name: RUN_NOODLE, args, tool: null }, { terms: TERMS.EXACT });
+        } catch (e) {
+          if (e instanceof GraphRefusedError) return refusedResult(e.refusals);
+          throw e;
+        }
+        if (persistenceFailed && !await persist()) return errResult("Cannot issue a Nano quote while payment storage is unavailable. Try again shortly.");
+        if (await canQuote() !== true) return errResult(QUOTE_FUNDING_UNAVAILABLE);
+        const v = sale.recordValues(prepared);
+        let money = null;
+        const opened = await openQuote({
+          name, argsHash: v.argsHash, usd: Number(v.depositUsd), etaMs: null,
+          amountFor(pair) {
+            // E + 20% at the locked rate, rounded up to whole grains; the tag starts one grain above it, so it always comes back.
+            money = exactQuoteMoney({ estimateNano: v.estimateNano, fixedNano: v.fixedNano, pair: { usdNano: pair.usdNano, atomic: pair.raw }, grid: GRAIN });
+            return tagGrain(money.baseAtomic / GRAIN + 1n);
+          },
+          saleOf: (q) => ({
+            terms: TERMS.EXACT, depositUsd: v.depositUsd, estimatedCostUsd: v.estimatedCostUsd,
+            capRaw: money.capAtomic.toString(), floorRaw: money.floorAtomic.toString(), items: v.items,
+            boundGraphHash: v.boundGraphHash, catalogDefaults: v.catalogDefaults, author: v.author ?? null,
+            runBy: q.expiresAt + PAID_RUN_WINDOW_MS,
+          }),
+        });
+        if (opened.refused) return opened.refused;
+        return saleQuoteAnswer(opened.q, { prepared, money });
+      }
+
+      /** price_noodle on exact-1 terms (src/sale/price.mjs), with this rail's XNO figures. */
+      async function priceSale(rawArgs) {
+        const { _pay_with, ...priceArgs } = rawArgs;
+        if (_pay_with != null && _pay_with !== "nano") throw new GraphArgsError("_pay_with must be nano on this rail");
+        const computed = await computePrice(priceArgs, { baseUrl: catalogBase || undefined, fetch, log, allowShortLinks: false,
+          requireFreshCatalogs: true, limits: { ...SALE_LIMITS, maxDepositUsd: Infinity }, paid: true });
+        const priced = computed.pricing ? pricedLines(computed.pricing) : null;
+        const estimate = priced ? saleEstimate(priced) : null;
+        if (estimate) {
+          const more = exactRefusals({ estimateNano: estimate.estimateNano, maxDepositUsd: SALE_LIMITS.maxDepositUsd });
+          if (more.length) computed.safety = { ok: false, refusals: [...computed.safety.refusals, ...more] };
+        }
+        let note = null, money = null, rateLine = null, inAsset = "";
+        if (computed.pricing) {
+          try {
+            const { pair } = await rateRecord();
+            if (estimate && estimate.estimateNano > 0n) {
+              money = exactQuoteMoney({ ...estimate, pair: { usdNano: pair.usdNano, atomic: pair.raw }, grid: GRAIN });
+              inAsset = ` (about ${rawToXno(money.baseAtomic, 30)} XNO before the quote's tag)`;
+            }
+            rateLine = `Rate: 1 XNO = $${xnoUsdText(pair)}, locked when you ask for a quote`;
+            note = "This server is paid in Nano (XNO). Call run_noodle with the same arguments for a quote; nothing is charged until you send the payment.";
+          } catch {
+            note = "The XNO/USD rate is unavailable, so the figures are in USD only; a quote needs a rate and will fail until one is available.";
+          }
+        }
+        const result = priceNoodleResult(computed, { note });
+        return estimate ? exactPriceFigures(result, { computed, estimate, lines: priced.lines, note, money, inAsset, rateLine }) : result;
+      }
+
       async function callTool(params, ctx = null) {
         // Malformed shells fall through to the registry for its usual ParamsError texts.
         if (params == null || typeof params !== "object" || Array.isArray(params)) return registry.callTool(params);
-        if (params.name === runNoodleName) {
-          return errResult("run_noodle is not available on this paid server — arbitrary share links can't be " +
-            "priced up front. Use the listed tools, or run your own nanoodle-mcp (npx nanoodle-mcp) to run any link.");
+        if (params.name === runNoodleName && !customWorkflows) {
+          // A custom quote sold while this rail sold them, named by its own payment id and arguments,
+          // is told what became of it (it never runs here now). Any other call gets the refusal.
+          const sold = soldBeforeFlagOff(params);
+          if (sold) return sold;
+          // Policy, not a pricing limit: the Nano rail sells only the saved tools.
+          // Caller-composed workflows are sold on the NEAR / USDC rail.
+          // No host is named: this server has no NEAR endpoint of its own to point at (on a
+          // dual-rail server run_noodle goes to the NEAR gate and never reaches this text).
+          return errResult("run_noodle is not sold for Nano (XNO) on this server. Custom workflows (a graph you compose or a " +
+            "share link) are sold for NEAR or USDC on NEAR by nanoodle-mcp servers that take NEAR payments, where " +
+            "price_noodle prices them first; this server does not take NEAR. Or run one on your own NanoGPT key or " +
+            "Nano wallet with npx nanoodle-mcp. The saved tools listed here are paid in Nano.");
         }
         if (FREE_DESIGN_TOOLS.has(params.name)) {
-          return errResult(`${params.name} is not available on this Nano-paid server — it does not run custom workflows. ` +
-            "Use the listed tools, or run your own nanoodle-mcp (npx nanoodle-mcp) to design and price workflows.");
+          if (!customWorkflows) {
+            return errResult(`${params.name} is not available on this Nano-paid server — it does not run custom workflows. ` +
+              "Use the listed tools, or run your own nanoodle-mcp (npx nanoodle-mcp) to design and price workflows.");
+          }
+          const helperArgs = params.arguments == null ? {} : params.arguments;
+          if (params.name === NOODLE_GUIDE_NAME || typeof helperArgs !== "object" || Array.isArray(helperArgs)) return registry.callTool(params);
+          return priceSale(helperArgs);
         }
         const rawArgs = params.arguments == null ? {} : params.arguments;
         if (typeof rawArgs !== "object" || Array.isArray(rawArgs)) return registry.callTool(params);
-        const { _payment_id, ...args } = rawArgs;
         const name = params.name;
-        const argsHash = hashArgs(name, args);
+        // A custom graph (customWorkflows): the rail selector is not part of the call it pays for.
+        const custom = name === runNoodleName;
+        const { _payment_id, ...callArgs } = rawArgs;
+        const { _pay_with: payWith, ...graphArgs } = custom ? callArgs : {};
+        if (custom && payWith != null && payWith !== "nano") throw new GraphArgsError("_pay_with must be nano for a Nano (XNO) quote");
+        const args = custom ? graphArgs : callArgs;
+        const argsHash = custom ? null : hashArgs(name, args);
 
         let q;
+        if (_payment_id == null && custom) return admitCustomQuote(ctx, () => quoteSale(name, args));
         if (_payment_id == null) {
           // Never charge for a call that couldn't run: unknown tool / bad args throw here, pre-quote.
           // validate is registry.prepareCall, whose unknown-tool text always appends
@@ -1674,45 +2619,9 @@ export function createChargeGate({
           await registry.refreshCosts?.();
           const price = priceFor(name, args);
           const etaMs = etaOf(name);
-          const { pair, source: rateSource } = await rateRecord();
-          if (verifyPaymentReads) {
-            if (!await paymentReadsReady()) return errResult(QUOTE_READ_UNAVAILABLE);
-            if (await canQuote() !== true) return errResult(QUOTE_FUNDING_UNAVAILABLE);
-            if (recentPaymentRead() !== true) return errResult(QUOTE_READ_UNAVAILABLE);
-          }
-          const amountRaw = tagAmount(price, pair);
-          if (amountRaw === null) {
-            return errResult("This server is holding too many Nano quotes at this price right now. Try again later. Nothing was quoted or charged.");
-          }
-          const confirmedHeight = ops.checkpoint?.()?.confirmed?.blockCount;
-          if (verifyPaymentReads && !isNanoHistoryHeight(confirmedHeight)) {
-            return errResult(QUOTE_READ_UNAVAILABLE);
-          }
-          q = {
-            id: "pay_" + randomBytes(9).toString("base64url"),
-            tool: name, argsHash, usd: price,
-            pair, // settle math must use the exact pair the deposit was priced at
-            amountRaw,
-            createdAt: now(), expiresAt: now() + QUOTE_TTL_MS,
-            ...(isNanoHistoryHeight(confirmedHeight) && { historyAfter: confirmedHeight }),
-            status: "pending", unpublished: true, waiters: [],
-            etaMs,
-          };
-          if (fundRun && canFundQuote) {
-            const { maxRaw, overheadRaw } = fundingTerms(q);
-            if (canFundQuote(maxRaw + overheadRaw) !== true) return errResult(QUOTE_FUNDING_UNAVAILABLE);
-          }
-          quotes.set(q.id, q);
-          let committed = false;
-          try { committed = await persist(); }
-          finally { if (!committed) quotes.delete(q.id); }
-          if (!committed) {
-            ensureWatching();
-            return errResult("Cannot issue a Nano quote while payment storage is unavailable. Try again shortly.");
-          }
-          delete q.unpublished;
-          watchNow();
-          usage("quote", { paymentId: q.id, tool: name, usd: q.usd, amountRaw: q.amountRaw, xnoUsd: rateDisplay(pair), rateSource });
+          const opened = await openQuote({ name, argsHash, usd: price, etaMs, amountFor: (pair) => tagAmount(price, pair) });
+          if (opened.refused) return opened.refused;
+          q = opened.q;
           // Phase 1: this tools/call always HANGS UP with the payment-required
           // quote as its RESULT — every MCP client surfaces a result, so the pay
           // link is always seen. (An earlier build held streaming calls open and
@@ -1725,11 +2634,13 @@ export function createChargeGate({
           if (!q || q.unpublished) {
             return errResult(`unknown or expired payment id "${_payment_id}" — call the tool again without _payment_id for a fresh quote.`);
           }
-          if (q.tool !== name || q.argsHash !== argsHash) {
+          if (q.tool !== name || !argsMatch(q.argsHash, name, args)) {
             return errResult(`payment ${q.id} was issued for a different call (tool/arguments changed) — ` +
               `call again without _payment_id to get a quote for these arguments.`);
           }
           if (refundsNeedingReview.has(q.id)) return errResult(nextFor(q));
+          // A custom sale that ended answers its own outcome: its failure and refund, or its receipt.
+          if (saleQuote(q) && (q.error || (q.settled && !q.result))) return saleReply(q);
           if (q.status === "refunded") {
             return errResult(`payment ${q.id} was refunded${q.source ? ` to ${q.source}` : ""} — call again without _payment_id to retry.`);
           }
@@ -1773,6 +2684,12 @@ export function createChargeGate({
           }
           if (st === "refunded") return errResult(nextFor(q));
         }
+        // A custom sale is claimed only while it can still run: never after its run deadline (it is
+        // refunded instead), never once a refund is owed, and never without its terms.
+        if (!q.running && saleQuote(q)) {
+          if (q.sale) abandonSale(q); else refundUnsupported(q);
+          if (!q.running && (q.refundOwed || q.error)) return saleReply(q);
+        }
         // The result call claims an unused deposit. No model or funding
         // operation begins until the claim is durable.
         if (!q.running) {
@@ -1785,6 +2702,7 @@ export function createChargeGate({
               ensureWatching();
               return errResult("Payment received. The Nano checkout could not record the workflow start. Retry with the original payment ID.");
             }
+            if (q.sale) return runSale(q, { registry, name, args, ctx, fund: saleFund(q) });
             try {
               note(`payment received — running ${name}` + (q.etaMs ? ` (typically ~${fmtDur(q.etaMs)})` : ""));
               const budget = fundRun && fundingTerms(q);
@@ -1839,21 +2757,43 @@ export function createChargeGate({
         if (q.outcomePending && !await recordOutcome(q)) {
           return errResult("The Nano checkout is recording this outcome. Check again with the original payment ID.");
         }
+        if (saleQuote(q)) return saleReply(q);
         return q.error ? errResult(q.error) : q.result;
       }
 
-      return { listTools, callTool: maintenance ? (params, ctx) => maintenance.run(() => callTool(params, ctx)) : callTool };
+      return { listTools, callTool: maintenance ? (params, ctx) => maintenance.run(() => callTool(params, ctx)) : callTool,
+        // The rail router reads which custom-graph tools this rail sells too (customWorkflows).
+        ...(customWorkflows && { customTools: offeredCustom }) };
     },
   };
-  // Restored pending quotes / owed sends need the watcher running from boot,
-  // not from the next quote — a payment may land while nobody is calling.
+  // Refunds paid custom quotes nobody claims (watchRunDeadline); callable directly by a test or an operator tool.
+  gate.sweepSales = sweepSales;
+  // Selling custom graphs puts exact, quote-chosen amounts within reach of the provider's own
+  // refunds to this wallet: learn the provider's addresses as the wallet pays them (matchAmount).
+  // Those the wallet already paid in this process are written with the next write.
+  let stopProviderPayees = null;
+  if (configuredProviderSources.size > 0) {
+    log(`sends from the ${configuredProviderSources.size} model-provider refund account(s) the operator named (NANOODLE_PROVIDER_REFUND_SOURCES) never pay a quote`);
+  }
+  if (customWorkflows && typeof ops.providerPayees === "function") {
+    let replaying = true;
+    stopProviderPayees = ops.providerPayees((a) => noteProviderPayee(a, !replaying));
+    replaying = false;
+  }
   gate.stop = async () => {
     stopped = true;
+    if (typeof stopProviderPayees === "function") stopProviderPayees();
     if (timer) { clearTimeout(timer); timer = null; }
+    for (const t of saleTimers.values()) clearTimeout(t);
+    saleTimers.clear();
     if (ws) disconnectWs(ws);
     await scanning;
     await saveChain;
   };
+  // Restored pending quotes / owed sends need the watcher running from boot,
+  // not from the next quote — a payment may land while nobody is calling.
   if (anyWatchable()) ensureWatching();
+  // Restored paid custom quotes: each is refunded at its run deadline unless it is claimed first.
+  for (const q of quotes.values()) watchRunDeadline(q);
   return gate;
 }

@@ -19,6 +19,9 @@ function paymentLabel(tool, { charged, near, usdc, nanusd }) {
   if (tool.name === GUIDE || tool.name === PRICE) return "free; no model execution or quote";
   const rails = tool.inputSchema?.properties?._pay_with?.enum;
   if (rails?.length) return "quotes: " + rails.map(r => ASSETS[r] || r).join(", ");
+  // run_noodle is sold only by the composition rail, never for Nano, even on a dual server.
+  if (tool.name === RUN && near) return usdc ? "quotes: NEAR, USDC on NEAR" : "quotes: NEAR";
+  if (tool.name === RUN && nanusd) return "quotes: NanoUSD (NANUSD)";
   if (charged) return "quotes: Nano (XNO)";
   if (near) return usdc ? "quotes: NEAR, USDC on NEAR" : "quotes: NEAR";
   if (nanusd) return "quotes: NanoUSD (NANUSD)";

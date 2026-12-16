@@ -16,7 +16,10 @@ invented generation percentage. Fields, inputs, output values, raw errors,
 and provider job IDs are excluded.
 
 HTTP clients request `Accept: text/event-stream` and set
-`params._meta.progressToken` on `tools/call`. Both HTTP and stdio emit
+`params._meta.progressToken` on `tools/call`: a string of at most 1,000
+characters or a number, as MCP allows. Every notification repeats the token,
+so any other token gets none (the call is still answered, and HTTP still
+sends its heartbeats as SSE comments). Both HTTP and stdio emit
 `notifications/progress` with a readable `message`, increasing `progress`,
 the original token, and the snapshot under
 `params._meta["com.nanoodle/workflow"]`. Progress metadata stays outside tool

@@ -104,9 +104,15 @@ test("USDC verification rejects wrong tokens, native transfers, missing events, 
 test("USDC wrong amount refunds in USDC, and a quote cannot consume a different asset or change arguments", async () => {
   const w = await world(), args = argsFor("poster");
   const p = (await w.call("poster", { ...args, _pay_with: "usdc" })).structuredContent.payment;
+  // A native transfer cannot pay a USDC quote. It is recorded as unused rather
+  // than silently kept (one yocto is below the refund minimum, so none is sent).
   const native = w.chain.transfer(P, M, 1n);
-  assert.ok((await w.gate.confirmPayment(p.paymentId, native, P)).error);
-  assert.equal(w.ledger.consumedBy(native), null);
+  assert.match((await w.gate.confirmPayment(p.paymentId, native, P)).error, /was not used/);
+  const unused = w.ledger.getQuote(w.ledger.consumedBy(native));
+  assert.equal(unused.stray, true);
+  assert.equal(unused.outcome, "unmatched_payment");
+  assert.equal(unused.paidYocto, "1");
+  assert.equal(w.gate.quote(p.paymentId).status, "pending", "the USDC quote can still be paid");
   const wrong = BigInt(p.amountAtomic) - 1n;
   const tx = w.chain.ftTransfer(TOKEN, P, M, wrong);
   const before = mock.runs();
@@ -137,6 +143,10 @@ test("USDC unit formatting and unique dust stay within six-decimal token precisi
   assert.equal(formatUsdc(1n), "0.000001"); assert.equal(formatUsdc(1000000n), "1");
   assert.equal(usdcDeposit("0.01", () => false, () => 999), 10999n);
   assert.throws(() => usdcDeposit("0.01", () => true), { code: "NO_UNIQUE_AMOUNT" });
+  // A dust draw outside 1-999 (a broken generator) is never used: the quote still carries a tag.
+  for (const bad of [0, -1, 1000, 1.5, NaN]) {
+    assert.equal(usdcDeposit("0.01", () => false, () => bad), 10_001n, String(bad));
+  }
 });
 
 for (const name of ["poster", "run_noodle"]) test(`maintenance preserves a paid USDC ${name} quote and resumes its existing deposit`, async t => {

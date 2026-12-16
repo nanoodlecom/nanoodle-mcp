@@ -4,15 +4,9 @@ import { nanoCreatorTransferId } from "./nano-transfer-journal.mjs";
 import { sameCreatorPayout } from "./creator-payout-evidence.mjs";
 import { NANO_STANDBY_BUDGET_MS } from "./nano-read-pool.mjs";
 
-// Convert only the fee actually collected, after model costs and the deposit cap.
-// usdNano and xnoUsdNano share the same scale, so it cancels without rounding USD.
-export function authorPayoutRaw(settlement, rate, xnoUsdNano) {
-  const remaining = BigInt(settlement.chargedYocto) - BigInt(settlement.costYocto);
-  const fee = BigInt(settlement.feeYocto);
-  const collected = remaining <= 0n ? 0n : remaining < fee ? remaining : fee;
-  if (xnoUsdNano <= 0n) throw new RangeError("author payouts need a positive locked XNO/USD rate");
-  return collected * BigInt(rate.usdNano) * 10n ** 30n / (BigInt(rate.yocto) * xnoUsdNano);
-}
+// The payout figure itself is pure arithmetic in src/author-payout-raw.mjs (the sale core reads it
+// without loading this queue or the wallet); re-exported here for its other readers.
+export { authorPayoutRaw } from "./author-payout-raw.mjs";
 
 export function createAuthorPayouts({ ledger, ops, maintenance = null, now = Date.now, log = () => {}, usage = () => {},
   marketPayoutMatches = () => true,

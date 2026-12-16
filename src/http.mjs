@@ -49,6 +49,7 @@ import { WORKFLOW_META_KEY, workflowMessage } from "./workflow-progress.mjs";
 import { nearShowcase } from "./near-showcase.mjs";
 import { creatorDiscovery, endpointDiscovery } from "./discovery.mjs";
 import { isExpiredPayment } from "./near/payment-view.mjs";
+import { nearQuoteClient } from "./near/quote-capacity.mjs";
 import { NANOODLE_BRAND, NANO_BRAND_HEAD, NANO_CONNECTOR, NANO_WORDMARK, NANO_SURFACE_CSS, NANO_PORT_CSS, PRODUCT_BAR, PRODUCT_HEAD, productBar, IDENTITY, previewTags, routeArt, MCP_LANDING_CSS } from "./brand.mjs";
 import { nearSitePage, nearWorkflowCopy, BRAND_BASE } from "./near-site.mjs";
 import { nanusdSitePage } from "./nanusd-site.mjs";
@@ -63,7 +64,7 @@ import { basename, extname, join } from "node:path";
 import { pipeline } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { qrModules } from "nanoodle";
-import { createDispatcher, gitShortSha } from "./server.mjs";
+import { createDispatcher, gitShortSha, progressTokenOf } from "./server.mjs";
 import { renderCost } from "./tools.mjs";
 import { receiptsHtml, RECEIPTS_CSS } from "./receipts.mjs";
 import { workflowExample } from "./workflow-examples.mjs";
@@ -845,7 +846,7 @@ export async function serveHttp({
       ...(gate ? [{ rail: "nano-x402", asset: "Nano (XNO)", status: "live" }] : []),
       ...(nearGate ? [{ rail: "near", asset: "NEAR", status: "live" }] : []),
       ...(nearGate && usdc?.enabled ? [{ rail: "near-usdc", asset: "USDC on NEAR", status: "live" }] : []),
-      ...(nanusdGate ? [{ rail: "nanusd", asset: "NanoUSD (NANUSD)", status: "live" }] : []),
+      ...(nanusdGate ? [{ rail: "nanusd", asset: "NanoUSD (NANUSD)", status: nanusdHealth?.draining ? "draining" : "live" }] : []),
     ],
     note: "Hosted endpoints charge per call on the rails composed on them. Local stdio mode is BYOK: calls spend from the operator's own NanoGPT API key (NANOGPT_API_KEY).",
   };
@@ -974,14 +975,20 @@ export async function serveHttp({
         let body = "";
         for await (const chunk of req) { body += chunk; if (Buffer.byteLength(body) > 256 * 1024) return send(413, JSON.stringify({ error: "Use a graph submission under 256 KiB" })); }
         res.setHeader("Cache-Control", "no-store");
+        // Anonymous intake: its limits are per client (src/hosted-workflows.mjs creatorClientKey).
+        const client = creators.clientKey?.({ remoteAddress: req.socket.remoteAddress, forwardedFor: req.headers["x-forwarded-for"] });
         try {
           const args = JSON.parse(body);
           if (url.pathname.endsWith("/check")) {
-            const result = await creators.check(args);
+            const result = await creators.check(args, { client });
             return send(200, JSON.stringify({ name: result.name, author: result.author, schema: result.schema, estimatedCostUsd: result.estimatedCostUsd, recommendedPriceUsd: result.recommendedPriceUsd }));
           }
-          return send(201, JSON.stringify(await creators.submit(args)));
+          return send(201, JSON.stringify(await creators.submit(args, { client })));
         } catch (e) {
+          if (e && e.name === "HostingLimitError") {
+            res.setHeader("Retry-After", String(e.retryAfterS));
+            return send(e.status, JSON.stringify({ error: e.message }));
+          }
           if (e instanceof SyntaxError || e.code === -32602 || e.mcpCode === -32602 || e.name === "ParamsError" || e instanceof TypeError) return send(400, JSON.stringify({ error: e instanceof SyntaxError ? "Invalid JSON" : e.message }));
           log("Hosted workflow validation is temporarily unavailable");
           return send(503, JSON.stringify({ error: "Workflow checking is temporarily unavailable. Please try again." }));
@@ -1019,11 +1026,13 @@ export async function serveHttp({
          * silent held-open POST is exactly what client timeouts kill.
          */
         const isCall = msg && typeof msg === "object" && msg.method === "tools/call" && msg.id !== null && msg.id !== undefined;
+        // Who a free quote counts against (src/near-gate.mjs admission); in memory only.
+        const client = nearQuoteClient(req.socket.remoteAddress, req.headers["x-forwarded-for"]);
         // At the held-connection cap we don't refuse the call — we drop to the
         // plain-JSON path below, which still answers correctly (a paid call just
         // returns its quote to relay instead of holding open). Graceful, not a 503.
         if (isCall && activeStreams < maxStreams && /\btext\/event-stream\b/i.test(req.headers.accept || "")) {
-          const progressToken = msg.params && msg.params._meta ? msg.params._meta.progressToken : undefined;
+          const progressToken = progressTokenOf(msg.params); // a string or number of bounded length, or none
           res.writeHead(200, {
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache",
@@ -1049,6 +1058,7 @@ export async function serveHttp({
            */
           const ctx = {
             streaming: true,
+            client,
             status: "working",
             report(s) { this.status = s; },
             announce(s) { this.status = s; return emitProgress(s); },
@@ -1085,7 +1095,7 @@ export async function serveHttp({
           return;
         }
 
-        const response = await requestDispatch(msg);
+        const response = await requestDispatch(msg, isCall ? { client } : undefined);
         if (!response) { res.writeHead(202, { "Access-Control-Allow-Origin": "*" }); return res.end(); }
         return send(200, JSON.stringify(response));
       }
@@ -1113,7 +1123,7 @@ export async function serveHttp({
         return send(200, `Sitemap: ${sitemap}\n`, "text/plain; charset=utf-8");
       }
       if (url.pathname === "/") {
-        if (nanusdSite) return send(200, nanusdSitePage({ publicBase: publicBase || publicOrigin }), "text/html; charset=utf-8");
+        if (nanusdSite) return send(200, nanusdSitePage({ publicBase: publicBase || publicOrigin, active: !!nanusdGate }), "text/html; charset=utf-8");
         await refreshCosts?.();
         if (nanoLanding) {
           res.setHeader("Content-Security-Policy", NANO_LANDING_CSP);
@@ -1155,7 +1165,9 @@ export async function serveHttp({
       }
       if (url.pathname === "/nanusd/health" && nanusdHealth) {
         res.setHeader("Cache-Control", "no-store");
-        return send(nanusdGate ? 200 : 503, JSON.stringify({ merchant: nanusdHealth.merchant, network: "NanUSD", active: !!nanusdGate }));
+        // A draining door (NANOODLE_NANUSD_ENABLED=drain) still settles and refunds, so it answers 200, and says it quotes nothing new.
+        return send(nanusdGate ? 200 : 503, JSON.stringify({ merchant: nanusdHealth.merchant, network: "NanUSD", active: !!nanusdGate,
+          ...(nanusdGate && nanusdHealth.draining ? { draining: true } : {}) }));
       }
       const nanusdStatusMatch = url.pathname.match(/^\/nanusd\/status\/([^/]+)$/);
       if (nanusdStatusMatch && nanusdGate) {

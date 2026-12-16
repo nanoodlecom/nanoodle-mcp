@@ -24,7 +24,7 @@
  *     pocketing in production wallet ops) via the injected broadcast.
  */
 import { parseNanusdAddress } from "./address.mjs";
-import { rawToUsd, RAW_PER_NANUSD } from "./units.mjs";
+import { rawToUsd, RAW_PER_NANUSD, MICRO_RAW } from "./units.mjs";
 
 export const NANUSD_TTL_MS = 30 * 60 * 1000; // in-band family value (NEAR parity)
 
@@ -34,8 +34,31 @@ export const NANUSD_TTL_MS = 30 * 60 * 1000; // in-band family value (NEAR parit
 export const HISTORY_WINDOW_MS = NANUSD_TTL_MS + 10 * 60 * 1000;
 export const HISTORY_COUNT = 200;
 
-export function createNanusdAdapter({ rpc, merchantAccount, broadcast }) {
-  let tagCounter = 0;
+/**
+ * The largest tag, in micro-NANUSD ($0.01). A quote's tag is the smallest one
+ * whose amount no quote the route still holds is using (design 2.4: unique per
+ * open quote), so tags stay small, and never pass this: with every tag of a
+ * price taken, the quote is refused as busy instead.
+ */
+export const MAX_TAG_MICRO = 10_000n;
+
+/**
+ * What every NanoUSD quote says about a transfer that is not exactly it. The
+ * door matches a payment by its exact amount, sent after its quote: any other
+ * transfer is kept for the operator (route-core.mjs strays), never sent back
+ * by itself, and an amount a little off can be another open quote's. Tags of
+ * open quotes are never one micro-NANUSD apart (tagging below), so the commonest
+ * slip, one in the last digit, pays nobody's quote.
+ */
+export const NANUSD_STRAY_WORDS = "Only that exact amount, in one transfer, pays this quote: a different amount, a second transfer, or a transfer sent before this quote existed does not pay it and is not returned automatically (contact the operator to recover it), and an amount off by a few millionths of a NANUSD may pay another caller's quote instead.";
+
+/** Send times looked up on the node (sentAt), kept in memory: at most this many. */
+const SENT_AT_CACHE = 1000;
+
+const HASH = /^[0-9A-Fa-f]{64}$/;
+
+export function createNanusdAdapter({ rpc, merchantAccount, broadcast, now = Date.now }) {
+  const sentTimes = new Map();
   return {
     rail: "nanusd",
     assets: ["nanusd"],
@@ -55,18 +78,26 @@ export function createNanusdAdapter({ rpc, merchantAccount, broadcast }) {
       }),
     },
 
-    // Amount-as-memo, the mechanism both production gates use: a unique
-    // micro-unit tag (1e-6 NANUSD steps) inside the deposit amount.
+    // Amount-as-memo, the mechanism both production gates use: a micro-unit
+    // tag (1e-6 NANUSD steps) on top of the amount. `taken` holds every amount
+    // the route still holds a quote for (an open quote, one that can still be
+    // paid late or is owed a send); the first free tag above the base is
+    // used, so tags do not grow with the number of quotes ever issued (an
+    // earlier version counted up through a million, up to $1 of tag). A tag
+    // is free only when the amounts one micro-NANUSD either side of it are
+    // free too: a payer who sends one micro too much or too little then pays
+    // no other caller's quote (NANUSD_STRAY_WORDS).
     tagging: {
       tag(baseAtomic, taken) {
-        for (let i = 0; i < 1_000_000; i++) {
-          const tag = BigInt(++tagCounter % 1_000_000 || 1);
-          const depositAtomic = baseAtomic + tag * (RAW_PER_NANUSD / 1_000_000n);
-          if (!taken.has(depositAtomic.toString())) return { depositAtomic, tag: tag.toString() };
+        for (let tag = 1n; tag <= MAX_TAG_MICRO; tag++) {
+          const depositAtomic = baseAtomic + tag * MICRO_RAW;
+          if (!taken.has(depositAtomic.toString()) && !taken.has((depositAtomic - MICRO_RAW).toString())
+            && !taken.has((depositAtomic + MICRO_RAW).toString())) return { depositAtomic, tag: tag.toString() };
         }
-        throw new Error("deposit tag space exhausted for this amount");
+        throw Object.assign(new Error("every payment tag at this price is in use by another quote"), { code: "TAGS_EXHAUSTED" });
       },
     },
+    straySendWords: NANUSD_STRAY_WORDS,
 
     async observe() {
       const out = [];
@@ -84,15 +115,43 @@ export function createNanusdAdapter({ rpc, merchantAccount, broadcast }) {
       // Older entries are excluded so a recycled deposit tag can never
       // false-match a stale, already-received send. Entries without a
       // usable timestamp are included (the count bound still applies).
-      const cutoffSec = Math.floor((Date.now() - HISTORY_WINDOW_MS) / 1000);
-      const hist = await rpc.accountHistory(merchantAccount, HISTORY_COUNT).catch(() => ({ history: [] }));
+      // A receive is read in its raw form when the node gives it: its link
+      // is the hash of the send it pocketed, so a payment has one reference
+      // whether it was seen receivable or already received.
+      const cutoffSec = Math.floor((now() - HISTORY_WINDOW_MS) / 1000);
+      const hist = await rpc.accountHistory(merchantAccount, HISTORY_COUNT, { raw: true }).catch(() => ({ history: [] }));
       for (const e of Array.isArray(hist?.history) ? hist.history : []) {
-        if (!e || e.type !== "receive" || !e.hash || !e.account) continue;
+        const receive = e && (e.type === "receive" || (e.type === "state" && e.subtype === "receive"));
+        if (!receive || !e.hash || !e.account) continue;
         const ts = Number(e.local_timestamp ?? e.timestamp ?? 0);
         if (Number.isFinite(ts) && ts > 0 && ts < cutoffSec) continue;
-        push({ ref: e.hash, payer: e.account, amountAtomic: BigInt(e.amount) });
+        const ref = e.type === "state" && typeof e.link === "string" && HASH.test(e.link) ? e.link : e.hash;
+        push({ ref, payer: e.account, amountAtomic: BigInt(e.amount) });
       }
       return out;
+    },
+
+    /**
+     * When the node first saw a payment's send block, in epoch ms; 0 when the
+     * send is confirmed but the node keeps no time for it (a block it learned
+     * while catching up); null when it cannot say yet (not found, not
+     * confirmed, the node did not answer), and the payment waits for the next
+     * scan. The route matches a payment only to a quote the node shows it was
+     * sent after (route-core.mjs detectPayments), so a transfer older than a
+     * quote never pays it, however its amount matches; one with no time (0)
+     * cannot be shown to be newer, so it pays nothing and is kept for the operator.
+     */
+    async sentAt(obs) {
+      const ref = String(obs?.ref ?? "");
+      if (sentTimes.has(ref)) return sentTimes.get(ref);
+      let info;
+      try { info = await rpc.blockInfo(ref); } catch { return null; }
+      if (!info || String(info.confirmed) !== "true") return null;
+      const ts = Number(info.local_timestamp);
+      const at = Number.isSafeInteger(ts) && ts > 0 ? ts * 1000 : 0;
+      if (sentTimes.size >= SENT_AT_CACHE) sentTimes.delete(sentTimes.keys().next().value);
+      sentTimes.set(ref, at);
+      return at;
     },
 
     sendBack: (entry) => broadcast(entry),

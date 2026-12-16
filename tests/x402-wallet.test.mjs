@@ -15,6 +15,7 @@ import { deriveAddress, derivePublicKey, deriveSecretKey, verifyBlock, hashBlock
 import { createMarketMock, MOCK_TOKEN } from "./fixtures/market-mock.mjs";
 import { createMaintenanceBarrier } from "../src/maintenance.mjs";
 import { createNanoWallet, resolveWalletKey, DEFAULT_NANO_RPC } from "../src/wallet.mjs";
+import { createProviderPayees, PROVIDER_PAYEE_RETELL_MS } from "../src/provider-payees.mjs";
 import { rpcPeerSetId } from "../src/rpc-backoff.mjs";
 import { createFakeChain, nanoGptMock, throwawayNearKey, WORKED_GRAPH, WORKED_CATALOGS } from "./fixtures/near-fake-chain.mjs";
 import { USDC_CONTRACTS, parseNearToYocto } from "../src/near/index.mjs";
@@ -299,6 +300,68 @@ test("one wallet enforces a cumulative budget across parallel provider invoices"
   assert.equal(BigInt(mock.state.balance), BigInt(BALANCE) - BigInt(AMOUNT) * 2n);
   assert.deepEqual(wallet.ops.fundingStatus(), { activeRuns: 0, reservedRaw: "0" });
   await assert.rejects(wallet.payment({ payTo: PAY_TO, amountRaw: AMOUNT }), { code: "FUNDING_REQUIRED" });
+});
+
+test("the wallet tells its listeners each provider address it pays, before the send goes out (the Nano gate's refund filter)", async () => {
+  const mock = fakeRpc(), wallet = createNanoWallet({ secretKey: SECRET, fetch: mock.fetch });
+  const early = [];
+  const stop = wallet.ops.providerPayees((a) => early.push([a, mock.state.processed.length]));
+  await wallet.payment(invoice());
+  assert.deepEqual(early, [[PAY_TO, 0]], "told before the invoice's block was published");
+  await wallet.payment(invoice({ paymentId: "pay_2" }));
+  assert.equal(early.length, 1, "each address once");
+  const late = [];
+  wallet.ops.providerPayees((a) => late.push(a));
+  assert.deepEqual(late, [PAY_TO], "a listener that joins later hears the addresses already paid");
+  stop();
+  const other = deriveAddress(derivePublicKey(deriveSecretKey(SEED, 2)), { useNanoPrefix: true });
+  await wallet.payment(invoice({ paymentId: "pay_3", payTo: other }));
+  assert.equal(early.length, 1, "a stopped listener hears nothing more");
+  assert.deepEqual(late, [PAY_TO, other]);
+  assert.equal(mock.state.processed.length, 3);
+});
+
+test("the wallet tells its listeners again about an address it pays an hour or more after it last told them, so the gate's 'last paid' time moves", async () => {
+  let at = Date.parse("2026-12-15T12:00:00.000Z");
+  const mock = fakeRpc(), wallet = createNanoWallet({ secretKey: SECRET, fetch: mock.fetch, now: () => at });
+  const told = [];
+  wallet.ops.providerPayees((a) => told.push([a, at]));
+  await wallet.payment(invoice());
+  at += PROVIDER_PAYEE_RETELL_MS - 1;
+  await wallet.payment(invoice({ paymentId: "pay_2" }));
+  assert.equal(told.length, 1, "paid again within the hour: not told again");
+  at += 1;
+  await wallet.payment(invoice({ paymentId: "pay_3" }));
+  assert.deepEqual(told.map(([, t]) => t), [Date.parse("2026-12-15T12:00:00.000Z"), at], "an hour after it was told: told again");
+  assert.equal(mock.state.processed.length, 3);
+});
+
+test("provider payees: newest last, at most max, told again after the retell window or when the clock moved back", () => {
+  let at = 1_000_000;
+  const payees = createProviderPayees({ max: 2, retellMs: 100, now: () => at });
+  const heard = [];
+  const stop = payees.subscribe((a) => heard.push(a));
+  payees.note("a"); payees.note("b"); payees.note("a");
+  assert.deepEqual(heard, ["a", "b"]);
+  at -= 1;
+  payees.note("b");
+  assert.deepEqual(heard, ["a", "b", "b"], "the clock moved back: told again");
+  payees.note("c");
+  const late = [];
+  payees.subscribe((a) => late.push(a));
+  assert.deepEqual(late, ["b", "c"], "the oldest dropped past max; a late listener hears the rest, oldest first");
+  stop();
+  at += 200;
+  payees.note("b");
+  assert.deepEqual(heard, ["a", "b", "b", "c"], "a stopped listener hears nothing more");
+  assert.deepEqual(late, ["b", "c", "b"]);
+  // A listener that throws never stops the others, nor the payment.
+  const ok = [];
+  payees.subscribe(() => { throw new Error("boom"); });
+  payees.subscribe((a) => ok.push(a));
+  at += 200;
+  assert.doesNotThrow(() => payees.note("d"));
+  assert.deepEqual(ok, ["c", "b", "d"]);
 });
 
 test("hosted funding observations refresh the read pool without signing, work or inference", async () => {

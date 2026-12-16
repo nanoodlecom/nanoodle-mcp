@@ -139,7 +139,9 @@ function mount(root) {
     const p = session.payment, receipt = session.receipt || session.result?.structuredContent?.receipt;
     const title = session.title || (session.name === "run_noodle" ? "Your workflow" : config.tools.find(t => t.name === session.name)?.title || session.name.replace(/[-_]/g, " "));
     node("studio-quoted-tool").textContent = title;
-    const stage = receipt ? receipt.outcome === "succeeded" ? "Complete" : "Run failed"
+    // Exact-1, failed after some steps ran: charged their model cost, and their outputs are in the result.
+    const partial = receipt?.outcome === "failed_partial";
+    const stage = receipt ? receipt.outcome === "succeeded" ? "Complete" : partial ? "Run failed (partial result)" : "Run failed"
       : ({ waiting: "Awaiting payment", checking: "Checking payment", running: "Running workflow" })[session.phase] || "Quote expired";
     node("studio-stage").textContent = stage;
     node("studio-stage").dataset.phase = receipt ? receipt.outcome === "succeeded" ? "done" : "error" : session.phase;
@@ -150,7 +152,9 @@ function mount(root) {
     const refundStatus = receipt?.refund?.status;
     const refundMessage = refundStatus === "sent" ? "Change returned to your wallet." : refundStatus === "pending" ? "Returning your unused deposit…" : refundStatus === "skipped" ? "No change is due." : `Refund status: ${refundStatus}.`;
     node("studio-status").textContent = receipt
-      ? `${receipt.outcome === "succeeded" ? "Your result is ready." : "This run did not complete."} ${refundMessage}`
+      ? `${receipt.outcome === "succeeded" ? "Your result is ready."
+        : partial ? "This run failed after some steps ran: you pay only their model cost, with no service fee, and what they produced is below."
+        : "This run did not complete."} ${refundMessage}`
       : session.phase === "checking" ? session.view.next || "Checking for your original transfer…"
       : session.message || (session.phase === "waiting" ? "Pay the exact deposit in your wallet to start." : session.phase === "running" ? "Payment confirmed. Preparing your workflow…" : `Quote ${session.view?.status || "finished"}.`);
     node("studio-payment-note").hidden = session.phase !== "waiting";

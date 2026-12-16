@@ -27,6 +27,49 @@ never replace it merely because a model deadline expired. A provider may finish
 an already accepted job after local cancellation. Its costs remain the
 operator's, subject to the run's prepayment budget.
 
+A failed run's finished outputs can be written afterwards. When the engine ran
+and the call then failed (the engine threw, this deadline struck, or writing
+the outputs failed after the engine returned), the registry's error carries the
+engine's run record and a `salvage` function. Salvage reads with the run's own
+transport: the same caller-media rule and priced-request guard, and only
+reads, so it never sends a provider request. It takes the deadline of the
+scope it is called in. Inside the scope that timed out it writes nothing. A
+fresh `withHostedRun` scope, opened outside any other, gives it a deadline of
+its own. Outside any scope it has none. Its files are named like any output
+and are never removed by the call's failure cleanup; the `--out-ttl` sweep
+removes them.
+
+Runs nobody pays for call it too: stdio and a free `--serve` listener give a
+failed run's finished outputs back before its error (src/sale/salvage.mjs
+`unpaidFailure`). Their salvage reads no address a second time on the caller's
+behalf: media at a web address is read only when a finished model step of the
+run produced it, never the caller's own media URL or an address written into
+the graph, and never an output whose download this call already failed. So a
+caller's address that answers with an error or never answers is dialled once,
+by the run, and the failure comes back within the run's own limit. A paid
+sale's salvage reads every finished output again in its fresh scope. Whoever
+calls it, a step whose output salvage cannot keep is logged on one short line
+that names the step (a caller's step id escaped and cut short) and the error's
+code, never the error's text, which can hold a caller's URL.
+
+Among sales, only exact-1 sales (`NANOODLE_SALE_TERMS=exact-1`, on NEAR and
+USDC, and custom graphs sold for Nano with `NANOODLE_CUSTOM_RAILS=nano`) call
+salvage, when a paid run fails after billable steps ran
+(src/sale/workflow-sale.mjs). A caller's own `run_noodle` graph gets the output
+of every finished step. A workflow whose recipe is not the caller's, a
+creator-hosted workflow (`run_workflow`) or an operator's saved tool
+(`--graphs`), gets only its finished final outputs; its other steps stay
+private, and its failure details name only the step that failed and the
+provider's HTTP status (a provider's error text can quote the request). An
+output counts only when a finished model step's work went into it; a fixed text
+or the caller's own input passed through does not. If at least one output comes
+back, the caller pays the model cost of the steps that ran, with no service fee
+and no creator payout. If none does, the run is refunded in full and the
+operator absorbs the model cost, which the record keeps as `absorbed`. The
+quote says which before payment. Every other sale (deposit-1 terms, the Nano rail,
+the market) still refunds a failed run in full and answers it exactly as
+described below, with no partial output.
+
 The existing failure path refunds a direct customer's hosted deposit. Replaying
 that failed payment returns the stored outcome without paying another provider
 invoice. Market failures follow the existing decline/refund process. No timeout

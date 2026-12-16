@@ -291,3 +291,243 @@ test("discovery: the nanusd flavour names the asset, the network, and the guide"
   assert.match(txt, /docs\/nanusd-payments\.md/);
   assert.doesNotMatch(txt, /takes NEAR/);
 });
+
+// ---- Stage S7: tags per quote, a durable store, send times, late payments, one send per sale ----
+
+/** A gate on a clock the test moves, over a store in `dir` (null: memory), with a broadcast that can fail. */
+async function durableFixture({ dir = null, clock = { t: Date.UTC(2026, 11, 16, 12) }, mock = null, maxBytes = undefined } = {}) {
+  const { openJsonStore } = await import("../src/sale/json-store.mjs");
+  const { ROUTE_TABLES } = await import("../src/pay/route-core.mjs");
+  const now = () => clock.t;
+  mock ??= createMockNanusdNode({ now });
+  const rpc = createNanusdRpc({ transport: mock.transport });
+  const store = dir ? openJsonStore({ file: join(dir, "nanusd-door.json"), kind: "nanusd-door", owner: { network: "NanUSD", merchant: GENESIS }, tables: [...ROUTE_TABLES, "blocks"], maxBytes }) : null;
+  const payer = nanusdAddressFromPublicKey(blake2b(Buffer.from("durable-payer"), 32));
+  const broadcasts = { fail: false, count: 0 };
+  const gate = createNanusdGate({
+    rpc, merchantAccount: GENESIS, now, store,
+    broadcast: async (entry) => {
+      broadcasts.count++;
+      if (broadcasts.fail) throw new Error("node unreachable");
+      const hash = `OUT${(mock.outbound.length + 1).toString(16)}`.padEnd(64, "0").toUpperCase();
+      mock.recordOutbound({ hash, from: GENESIS, to: entry.to, amountRaw: entry.amountAtomic });
+      return hash;
+    },
+  });
+  return { mock, gate, payer, clock, store, broadcasts };
+}
+const MICRO = 10n ** 24n;
+const secondsOf = (ms) => Math.floor(ms / 1000);
+
+test("tags: each open quote gets its own, the smallest free two micro apart from any other; a tag stays held while its quote can be paid or refunded, and never passes 10,000 micro", async () => {
+  const { MAX_TAG_MICRO, createNanusdAdapter } = await import("../src/nanusd/adapter.mjs");
+  const { LATE_PAYMENT_MS } = await import("../src/pay/route-core.mjs");
+  const { gate, clock, mock, payer } = await durableFixture();
+  const base = BigInt((await gate.issueQuote({ tool: "sing", usdEstimate: "0.50" })).depositAtomic) - MICRO;
+  const qs = [gate.quote(gate.store.keys("quotes")[0])];
+  for (let i = 0; i < 4; i++) qs.push(await gate.issueQuote({ tool: "sing", usdEstimate: "0.50" }));
+  // One micro-NANUSD between two open quotes would let a payer who sends one micro too much pay the other's.
+  assert.deepEqual(qs.map((q) => q.tag), ["1", "3", "5", "7", "9"]);
+  assert.equal(new Set(qs.map((q) => q.depositAtomic)).size, 5, "every open quote has its own amount");
+  for (const q of qs) assert.equal(BigInt(q.depositAtomic), base + BigInt(q.tag) * MICRO);
+
+  // Quote 2 is paid; all five expire. Their amounts stay held through the late-payment window
+  // (a late payment is still matched and refunded), so a new quote takes tag 11.
+  mock.injectSend({ hash: "TAG2".padEnd(64, "0"), from: payer, to: GENESIS, amountRaw: qs[1].depositAtomic });
+  await gate.detectPayments();
+  assert.equal(gate.quote(qs[1].id).status, "paid");
+  clock.t += 31 * 60_000;
+  await gate.detectPayments();
+  assert.equal(gate.quote(qs[0].id).status, "expired");
+  const sixth = await gate.issueQuote({ tool: "sing", usdEstimate: "0.50" });
+  assert.equal(sixth.tag, "11");
+  // Past the late window the expired, unpaid quotes are dropped and their tags are free again.
+  // The paid one (never run, never refunded here) is not: it can still be refunded.
+  clock.t += LATE_PAYMENT_MS + 60_000;
+  gate.prune();
+  assert.equal(gate.quote(qs[0].id), null);
+  assert.equal(gate.quote(qs[1].id).status, "paid", "a paid quote is never dropped before it is settled or refunded");
+  const again = await gate.issueQuote({ tool: "sing", usdEstimate: "0.50" });
+  assert.equal(again.tag, "1", "the smallest free tag");
+  const next = await gate.issueQuote({ tool: "sing", usdEstimate: "0.50" });
+  assert.equal(next.tag, "5", "tag 3 is still held by the paid quote, and 2 and 4 are next to taken ones");
+
+  // Bounded: at most 10,000 micro-NANUSD ($0.01) on top; then the quote is refused, never grown.
+  const adapter = createNanusdAdapter({ rpc: createNanusdRpc({ transport: mock.transport }), merchantAccount: GENESIS, broadcast: async () => "x" });
+  const taken = new Set();
+  for (let tag = 1n; tag < MAX_TAG_MICRO - 1n; tag++) taken.add((base + tag * MICRO).toString());
+  assert.equal(taken.size, 9998);
+  assert.equal(adapter.tagging.tag(base, taken).tag, "10000");
+  taken.add((base + MAX_TAG_MICRO * MICRO).toString());
+  assert.throws(() => adapter.tagging.tag(base, taken), (e) => e.code === "TAGS_EXHAUSTED");
+});
+
+test("a consumed payment reference is refused after a restart: the store keeps it, and the old transfer pays nothing new", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "nanusd-refs-"));
+  try {
+    const clock = { t: Date.UTC(2026, 11, 16, 12) };
+    const first = await durableFixture({ dir, clock });
+    const q1 = await first.gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+    const ref = "CONSUMED".padEnd(64, "0");
+    first.mock.injectSend({ hash: ref, from: first.payer, to: GENESIS, amountRaw: q1.depositAtomic });
+    await first.gate.detectPayments();
+    const receipt = await first.gate.settle(q1.id, { actualUsd: "0.10", runOk: true });
+    assert.equal(first.mock.outbound.length, 1, "its change went out once");
+
+    // A quote with the same amount, as a process that forgot q1 would issue (written straight into the store).
+    first.store.put("quotes", "uq_sameamount000000000000", { ...first.gate.quote(q1.id), id: "uq_sameamount000000000000", status: "pending",
+      payment: null, receipt: null, refundId: undefined, outcome: undefined, finishedAt: undefined, createdMs: clock.t, expiresMs: clock.t + 30 * 60_000 });
+
+    // Restart: a new gate over the same file and the same chain.
+    clock.t += 60_000;
+    const second = await durableFixture({ dir, clock, mock: first.mock });
+    assert.equal(second.gate.quote(q1.id).status, "settled");
+    assert.deepEqual(second.gate.quote(q1.id).receipt.legs.refund.amountAtomic, receipt.legs.refund.amountAtomic);
+    assert.deepEqual(await second.gate.detectPayments(), []);
+    assert.equal(second.gate.quote("uq_sameamount000000000000").status, "pending", "the consumed transfer paid nothing");
+    assert.equal(second.gate.strays().length, 0, "nor is it taken for a stray");
+    await second.gate.resume();
+    await second.gate.sweep();
+    assert.equal(first.mock.outbound.length, 1, "no second send for q1 after the restart");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a transfer the node shows as sent before a quote existed never pays it; an unconfirmed one waits for the next scan", async () => {
+  const { gate, mock, payer, clock } = await durableFixture();
+  const q = await gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+  // Sent an hour before the quote (an old transfer of the same amount, or a reused one).
+  mock.injectSend({ hash: "EARLY".padEnd(64, "0"), from: payer, to: GENESIS, amountRaw: q.depositAtomic, timestamp: secondsOf(clock.t - 3_600_000) });
+  assert.deepEqual(await gate.detectPayments(), []);
+  assert.equal(gate.quote(q.id).status, "pending");
+  assert.equal(gate.strays().find((s) => s.ref === "EARLY".padEnd(64, "0")).sentBeforeQuote, q.id, "kept for the operator");
+  // A real payment, not yet confirmed: not taken this scan, taken once the node confirms it.
+  clock.t += 5_000;
+  const hash = "LATER".padEnd(64, "0");
+  mock.injectSend({ hash, from: payer, to: GENESIS, amountRaw: q.depositAtomic, confirmed: false });
+  assert.deepEqual(await gate.detectPayments(), []);
+  mock.setConfirmed(hash, true);
+  const paid = await gate.detectPayments();
+  assert.equal(paid.length, 1);
+  assert.equal(gate.quote(q.id).payment.ref, hash);
+});
+
+test("a transfer the node keeps no time for (local_timestamp 0) pays no quote: it cannot be placed after the quote, so it is kept for the operator", async () => {
+  const { gate, mock, payer, clock } = await durableFixture();
+  const q = await gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+  // Another payer's old transfer of this amount, or one whose ref was pruned, with no time on the node.
+  const untimed = "A0".padEnd(64, "0");
+  mock.injectSend({ hash: untimed, from: payer, to: GENESIS, amountRaw: q.depositAtomic, timestamp: 0 });
+  assert.deepEqual(await gate.detectPayments(), []);
+  assert.equal(gate.quote(q.id).status, "pending", "not paid by it");
+  assert.equal(gate.strays().find((s) => s.ref === untimed).unplaced, q.id, "kept, with the quote it could not be placed after");
+  // The payer's own transfer, timed, pays it.
+  clock.t += 5_000;
+  const own = "A1".padEnd(64, "0");
+  mock.injectSend({ hash: own, from: payer, to: GENESIS, amountRaw: q.depositAtomic });
+  assert.equal((await gate.detectPayments()).length, 1);
+  assert.equal(gate.quote(q.id).payment.ref, own);
+});
+
+test("a transfer that lands while no quote can be paid is still recorded for the operator", async () => {
+  const { gate, mock, payer } = await durableFixture();
+  assert.equal(gate.store ? gate.store.size("quotes") : 0, 0);
+  const lone = "B0".padEnd(64, "0");
+  mock.injectSend({ hash: lone, from: payer, to: GENESIS, amountRaw: (123n * MICRO).toString() });
+  assert.deepEqual(await gate.detectPayments(), []);
+  const s = gate.strays().find((x) => x.ref === lone);
+  assert.ok(s, "recorded");
+  assert.equal(s.amountAtomic, (123n * MICRO).toString());
+  assert.equal(s.payer, payer);
+  // Recorded once, however often it is seen.
+  await gate.detectPayments();
+  assert.equal(gate.strays().filter((x) => x.ref === lone).length, 1);
+});
+
+test("one micro-NANUSD too much never pays another caller's quote: open quotes' amounts are two micro apart", async () => {
+  const { gate, mock, payer } = await durableFixture();
+  const a = await gate.issueQuote({ tool: "sing", usdEstimate: "0.50" });
+  const b = await gate.issueQuote({ tool: "sing", usdEstimate: "0.50" });
+  assert.equal(BigInt(b.depositAtomic) - BigInt(a.depositAtomic), 2n * MICRO);
+  for (const [hash, amount] of [["C0", BigInt(a.depositAtomic) + MICRO], ["C1", BigInt(b.depositAtomic) - MICRO]]) {
+    mock.injectSend({ hash: hash.padEnd(64, "0"), from: payer, to: GENESIS, amountRaw: amount.toString() });
+  }
+  assert.deepEqual(await gate.detectPayments(), []);
+  assert.equal(gate.quote(a.id).status, "pending");
+  assert.equal(gate.quote(b.id).status, "pending");
+  assert.equal(gate.strays().length, 2, "both kept for the operator");
+});
+
+test("a payment that lands after its quote expired is refunded in full, once, and nothing runs", async () => {
+  const { gate, mock, payer, clock } = await durableFixture();
+  const q = await gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+  clock.t = q.expiresMs + 120_000;
+  mock.injectSend({ hash: "LATE".padEnd(64, "0"), from: payer, to: GENESIS, amountRaw: q.depositAtomic });
+  await gate.detectPayments();
+  const r = gate.quote(q.id);
+  assert.equal(r.status, "rejected");
+  assert.equal(r.outcome, "late_payment");
+  assert.equal(mock.outbound.length, 1);
+  assert.equal(mock.outbound[0].amountRaw, q.depositAtomic, "everything sent comes back");
+  assert.equal(mock.outbound[0].to, payer);
+  await gate.detectPayments();
+  await gate.sweep();
+  assert.equal(mock.outbound.length, 1, "once");
+});
+
+test("one send per sale: concurrent calls, a failed broadcast and a restart never send twice", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "nanusd-sends-"));
+  try {
+    const clock = { t: Date.UTC(2026, 11, 16, 12) };
+    const first = await durableFixture({ dir, clock });
+    const q = await first.gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+    first.mock.injectSend({ hash: "ONCE".padEnd(64, "0"), from: first.payer, to: GENESIS, amountRaw: q.depositAtomic });
+    await first.gate.detectPayments();
+    const amountAtomic = q.depositAtomic;
+    const results = await Promise.all(Array.from({ length: 5 }, () => first.gate.sendFor(q.id, { reason: "run_failed", amountAtomic })));
+    assert.equal(first.mock.outbound.length, 1, "five concurrent calls, one send");
+    assert.equal(new Set(results.map((r) => r.txHash)).size, 1);
+    await assert.rejects(first.gate.sendFor(q.id, { reason: "run_failed", amountAtomic: "1" }), /one send per sale/);
+
+    // A second sale whose broadcast fails: the send stays owed in the store, and goes out once after a restart.
+    const q2 = await first.gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+    first.mock.injectSend({ hash: "OWED".padEnd(64, "0"), from: first.payer, to: GENESIS, amountRaw: q2.depositAtomic });
+    await first.gate.detectPayments();
+    first.broadcasts.fail = true;
+    assert.equal((await first.gate.sendFor(q2.id, { reason: "run_failed", amountAtomic: q2.depositAtomic })).status, "queued");
+    assert.equal(first.gate.send(q2.id).status, "owed");
+    const second = await durableFixture({ dir, clock, mock: first.mock });
+    await Promise.all([second.gate.pushOwed(), second.gate.pushOwed(), second.gate.resume()]);
+    assert.equal(first.mock.outbound.length, 2);
+    assert.equal(first.mock.outbound[1].amountRaw, q2.depositAtomic);
+    assert.equal(second.gate.send(q2.id).status, "sent");
+    await second.gate.pushOwed();
+    assert.equal(first.mock.outbound.length, 2, "still once");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("new quotes stop before the store fills, so the payments it holds can still be settled and refunded", async () => {
+  const { STORE_QUOTE_SHARE } = await import("../src/pay/route-core.mjs");
+  const dir = await mkdtemp(join(tmpdir(), "nanusd-full-"));
+  try {
+    const { gate, mock, payer, store } = await durableFixture({ dir, maxBytes: 8000 });
+    const first = await gate.issueQuote({ tool: "sing", usdEstimate: "0.23" });
+    mock.injectSend({ hash: "FULL".padEnd(64, "0"), from: payer, to: GENESIS, amountRaw: first.depositAtomic });
+    await gate.detectPayments();
+    let issued = 1, refused = null;
+    for (let i = 0; i < 50 && !refused; i++) {
+      try { await gate.issueQuote({ tool: "sing", usdEstimate: "0.23" }); issued++; } catch (e) { refused = e; }
+    }
+    assert.equal(refused?.code, "STORE_BUSY", "refused before the limit");
+    assert.ok(issued > 2 && store.bytes() <= 8000 && store.bytes() > 8000 * STORE_QUOTE_SHARE - 1000);
+    // The paid quote still settles and its change still goes out.
+    const receipt = await gate.settle(first.id, { actualUsd: "0.10", runOk: true });
+    assert.equal(mock.outbound.length, 1);
+    assert.equal(receipt.legs.refund.ref, mock.outbound[0].hash);
+    assert.equal(gate.send(first.id).status, "sent");
+    // Through the tools, the payer reads why, and nothing is quoted.
+    const wrapped = gate.wrapRegistry(fakeRegistry(), { estimate: async () => "0.50" });
+    const busy = await wrapped.callTool({ name: "run_noodle", arguments: { graph: {} } });
+    assert.equal(busy.isError, true);
+    assert.match(busy.content[0].text, /holding as many payments as it keeps on record/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

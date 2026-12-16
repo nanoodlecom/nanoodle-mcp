@@ -24,6 +24,8 @@ import { createNearFunding } from "../src/near/funding.mjs";
 import { USDC_CONTRACTS } from "../src/near/ft.mjs";
 import { RETAIN_NEAR_QUOTE_MS } from "../src/near/quote-capacity.mjs";
 import { createFakeChain, throwawayNearKey, GAS_YOCTO, WORKED_CATALOGS, WORKED_GRAPH, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
+import { TERMS, legacyCapAtomic, settleLegacy, usdOfNano } from "../src/sale/terms.mjs";
+import { parseUsdNano } from "../src/usd.mjs";
 
 const MERCHANT = "merchant.testnet";
 const PAYER = "payer.testnet";
@@ -47,7 +49,7 @@ after(() => { globalThis.fetch = realFetch; });
 
 async function world({ limits, dust = 137, publicBase, canQuote, canFundQuote, fundRun, modelPayment, rate, authorPayouts, guardRefunds = false,
   merchantBalance = parseNearToYocto("10"), maintenance, baseUrl, usdcToken, catalogFetch = mock.fetch, now = Date.now,
-  watchPaymentHistory = false, randomInt = () => dust++,
+  watchPaymentHistory = false, randomInt = () => dust++, saleTerms, fundDebited,
   rpcForChain = chain => createNearRpc({ url: "https://rpc.fake", fetch: chain.fetch }) } = {}) {
   const out = await mkdtemp(join(tmpdir(), "near-gate-out-"));
   await mkdir(out, { recursive: true });
@@ -58,6 +60,7 @@ async function world({ limits, dust = 137, publicBase, canQuote, canFundQuote, f
   const registry = await loadTools({ dirs: [graphsDir], apiKey: "test-key", baseUrl, outDir: out, publicBase: "http://127.0.0.1:1", log: () => {} });
   const file = join(out, "near-state.json");
   const events = [];
+  const terms = { current: saleTerms };
   const make = (currentRegistry = registry) => {
     const rpc = rpcForChain(chain);
     const ledger = openNearLedger({ file, network: "testnet", merchant: MERCHANT, now, watchPaymentHistory });
@@ -71,13 +74,17 @@ async function world({ limits, dust = 137, publicBase, canQuote, canFundQuote, f
       // The first quote gets the worked example's dust (137 steps); later ones count up from there.
       limits, fetch: catalogFetch, randomInt, publicBase, canQuote, canFundQuote, fundRun, modelPayment, authorPayouts, refundFunding, maintenance,
       baseUrl, now, ...(usdcToken && { usdcEnabled: true, usdcToken }),
+      // Exact-1 worlds only; the rest keep the server's default terms.
+      ...(terms.current && { saleTerms: terms.current }), ...(fundDebited && { fundDebited }),
       usage: (event, fields) => events.push({ event, ...fields }),
     });
     const { listTools, callTool } = gate.wrapRegistry(currentRegistry);
     return { gate, ledger, rpc, refunder, listTools, callTool };
   };
   const g = make();
-  return { ...g, chain, registry, file, out, events, restart: async currentRegistry => { const n = make(currentRegistry); await n.gate.resume(); return n; } };
+  return { ...g, chain, registry, file, out, events, restart: async currentRegistry => { const n = make(currentRegistry); await n.gate.resume(); return n; },
+    /** The terms the next restart quotes on (a record keeps its own). */
+    setSaleTerms: t => { terms.current = t; } };
 }
 
 const call = (w, name, args) => w.callTool({ name, arguments: args });
@@ -193,12 +200,16 @@ test("concurrent API-funded NEAR and USDC runs must fit the same creator payout 
   assert.equal(pool.snapshot().reservedRaw, "0");
 });
 
-test("an increased model price beyond the locked quote refunds NEAR and USDC before reserving or running", async () => {
+test("an increased model price beyond the locked quote is honoured in NEAR and USDC: the wallet funds today's deposit for the run, and the charge stays within the deposit paid", async () => {
+  // Owner decision (2026-12-14): a paid quote whose bound graph is unchanged is honoured when only
+  // the catalog price moved, and the operator absorbs the rise. This used to refund in full
+  // before reserving or running, because the run was funded only up to the quote's deposit.
   for (const [asset, name, inputs] of [["near", "idea-poster", INPUTS], ["usdc", "run_noodle", { graph: WORKED_GRAPH, inputs: INPUTS }]]) {
     const usdcToken = asset === "usdc" ? USDC_CONTRACTS.testnet : undefined;
     const baseUrl = `https://repriced-${asset}.example`;
     const rate = createNearRates({ nearUsd: "3.64", xnoUsd: "0.5", xnoRequired: true });
-    const w = await world({ rate, baseUrl, usdcToken, fundRun: () => assert.fail("No run reservation is needed if the quote cannot cover it") });
+    const fundings = [];
+    const w = await world({ rate, baseUrl, usdcToken, fundRun: (terms, execute) => { fundings.push(terms); return execute(); } });
     const args = { ...inputs, _pay_with: asset };
     const quote = await call(w, name, args);
     assert.ok(!quote.isError, text(quote));
@@ -209,19 +220,21 @@ test("an increased model price beyond the locked quote refunds NEAR and USDC bef
     const costlyImage = { ...WORKED_CATALOGS.image[0], pricing: { per_image: { "1024x1024": 0.08 }, currency: "USD" } };
     const refreshed = nanoGptMock({ catalogs: { ...WORKED_CATALOGS, image: [costlyImage] } });
     await fetchCatalogs(["image"], { baseUrl, fetch: refreshed.fetch, maxAgeMs: 0 });
+    // What a quote for the same call holds today.
+    const today = (await call(w, name, args)).structuredContent.payment.depositUsd;
+    assert.ok(Number(today) > Number(payment.depositUsd), `the price rose past the deposit: ${payment.depositUsd} then, ${today} now`);
     const before = mock.runs();
     const paidArgs = { ...args, _payment_id: payment.paymentId, _payment_tx: tx, _payment_sender: PAYER };
     const result = await call(w, name, paidArgs);
-    assert.equal(result.isError, true);
-    assert.match(text(result), /estimate exceeds this quote's budget. No model work started/);
+    assert.equal(result.isError, undefined, text(result));
     const { charged, refund, outcome } = result.structuredContent.receipt;
-    assert.equal(outcome, "run_failed");
-    assert.equal(charged.amountAtomic ?? charged.yocto, "0");
-    assert.equal(refund.amountAtomic ?? refund.yocto, amount.toString());
-    assert.equal(refund.status, "sent");
-    assert.deepEqual((await call(w, name, paidArgs)).structuredContent, result.structuredContent);
-    assert.equal(w.chain.sendTxCount, 1);
-    assert.equal(mock.runs(), before);
+    assert.equal(outcome, "succeeded");
+    assert.equal(BigInt(charged.amountAtomic ?? charged.yocto) + BigInt(refund.amountAtomic ?? refund.yocto), amount, "never more than the deposit");
+    assert.equal(mock.runs(), before + 1, "the quoted graph ran");
+    assert.equal(fundings.length, 1);
+    assert.equal(Number(fundings[0].maxUsd), Number(today), "the wallet funds the run up to today's deposit for it, not the quote's");
+    assert.deepEqual((await call(w, name, paidArgs)).structuredContent, result.structuredContent, "the outcome replays");
+    assert.equal(mock.runs(), before + 1);
   }
 });
 
@@ -655,13 +668,13 @@ test("price_noodle answers with the pricing vocabulary and NEAR figures, and cre
   const r = await call(w, "price_noodle", { graph: WORKED_GRAPH, inputs: INPUTS });
   assert.ok(!r.isError);
   const { pricing, near } = r.structuredContent;
-  assert.equal(pricing.estimatedCost.usd, "0.00962");
-  assert.equal(pricing.likelyCharge.usd, "0.0115");
+  assert.equal(pricing.estimatedCost.usd, "0.00963");
+  assert.equal(pricing.likelyCharge.usd, "0.0116");
   assert.equal(pricing.deposit.usd, "0.03");
   assert.equal(pricing.safety.ok, true);
-  assert.equal(near.likelyChargeNear, "0.003172");
+  assert.equal(near.likelyChargeNear, "0.003174");
   assert.equal(near.depositNear, "0.008242");
-  assert.match(text(r), /You will most likely pay about \$0\.0115 \(0\.003172 NEAR\)/);
+  assert.match(text(r), /You will most likely pay about \$0\.0116 \(0\.003174 NEAR\)/);
   assert.equal(w.ledger.quotes().length, 0);
 
   const bad = await call(w, "price_noodle", { graph: { nodes: [{ id: "u", type: "upload", fields: {} }], links: [] } });
@@ -683,7 +696,7 @@ test("a quote carries the exact deposit with dust, the locked rate and the itemi
   assert.equal(payment.amountYocto, DEPOSIT.toString());
   assert.equal(payment.amountNear, "0.008379");
   assert.equal(payment.depositUsd, "0.03");
-  assert.equal(payment.likelyChargeNear, "0.003172");
+  assert.equal(payment.likelyChargeNear, "0.003174");
   assert.equal(payment.rate.nearUsd, "3.64");
   assert.match(payment.paymentId, /^nq_[A-Za-z0-9_-]{12}$/);
   const rec = w.ledger.getQuote(payment.paymentId);
@@ -849,8 +862,16 @@ test("a transaction older than the quote is refused and not consumed; a missing 
   assert.ok(!ok.isError, text(ok));
   assert.equal(ok.structuredContent.receipt.outcome, "succeeded");
 
+  // Resuming with only the payment id before the transfer is seen is the
+  // wallet-page flow, not a malformed call: a retryable "not seen yet" answer.
   const fresh = await call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" } });
-  await assert.rejects(call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" }, _payment_id: fresh.structuredContent.payment.paymentId }), (e) => e.mcpCode === -32602, "tx and sender are required");
+  const early = await call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" }, _payment_id: fresh.structuredContent.payment.paymentId });
+  assert.equal(early.isError, true);
+  assert.match(text(early), /has not been seen yet; nothing was charged/);
+  assert.equal(early.structuredContent.payment.status, "pending");
+  assert.equal(early.structuredContent.payment.retryable, true);
+  // Half of the direct-payment pair is still a malformed call.
+  await assert.rejects(call(w, "run_noodle", { graph: WORKED_GRAPH, inputs: { Idea: "another" }, _payment_id: fresh.structuredContent.payment.paymentId, _payment_sender: PAYER }), (e) => e.mcpCode === -32602, "tx and sender go together");
 });
 
 test("a run that fails refunds the whole deposit", async () => {
@@ -936,7 +957,8 @@ test("restart before the refund intent preserves the completed graph and media r
   w.refunder.refund = async () => { throw new Error("simulated stop before refund"); };
   const balance = w.chain.balance(PAYER);
   const runs = mock.runs();
-  await assert.rejects(pay(), /simulated stop before refund/);
+  // The error no longer escapes as a protocol error; the process then stops here.
+  assert.match(text(await pay()), /charge is recorded\. The refund of the unused deposit is being finalized/);
   const pending = w.ledger.getQuote(p.paymentId);
   assert.equal(pending.status, "running");
   assert.equal(pending.workflow.status, "succeeded");
@@ -1016,7 +1038,8 @@ test("restart before recording change still delivers the saved text and refunds 
   const { p, pay } = await quoteAndPay(w, "run_noodle", { graph: TEXT_GRAPH, inputs: INPUTS });
   w.refunder.refund = async () => { throw new Error("simulated stop before refund"); };
   const runs = mock.runs(), sends = w.chain.sendTxCount;
-  await assert.rejects(pay(), /simulated stop before refund/);
+  // The error no longer escapes as a protocol error; the process then stops here.
+  assert.match(text(await pay()), /charge is recorded\. The refund of the unused deposit is being finalized/);
   assert.ok(w.ledger.getQuote(p.paymentId).resultRef);
   const n = await w.restart();
   const r = n.gate.result(p.paymentId);
@@ -1206,4 +1229,389 @@ for (const name of ["idea-poster", "run_noodle"]) test(`maintenance preserves th
   await call(w, name, { ...inputs, _payment_id: payment.paymentId });
   assert.equal(mock.runs(), count);
   maintenance.close(); await maintenance.waitForIdle();
+});
+
+/* ---------------- exact-1 (createNearGate saleTerms; tests only until the server flag) ---------------- */
+
+const CREATOR = "nano_1qs6dkbx5336j7szmhab3i6et8qcuybx84o1er73kp88k43ct7jg3pekjaet";
+/** The worked example's image step alone: one fixed price, $0.009, which the stand-in reports exactly. */
+const IMAGE_GRAPH = { v: 1, nodes: [WORKED_GRAPH.nodes[0], WORKED_GRAPH.nodes[2]],
+  links: [{ id: "l1", from: { node: "n1", port: "text" }, to: { node: "n3", port: "prompt" } }] };
+
+test("exact-1: a fixed-price graph at actual = E is charged exactly its price + 20%; the refund is the tag plus the grid remainder (NEAR and USDC)", async () => {
+  for (const asset of ["near", "usdc"]) {
+    const usdcToken = asset === "usdc" ? USDC_CONTRACTS.testnet : undefined;
+    const rate = asset === "usdc" ? createNearRates({ nearUsd: "3.64", xnoUsd: "0.5" }) : undefined;
+    const w = await world({ saleTerms: TERMS.EXACT, usdcToken, rate, baseUrl: `https://exact-fixed-${asset}.example` });
+    const args = { graph: IMAGE_GRAPH, inputs: INPUTS, _pay_with: asset };
+    const q = await call(w, "run_noodle", args);
+    assert.ok(!q.isError, text(q));
+    const sc = q.structuredContent, pay = sc.payment;
+    const rec = w.ledger.getQuote(pay.paymentId);
+    // The record: exact-1 terms, the cap as the deposit, E, the cap and floor in the asset, the compact lines.
+    assert.equal(rec.terms, TERMS.EXACT);
+    assert.deepEqual([rec.depositUsd, rec.estimatedCostUsd], ["0.0108", "0.009"]);
+    assert.deepEqual(rec.items, [["n3", "9000000", 1]]);
+    const cap = asset === "near" ? 2967032967032967032967n : 10_800n;
+    const base = asset === "near" ? 2968n * 10n ** 18n : 10_800n;
+    const tag = asset === "near" ? 137n * 10n ** 18n : 137n;
+    // depositBaseYocto is the cap itself, not the cap on the grid: a binary that settles the record as
+    // deposit-1 (any from before exact-1) caps its charge there, so even an overrun billed at the
+    // estimate never charges more than the quote's maxChargeAtomic.
+    assert.deepEqual([rec.capYocto, rec.floorYocto, rec.depositBaseYocto], [String(cap), String(cap), String(cap)]);
+    assert.equal(rec.amountYocto, String(base + tag));
+    const pair = { usdNano: rec.rate.usdNano, atomic: rec.rate.yocto }, grid = asset === "near" ? 10n ** 18n : 1n;
+    const legacyCap = legacyCapAtomic({ paidAtomic: rec.amountYocto, baseAtomic: rec.depositBaseYocto, depositUsd: rec.depositUsd, pair, grid });
+    assert.equal(legacyCap, cap);
+    const asLegacy = settleLegacy({ paidAtomic: rec.amountYocto, capAtomic: legacyCap, estimatedCostUsd: rec.estimatedCostUsd,
+      run: { costUsd: 1, costExact: true }, pair, minRefundAtomic: asset === "near" ? null : 1n });
+    assert.equal(asLegacy.chargedAtomic, cap, "an overrun settled on deposit-1 terms is charged no more than the cap");
+    // The words and the fields.
+    const unit = asset === "near" ? "NEAR" : "USDC";
+    const shown = asset === "near" ? ["0.003105", "0.002968", "0.000137"] : ["0.010937", "0.0108", "0.000137"];
+    assert.match(text(q), new RegExp(`^PAYMENT REQUIRED \\(${asset === "near" ? "NEAR testnet" : "USDC on NEAR testnet"}\\)\\. Send exactly ${shown[0]} ${unit} to ${MERCHANT} in one transfer\\.`));
+    // The NEAR figure is the charge rounded up to six decimals, so it is "about"; USDC shows the charge itself.
+    assert.ok(text(q).includes(`This graph has fixed prices only: if it succeeds you pay exactly $0.0108 (${asset === "near" ? "about " : ""}${shown[1]} ${unit}).`), text(q));
+    const smallest = asset === "near" ? "yoctoNEAR" : "micro-USDC (0.000001 USDC)";
+    // The fee rounds down, so a dollar figure is within one unit of its charge either way (stage S3 repair 2).
+    assert.ok(text(q).includes(`Dollar amounts convert to ${unit} at the locked rate in whole ${smallest}: the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure; the most in ${unit} shown here is rounded up and the least rounded down.`), text(q));
+    assert.ok(text(q).includes(`The last ${shown[2]} ${unit} only identifies your payment and always comes back.`));
+    // S4: a run that fails after some steps ran is charged their model cost, with no fee (failed_partial).
+    assert.ok(text(q).includes("If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. If nothing ran, everything comes back."), text(q));
+    assert.ok(!text(q).includes("If the run fails, everything you sent comes back."));
+    assert.equal(sc.price.onFailure, "model cost of finished steps, no fee");
+    if (asset === "near") assert.match(text(q), /Rate locked at \$3\.64 per NEAR until \d\d:\d\d UTC\./);
+    assert.equal(sc.terms, TERMS.EXACT);
+    assert.deepEqual([sc.price.minUsd, sc.price.maxUsd, sc.price.estimatedCost.usd], ["0.0108", "0.0108", "0.009"]);
+    assert.deepEqual(sc.price.serviceFee, { rate: "0.2", appliesTo: "actual model cost" });
+    assert.deepEqual([sc.pricing.deposit.usd, sc.pricing.likelyCharge.usd, sc.pricing.likelyChargeUsd], ["0.0108", "0.0108", "0.0108"]);
+    if (asset === "near") {
+      assert.deepEqual([pay.likelyChargeNear, pay.tagNear, pay.maxChargeNear, pay.minChargeNear], ["0.002968", "0.000137", "0.002968", "0.002967"]);
+    } else {
+      assert.deepEqual([pay.tagUsdc, pay.maxChargeUsdc, pay.minChargeUsdc], ["0.000137", "0.0108", "0.0108"]);
+    }
+    // Pay and run.
+    const amount = base + tag;
+    const tx = usdcToken ? w.chain.ftTransfer(usdcToken, PAYER, MERCHANT, amount) : w.chain.transfer(PAYER, MERCHANT, amount);
+    const paidArgs = { ...args, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER };
+    const result = await call(w, "run_noodle", paidArgs);
+    assert.equal(result.isError, undefined, text(result));
+    const { charged, refund, outcome } = result.structuredContent.receipt;
+    assert.equal(outcome, "succeeded");
+    assert.equal(BigInt(charged.amountAtomic ?? charged.yocto), cap, "charged exactly the price + 20%");
+    assert.equal(BigInt(refund.amountAtomic ?? refund.yocto), tag + (base - cap), "the tag and the grid remainder come back");
+    const s = w.ledger.getQuote(pay.paymentId).settlement;
+    assert.deepEqual([s.terms, s.billedAs, s.meteredUsd, s.capped], [TERMS.EXACT, "metered", "0.009", false]);
+    assert.deepEqual(s.nodes, [["n3", "9000000", "r"]]);
+    assert.deepEqual((await call(w, "run_noodle", paidArgs)).structuredContent, result.structuredContent, "the outcome replays");
+  }
+});
+
+test("exact-1: a deposit-1 quote created before the switch still settles on deposit-1 terms; new quotes are exact-1", async () => {
+  const w = await world({ baseUrl: "https://exact-switch.example" });
+  const { p, tx } = await quoteAndPay(w, "idea-poster", INPUTS);
+  assert.equal(BigInt(p.amountYocto), DEPOSIT);
+  assert.equal(w.ledger.getQuote(p.paymentId).terms, undefined, "a deposit-1 record names no terms");
+  w.setSaleTerms(TERMS.EXACT);
+  const restarted = await w.restart();
+  const result = await call(restarted, "idea-poster", { ...INPUTS, _payment_id: p.paymentId, _payment_tx: tx, _payment_sender: PAYER });
+  const { charged, refund, outcome } = result.structuredContent.receipt;
+  assert.equal(outcome, "succeeded");
+  assert.deepEqual([BigInt(charged.yocto), BigInt(refund.yocto)], [CHARGED, REFUND], "the worked example's deposit-1 settlement");
+  const s = restarted.ledger.getQuote(p.paymentId).settlement;
+  assert.equal(s.terms, undefined);
+  assert.notEqual(s.billedAs, "metered");
+  const next = await call(restarted, "idea-poster", INPUTS);
+  assert.equal(next.structuredContent.terms, TERMS.EXACT);
+  assert.equal(restarted.ledger.getQuote(next.structuredContent.payment.paymentId).terms, TERMS.EXACT);
+});
+
+test("exact-1: the wallet budget with a creator covers E, and the creator is paid the fee collected", async () => {
+  const rate = createNearRates({ nearUsd: "3.64", xnoUsd: "0.5", xnoRequired: true });
+  const budgets = [], payouts = [];
+  const w = await world({ saleTerms: TERMS.EXACT, rate, baseUrl: "https://exact-creator.example",
+    fundRun: (budget, execute) => { budgets.push(budget); return execute(); },
+    authorPayouts: { enqueue: (payout) => payouts.push(payout), tick: async () => {} } });
+  const { p, pay } = await quoteAndPay(w, "run_noodle", { graph: { ...WORKED_GRAPH, x402: { author: CREATOR } }, inputs: INPUTS });
+  const result = await pay();
+  assert.equal(result.structuredContent.receipt.outcome, "succeeded", text(result));
+  const q = w.ledger.getQuote(p.paymentId);
+  assert.equal(budgets.length, 1);
+  assert.ok(parseUsdNano(budgets[0].maxUsd) >= parseUsdNano(q.estimatedCostUsd), `budget ${budgets[0].maxUsd} covers E ${q.estimatedCostUsd}`);
+  const { maxUsd } = nearRunFundingBudget(q, { providerUsesWallet: true });
+  assert.equal(maxUsd, budgets[0].maxUsd);
+  // The stand-in reports $0.00041 + $0.009: the run is charged that + 20%, and the creator gets the 20%.
+  assert.equal(q.settlement.meteredUsd, "0.00941");
+  assert.equal(BigInt(q.settlement.feeYocto), BigInt(q.settlement.costYocto) / 5n);
+  assert.equal(payouts.length, 1);
+  assert.ok(BigInt(payouts[0].amountRaw) > 0n);
+});
+
+test("exact-1, api_key: the spend meter stops new calls once the reported cost reaches the cap; the second call is never sent", async () => {
+  const graph = { v: 1, nodes: [
+    WORKED_GRAPH.nodes[0],
+    { id: "n2", type: "llm", fields: { model: "z-ai/glm-5.3-flash", system: "One word.", maxTokens: 1 } },
+    { id: "n4", type: "llm", fields: { model: "z-ai/glm-5.3-flash", system: "One word.", maxTokens: 1 } },
+  ], links: [
+    { id: "l1", from: { node: "n1", port: "text" }, to: { node: "n2", port: "prompt" } },
+    { id: "l2", from: { node: "n2", port: "text" }, to: { node: "n4", port: "prompt" } },
+  ] };
+  const w = await world({ saleTerms: TERMS.EXACT, modelPayment: "api_key", baseUrl: "https://exact-meter.example" });
+  const q = await call(w, "run_noodle", { graph, inputs: INPUTS });
+  assert.ok(!q.isError, text(q));
+  // The premise: the stand-in's first reported cost ($0.00041) is already past this quote's cap.
+  assert.ok(parseUsdNano(q.structuredContent.price.maxUsd) <= 410_000n, q.structuredContent.price.maxUsd);
+  const pay = q.structuredContent.payment;
+  const tx = w.chain.transfer(PAYER, MERCHANT, BigInt(pay.amountYocto));
+  const before = mock.runs();
+  const result = await call(w, "run_noodle", { graph, inputs: INPUTS, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER });
+  assert.equal(mock.runs(), before + 1, "the call after the limit was not sent");
+  const { outcome, refund, charged } = result.structuredContent.receipt;
+  // S4 settles it failed_partial: the first step's reported model cost, capped at the most this
+  // quote allows, with no fee; its output is delivered; the reply says the quote's limit stopped it.
+  assert.equal(outcome, "failed_partial", text(result));
+  const rec = w.ledger.getQuote(pay.paymentId);
+  assert.deepEqual([rec.status, rec.settlement.kind, rec.settlement.feeYocto, rec.settlement.capped], ["failed", "failed_partial", "0", true]);
+  assert.equal(BigInt(charged.yocto), BigInt(rec.capYocto), "charged at most the cap");
+  assert.equal(BigInt(refund.yocto), BigInt(pay.amountYocto) - BigInt(rec.capYocto));
+  assert.deepEqual(rec.settlement.limitHit, { nodeId: "n4" });
+  assert.deepEqual(rec.settlement.nodes, [["n2", "410000", "r"], ["n4", "0", "s", "SPEND_LIMIT_REACHED"]]);
+  assert.match(text(result), new RegExp(`^We stopped this run before step n4 \\(llm\\) because its model costs reached this quote's limit of \\$${rec.depositUsd.replace(".", "\\.")}\\. Our estimate was too low; that is on us\\.`));
+  // Both steps are unnamed LLMs, so the output names its step.
+  assert.ok(text(result).includes(`partial: LLM (step n2): ${mock.REPLY}`), "the finished step's output is delivered");
+});
+
+test("exact-1: PRICE_ROSE refunds in full before any model work", async () => {
+  const baseUrl = "https://exact-rose.example";
+  const w = await world({ saleTerms: TERMS.EXACT, baseUrl });
+  const args = { graph: WORKED_GRAPH, inputs: INPUTS };
+  const { p, pay } = await quoteAndPay(w, "run_noodle", args);
+  const costlyImage = { ...WORKED_CATALOGS.image[0], pricing: { per_image: { "1024x1024": 0.08 }, currency: "USD" } };
+  await fetchCatalogs(["image"], { baseUrl, fetch: nanoGptMock({ catalogs: { ...WORKED_CATALOGS, image: [costlyImage] } }).fetch, maxAgeMs: 0 });
+  const before = mock.runs();
+  const result = await pay();
+  assert.equal(mock.runs(), before, "no model ran");
+  const { outcome, refund, charged } = result.structuredContent.receipt;
+  assert.equal(outcome, "run_failed");
+  assert.deepEqual([charged.yocto, refund.yocto, refund.status], ["0", p.amountYocto, "sent"]);
+  assert.match(text(result), /Prices rose since your quote, so nothing ran and everything you sent is being returned\. Ask for a new quote\./);
+  assert.equal(w.ledger.getQuote(p.paymentId).notStarted, true);
+});
+
+test("exact-1 quotes refuse a graph with nothing to sell, a cap above the limit, and a caller's static timeoutMs or onError", async () => {
+  const w = await world({ saleTerms: TERMS.EXACT, baseUrl: "https://exact-refusals.example", limits: { maxDepositUsd: 0.01 } });
+  const tooDear = await call(w, "run_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS });
+  assert.equal(tooDear.isError, true);
+  assert.match(text(tooDear), /\$0\.0108 with the 20% service fee, is above this server's limit of \$0\.01/);
+  const free = await call(w, "run_noodle", { graph: { v: 1, nodes: [WORKED_GRAPH.nodes[0]], links: [] }, inputs: INPUTS });
+  assert.equal(free.isError, true);
+  assert.match(text(free), /nothing to pay for/);
+  const timed = structuredClone(IMAGE_GRAPH);
+  timed.nodes[1].fields.timeoutMs = 20000;
+  assert.match(text(await call(w, "run_noodle", { graph: timed, inputs: INPUTS })), /fields\.timeoutMs sets a deadline of its own/);
+  // The same graph on the deposit-1 default is quoted as before.
+  const legacy = await world({ baseUrl: "https://exact-refusals-legacy.example" });
+  assert.ok(!(await call(legacy, "run_noodle", { graph: timed, inputs: INPUTS })).isError);
+});
+
+test("exact-1 price_noodle: the two numbers first, and the deposit fields as the most you can be charged", async () => {
+  const w = await world({ saleTerms: TERMS.EXACT, baseUrl: "https://exact-price.example" });
+  const r = await call(w, "price_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS });
+  assert.ok(!r.isError, text(r));
+  const sc = r.structuredContent;
+  assert.match(r.content[0].text, /^This server sells on exact terms: .* never more than \$0\.0108 \(about 0\.002968 NEAR before the quote's tag\): the most these models can cost for this graph, \$0\.009, plus 20%\./);
+  assert.deepEqual([sc.terms, sc.price.minUsd, sc.price.maxUsd, sc.pricing.deposit.usd, sc.pricing.likelyCharge.usd], [TERMS.EXACT, "0.0108", "0.0108", "0.0108", "0.0108"]);
+  // operational-check previewDeposit: the base is the USD deposit at the rate, stepped up.
+  assert.equal(parseNearToYocto(sc.near.depositNear), ((parseNearToYocto("0.0108") * 10n ** 9n / 3_640_000_000n + 10n ** 18n - 1n) / 10n ** 18n) * 10n ** 18n + 0n * GAS_YOCTO);
+  assert.deepEqual([sc.near.depositNear, sc.near.likelyChargeNear], ["0.002968", "0.002968"]);
+  // None of the deposit-1 money sentences: they describe other terms.
+  const words = text(r);
+  for (const deposit1 of [/You will send a deposit/, /holds twice the likely charge/, /headroom/, /Likely charge:/, /Refund: the deposit/, /do not apply here/, /You will most likely pay/]) {
+    assert.doesNotMatch(words, deposit1);
+  }
+  assert.match(words, /\nPriced steps \(the most each can cost; fixed prices\):\n- .*: \$0\.009 — /);
+  assert.match(words, /\nTotal: \$0\.009; with the 20% service fee, at most \$0\.0108\.\nRate: 1 NEAR = \$3\.64 /);
+  assert.equal(sc.pricing.summary, r.content[0].text.split("\n")[0]);
+  assert.match(sc.pricing.summary, /^This server sells on exact terms: .* This graph has fixed prices only: if it succeeds you pay exactly \$0\.0108\.$/);
+  assert.deepEqual([sc.pricing.deposit.headroom, sc.pricing.deposit.why, sc.pricing.refund.likelyUsd],
+    ["1", "the most you can be charged: the most these models can cost, plus 20%", "0"]);
+  // The paid intake and the cap limit, as the quote applies them.
+  const timed = structuredClone(IMAGE_GRAPH);
+  timed.nodes[1].fields.onError = "skip";
+  const refused = await call(w, "price_noodle", { graph: timed, inputs: INPUTS });
+  assert.equal(refused.structuredContent.pricing.safety.ok, false);
+  assert.ok(refused.structuredContent.pricing.safety.refusals.some((x) => /fields\.onError/.test(x.message)));
+  // The deposit-1 default answers as before (no exact fields).
+  const legacy = await world({ baseUrl: "https://exact-price-legacy.example" });
+  const l = await call(legacy, "price_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS });
+  assert.equal(l.structuredContent.terms, undefined);
+  assert.equal(l.structuredContent.price, undefined);
+});
+
+test("exact-1 with a swap margin: the quote names the rate its NEAR amounts use, and they reconcile with it", async () => {
+  const rate = createNearRates({ nearUsd: "3.64", spreadBps: 500 });
+  const w = await world({ saleTerms: TERMS.EXACT, rate, baseUrl: "https://exact-margin.example" });
+  const q = await call(w, "run_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS });
+  assert.ok(!q.isError, text(q));
+  assert.match(text(q), /\nRate locked at \$3\.64 per NEAR until \d\d:\d\d UTC; swap margin 5%: NEAR amounts use 1 NEAR = \$3\.466666667\.\n/);
+  // $0.0108 at the margin's rate, rounded up to the grid shown: 0.0108 / 3.466666667 = 0.0031153...
+  const pay = q.structuredContent.payment;
+  assert.equal(pay.maxChargeNear, "0.003116");
+  assert.ok(text(q).includes("if it succeeds you pay exactly $0.0108 (about 0.003116 NEAR)."), text(q));
+  const rec = w.ledger.getQuote(pay.paymentId);
+  assert.equal(BigInt(rec.capYocto), (10_800_000n * BigInt(rec.rate.yocto) + 3_640_000_000n - 1n) / 3_640_000_000n);
+  assert.equal(rec.rate.yocto, String(10n ** 24n * 10500n / 10000n));
+  // Without a margin the line says only the rate.
+  const plain = await world({ saleTerms: TERMS.EXACT, baseUrl: "https://exact-margin-none.example" });
+  assert.doesNotMatch(text(await call(plain, "run_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS })), /swap margin/);
+});
+
+test("exact-1: an odd record never stops the server; resume and sweep pass it, and a paid call on one comes back in full without running", async () => {
+  const w = await world({ saleTerms: TERMS.EXACT, baseUrl: "https://exact-odd.example" });
+  const odd = [];
+  for (const idea of ["one", "two", "three", "four"]) {
+    const q = await call(w, "run_noodle", { graph: IMAGE_GRAPH, inputs: { Idea: idea } });
+    assert.ok(!q.isError, text(q));
+    odd.push(q.structuredContent.payment);
+  }
+  // The last one is paid on the chain before its record is damaged.
+  const paid = odd[3], args = { graph: IMAGE_GRAPH, inputs: { Idea: "four" } };
+  const tx = w.chain.transfer(PAYER, MERCHANT, BigInt(paid.amountYocto));
+  const state = JSON.parse(await readFile(w.file, "utf8"));
+  delete state.quotes[odd[0].paymentId].estimatedCostUsd;
+  delete state.quotes[odd[1].paymentId].depositUsd;
+  delete state.quotes[odd[2].paymentId].capYocto;
+  delete state.quotes[odd[2].paymentId].rate;
+  for (const k of ["items", "depositUsd", "estimatedCostUsd", "capYocto"]) delete state.quotes[paid.paymentId][k];
+  await writeFile(w.file, JSON.stringify(state));
+  const restarted = await w.restart();
+  await restarted.gate.sweep();
+  const runs = mock.runs();
+  const result = await call(restarted, "run_noodle", { ...args, _payment_id: paid.paymentId, _payment_tx: tx, _payment_sender: PAYER });
+  assert.equal(mock.runs(), runs, "nothing ran");
+  assert.match(text(result), /The run did not start, so no model work was done\. The full deposit is being returned\./);
+  assert.match(text(result), /This quote's stored terms could not be read, so it was not run\./);
+  const { outcome, refund, charged } = result.structuredContent.receipt;
+  assert.deepEqual([outcome, charged.yocto, refund.yocto, refund.status], ["run_failed", "0", paid.amountYocto, "sent"]);
+  assert.equal(restarted.ledger.getQuote(paid.paymentId).notStarted, true);
+  // A second restart and sweep pass the other odd records too.
+  await (await w.restart()).gate.sweep();
+});
+
+test("exact-1 settled by a binary from before exact-1 (deposit-1 shape): the replay names its model cost, never undefined", async () => {
+  // A rollback binary keeps the record's terms but writes its own settlement: no meteredUsd, no nodes.
+  for (const asset of ["near", "usdc"]) {
+    const usdcToken = asset === "usdc" ? USDC_CONTRACTS.testnet : undefined;
+    const rate = asset === "usdc" ? createNearRates({ nearUsd: "3.64", xnoUsd: "0.5" }) : undefined;
+    const w = await world({ saleTerms: TERMS.EXACT, usdcToken, rate, baseUrl: `https://exact-rolled-back-${asset}.example` });
+    const args = { graph: WORKED_GRAPH, inputs: INPUTS, _pay_with: asset };
+    const q = await call(w, "run_noodle", args);
+    assert.ok(!q.isError, text(q));
+    const pay = q.structuredContent.payment;
+    const amount = BigInt(pay.amountAtomic ?? pay.amountYocto);
+    const tx = usdcToken ? w.chain.ftTransfer(usdcToken, PAYER, MERCHANT, amount) : w.chain.transfer(PAYER, MERCHANT, amount);
+    const paidArgs = { ...args, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER };
+    assert.equal((await call(w, "run_noodle", paidArgs)).structuredContent.receipt.outcome, "succeeded");
+    // The settlement the pre-S3 binary writes for this record: settleLegacy at its depositBaseYocto.
+    const state = JSON.parse(await readFile(w.file, "utf8"));
+    const rec = state.quotes[pay.paymentId];
+    assert.equal(rec.terms, TERMS.EXACT);
+    const pair = { usdNano: rec.rate.usdNano, atomic: rec.rate.yocto }, grid = asset === "near" ? 10n ** 18n : 1n;
+    const capAtomic = legacyCapAtomic({ paidAtomic: rec.paidYocto, baseAtomic: rec.depositBaseYocto, depositUsd: rec.depositUsd, pair, grid });
+    const s = settleLegacy({ paidAtomic: rec.paidYocto, capAtomic, estimatedCostUsd: rec.estimatedCostUsd, run: { costUsd: 0.00941, costExact: true }, pair,
+      minRefundAtomic: asset === "near" ? null : 1n });
+    rec.settlement = { costUsd: s.costUsd, exact: s.exact, modelPayment: rec.settlement.modelPayment, billedAs: s.billedAs, reportedUsd: s.reportedUsd,
+      costYocto: String(s.costAtomic), feeYocto: String(s.feeAtomic), chargedYocto: String(s.chargedAtomic), refundYocto: String(s.refundAtomic),
+      foldedYocto: String(s.foldedAtomic) };
+    await writeFile(w.file, JSON.stringify(state));
+    const replayed = await call(await w.restart(), "run_noodle", paidArgs);
+    const t = text(replayed);
+    assert.doesNotMatch(t, /undefined|NaN/);
+    assert.match(t, /model cost \$0\.00941 \+ 20% service fee/);
+    assert.equal(replayed.structuredContent.receipt.actualCost.exact, true);
+  }
+});
+
+test("exact-1: a paid record whose stored rate is gone comes back in full with a receipt, not a TypeError", async () => {
+  const w = await world({ saleTerms: TERMS.EXACT, baseUrl: "https://exact-norate.example" });
+  const args = { graph: IMAGE_GRAPH, inputs: { Idea: "odd" } };
+  const q = await call(w, "run_noodle", args);
+  assert.ok(!q.isError, text(q));
+  const pay = q.structuredContent.payment;
+  const state = JSON.parse(await readFile(w.file, "utf8"));
+  const { capYocto, rate, ...kept } = state.quotes[pay.paymentId];
+  assert.ok(capYocto && rate, "the record had both");
+  state.quotes[pay.paymentId] = kept;
+  await writeFile(w.file, JSON.stringify(state));
+  const restarted = await w.restart();
+  const tx = w.chain.transfer(PAYER, MERCHANT, BigInt(pay.amountYocto));
+  const paidArgs = { ...args, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER };
+  const runs = mock.runs();
+  const result = await call(restarted, "run_noodle", paidArgs);
+  assert.equal(mock.runs(), runs, "nothing ran");
+  const t = text(result);
+  assert.match(t, /This quote's stored terms could not be read, so it was not run\./);
+  assert.match(t, /This quote's stored rate could not be read, so this receipt has no dollar figures\./);
+  assert.doesNotMatch(t, /undefined|NaN|\$null/);
+  const receipt = result.structuredContent.receipt;
+  assert.deepEqual([receipt.outcome, receipt.charged.yocto, receipt.refund.yocto, receipt.refund.status, receipt.rate],
+    ["run_failed", "0", pay.amountYocto, "sent", null]);
+  assert.equal(receipt.refund.usd, null, "no dollar figure without a rate");
+  assert.equal(text(await call(restarted, "run_noodle", paidArgs)), t, "the receipt replays");
+});
+
+test("exact-1: a step the provider priced nowhere is charged its line, and the receipt says so (NEAR and USDC)", async () => {
+  const graph = structuredClone(WORKED_GRAPH);
+  graph.nodes[1].name = "Prompt writer";
+  graph.nodes[1].fields.system = `NOCOST ${graph.nodes[1].fields.system}`;
+  for (const asset of ["near", "usdc"]) {
+    const usdcToken = asset === "usdc" ? USDC_CONTRACTS.testnet : undefined;
+    const rate = asset === "usdc" ? createNearRates({ nearUsd: "3.64", xnoUsd: "0.5" }) : undefined;
+    const w = await world({ saleTerms: TERMS.EXACT, usdcToken, rate, baseUrl: `https://exact-bound-${asset}.example` });
+    const args = { graph, inputs: INPUTS, _pay_with: asset };
+    const q = await call(w, "run_noodle", args);
+    assert.ok(!q.isError, text(q));
+    const pay = q.structuredContent.payment;
+    const amount = BigInt(pay.amountAtomic ?? pay.amountYocto);
+    const tx = usdcToken ? w.chain.ftTransfer(usdcToken, PAYER, MERCHANT, amount) : w.chain.transfer(PAYER, MERCHANT, amount);
+    const paidArgs = { ...args, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER };
+    const result = await call(w, "run_noodle", paidArgs);
+    assert.equal(result.isError, undefined, text(result));
+    const s = w.ledger.getQuote(pay.paymentId).settlement;
+    assert.equal(s.nodes.length, 2);
+    assert.deepEqual(s.nodes.map((n) => [n[0], n[2]]), [["n2", "b"], ["n3", "r"]]);
+    assert.equal(s.exact, false, "a step charged its line is not the provider's figure");
+    const lineUsd = usdOfNano(BigInt(s.nodes[0][1]));
+    const { actualCost } = result.structuredContent.receipt;
+    assert.equal(actualCost.exact, false);
+    assert.equal(actualCost.bound.length, 1);
+    assert.deepEqual(actualCost.bound[0], { nodeId: "n2", name: "Prompt writer", usd: lineUsd });
+    const t = text(result);
+    assert.doesNotMatch(t, /Actual model cost/);
+    assert.ok(t.includes(`The provider reported no price for "Prompt writer" (step n2), so it is charged at the most it can cost, $${lineUsd}.`), t);
+    // The model payment is what the provider reported, a lower bound: one step reported nothing.
+    assert.match(t, /Leg 2, model payment to NanoGPT: at least \$0\.009 \([^)]*; a lower bound, as some calls reported no price\)\./);
+    const leg = result.structuredContent.receipt.legs.find((l) => l.leg === "model payment");
+    assert.deepEqual([leg.usd, leg.lowerBound], ["0.009", true]);
+    assert.equal(text(await call(w, "run_noodle", paidArgs)), t, "the receipt replays");
+  }
+});
+
+test("exact-1 quote words: the least and the fixed price in dollars are what is charged, never more (USDC)", async () => {
+  // E = F = $0.000001 (one micro-USDC): 1.2 x E is $0.0000012, but the fee rounds down to whole micro-USDC.
+  const micro = { ...WORKED_CATALOGS.image[0], pricing: { per_image: { "1024x1024": 0.000001 }, currency: "USD" } };
+  const baseUrl = "https://exact-micro.example";
+  const catalogFetch = nanoGptMock({ catalogs: { ...WORKED_CATALOGS, image: [micro] } }).fetch;
+  await fetchCatalogs(["image"], { baseUrl, fetch: catalogFetch, maxAgeMs: 0 });
+  const w = await world({ saleTerms: TERMS.EXACT, usdcToken: USDC_CONTRACTS.testnet, rate: createNearRates({ nearUsd: "3.64", xnoUsd: "0.5" }), baseUrl, catalogFetch });
+  const q = await call(w, "run_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS, _pay_with: "usdc" });
+  assert.ok(!q.isError, text(q));
+  assert.equal(q.structuredContent.payment.maxChargeUsdc, "0.000001");
+  assert.ok(text(q).includes("This graph has fixed prices only: if it succeeds you pay exactly $0.000001 (0.000001 USDC)."), text(q));
+  assert.equal(q.structuredContent.price.minUsd, "0.000001");
+  assert.ok(text(q).includes("the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure"), text(q));
+  const p = await call(w, "price_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS, _pay_with: "usdc" });
+  assert.ok(!p.isError, text(p));
+  assert.match(p.structuredContent.pricing.summary, /if it succeeds you pay exactly \$0\.000001\.$/);
+  assert.equal(p.structuredContent.price.minUsd, "0.000001");
 });

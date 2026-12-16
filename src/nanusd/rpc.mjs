@@ -24,6 +24,9 @@ export function createHttpTransport(rpcUrl) {
   };
 }
 
+/** Receivable transfers asked for at once. */
+export const RECEIVABLE_COUNT = 1000;
+
 export function createNanusdRpc({ rpcUrl, transport } = {}) {
   const send = transport || createHttpTransport(rpcUrl || "http://127.0.0.1:9999");
   const call = async (action, params = {}) => {
@@ -35,10 +38,20 @@ export function createNanusdRpc({ rpcUrl, transport } = {}) {
     call,
     /** Confirmed + receivable balances for an account, in raw strings. */
     accountBalance: (account) => call("account_balance", { account }),
-    /** Recent blocks for an account, newest first (head block in each entry). */
-    accountHistory: (account, count = 25) => call("account_history", { account, count: String(count) }),
-    /** Receivable (not yet received) source blocks for an account. */
-    receivable: (account) => call("receivable", { account }),
+    /**
+     * Recent blocks for an account, newest first (head block in each entry).
+     * `raw` asks for each block's own fields too: a receive's `link` is the
+     * hash of the send it pocketed, the same reference the receivable list gives.
+     */
+    accountHistory: (account, count = 25, { raw = false } = {}) => call("account_history", { account, count: String(count), ...(raw ? { raw: "true" } : {}) }),
+    /**
+     * Receivable (not yet received) source blocks for an account, as
+     * { blocks: { <send hash>: { amount, source } } }: without `source` a node
+     * answers with a bare list of hashes, and with nothing receivable it may
+     * answer `"blocks": ""`. Confirmed sends only; at most RECEIVABLE_COUNT,
+     * the rest on a later call, once these are received.
+     */
+    receivable: (account) => call("receivable", { account, count: String(RECEIVABLE_COUNT), source: "true", include_only_confirmed: "true" }),
     blockInfo: (hash) => call("block_info", { json_block: "true", hash }),
     version: () => call("version"),
   };
@@ -50,7 +63,7 @@ export function createNanusdRpc({ rpcUrl, transport } = {}) {
  * A "send" here models a payer's state block already confirmed/cemented on
  * the NanUSD chain: { hash, from, to, amountRaw, timestamp }.
  */
-export function createMockNanusdNode({ hashBlock } = {}) {
+export function createMockNanusdNode({ hashBlock, now = Date.now } = {}) {
   const sends = [];
   const received = new Set(); // hashes the merchant account has published receives for
   const outbound = [];        // sends the gate itself broadcast (change/refunds)
@@ -82,7 +95,7 @@ export function createMockNanusdNode({ hashBlock } = {}) {
         } else if (payload.subtype === "send") {
           const amount = balanceOf(block.account) - BigInt(block.balance);
           if (amount <= 0n) return { error: "invalid block balance" };
-          outbound.push({ hash, from: block.account, to: block.link_as_account || nanusdAddressFromPublicKey(block.link), amountRaw: amount.toString(), timestamp: Math.floor(Date.now() / 1000) });
+          outbound.push({ hash, from: block.account, to: block.link_as_account || nanusdAddressFromPublicKey(block.link), amountRaw: amount.toString(), timestamp: Math.floor(now() / 1000) });
         } else return { error: `mock node: unsupported process subtype ${payload.subtype}` };
         frontiers.set(block.account, hash);
         return { hash };
@@ -104,6 +117,17 @@ export function createMockNanusdNode({ hashBlock } = {}) {
           amount: s.amountRaw, hash: s.hash, timestamp: String(s.timestamp || 0),
         })) };
       }
+      case "block_info": {
+        // A send block as the node reports it: its account, amount, destination,
+        // whether it is confirmed and when this node first saw it (seconds).
+        const s = sends.find((x) => x.hash === payload.hash) || outbound.find((x) => x.hash === payload.hash);
+        if (!s) return { error: "Block not found" };
+        return {
+          block_account: s.from, amount: String(s.amountRaw), balance: "0", height: "1",
+          local_timestamp: String(s.timestamp || 0), confirmed: s.confirmed === false ? "false" : "true", subtype: "send",
+          contents: { type: "state", account: s.from, link_as_account: s.to },
+        };
+      }
       case "receivable": {
         const blocks = {};
         for (const s of sends) if (s.to === payload.account && !received.has(s.hash)) {
@@ -119,9 +143,11 @@ export function createMockNanusdNode({ hashBlock } = {}) {
     transport,
     outbound,
     /** Test helper: a payer's confirmed send lands on the chain. */
-    injectSend(send) { sends.push({ timestamp: Math.floor(Date.now() / 1000), ...send }); },
+    injectSend(send) { sends.push({ timestamp: Math.floor(now() / 1000), ...send }); },
     markReceived(hash) { received.add(hash); },
     /** The gate's own broadcasts land here via gate's sendRaw callback. */
     recordOutbound(send) { outbound.push(send); },
+    /** Test helper: whether the node shows a payer's send as confirmed (block_info). */
+    setConfirmed(hash, confirmed) { for (const s of sends) if (s.hash === hash) s.confirmed = confirmed; },
   };
 }

@@ -1,6 +1,7 @@
-// Itemized pricing for custom workflows: the per-node lines must add up to the
-// engine's own estimateGraphCost for the same graph and catalog, and the
-// deposit must use the same expression as the Nano rail.
+// Itemized pricing for custom workflows: each per-node line is an upper bound
+// at least as high as the engine's own estimateGraphCost for the same pricing
+// copy (equal where the engine already prices the shape at the tier the run
+// sends), and the deposit uses the same formula as the Nano rail.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { estimateGraphCost, Workflow } from "nanoodle";
@@ -113,7 +114,8 @@ const WORKED_CATALOGS = {
 
 // Entries copied from NanoGPT's public catalog endpoints (/api/v1/models?detailed=true,
 // /image-models, /video-models, /audio-models, /3d-models), trimmed to the fields the
-// estimator reads. Prices are a snapshot; the tests only need realistic shapes.
+// estimator and the run read (the video parameters decide what the run sends). Prices
+// are a snapshot; the tests only need realistic shapes.
 const CATALOGS = {
   chat: [
     { id: "z-ai/glm-5.3-flash", pricing: { prompt: 0.1, completion: 0.3, currency: "USD", unit: "per_million_tokens" } },
@@ -126,8 +128,10 @@ const CATALOGS = {
     { id: "blackforestlabs/flux-3/klein/edit-image", pricing: { per_image: { "768x768": 0.008, "1024x1024": 0.009, "1536x1536": 0.011, "2048x2048": 0.014, "4096x4096": 0.036 }, currency: "USD" }, supported_parameters: { max_output_images: 4 } },
   ],
   video: [
-    { id: "bytedance/seedance-2.5-spicy", pricing: { currency: "USD", variant: "spicy", per_second_by_resolution: { "480p": 0.18, "720p": 0.36, "1080p": 0.9, "4k": 1.8 }, default_duration: 5, min_duration: 4, max_duration: 15, default_resolution: "720p" } },
-    { id: "kling-v26-pro", pricing: { currency: "USD", per_duration: { 5: 0.35, 10: 0.7 }, unit: "per_video", audio_multiplier: 2 } },
+    { id: "bytedance/seedance-2.5-spicy", pricing: { currency: "USD", variant: "spicy", per_second_by_resolution: { "480p": 0.18, "720p": 0.36, "1080p": 0.9, "4k": 1.8 }, default_duration: 5, min_duration: 4, max_duration: 15, default_resolution: "720p" },
+      supported_parameters: { parameters: { resolution: { type: "select", default: "720p" }, duration: { type: "select", default: "5" }, generate_audio: { type: "switch", default: true } } } },
+    { id: "kling-v26-pro", pricing: { currency: "USD", per_duration: { 5: 0.35, 10: 0.7 }, unit: "per_video", audio_multiplier: 2 },
+      supported_parameters: { parameters: { duration: { type: "select", default: "5" }, sound: { type: "switch", default: true } }, defaults: { duration: "5", sound: true } } },
   ],
   audio: [
     { id: "elevenlabs/eleven-v4", pricing: { per_thousand_chars: 0.136, currency: "USD" } },
@@ -145,19 +149,22 @@ const CATALOGS = {
  * The pricing copy as docs/near-payments.md describes it, rebuilt independently
  * here (small graphs only: bounds become real strings): inputs applied, an llm
  * without maxTokens gets DEFAULT_CHAT_OUTPUT_TOKENS, and every wired text field
- * holds its longest possible value (text value; join = a + b + sep; llm output
- * = maxTokens x 4 chars; decide output = 256 chars). decide adds its wired text
- * to the question; tts/music prompts are capped at the model's max_chars.
+ * holds its longest possible value in UTF-8 bytes (text value; join = a + b + sep;
+ * llm output = maxTokens x 4 bytes; decide output = 256 bytes). Chat input is one
+ * token per byte, so the engine (4 characters per token) is handed 4 characters
+ * per byte. decide adds its wired text to the question; tts/music prompts are
+ * capped at the model's max_chars.
  */
 function documentedCopy(wf, inputs, catalogs) {
   const g = applyInputs(wf, inputs);
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
   for (const n of g.nodes) if (n.type === "llm" && !(Number(n.fields.maxTokens) > 0)) n.fields.maxTokens = DEFAULT_CHAT_OUTPUT_TOKENS;
   const into = (id, port) => g.links.filter((l) => l.to.node === id && l.to.port === port);
+  const bytes = (v) => Buffer.byteLength(String(v ?? ""));
   const out = (id) => {
     const n = byId.get(id), f = n.fields || {};
-    if (n.type === "text") return String(f.text ?? "").length;
-    if (n.type === "join") return wired(id, "a") + wired(id, "b") + String(f.sep ?? " ").length;
+    if (n.type === "text") return bytes(f.text);
+    if (n.type === "join") return wired(id, "a") + wired(id, "b") + bytes(f.sep ?? " ");
     if (n.type === "llm") return Number(f.maxTokens) * 4;
     if (n.type === "decide") return 256;
     return 0;
@@ -167,12 +174,15 @@ function documentedCopy(wf, inputs, catalogs) {
   for (const n of copy.nodes) {
     const f = n.fields;
     const has = (port) => into(n.id, port).length > 0;
+    const tokens = (port) => (has(port) ? wired(n.id, port) : bytes(f[port]));
     const entry = (catalogs.audio || []).find((m) => m.id === f.model);
     if (n.type === "llm") {
-      if (has("prompt")) f.prompt = "x".repeat(wired(n.id, "prompt"));
-      if (has("system")) f.system = "x".repeat(wired(n.id, "system"));
+      f.prompt = "x".repeat(4 * tokens("prompt"));
+      f.system = "x".repeat(4 * tokens("system"));
     } else if (n.type === "decide") {
-      f.question = String(f.question || "") + "x".repeat(wired(n.id, "text"));
+      f.question = "x".repeat(4 * (bytes(f.question) + wired(n.id, "text")));
+      f.options = "x".repeat(4 * tokens("options"));
+      f.levels = "x".repeat(4 * tokens("levels"));
     } else if (n.type === "tts" || n.type === "music") {
       let c = has("prompt") ? wired(n.id, "prompt") : String(f.prompt || "").length;
       const mc = entry && entry.supported_parameters && entry.supported_parameters.max_chars;
@@ -183,13 +193,19 @@ function documentedCopy(wf, inputs, catalogs) {
   return copy;
 }
 
-function assertReconciles(graph, catalogs, inputs = {}) {
+/**
+ * The items add up to the estimate, which is never below the engine's own forecast
+ * of the documented copy, and equals it when `exact` (shapes the engine already
+ * prices at the tier the run sends).
+ */
+function assertReconciles(graph, catalogs, inputs = {}, { exact = true } = {}) {
   const wf = assertGraphSafe(graph, { inputs });
   const p = priceGraph(wf, catalogs, { inputs });
   const full = estimateGraphCost(documentedCopy(wf, inputs, catalogs), catalogs);
   const sum = p.items.reduce((s, i) => s + i.usd, 0);
-  assert.ok(Math.abs(sum - full.usd) < 1e-12, `items ${sum} vs engine ${full.usd}`);
-  assert.ok(Math.abs(p.estimatedCostUsd - full.usd) < 1e-12);
+  assert.ok(Math.abs(sum - p.estimatedCostUsd) < 1e-12);
+  assert.ok(sum >= full.usd - 1e-12, `items ${sum} below engine ${full.usd}`);
+  if (exact) assert.ok(Math.abs(sum - full.usd) < 1e-12, `items ${sum} vs engine ${full.usd}`);
   assert.equal(p.items.length, full.priced);
   assert.equal(p.unpriced.length, full.unpriced);
   assert.equal(p.fixedPrice, p.items.length > 0 && full.exact);
@@ -205,15 +221,16 @@ test("worked example: itemized exactly as the doc shows", () => {
   assert.equal(llm.nodeId, "n2");
   assert.equal(llm.type, "llm");
   assert.equal(llm.model, "z-ai/glm-5.3-flash");
-  assert.ok(Math.abs(llm.usd - 0.0006223) < 1e-12, String(llm.usd));
-  assert.equal(llm.basis, "up to 223 input + 2000 output tokens (maxTokens; usually less)");
+  // 70-byte system prompt + 20-byte input + 200 = 290 input tokens (one per byte).
+  assert.ok(Math.abs(llm.usd - 0.000629) < 1e-12, String(llm.usd));
+  assert.equal(llm.basis, "up to 290 input + 2000 output tokens (maxTokens; usually less)");
   assert.equal(llm.fixedPrice, false);
   assert.equal(img.nodeId, "n3");
   assert.equal(img.usd, 0.009);
   assert.equal(img.basis, "1 image at 1024x1024 (fixed price)");
   assert.equal(img.fixedPrice, true);
-  assert.ok(Math.abs(p.estimatedCostUsd - 0.0096223) < 1e-12);
-  assert.ok(Math.abs(p.likelyChargeUsd - 0.01154676) < 1e-12);
+  assert.ok(Math.abs(p.estimatedCostUsd - 0.009629) < 1e-12);
+  assert.ok(Math.abs(p.likelyChargeUsd - 0.0115548) < 1e-12);
   assert.equal(p.fixedPrice, false);
   assert.equal(p.headroom, 2);
   assert.equal(p.depositUsd, 0.03);
@@ -263,8 +280,11 @@ test("reconciles: chat only, image only, video, audio chain, 3D, decide, and a m
     ], links: [link("1", "t", "text", "w", "prompt"), link("2", "w", "text", "s", "prompt"), link("3", "t", "text", "p", "prompt"),
       link("4", "p", "image", "v", "image")] },
   };
+  // The engine prices kling-v26-pro without its default sound (audio_multiplier) and a
+  // decide's images at 400 tokens each; the server holds both higher.
+  const above = new Set(["video", "decide"]);
   for (const [name, g] of Object.entries(graphs)) {
-    const p = assertReconciles(g, CATALOGS, name === "mixed" ? { Topic: "tides" } : {});
+    const p = assertReconciles(g, CATALOGS, name === "mixed" ? { Topic: "tides" } : {}, { exact: !above.has(name) });
     assert.ok(p.items.length > 0, name);
     for (const i of p.items) {
       assert.ok(i.usd > 0 && Number.isFinite(i.usd), `${name}/${i.nodeId}`);
@@ -285,7 +305,7 @@ test("item bases describe the estimator's quantities", () => {
   const by = Object.fromEntries(p.items.map((i) => [i.nodeId, i]));
   assert.equal(by.i.basis, "3 images at 2048x2048 (fixed price)");
   assert.ok(Math.abs(by.i.usd - 0.042) < 1e-12);
-  assert.equal(by.v.basis, "8s video at catalog price (varies)");
+  assert.equal(by.v.basis, "8s of 1080p video at catalog price (varies)");
   assert.ok(Math.abs(by.v.usd - 7.2) < 1e-9);
   assert.equal(by.s.basis, "up to 250 characters at catalog price");
   assert.equal(by.m.basis, "about 45s of audio at catalog price (varies)");
@@ -314,8 +334,8 @@ test("maxTokens is respected when set; when absent the default is priced AND wri
   };
   const set = priceGraph(mk(100), WORKED_CATALOGS).items[0];
   assert.match(set.basis, /\+ 100 output tokens/);
-  assert.match(set.basis, /^up to 201 input/); // round(2 / 4) + 200
-  assert.ok(Math.abs(set.usd - (0.1 * 201 + 0.3 * 100) / 1e6) < 1e-15);
+  assert.match(set.basis, /^up to 202 input/); // 2 bytes + 200
+  assert.ok(Math.abs(set.usd - (0.1 * 202 + 0.3 * 100) / 1e6) < 1e-15);
   for (const absent of [undefined, ""]) {
     const p = priceGraph(mk(absent), WORKED_CATALOGS);
     assert.match(p.items[0].basis, /\+ 2000 output tokens/, String(absent));
@@ -419,12 +439,15 @@ test("video is priced at the duration the run will send (the catalog default), a
   const g = assertGraphSafe({ nodes: [{ id: "v", type: "tvideo", name: "Clip", fields: { model: "longstories/story-fast" } }], links: [] });
   const p = priceGraph(g, { video: [STORY] }, { inputs: { Clip: "a cat" } });
   assert.equal(p.boundGraph.nodes[0].fields.duration, "30");
-  assert.equal(p.items[0].basis, "30s video at catalog price (varies)");
+  // The run sends no resolution unless the node sets one, so the default tier is written in.
+  assert.equal(p.boundGraph.nodes[0].fields.resolution, "480p");
+  assert.equal(p.items[0].basis, "30s of 480p video at catalog price (varies)");
   assert.ok(Math.abs(p.estimatedCostUsd - 3.96) < 1e-9, String(p.estimatedCostUsd));
   const sent = await bodiesOf(p.boundGraph, { video: [STORY] }, { Clip: "a cat" });
   const post = sent.find((b) => /generate-video/.test(b.url));
   assert.equal(post.body.model, "longstories/story-fast");
   assert.equal(String(post.body.duration), "30");
+  assert.equal(post.body.resolution, "480p");
 });
 
 test("a model whose catalog price is set by a live quote is refused, naming node and model", () => {
@@ -496,6 +519,9 @@ test("a graph with no paid nodes: zero cost, the $0.01 minimum deposit", () => {
 });
 
 test("depositUsdFor matches the Nano gate's expression", () => {
+  // Same formula; depositUsdFor works it in whole nano-dollars, so where float noise
+  // pushes the gate's product past a cent (0.05 x 3) it is a cent lower (see
+  // custom-workflow-pricing-bounds.test.mjs). None of these values has that noise.
   const gate = (basis, exact) => Math.max(0.01, Math.ceil(basis * 1.2 * (exact ? 1.25 : 2) * 100) / 100);
   for (const v of [0, 0.0001, 0.0041, 0.0096223, 0.01, 0.02, 0.123456, 0.5, 0.8333, 1, 3.14159, 12.5]) {
     for (const exact of [true, false]) assert.equal(depositUsdFor(v, exact), gate(v, exact), `${v} ${exact}`);

@@ -6,7 +6,11 @@ starting Market workers. Scopes cover the Nano account, NEAR network/merchant,
 hosted output directory and Market state root. A second process using the same
 scope fails immediately, even with a different HTTP port or output directory.
 A stdio Nano wallet also takes its account lock. The standalone Market CLI takes
-the same Market-root lock as the in-server worker.
+the same Market-root lock as the in-server worker. An active NanoUSD door
+(`NANOODLE_NANUSD_ENABLED=1` or `drain`) takes two more, its output directory's
+door store (`nanusd-door.json`) and its `usd_` merchant account, just before it
+opens the store; when either is held by another process, only that door stays
+off (its reason is logged) and the server's other endpoints start as usual.
 
 The locks use `/usr/bin/flock` from util-linux; wallet and hosted paid/Market CLI
 modes require Linux. Key-only stdio/free HTTP use without Market needs no locks.

@@ -56,9 +56,14 @@ export function recentPaidWorkflowFailures({ nano, near, market = [] }, now = Da
       && Number.isSafeInteger(quote.paidAt) && quote.paidAt > 0 && quote.paidAt <= quote.completedAt) {
       failures.nano++;
     }
+    // A custom graph sold for Nano (gate.mjs customWorkflows) that failed after billable steps ran
+    // is settled failed_partial: charged their model cost, but still a failed run.
+    if (quote.settled === true && quote.settleReceipt?.kind === "failed_partial" && recent(quote.completedAt)) failures.nano++;
   }
   for (const quote of values(near.quotes)) {
-    if (quote.status === "failed" && quote.outcome === "run_failed" && recent(quote.finishedAt)) {
+    // An exact-1 run that failed after billable steps ran (failed_partial) is charged their
+    // model cost, but it is still a failed run.
+    if (quote.status === "failed" && (quote.outcome === "run_failed" || quote.outcome === "failed_partial") && recent(quote.finishedAt)) {
       failures[quote.asset === "usdc" ? "usdc" : "near"]++;
     }
   }
@@ -71,6 +76,113 @@ export function recentPaidWorkflowFailures({ nano, near, market = [] }, now = Da
     }
   }
   return failures;
+}
+
+/** How far back the failed_partial share of one payer's exact-1 runs is counted. */
+const PAYER_FAILURE_WINDOW_MS = 24 * 3_600_000;
+/** At most this many distinct payers are counted; the rest are left out (the ledger keeps a day of quotes). */
+const MAX_COUNTED_PAYERS = 10_000;
+
+/**
+ * Exact-1 sales (src/sale/terms.mjs) that point at an estimator bug or at
+ * failures on purpose, as counts only (no payer, step or text):
+ *   - seen: this ledger ever sold on exact-1 (meta saleTermsSeen, or any
+ *     exact-1 record). Until then there is nothing to count, and
+ *     operational-check leaves these checks out;
+ *   - overruns: recent runs whose metered model cost passed the quote's
+ *     estimate, the most its models were priced to cost;
+ *   - limitStops: recent runs stopped at the quote's limit (settlement.limitHit,
+ *     or absorbed.limitHit on a run refunded in full because it returned none
+ *     of a hosted workflow's or saved tool's outputs; such a run's absorbed
+ *     model cost above the estimate counts as an overrun);
+ *   - payersOverRatio: payers who in the last day had at least `minFailures`
+ *     runs settled failed_partial (charged model cost with no fee after a
+ *     failure) that were at least `ratio` of their paid runs, or at least
+ *     `ratio` of the model cost of their paid runs; or `maxFailures` such runs
+ *     whatever else they ran. A failure on purpose dodges the fee on the model
+ *     cost of the failed run, so a few cheap successes beside expensive
+ *     failures do not hide it.
+ * Read by scripts/operational-check.mjs, whose failed checks near-alert relays.
+ */
+export function recentExactSaleSignals({ near }, now = Date.now(), opts = {}) {
+  return exactSaleSignals(values(near.quotes), typeof near?.meta?.saleTermsSeen === "string", now, opts);
+}
+
+/**
+ * The same signals for custom graphs sold for Nano (gate.mjs customWorkflows,
+ * NANOODLE_CUSTOM_RAILS=nano), from gate-state.json: a quote's `sale` holds its
+ * terms, estimate and outcome, its settleReceipt the metered cost and any limit
+ * stop, and its source the payer. `seen` once any quote was sold that way.
+ * A limit stop marked rateMoved (the operator's wallet pays the models in XNO,
+ * whose price fell after the quote: src/run-funding.mjs rateMoved) is not the
+ * estimator's: it is counted as `rateStops`, never as a limitStop.
+ */
+export function recentNanoExactSaleSignals({ nano }, now = Date.now(), opts = {}) {
+  const within = (at) => Number.isSafeInteger(at) && at <= now && now - at < PAID_FAILURE_WINDOW_MS;
+  const byRate = (hit) => hit && typeof hit === "object" && hit.rateMoved === true;
+  let rateStops = 0;
+  const records = (Array.isArray(nano?.quotes) ? nano.quotes : []).filter((q) => q?.sale && typeof q.sale === "object").map((q) => {
+    const r = q.settled === true && q.settleReceipt?.terms === "exact-1" ? q.settleReceipt : null;
+    let absorbed = q.sale.absorbed, limitHit = r?.limitHit;
+    if (q.sale.terms === "exact-1" && within(q.completedAt)) {
+      if (r && byRate(limitHit)) rateStops++;
+      else if (!r && q.sale.outcome === "run_failed" && byRate(absorbed?.limitHit)) rateStops++;
+    }
+    if (byRate(limitHit)) limitHit = null;
+    if (absorbed && typeof absorbed === "object" && byRate(absorbed.limitHit)) {
+      const { limitHit: _rate, ...rest } = absorbed;
+      absorbed = rest;
+    }
+    return { terms: q.sale.terms, estimatedCostUsd: q.sale.estimatedCostUsd, outcome: q.sale.outcome, notStarted: q.sale.notStarted,
+      absorbed, payer: q.source, finishedAt: q.completedAt,
+      settlement: r && { terms: "exact-1", meteredUsd: r.meteredUsd, ...(limitHit && { limitHit }) } };
+  });
+  return { ...exactSaleSignals(records, false, now, opts), rateStops };
+}
+
+function exactSaleSignals(records, seenBefore, now, { minFailures = 3, ratio = 0.5, maxFailures = 10 } = {}) {
+  const within = (at, ms) => Number.isSafeInteger(at) && at <= now && now - at < ms;
+  const nanoOf = (v) => { try { return parseUsdNano(String(v)); } catch { return null; } };
+  const above = (a, b) => { const x = nanoOf(a), y = nanoOf(b); return x != null && y != null && x > y; };
+  let seen = seenBefore;
+  let overruns = 0, limitStops = 0;
+  const byPayer = new Map();
+  for (const q of records) {
+    if (q?.terms !== "exact-1") continue;
+    seen = true;
+    const s = q.settlement;
+    if (s?.terms === "exact-1" && within(q.finishedAt, PAID_FAILURE_WINDOW_MS)) {
+      if (s.limitHit) limitStops++;
+      else if (above(s.meteredUsd, q.estimatedCostUsd)) overruns++;
+    }
+    // A workflow whose recipe is not the caller's that failed with none of its finished outputs is
+    // refunded in full, so it has no settlement; the model cost the operator absorbed is kept as
+    // `absorbed` (src/sale/workflow-sale.mjs). Its limit stop or overrun is the estimator's too, and
+    // the one the operator pays most for.
+    const a = q.absorbed;
+    if (!s && q.outcome === "run_failed" && a && typeof a === "object" && within(q.finishedAt, PAID_FAILURE_WINDOW_MS)) {
+      if (a.limitHit) limitStops++;
+      else if (above(a.meteredUsd, q.estimatedCostUsd)) overruns++;
+    }
+    const ran = ["succeeded", "failed_partial", "run_failed"].includes(q.outcome) && q.notStarted !== true;
+    if (ran && typeof q.payer === "string" && within(q.finishedAt, PAYER_FAILURE_WINDOW_MS)
+        && (byPayer.has(q.payer) || byPayer.size < MAX_COUNTED_PAYERS)) {
+      const p = byPayer.get(q.payer) ?? { runs: 0, failedPartial: 0, modelNano: 0n, failedNano: 0n };
+      // The model cost the run was charged on (the meter's M); a run refunded in full was charged none.
+      const m = s?.terms === "exact-1" ? nanoOf(s.meteredUsd) ?? 0n : 0n;
+      p.runs++;
+      p.modelNano += m;
+      if (q.outcome === "failed_partial") { p.failedPartial++; p.failedNano += m; }
+      byPayer.set(q.payer, p);
+    }
+  }
+  let payersOverRatio = 0;
+  for (const p of byPayer.values()) {
+    const byCount = p.failedPartial >= ratio * p.runs;
+    const byCost = p.modelNano > 0n && Number(p.failedNano) >= ratio * Number(p.modelNano);
+    if (p.failedPartial >= maxFailures || (p.failedPartial >= minFailures && (byCount || byCost))) payersOverRatio++;
+  }
+  return { seen, overruns, limitStops, payersOverRatio };
 }
 
 export function paymentLiabilities({ nano, near, market = [] }, { now = Date.now(), stuckMs = 3_600_000, debtMs = 900_000 } = {}) {

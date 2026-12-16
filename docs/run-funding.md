@@ -1,7 +1,8 @@
 # Shared Nano run funding
 
-Hosted wallet-funded Nano checkout, NEAR/USDC saved and custom workflows, and
-Market workers use one controller on the wallet's block queue. A run reserves
+Hosted wallet-funded Nano checkout, NEAR/USDC saved and custom workflows,
+NanoUSD door runs, and Market workers use one controller on the wallet's block
+queue. A run reserves
 working capital before inference. Each provider invoice must fit both its
 cumulative USD maximum and its exact raw Nano maximum. Terms come from the paid
 quote or accepted job; caller arguments cannot grant spending authority.
@@ -9,10 +10,18 @@ quote or accepted job; caller arguments cannot grant spending authority.
 `createNanoWallet` exposes `ops.withFunding(terms, execute)` and
 `ops.fundingStatus()`. Server-created terms contain a stable run identity, a
 maximum USD prepayment, an exact raw Nano limit and optional creator overhead.
-The quote's locked exchange pair determines these limits. Creator markup stays
+The quote's locked exchange pair determines these limits; a NanoUSD quote is
+priced in USD at the 1:1 peg and locks no XNO pair, so its run's raw limit is
+priced at the XNO/USD rate read when the run starts. Creator markup stays
 outside model authority. Provider maximum prepayments differ from final model
 cost: a provider refund increases future spendable capital and never resets the
 current run's cap. Failed or ambiguous payments still consume authority.
+Inside a run, `ops.fundingOverBudget()` lists the invoices its limits refused,
+and `ops.fundingRateMoved()` those of them whose USD fitted and whose raw did
+not: the XNO price fell after the quote locked the pair. The Nano rail's custom
+sales say such a stop as the rate's, not the estimate's. `ops.providerPayees`
+reports each address the wallet pays an invoice to, so the Nano gate never reads
+that provider's refund to this wallet as a caller's payment.
 The wallet checks current liabilities again right before publishing a provider
 payment. A send rebuilt on a fresher frontier must still fit the balance after
 covering other reservations and claims.
@@ -26,7 +35,17 @@ enqueuer's scope before entering the queue, so another caller's queue drainer
 cannot substitute its budget. Duplicate invoice identities, nested runs and
 detached work after scope closure are refused. Earlier queued payment attempts
 finish resolving before unused capital releases. Omitted saved-workflow token
-limits are bound consistently with pricing.
+limits are bound consistently with pricing. Before a funded Nano saved-workflow
+run starts, the catalog forecast its deposit was quoted from is checked again at
+current prices, for the graph the run sends and with this call's inputs carried
+along the wires (text at four UTF-8 bytes a token; an llm's output and answer at
+the maxTokens it is sent, which is 2,000 tokens or the model's lower limit when
+the workflow sets none, not the 500 the quote's forecast assumes, because the
+provider invoices a prepayment at that limit); a forecast above the
+budget refunds the deposit before any model work. The worst-case bound that
+prices custom graphs is not compared with this budget, because the deposit was
+not quoted from it. Input that is denser than four bytes a token (spaced digits,
+for example) can still pass this check and stop part way at the run budget.
 
 Live ledger owners supply customer refunds, in-flight Nano sends and creator
 debts. Completed work hands its earned creator claim to the ledger before its

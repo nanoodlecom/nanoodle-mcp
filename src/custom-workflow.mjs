@@ -3,7 +3,8 @@
 // what it costs in words an agent can act on.
 //
 // Everything here is pure (no network, no disk) except readGraphArgs, which
-// may resolve a share link through the injected fetch. The payment rails
+// may resolve a share link through the injected fetch, and the fetch that
+// guardPricedRequests wraps around a paid run's own. The payment rails
 // (Nano in src/gate.mjs, NEAR in src/near-gate.mjs) and src/tools.mjs build on
 // these functions; this module imports neither of them.
 //
@@ -15,17 +16,46 @@
 //   rate            NEAR/USD used, with source and timestamp; when known also
 //                   XNO/USD and the swap rate derived from the two ("1 NEAR = N
 //                   XNO"), and the swap margin when non-zero; locked by a quote
+//
+// Under exact-1 terms (src/sale/terms.mjs; sold only when the operator sets
+// NANOODLE_SALE_TERMS=exact-1) a quote says these instead of "deposit" and
+// "estimated cost":
+//   most these models can cost   the sum of the priced lines (E), each line the
+//                   most its step can cost; one number, computed in one place
+//   most you can be charged   E plus 20%: the cap on the charge, in USD and asset
+//   tag             the last digits of the amount to send; they only identify
+//                   the payment and always come back
+//   charged         the model cost the run used (metered per step; a step the
+//                   provider reported no price for, at the most it can cost, and
+//                   the receipt names it) plus 20%, never more than the most you
+//                   can be charged
+//   failed after some steps ran   (outcome failed_partial) charged the model
+//                   cost of the steps that ran, with no service fee, never more
+//                   than the most you can be charged; the caller receives what
+//                   they produced. A run where no step that ran costs anything
+//                   is refunded in full, as is one this server could not keep
+//                   the outputs of
+//   finished outputs   what a workflow whose recipe is not the caller's (a
+//                   creator-hosted workflow, an operator's saved tool) returns
+//                   when it fails: its finished final outputs only, never its
+//                   other steps'. It is charged as above only when it returns
+//                   at least one that a finished model step's work went into
+//                   (a fixed text or the caller's own input passed through
+//                   does not count); with none it is refunded in full
 
 import {
   Workflow, NODE_TYPES, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, planBranches,
 } from "nanoodle";
-import { gunzipSync, constants as zlibConstants } from "node:zlib";
+import { IMG_INPUT_ROLES } from "nanoodle";
+import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { knownUsd } from "./usd.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 
 export const SERVICE_FEE_RATE = 0.2;
 export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 40, maxGraphBytes: 200_000, maxInputKeys: 32, maxInputChars: 20_000, maxTotalInputChars: 50_000, maxDepositUsd: 2,
+  // Ten per node at the node cap; the workflows this repo ships and the gallery use at most 24.
+  maxLinks: 400,
 });
 /** Output tokens assumed for a chat node that sets no positive maxTokens. */
 export const DEFAULT_CHAT_OUTPUT_TOKENS = 2000;
@@ -127,46 +157,157 @@ export class GraphRefusedError extends Error {
 const isPlainObject = (v) => v != null && typeof v === "object" && !Array.isArray(v) &&
   (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-const SHARE_FRAGMENT_RE = /#[gja]=/;
+/**
+ * The engine's share-link rule (nanoodle share.mjs decodeShareUrl): an http(s)
+ * url is decoded offline only when the text from its FIRST "#" is a share
+ * fragment; any other http(s) url is followed over the network as a short
+ * link. Any other string is decoded as a fragment itself, never fetched.
+ */
+const SHARE_FRAGMENT_RE = /^#?(ga|[gja])=/;
+const HTTP_URL_RE = /^https?:\/\//i;
+/** An app link's payload wraps the graph in a few more fields. */
+const SHARE_PAYLOAD_SLACK = 4096;
+
+/** The fragment the engine decodes offline for `ref`, or null when it would resolve `ref` over the network as a short link. */
+function shareFragmentOf(ref) {
+  if (!HTTP_URL_RE.test(ref)) return ref;
+  const i = ref.indexOf("#");
+  return i !== -1 && SHARE_FRAGMENT_RE.test(ref.slice(i)) ? ref.slice(i) : null;
+}
+
+/**
+ * The fetch handed to the engine's share-link decoder on a server that does
+ * not follow short links. The fragment check above already keeps such links
+ * out; this makes sure no other path in the decoder can reach the network.
+ */
+const refuseShortLinkFetch = () => { throw new Error("this server does not follow short links"); };
 
 const tooLarge = (what, max) => new GraphRefusedError([{
   code: "GRAPH_TOO_LARGE",
   message: `the ${what} is too large; this server accepts graphs of at most ${max} bytes of JSON`,
 }]);
+const badShareLink = (why) => new GraphRefusedError([{ code: "BAD_GRAPH", message: `could not read the share link: ${why}` }]);
+const DAMAGED_LINK = "so the link is damaged or cut short; this server does not repair damaged links, so copy the whole link again or pass the graph itself as \"graph\"";
+const isSizeError = (e) => !!e && (e.code === "ERR_BUFFER_TOO_LARGE" || e instanceof RangeError);
+
+/** Where the deflate body of a gzip member starts, read the way the engine's lax decoder reads it (it ignores the reserved header bits); -1 when the header is not gzip. */
+function gzipBodyOffset(b) {
+  if (b.length < 11 || b[0] !== 0x1f || b[1] !== 0x8b || b[2] !== 8) return -1;
+  const flg = b[3];
+  let i = 10;
+  if (flg & 4) { if (i + 2 > b.length) return -1; i += 2 + (b[i] | (b[i + 1] << 8)); }
+  if (flg & 8) { while (i < b.length && b[i] !== 0) i++; i++; }
+  if (flg & 16) { while (i < b.length && b[i] !== 0) i++; i++; }
+  if (flg & 2) i += 2;
+  return i < b.length ? i : -1;
+}
 
 /**
- * Size-check a share link before the engine decodes it: the link itself, and
- * what its gzip payload inflates to (bounded, so a small link cannot expand to
- * gigabytes). Only runs when the caller passes limits (price_noodle and the
- * paid rails); a damaged payload is left to the engine's own salvage path.
+ * How many "nodes", "links" and "graph" keys the engine's repair of a damaged
+ * link may try on a free server. It tries each one in turn, and each try can
+ * read to the end of the payload, so its work grows with this number times
+ * the payload. A link damaged in transit has one or two of each.
  */
-function assertShareLinkSize(url, maxGraphBytes) {
-  if (url.length > maxGraphBytes * 2) throw tooLarge("share link", maxGraphBytes);
-  const i = url.indexOf("#");
-  const frag = i === -1 ? url : url.slice(i + 1);
-  const m = /^(g|a)=([A-Za-z0-9_-]+)/.exec(frag);
-  if (!m || (m[1] === "a" && m[2][0] === "u")) return; // #j= and #a=u are plain base64: the length cap covers them
-  let buf;
-  try { buf = Buffer.from(m[2], "base64url"); } catch { return; }
-  try {
-    gunzipSync(buf, { maxOutputLength: maxGraphBytes + 4096, finishFlush: zlibConstants.Z_SYNC_FLUSH });
-  } catch (e) {
-    if (e && (e.code === "ERR_BUFFER_TOO_LARGE" || e instanceof RangeError)) throw tooLarge("share link's graph", maxGraphBytes);
+const MAX_REPAIR_TRIES = 32;
+
+/** Refuse a damaged payload whose repair would read it more than MAX_REPAIR_TRIES times. */
+function assertCheapRepair(bytes, kind) {
+  const text = new TextDecoder().decode(bytes);
+  let tries = 0;
+  for (const key of ['"nodes"', '"links"', '"graph"']) {
+    for (let i = text.indexOf(key); i !== -1; i = text.indexOf(key, i + 1)) {
+      if (++tries > MAX_REPAIR_TRIES) {
+        throw badShareLink(`its #${kind}= payload is damaged in a way this server will not try to repair (it repeats "nodes", "links" or "graph" too often); copy the whole link again or pass the graph itself as "graph"`);
+      }
+    }
   }
+}
+
+/**
+ * Check a share fragment before the engine decodes it, so a small link cannot
+ * expand to gigabytes. Inflating stops at the graph cap however the gzip
+ * header is written: a payload the strict decoder rejects is measured the way
+ * the engine's lax decoder would inflate it, since the engine falls back to that.
+ *
+ * `strict` (a server that does not follow short links: the paid ones): the
+ * payload must be intact gzip or base64 holding a JSON object. A damaged link
+ * is refused rather than left to the engine's repair of damaged links, whose
+ * cost grows with the square of the payload and which would run a graph the
+ * caller did not quite send. A free server keeps that repair, but only for a
+ * payload it can repair cheaply (assertCheapRepair).
+ */
+function checkShareFragment(frag, maxGraphBytes, strict) {
+  const f = frag.startsWith("#") ? frag.slice(1) : frag;
+  if (f.startsWith("ga=")) {
+    if (strict) throw badShareLink("#ga= is the editor's internal handoff to the app builder, not a share link; open it in a browser and use Share to copy a #g= link");
+    return; // the engine refuses it with the same advice
+  }
+  const kind = (/^([gja])=/.exec(f) || [])[1];
+  if (!kind) {
+    if (strict) throw badShareLink("it has no #g=, #j= or #a= fragment");
+    return;
+  }
+  const body = f.slice(2);
+  const plain = kind === "j" || (kind === "a" && body[0] === "u");
+  const data = kind === "a" && body[0] === "u" ? body.slice(1) : body;
+  if (!/^[A-Za-z0-9_-]+$/.test(data)) {
+    if (strict) throw badShareLink(`its #${kind}= payload is not base64url data; is the link complete?`);
+    return; // the engine refuses it before decoding anything
+  }
+  const cap = maxGraphBytes + SHARE_PAYLOAD_SLACK;
+  let bytes;
+  if (plain) {
+    if (Math.floor(data.length * 3 / 4) > cap) throw tooLarge("share link's graph", maxGraphBytes);
+    bytes = Buffer.from(data, "base64url");
+  } else {
+    const gz = Buffer.from(data, "base64url");
+    try {
+      bytes = gunzipSync(gz, { maxOutputLength: cap });
+    } catch (e) {
+      if (isSizeError(e)) throw tooLarge("share link's graph", maxGraphBytes);
+      if (strict) throw badShareLink(`its #${kind}= payload is not intact gzip data, ${DAMAGED_LINK}`);
+      const start = gzipBodyOffset(gz);
+      if (start < 0) return;
+      let lax;
+      try {
+        lax = inflateRawSync(gz.subarray(start, Math.max(start + 1, gz.length - 8)), { maxOutputLength: cap, finishFlush: zlibConstants.Z_SYNC_FLUSH });
+      } catch (e2) {
+        if (isSizeError(e2)) throw tooLarge("share link's graph", maxGraphBytes);
+        return; // the engine's lax decoder gets nothing either, and refuses the link
+      }
+      assertCheapRepair(lax, kind); // the engine repairs what its lax decoder gives it
+      return;
+    }
+  }
+  let parsed;
+  try { parsed = JSON.parse(new TextDecoder().decode(bytes)); } catch {
+    if (!strict) { assertCheapRepair(bytes, kind); return; }
+    throw badShareLink(`its #${kind}= payload is not valid JSON, ${DAMAGED_LINK}`);
+  }
+  if (!isPlainObject(parsed)) throw new GraphRefusedError([{ code: "BAD_GRAPH", message: "the share link does not contain a workflow graph" }]);
 }
 
 /**
  * Read `graph` | `url` and `inputs` from tool arguments.
  * With `limits`, the graph's size is checked before it is parsed or inflated.
- * @returns {Promise<{graph: object, source: "graph"|"url", url: string|null, inputs: Record<string,string>}>}
+ * With `allowShortLinks: false` (every HTTP listener: a stranger's call) a
+ * share link is decoded offline only: it must carry its fragment, `fetch` is
+ * never used, a damaged link is refused instead of repaired, the size checks
+ * apply even without `limits`, and the input names are counted before any is
+ * read: more than MAX_LOAD_INPUTS are refused unread (INPUTS_TOO_LARGE). On a
+ * free server, `recovered: true` marks a link the engine repaired.
+ * @returns {Promise<{graph: object, source: "graph"|"url", url: string|null, inputs: Record<string,string>, recovered?: true}>}
  */
 export async function readGraphArgs(args, { allowShortLinks = true, fetch = globalThis.fetch, limits = null } = {}) {
   const maxGraphBytes = limits ? { ...DEFAULT_LIMITS, ...limits }.maxGraphBytes : null;
   if (!isPlainObject(args)) throw new GraphArgsError("arguments must be an object");
   const hasGraph = args.graph != null && args.graph !== "";
   const hasUrl = args.url != null && args.url !== "";
-  if (hasGraph === hasUrl) {
+  if (hasGraph && hasUrl) {
     throw new GraphArgsError('pass either "graph" (a nanoodle graph object) or "url" (a share link), not both');
+  }
+  if (!hasGraph && !hasUrl) {
+    throw new GraphArgsError('pass "graph" (a nanoodle graph object) or "url" (a share link); neither was given');
   }
 
   let inputs = {};
@@ -174,9 +315,20 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
     if (!isPlainObject(args.inputs)) {
       throw new GraphArgsError('"inputs" must be an object mapping input names to string values');
     }
+    // A stranger's names are counted before any is read. A 32 MiB request
+    // holds about two million one-letter inputs, and reading and copying each
+    // of them held every caller's requests for 16 s or more before any count
+    // was checked. A stdio server's own operator is held to no count.
+    if (!allowShortLinks) {
+      const L = { ...DEFAULT_LIMITS, ...(limits || {}) };
+      const count = Object.keys(args.inputs).length;
+      if (count > MAX_LOAD_INPUTS) {
+        throw new GraphRefusedError([{ code: "INPUTS_TOO_LARGE", message: `${count} inputs given; this server accepts at most ${Math.min(L.maxInputKeys, MAX_LOAD_INPUTS)}` }]);
+      }
+    }
     for (const [k, v] of Object.entries(args.inputs)) {
       if (typeof v !== "string") {
-        throw new GraphArgsError(`"inputs.${k}" must be a string (got ${Array.isArray(v) ? "an array" : v === null ? "null" : typeof v})`);
+        throw new GraphArgsError(`"inputs.${clipName(k)}" must be a string (got ${Array.isArray(v) ? "an array" : v === null ? "null" : typeof v})`);
       }
     }
     inputs = { ...args.inputs };
@@ -196,21 +348,51 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
 
   if (typeof args.url !== "string" || !args.url.trim()) throw new GraphArgsError('"url" must be a non-empty string');
   const url = args.url.trim();
-  if (!allowShortLinks && !SHARE_FRAGMENT_RE.test(url)) {
+  // Decide with the engine's own rule which links it would fetch: "#g=" found
+  // anywhere in the url is not enough, only the first "#" counts.
+  const frag = shareFragmentOf(url);
+  if (!allowShortLinks && frag === null) {
+    const why = url.includes("#") ? "; this url's first # fragment is not one" : "";
     throw new GraphRefusedError([{
       code: "SHORT_LINK",
-      message: "this server does not follow short links; pass the full share link that carries its #g=, #j= or #a= fragment, or pass the graph itself as \"graph\"",
+      message: `this server does not follow short links; pass the full share link that carries its #g=, #j= or #a= fragment${why}, or pass the graph itself as "graph"`,
     }]);
   }
-  if (maxGraphBytes != null) assertShareLinkSize(url, maxGraphBytes);
+  const cap = maxGraphBytes != null ? maxGraphBytes : allowShortLinks ? null : DEFAULT_LIMITS.maxGraphBytes;
+  if (cap != null) {
+    if (url.length > cap * 2) throw tooLarge("share link", cap);
+    if (frag !== null) checkShareFragment(frag, cap, !allowShortLinks);
+  }
+  // A short link (free servers only) is size-checked at each redirect target
+  // before the engine decodes the fragment it finds there.
+  let redirectRefusal = null;
+  const decodeFetch = !allowShortLinks ? refuseShortLinkFetch : cap == null ? fetch : async (target, init) => {
+    const res = await fetch(target, init);
+    const loc = res && res.status >= 300 && res.status < 400 && res.headers ? res.headers.get("location") : null;
+    let next = null;
+    try { next = loc ? new URL(loc, target).href : null; } catch { /* the engine reports the bad redirect */ }
+    try {
+      if (next && next.length > cap * 2) throw tooLarge("share link", cap);
+      // The engine decodes the text from the first "#" of every redirect
+      // target, whatever its scheme (data:, ftp: or one made up), so check that.
+      const i = next ? next.indexOf("#") : -1;
+      const hop = i !== -1 && SHARE_FRAGMENT_RE.test(next.slice(i)) ? next.slice(i) : null;
+      if (hop) checkShareFragment(hop, cap, false);
+    } catch (e) { redirectRefusal = e; throw e; }
+    return res;
+  };
   let decoded;
-  try { decoded = await decodeShareUrl(url, { fetch }); } catch (e) {
+  try { decoded = await decodeShareUrl(url, { fetch: decodeFetch }); } catch (e) {
+    if (redirectRefusal) throw redirectRefusal;
     throw new GraphRefusedError([{ code: "BAD_GRAPH", message: `could not read the share link: ${(e && e.message) || e}` }]);
   }
   if (!decoded || !isPlainObject(decoded.graph)) {
     throw new GraphRefusedError([{ code: "BAD_GRAPH", message: "the share link does not contain a workflow graph" }]);
   }
-  return { graph: decoded.graph, source: "url", url, inputs };
+  // checkShareFragment already refused a damaged link here; never run a repaired guess on a paid server.
+  if (!allowShortLinks && decoded.recovered) throw badShareLink(`the payload is damaged, ${DAMAGED_LINK}`);
+  // A free server keeps the engine's repair, and passes its mark on so the caller can be told to copy the link again.
+  return { graph: decoded.graph, source: "url", url, inputs, ...(decoded.recovered ? { recovered: true } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -219,14 +401,49 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
 
 /** Ports whose value the engine treats as media (it may fetch or inline it). Same set as the engine's run loop. */
 const MEDIA_PORT_RE = /^(?:image|mask|audio|video|model|endframe)$|^(?:img|image|ref|clip|vid|frame)\d+$/;
-/** Engine rule: a wire on one of these ports is a data input; on any other port it overrides a field. */
-const DYNAMIC_INPUT_NAMES = new Set(["audio", "endframe"]);
-const DYNAMIC_INPUT_RES = [/^img\d+$/, /^image\d*$/, /^vid\d+$/, /^clip\d+$/, /^ref\d+$/];
 const MEDIA_OUT_TYPES = new Set(["image", "audio", "video", "model3d"]);
-const FORBIDDEN_TARGETS = new Set([
-  "model", "size", "variations", "duration", "resolution", "maxTokens", "modelOpts",
-  "loraUrl", "loras", "url", "image", "mask", "audio", "video",
-]);
+/**
+ * The ports a text wire may feed, per allowed node type. Deny by default: a
+ * wire replaces its target field at run time, after the price was set, so
+ * only prose may be wired, and only prose the price either counts or cannot
+ * depend on:
+ *   - the prompts, a decide's question, and a decide's labels (options) and
+ *     scale (levels), all priced at the longest text that can reach them;
+ *   - a music node's lyrics and negative_prompt, and an image or edit node's
+ *     negativePrompt, which the engine sends as written and no price reads (a
+ *     song is priced per generation or per second, an image per image, and
+ *     the same fields written literally are unpriced in the same way).
+ * A tts node's instructions stay literal: speech is billed by the length of
+ * its text and the price counts only the prompt. Every other port the engine
+ * accepts (model, size, duration, mode, extraJson, seed, voice, temperature,
+ * timeoutMs, a text node's own text, a join's separator, and any port a newer
+ * engine adds) must be a literal field.
+ * tests/custom-workflow-intake.test.mjs checks this against every port the
+ * engine accepts, and checks that the workflows this repo ships still pass.
+ */
+export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
+  text: [], choice: [], comment: [],
+  join: ["a", "b"],
+  llm: ["prompt", "system"],
+  decide: ["text", "question", "options", "levels"],
+  image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
+  music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
+}).map(([type, ports]) => [type, Object.freeze(ports)])));
+/**
+ * The media ports a wire may feed, per allowed node type, and the media each
+ * takes. Only numbered image ports are listed (img1, ref1, ...): pricing
+ * counts those. An llm's audio is refused (billed by its length) and the
+ * engine does not run an llm's video.
+ */
+const MEDIA_WIRE_PORTS = {
+  llm: [[/^img\d+$/, "image"]],
+  decide: [[/^img\d+$/, "image"]],
+  edit: [[/^image\d*$/, "image"]],
+  tvideo: [[/^ref\d+$/, "image"]],
+  ivideo: [[/^(?:image|endframe)$/, "image"]],
+  model3d: [[/^image$/, "image"], [/^model$/, "model3d"]],
+};
+const mediaPortKind = (type, port) => ((MEDIA_WIRE_PORTS[type] || []).find(([re]) => re.test(port)) || [])[1] || null;
 const UNSAFE_VALUE_RE = /^\s*(https?|data|file|blob):/i;
 /** Free-form provider knobs merged into the request body unpriced (video/3D modelOpts, audio extraJson). */
 const OPAQUE_FIELDS = ["modelOpts", "extraJson"];
@@ -237,15 +454,58 @@ const SECONDS_RE = /^\d+(?:\.\d+)?$/;
 const DURATION_TYPES = new Set(["tvideo", "ivideo", "music"]);
 const LORA_TYPES = new Set(["tvideo", "ivideo", "vedit"]);
 
-function isInputPort(type, port) {
-  const t = NODE_TYPES[type];
-  if (t && (t.inputs || []).includes(port)) return true;
-  if (DYNAMIC_INPUT_NAMES.has(port)) return true;
-  return DYNAMIC_INPUT_RES.some((re) => re.test(port));
+/**
+ * What a source port carries: the engine's declared output type, or text for
+ * a branching decide's yes/no. The engine's undeclared extra outputs (image
+ * and edit "images" and "layers", decide "decision") carry lists of media and
+ * objects the price does not bound, so they resolve to null and feed nothing.
+ */
+function sourceType(S, port) {
+  if (S.type === "decide" && S.fields.branch === true && (port === "yes" || port === "no")) return "text";
+  const out = (NODE_TYPES[S.type].outputs || []).find((o) => o.name === port);
+  return out ? out.type : null;
+}
+
+/** What a wire may feed on a node of this type, in words. */
+function wirablePorts(type) {
+  const parts = (TEXT_WIRE_PORTS[type] || []).map((p) => `"${p}"`);
+  if (MEDIA_WIRE_PORTS[type]) parts.push("its media inputs");
+  return parts.length ? parts.join(", ") : "nothing";
 }
 
 const isPaidNode = (n) => graphModelKinds({ nodes: [n] }).size > 0;
-const label = (n) => `node "${displayName(n)}" (${n.type})`;
+
+/**
+ * The fields that name a model, per node type: the engine's own settings of
+ * kind "model" (an endpoint's "model" is free text it posts, not a model id).
+ */
+export const MODEL_ID_FIELDS = Object.freeze(Object.fromEntries(Object.entries(SETTING_SPECS)
+  .map(([type, specs]) => [type, Object.freeze((Array.isArray(specs) ? specs : []).filter((s) => s && s.kind === "model").map((s) => s.f))])
+  .filter(([, fields]) => fields.length)));
+
+/**
+ * A model id as the engine sends it: trimmed text (nanoodle nodes.mjs mdl()).
+ * The engine looks the same field up in the catalog as written, so an id with
+ * spaces around it was priced and guarded under one id and run under another:
+ * a tts node's priced character limit never reached the engine, which then
+ * sent the whole generated prompt, and the guard refused it mid-run.
+ */
+const modelIdOf = (v) => String(v || "").trim();
+
+/** The most characters of a caller's name, type or field key one refusal repeats. */
+const MAX_NAME_CHARS = 200;
+/**
+ * A caller's name, type or field key cut to a readable length. One long name
+ * is repeated in every refusal that mentions its node, so left whole it would
+ * let a small graph fill an answer with megabytes.
+ */
+function clipName(s) {
+  const t = String(s);
+  if (t.length <= MAX_NAME_CHARS) return t;
+  const end = /[\ud800-\udbff]/.test(t[MAX_NAME_CHARS - 2]) ? MAX_NAME_CHARS - 2 : MAX_NAME_CHARS - 1; // never split a character in two
+  return `${t.slice(0, end)}…`;
+}
+const label = (n) => `node "${clipName(displayName(n))}" (${clipName(n.type)})`;
 
 function isLoraUrlPath(type, path) {
   if (!LORA_TYPES.has(type)) return false;
@@ -259,18 +519,206 @@ function walkStrings(value, path, visit) {
   if (value && typeof value === "object") for (const k of Object.keys(value)) walkStrings(value[k], path.concat(k), visit);
 }
 
-const fieldPath = (path) => "fields" + path.map((p) => (typeof p === "number" ? `[${p}]` : `.${p}`)).join("");
+const fieldPath = (path) => "fields" + path.map((p) => (typeof p === "number" ? `[${p}]` : `.${clipName(p)}`)).join("");
+
+/** The most refusals one check lists; the last line counts the rest. */
+export const MAX_REFUSALS = 100;
+/** The longest one refusal's message may be; a longer one keeps its start and end. */
+const MAX_MESSAGE_CHARS = 1000;
+/** The most characters the listed refusals may hold together (messages, node ids and types); the rest are counted. */
+const MAX_REFUSAL_CHARS = 50_000;
+function clipMessage(s) {
+  const t = String(s);
+  if (t.length <= MAX_MESSAGE_CHARS) return t;
+  const half = MAX_MESSAGE_CHARS / 2 - 2;
+  return `${t.slice(0, half)} … ${t.slice(-half)}`;
+}
+const refusalChars = (r) => String(r.message).length + String(r.nodeId ?? "").length + String(r.type ?? "").length;
 
 /**
- * Check a caller's graph against the paid-server rules. Never throws; collects every refusal.
- * @returns {{ ok: boolean, refusals: Array, workflowGraph: object|null }}
+ * A refusal list cut to what one answer lists: each message clipped, at most
+ * MAX_REFUSALS refusals and MAX_REFUSAL_CHARS in total, and a last line counting
+ * the rest. The first refusal is always listed. `unlisted` counts problems the
+ * caller found but did not build (tools.mjs inputRefusals stops building unknown
+ * input names past MAX_REFUSALS). Mutates and returns the list.
  */
-export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS } = {}) {
+export function limitRefusals(refusals, unlisted = 0) {
+  let listed = refusals.length + unlisted > MAX_REFUSALS ? Math.min(refusals.length, MAX_REFUSALS - 1) : refusals.length;
+  let chars = 0;
+  for (let i = 0; i < listed; i++) {
+    refusals[i].message = clipMessage(refusals[i].message);
+    chars += refusalChars(refusals[i]);
+    if (i > 0 && chars > MAX_REFUSAL_CHARS) listed = i;
+  }
+  const more = refusals.length - listed + unlisted;
+  if (more > 0) {
+    const { code } = refusals[Math.min(listed, refusals.length - 1)];
+    refusals.length = listed;
+    refusals.push({ code, message: `and ${more} more problem${more === 1 ? "" : "s"}, not listed; fix the ones above and check the graph again` });
+  }
+  return refusals;
+}
+/** How far over its node, link or input cap a graph is still loaded and checked (and so priced by price_noodle). */
+const LOAD_OVER_CAP = 4;
+/**
+ * The most nodes, and links, the engine is asked to load when the limits set
+ * no cap on them (maxNodes or maxLinks Infinity: a free listener's run check,
+ * RUN_CHECK_LIMITS in tools.mjs, holds no node count against its callers).
+ * The engine's loader takes time that grows with the square of the node count
+ * and runs on the event loop every caller shares: about 40 ms at 400 nodes,
+ * 20 s at 9,500, which a free listener's byte limit allows.
+ */
+export const MAX_LOAD_NODES = 400;
+const MAX_LOAD_LINKS = MAX_LOAD_NODES * 10;
+/**
+ * The most input names read from one call, whatever the limits: ten per node
+ * at MAX_LOAD_NODES. A graph has a few inputs per node, and an honest caller
+ * names each once, so only a request built to stall the server passes this.
+ * readGraphArgs refuses more before it reads any of them.
+ */
+export const MAX_LOAD_INPUTS = MAX_LOAD_NODES * 10;
+const loadCap = (cap, uncapped) => (Number.isFinite(cap) ? cap * LOAD_OVER_CAP : uncapped);
+
+/**
+ * What can be checked of a caller's graph before the engine loads it: its
+ * shape and its raw counts (checkGraphSafety's step 1b, on its own). Loading
+ * takes time that grows with the square of the node count, thousands of tiny
+ * nodes fit in the byte cap, and so do tens of thousands of links, each of
+ * which would add its own refusal to the answer. The engine reads any string
+ * as a list of links (one per character) and copies a string's characters
+ * into a node's fields, so those must be a list and an object. Counts the raw
+ * arrays, comments included. A graph a little over a cap is still loadable,
+ * so price_noodle can show what it would cost; far over it (LOAD_OVER_CAP
+ * times the cap, or MAX_LOAD_NODES, MAX_LOAD_LINKS and MAX_LOAD_INPUTS where
+ * the limits set none), it is not.
+ * A server that skips the safety check (--allow-unsafe-graphs) still refuses
+ * what is not `loadable` before the engine sees it.
+ * @returns {{ refusals: Array, loadable: boolean }}
+ */
+export function preloadCheck(graph, { inputs = {}, limits = DEFAULT_LIMITS } = {}) {
   const L = { ...DEFAULT_LIMITS, ...(limits || {}) };
   const refusals = [];
-  const done = (workflowGraph) => ({ ok: refusals.length === 0, refusals, workflowGraph });
+  const stop = () => ({ refusals, loadable: false });
+  const raw = graph && typeof graph === "object" ? graph : {};
+  if (raw.links != null && !Array.isArray(raw.links)) {
+    refusals.push({ code: "BAD_GRAPH", message: `"links" must be a list of links ({ "from": {...}, "to": {...} }), or left out` });
+    return stop();
+  }
+  const rawCount = Array.isArray(raw.nodes) ? raw.nodes.length : 0;
+  const rawLinks = Array.isArray(raw.links) ? raw.links.length : 0;
+  const keyCount = isPlainObject(inputs) ? Object.keys(inputs).length : 0;
+  const nodeLoad = loadCap(L.maxNodes, MAX_LOAD_NODES), linkLoad = loadCap(L.maxLinks, MAX_LOAD_LINKS), inputLoad = loadCap(L.maxInputKeys, MAX_LOAD_INPUTS);
+  if (rawCount > L.maxNodes || rawCount > nodeLoad) {
+    refusals.push({ code: "TOO_MANY_NODES", message: `the graph has ${rawCount} nodes (comments included); this server accepts at most ${Math.min(L.maxNodes, nodeLoad)}` });
+    if (rawCount > nodeLoad) return stop();
+  }
+  if (rawLinks > L.maxLinks || rawLinks > linkLoad) {
+    refusals.push({ code: "TOO_MANY_LINKS", message: `the graph has ${rawLinks} links; this server accepts at most ${Math.min(L.maxLinks, linkLoad)}` });
+    if (rawLinks > linkLoad) return stop();
+  }
+  // Each input name the graph does not have would get its own line in price_noodle's answer.
+  if (keyCount > inputLoad) {
+    refusals.push({ code: "INPUTS_TOO_LARGE", message: `${keyCount} inputs given; this server accepts at most ${Math.min(L.maxInputKeys, inputLoad)}` });
+    return stop();
+  }
+  for (let i = 0; i < rawCount; i++) {
+    const f = raw.nodes[i] && typeof raw.nodes[i] === "object" ? raw.nodes[i].fields : null;
+    if (f != null && (typeof f !== "object" || Array.isArray(f))) {
+      refusals.push({ code: "BAD_GRAPH", message: `the node at position ${i + 1} has "fields" that are not an object; a node's fields are { "name": value, ... }` });
+      return stop();
+    }
+  }
+  return { refusals, loadable: true };
+}
 
-  // 1. size
+/**
+ * A lower bound on the bytes of JSON `value` serializes to, worked out only
+ * until it passes `cap`: then the bound so far, which is more than `cap`, is
+ * returned. A caller's graph arrives parsed, and one object in it (its fields,
+ * a node, the graph itself) can hold millions of names in a 32 MiB request;
+ * serializing all of that to measure it held every caller's requests for a
+ * second or more per check. Walking stops after at most `cap` values, so only
+ * reading an object's names is left, which serializing it does as well.
+ * Every name or string counts at least its UTF-16 length plus its quotes
+ * (UTF-8 never takes fewer bytes, and an escape takes more), and any other
+ * value at least a byte. What JSON.stringify leaves out (undefined, functions)
+ * and what it hands to toJSON count nothing, and neither does the name of a
+ * member whose value has a toJSON (it may return undefined, which leaves the
+ * member out). The bound holds for what JSON.parse gives and for plain
+ * objects; an in-process caller's getter that answers differently on each
+ * read is measured by whichever read comes later. Exported for tests.
+ */
+export function jsonBytesAtLeast(value, cap) {
+  if (!Number.isFinite(cap)) return 0;
+  let low = 0;
+  const pending = [value];
+  while (pending.length && low <= cap) {
+    const v = pending.pop();
+    if (typeof v === "string") { low += v.length + 2; continue; }
+    if (v === null || typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") { low += 1; continue; }
+    if (typeof v !== "object" || typeof v.toJSON === "function") continue;
+    if (v instanceof String || v instanceof Number || v instanceof Boolean) { low += 1; continue; }
+    low += 2;
+    if (Array.isArray(v)) {
+      // A comma between elements; each element is counted as it is reached.
+      low += Math.max(0, v.length - 1);
+      for (let i = 0; i < v.length && low <= cap; i++) pending.push(v[i]);
+      continue;
+    }
+    const kept = MANY_NAMES.get(v);
+    const names = kept || Object.keys(v);
+    if (!kept && names.length >= MANY_NAMES_FROM) MANY_NAMES.set(v, names);
+    for (const k of names) {
+      if (low > cap) break;
+      // A kept list may name a member deleted, or made one JSON skips, since: it counts nothing.
+      if (kept && !Object.prototype.propertyIsEnumerable.call(v, k)) continue;
+      const x = v[k];
+      if (x === undefined || typeof x === "function" || typeof x === "symbol") continue;
+      if ((typeof x === "object" || typeof x === "bigint") && x !== null && typeof x.toJSON === "function") continue;
+      low += k.length + 3;
+      pending.push(x);
+    }
+  }
+  return low;
+}
+
+/**
+ * The names of each object with very many of them, as jsonBytesAtLeast last
+ * read them. Reading two million names takes most of a second, and one
+ * price_noodle call checks the same graph twice (for a NEAR-paid server and
+ * for this one). A list kept from before can only undercount: a name deleted
+ * or made non-enumerable since is skipped, one added since is missed, and the
+ * exact count still follows whenever the lower bound stays under the cap.
+ * Kept only while the object itself is.
+ */
+const MANY_NAMES = new WeakMap();
+const MANY_NAMES_FROM = 4096;
+
+/**
+ * Check a caller's graph against the paid-server rules. Never throws; collects
+ * every refusal (up to MAX_REFUSALS and MAX_REFUSAL_CHARS are listed, the last line counting the rest).
+ * @returns {{ ok: boolean, refusals: Array, workflowGraph: object|null }}
+ */
+export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, paid = false } = {}) {
+  const L = { ...DEFAULT_LIMITS, ...(limits || {}) };
+  const refusals = [];
+  const done = (workflowGraph) => {
+    // One refusal per string, link or input, or one long name, id or message
+    // repeated in many of them, would let a small graph fill an answer with
+    // megabytes; list the first ones and count the rest. The first is always listed.
+    limitRefusals(refusals);
+    return { ok: refusals.length === 0, refusals, workflowGraph };
+  };
+
+  // 1. size: plainly too large without serializing it, then exactly. A graph
+  // that cannot be walked (an in-process caller's getter that throws) is
+  // left to the exact count, which reports it.
+  let plainlyTooLarge = false;
+  try { plainlyTooLarge = jsonBytesAtLeast(graph, L.maxGraphBytes) > L.maxGraphBytes; } catch { /* measured below */ }
+  if (plainlyTooLarge) {
+    refusals.push({ code: "GRAPH_TOO_LARGE", message: `the graph is more than ${L.maxGraphBytes} bytes of JSON, the most this server accepts` });
+    return done(null);
+  }
   let bytes;
   try { bytes = Buffer.byteLength(JSON.stringify(graph) ?? ""); } catch (e) {
     refusals.push({ code: "BAD_GRAPH", message: `the graph is not plain JSON: ${(e && e.message) || e}` });
@@ -280,6 +728,11 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
     refusals.push({ code: "GRAPH_TOO_LARGE", message: `the graph is ${bytes} bytes of JSON; this server accepts at most ${L.maxGraphBytes}` });
     return done(null);
   }
+
+  // 1b. shape and counts, before the engine loads the graph (preloadCheck).
+  const pre = preloadCheck(graph, { inputs, limits: L });
+  refusals.push(...pre.refusals);
+  if (!pre.loadable) return done(null);
 
   // 2. load with the engine
   let wf;
@@ -305,7 +758,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
       const n = byId.get(m[2]) || { id: m[2], type: m[1] };
       refusals.push({
         code: "UNKNOWN_NODE", nodeId: m[2], type: m[1],
-        message: `node "${displayName(n)}" has unknown type "${m[1]}"; use one of the allowed types listed by noodle_guide`,
+        message: `node "${clipName(displayName(n))}" has unknown type "${clipName(m[1])}"; use one of the allowed types listed by noodle_guide`,
       });
     } else if (w.startsWith("wire ") || (w.startsWith("input ") && w.includes(" has competing wires from "))) {
       refusals.push({ code: "UNSAFE_WIRING", message: w });
@@ -318,12 +771,6 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
         message: `${n ? label(n) : "a node"} has a media field holding something other than media; leave media fields empty and wire media from an upstream NanoGPT node`,
       });
     }
-  }
-
-  // 3. node count (raw array, so nodes the loader skipped still count)
-  const rawCount = Array.isArray(graph && graph.nodes) ? graph.nodes.length : g.nodes.length;
-  if (rawCount > L.maxNodes) {
-    refusals.push({ code: "TOO_MANY_NODES", message: `the graph has ${rawCount} nodes (comments included); this server accepts at most ${L.maxNodes}` });
   }
 
   // 4. node types
@@ -345,24 +792,86 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
     const S = byId.get(l.from.node), D = byId.get(l.to.node);
     if (!allowedNode(S) || !allowedNode(D)) continue; // the node itself is already refused
     const port = l.to.port;
-    const out = (NODE_TYPES[S.type].outputs || []).find((o) => o.name === l.from.port);
-    const routed = S.type === "decide" && S.fields.branch === true && ["yes", "no"].includes(l.from.port);
-    const srcType = routed ? "text" : out ? out.type : null;
+    const srcType = sourceType(S, l.from.port);
     const base = { code: "UNSAFE_WIRING", nodeId: D.id, type: D.type };
-    if (MEDIA_PORT_RE.test(port)) {
-      if (D.type === "llm" && port === "audio") {
-        refusals.push({ ...base, message: `${label(D)}: audio wired into an llm node is billed by its length, which cannot be priced up front; remove the wire from ${label(S)}` });
-      } else if (!isInputPort(D.type, port)) {
-        refusals.push({ ...base, message: `${label(D)}: "${port}" is not a media input of this node, so a wire into it would overwrite a setting; remove the wire from ${label(S)}` });
-      } else if (!srcType || !MEDIA_OUT_TYPES.has(srcType) || !isPaidNode(S)) {
-        refusals.push({ ...base, message: `${label(D)}: its media port "${port}" is fed by the ${srcType || "unknown"} output "${l.from.port}" of ${label(S)}; media ports accept only media generated by an upstream NanoGPT node` });
+    const mediaKind = mediaPortKind(D.type, port);
+    if (mediaKind) {
+      if (srcType !== mediaKind || !isPaidNode(S)) {
+        refusals.push({ ...base, message: `${label(D)}: its media port "${port}" is fed by the ${srcType || "unknown"} output "${l.from.port}" of ${label(S)}; media ports accept only media generated by an upstream NanoGPT node, and "${port}" takes ${mediaKind === "model3d" ? "a 3D model" : "an image"}` });
       }
       continue;
     }
-    if (FORBIDDEN_TARGETS.has(port)) {
-      refusals.push({ ...base, message: `${label(D)}: a wire from ${label(S)} targets "${port}", a pricing or URL setting; set "${port}" in the node's fields instead` });
-    } else if (srcType && MEDIA_OUT_TYPES.has(srcType)) {
-      refusals.push({ ...base, message: `${label(D)}: its text field "${port}" is fed by the ${srcType} output of ${label(S)}; media can only feed a media port` });
+    if (D.type === "llm" && port === "audio") {
+      refusals.push({ ...base, message: `${label(D)}: audio wired into an llm node is billed by its length, which cannot be priced up front; remove the wire from ${label(S)}` });
+      continue;
+    }
+    if (MEDIA_PORT_RE.test(port)) {
+      refusals.push({ ...base, message: `${label(D)}: "${port}" is not a media input of this node, so a wire into it would overwrite a setting; remove the wire from ${label(S)}` });
+      continue;
+    }
+    if (!(TEXT_WIRE_PORTS[D.type] || []).includes(port)) {
+      const fix = OPAQUE_FIELDS.includes(port) ? "remove the wire" : `set "${port}" in the node's fields instead`;
+      refusals.push({ ...base, message: `${label(D)}: a wire from ${label(S)} targets "${port}", which a wire may not set on a paid server because it would change the call after it was priced; ${fix} (on ${D.type} nodes a wire may feed ${wirablePorts(D.type)})` });
+      continue;
+    }
+    if (srcType !== "text") {
+      refusals.push({ ...base, message: srcType && MEDIA_OUT_TYPES.has(srcType)
+        ? `${label(D)}: its text field "${port}" is fed by the ${srcType} output of ${label(S)}; media can only feed a media port`
+        : `${label(D)}: its text field "${port}" is fed by "${l.from.port}" of ${label(S)}, which is not a text output (it carries media or data the price does not cover); wire a text output instead` });
+    }
+  }
+
+  // 5b. nodes certain to fail when they run. Media reaches a node only by a
+  // wire (media fields stay empty and inputs are text), so a node missing a
+  // required wire would stop the run partway, after the nodes before it were
+  // billed. Refused here, before anyone pays. A decide passes an image on
+  // only when an image reaches it, so a wire from an empty one does not count.
+  const decideImage = new Map();
+  const carries = (l) => {
+    const S = byId.get(l.from.node);
+    if (!S || S.type !== "decide" || l.from.port !== "image") return true;
+    if (!decideImage.has(S.id)) {
+      decideImage.set(S.id, false); // a cycle carries nothing (and is refused above)
+      decideImage.set(S.id, g.links.some((x) => x.to.node === S.id && /^img\d+$/.test(x.to.port) && carries(x)));
+    }
+    return decideImage.get(S.id);
+  };
+  for (const n of g.nodes) {
+    if (!allowedNode(n)) continue;
+    const f = n.fields || {};
+    const wired = new Set(g.links.filter((l) => l.to.node === n.id && carries(l)).map((l) => l.to.port));
+    const count = (re) => [...wired].filter((p) => re.test(p)).length;
+    const lines = (v) => [...new Set(String(v == null ? "" : v).split("\n").map((s) => s.trim()).filter(Boolean))];
+    const cannotRun = (why) => refusals.push({
+      code: "CANNOT_RUN", nodeId: n.id, type: n.type,
+      message: `${label(n)} ${why}; as written the run would fail at this node, after the nodes before it were billed`,
+    });
+    if (n.type === "edit") {
+      const model = modelIdOf(f.model);
+      // An own-property lookup: the engine's table is a plain object, so a model named "constructor" would find a function.
+      const roles = Object.hasOwn(IMG_INPUT_ROLES, model) && Array.isArray(IMG_INPUT_ROLES[model]) ? IMG_INPUT_ROLES[model] : [];
+      const slots = roles.map((role, i) => `${role} (${i === 0 ? "image" : `image${i + 1}`})`);
+      const missing = slots.filter((s, i) => !wired.has(i === 0 ? "image" : `image${i + 1}`));
+      if (missing.length) cannotRun(`uses ${model}, which needs ${slots.join(", ")} wired, and ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not`);
+      else if (!count(/^image\d*$/)) cannotRun("has no source image: wire an image from an upstream image or edit node, or from a decide node that is given images, into its image port");
+    } else if (n.type === "ivideo" && !wired.has("image")) {
+      cannotRun("has no first frame: wire an image from an upstream image or edit node, or from a decide node that is given images, into its image port");
+    } else if (n.type === "decide") {
+      // Same order as the engine's decide runner (nanoodle decide.mjs decideRun).
+      const mode = f.branch === true ? "yesno" : ["choose", "score", "yesno"].includes(f.mode) ? f.mode : "pick";
+      const imgs = count(/^img\d+$/);
+      const levels = String(f.levels == null ? "" : f.levels).trim() ? String(f.levels).split("\n").filter((s) => s.trim()).length : 4;
+      if (mode === "pick" && imgs < 2) {
+        cannotRun(`is in pick mode${f.mode ? "" : " (the default)"}, which compares two or more images, and ${imgs} ${imgs === 1 ? "is" : "are"} wired; wire images into img1, img2, ... or set mode to choose, score or yesno`);
+      } else if (mode === "choose" && !wired.has("options") && (lines(f.options).length < 2 || lines(f.options).length > 255)) {
+        cannotRun("is in choose mode and needs 2 to 255 different labels in options, one per line");
+      } else if (mode === "score" && !wired.has("levels") && (levels < 2 || levels > 10)) {
+        cannotRun("is in score mode and needs 2 to 10 levels, worst first, one per line");
+      } else if (!imgs && !wired.has("text") && !wired.has("question") && !String(f.question || "").trim()) {
+        cannotRun("has nothing to judge: wire text into its text port, wire images into img1, img2, ..., or set a question");
+      }
+    } else if (n.type === "choice" && !wired.has("options") && !lines(f.options).length) {
+      cannotRun("has no options to pick from; set options, one per line");
     }
   }
 
@@ -388,6 +897,28 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
         code: "BAD_FIELD", nodeId: n.id, type: n.type,
         message: `${label(n)}: fields.duration must be a number of seconds (e.g. "5"); got ${JSON.stringify(f.duration)}`,
       });
+    }
+  }
+
+  // 6b. paid intake: settings that decide what a failed step means. Only a
+  // caller's graph sold for money (`paid`): free runs and an operator's own
+  // saved tools keep them. Wired forms are refused above for every paid server.
+  if (paid) {
+    for (const n of g.nodes) {
+      const f = n.fields || {};
+      if (NODE_TYPES[n.type]?.note) continue;
+      if (!noDeadline(f.timeoutMs)) {
+        refusals.push({
+          code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: `${label(n)}: fields.timeoutMs sets a deadline of its own, and a step stopped after the provider accepted it is still billed; a paid server owns the run's deadline, so remove it`,
+        });
+      }
+      if (f.onError != null && String(f.onError).trim() !== "") {
+        refusals.push({
+          code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: `${label(n)}: fields.onError would let the run carry on past a failed step and hide that failure from the run's outcome, which a paid server settles on; remove it`,
+        });
+      }
     }
   }
 
@@ -428,6 +959,13 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS }
   return done(g);
 }
 
+/** A node timeout that sets no deadline: none, empty, or zero (the engine reads 0 as none). */
+function noDeadline(v) {
+  if (v == null) return true;
+  const t = String(v).trim();
+  return t === "" || /^[+]?0*(\.0*)?$/.test(t) && /0/.test(t);
+}
+
 /** The engine's graph for a safe caller graph; throws GraphRefusedError listing every problem otherwise. */
 export function assertGraphSafe(graph, opts) {
   const r = checkGraphSafety(graph, opts);
@@ -465,9 +1003,60 @@ export function applyInputs(workflowGraph, inputs) {
 const KIND_OF = (n) => [...graphModelKinds({ nodes: [n] })][0] || null;
 const num = (x) => (x != null && isFinite(+x) ? +x : null);
 
-/** Same expression as the Nano rail's deposit (src/gate.mjs priceFor), so both rails quote alike. */
+/**
+ * The documented deposit, max($0.01, round up to the cent(estimated cost × 1.2 × headroom)),
+ * the same expression as the Nano rail's deposit (src/gate.mjs priceFor). For a saved tool
+ * the Nano rail also honours an `x402.usd` pin and the highest observed run cost, which
+ * this rail does not, so the two can quote different deposits for one tool; the Nano rail
+ * also multiplies in floating point, so it can round a cent higher.
+ * It is worked in whole numbers: the estimate is a sum of binary floats (0.05 × 3 is
+ * 0.15000000000000002), so the exact value the float holds is multiplied by 1.2 × headroom,
+ * rounded to the nano-dollar, where that noise cannot reach, and only then rounded up to the
+ * cent. A float product here would round some deposits a cent too high, and so would
+ * rounding the estimate to the nano-dollar before the multiplication (a remainder under a
+ * nano-dollar, multiplied by 2.4, can cross a cent). An estimate that is not a finite,
+ * non-negative number has no deposit (Infinity), so the quote is refused as too high
+ * instead of passing as NaN.
+ */
 export function depositUsdFor(estimatedCostUsd, fixedPrice) {
-  return Math.max(0.01, Math.ceil(estimatedCostUsd * 1.2 * (fixedPrice ? 1.25 : 2) * 100) / 100);
+  if (!(Number.isFinite(estimatedCostUsd) && estimatedCostUsd >= 0)) return Infinity;
+  // 1.2 × 1.25 = 3/2 and 1.2 × 2 = 12/5; one cent is 10^7 nano-dollars.
+  const [times, per] = fixedPrice ? [3n, 2n] : [12n, 5n];
+  const [m, k] = exactBinary(estimatedCostUsd);
+  let top = m * times * 1_000_000_000n, bottom = per;
+  if (k >= 0n) bottom <<= k; else top <<= -k;
+  const nanoUsd = (2n * top + bottom) / (2n * bottom); // to the nearest nano-dollar
+  const cents = (nanoUsd + 9_999_999n) / 10_000_000n;
+  return Math.max(0.01, Number(cents) / 100);
+}
+
+/**
+ * A price in USD as whole nano-dollars, rounded up: a priced line of an exact-1
+ * sale (src/sale/terms.mjs). A float a hair from a whole nano-dollar (within a
+ * millionth of one) is that nano-dollar: binary floats hold most decimal prices
+ * only approximately, and no catalog price has a fraction that small, so
+ * rounding that noise up would show "$0.020928001" for a $0.020928 line. Any
+ * other fraction rounds up. Not a finite, non-negative number: null.
+ */
+export function ceilNanoUsd(x) {
+  if (!(typeof x === "number" && Number.isFinite(x) && x >= 0)) return null;
+  const [m, k] = exactBinary(x);
+  let top = m * 1_000_000_000n, bottom = 1n;
+  if (k >= 0n) bottom <<= k; else top <<= -k;
+  const nearest = (2n * top + bottom) / (2n * bottom);
+  const off = top - nearest * bottom;
+  if ((off < 0n ? -off : off) * 1_000_000n <= bottom) return nearest;
+  return (top + bottom - 1n) / bottom;
+}
+
+/** A finite, non-negative float as the exact fraction it holds, [m, k] for m / 2^k (k may be negative). */
+function exactBinary(x) {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const bits = view.getBigUint64(0);
+  const exponent = Number(bits >> 52n) & 0x7ff;
+  const fraction = bits & 0xf_ffff_ffff_ffffn;
+  return exponent === 0 ? [fraction, 1074n] : [fraction | (1n << 52n), BigInt(1075 - exponent)];
 }
 
 function catalogEntry(catalogs, kind, id) {
@@ -546,11 +1135,15 @@ function basisFor(n, pricedNode, entry, pricingGraph) {
 // Binding: the graph a paid server runs is the graph it priced
 // ---------------------------------------------------------------------------
 
-/** Characters per token, for every text-length bound. */
+/**
+ * The engine's estimator turns a text length into tokens by dividing by 4. The pricing
+ * copy hands it lengths of 4 × the server's own token bound, so the estimator counts
+ * exactly that bound. An llm's output is also taken as 4 bytes of text per token.
+ */
 const CHARS_PER_TOKEN = 4;
 /** Input tokens allowed per image wired into an llm node. */
 const LLM_IMAGE_TOKENS = 1500;
-/** Ceiling on any one text value, in characters (also caps join chains). */
+/** Ceiling on any one text value, in bytes (also caps join chains). */
 const MAX_TEXT_CHARS = 50_000_000;
 /** A decide node outputs a label, a score or yes/no. */
 const DECIDE_OUT_CHARS = 256;
@@ -560,36 +1153,72 @@ const LIVE_QUOTE_RE = /live quote/i;
 /**
  * A length-only stand-in for a text field in the pricing copy. The estimator
  * only reads `.length`, so a bound of millions of characters costs no memory.
- * The pricing copy is never run.
+ * The pricing copy is never run. Stand-ins are recorded in LEN_ONLY, so a
+ * caller's own array or object (which also has a length, or can be given one)
+ * is never mistaken for one.
  */
-const lenOnly = (n) => Object.freeze({ length: Math.max(0, Math.floor(n)) });
-const textLen = (v) => (v == null ? 0 : typeof v === "object" && typeof v.length === "number" ? v.length : String(v).length);
+const LEN_ONLY = new WeakSet();
+const lenOnly = (n) => { const v = Object.freeze({ length: Math.max(0, Math.floor(n)) }); LEN_ONLY.add(v); return v; };
+/**
+ * The text the run makes from a field value. The runner turns any value into text with
+ * String(): a one-element array is its element, a longer one its elements joined with
+ * commas, and a text node passes an array through to the next node unchanged. So a
+ * value is measured as String(value), never by an array's element count. A value
+ * String() cannot convert stops the runner before any request, so it counts as empty.
+ */
+const asText = (v) => { try { return String(v); } catch { return ""; } };
+const textLen = (v) => (v == null ? 0 : LEN_ONLY.has(v) ? v.length : asText(v).length);
+/**
+ * Upper bound on the tokens a text can become: its UTF-8 bytes. Every tokenizer in use
+ * (byte-level BPE, or SentencePiece with byte fallback) spends at least one byte of text
+ * per token, so N bytes are at most N tokens, plus the fixed per-request allowance the
+ * estimator adds. Four characters per token holds for English prose only: spaced digits
+ * run at one token per character, CJK and emoji at one or more per character. A
+ * length-only bound (lenOnly) is already counted in bytes.
+ */
+const textBytes = (v) => (v == null ? 0 : LEN_ONLY.has(v) ? v.length : Buffer.byteLength(asText(v), "utf8"));
+/** Bytes in the longest line of a choice's options (what a choice, or a decide in choose mode, outputs). */
+const longestLineBytes = (v) => Math.max(0, ...(v == null ? "" : asText(v)).split("\n").map((s) => Buffer.byteLength(s.trim(), "utf8")));
 
 /**
  * The graph a paid server will actually run, with every quantity the price
  * depends on written into it, so the provider is asked for exactly what was
  * priced:
+ *   - every model id (MODEL_ID_FIELDS) written as the engine sends it
+ *     (modelIdOf), so pricing, the request guard and the engine's own catalog
+ *     lookups all see the one id;
  *   - llm: maxTokens set (the model's max output, at most DEFAULT_CHAT_OUTPUT_TOKENS)
  *     when the graph sets none, so the run always sends max_tokens;
- *   - tvideo/ivideo: duration set to the catalog default the run would send;
- *   - music: duration set (30 s, clamped to the model's range) when the model takes one.
- * Models whose catalog price comes from a live quote are refused.
+ *   - tvideo/ivideo: duration set to the catalog default the run would send (a
+ *     duration outside a model's min–max range clamped into it), and
+ *     resolution set to the model's default resolution when the model takes one, so the
+ *     provider is billed at the tier that was priced, not at a default of its own;
+ *   - music: duration set (30 s, clamped to the model's range) when the model takes one,
+ *     and a duration outside that range clamped into it (the run would send it as given).
+ * Models whose catalog price comes from a live quote are refused, and so is a maxTokens
+ * too large to send as a whole number (the run would then send no limit at all).
  * Pure; returns a new graph.
  */
 export function bindPaidGraph(workflowGraph, catalogs) {
   const g = structuredClone(workflowGraph);
   const refusals = [];
   for (const n of g.nodes) {
+    for (const k of (n && Object.hasOwn(MODEL_ID_FIELDS, n.type) ? MODEL_ID_FIELDS[n.type] : [])) {
+      const v = n.fields ? n.fields[k] : null;
+      if (typeof v === "string" && modelIdOf(v) !== v) n.fields = { ...n.fields, [k]: modelIdOf(v) };
+    }
+  }
+  for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
     const f = n.fields = { ...(n.fields || {}) };
     const kind = KIND_OF(n);
-    const model = String(f.model || "").trim();
+    const model = modelIdOf(f.model);
     const entry = catalogEntry(catalogs, kind, model);
     const note = entry && entry.pricing && typeof entry.pricing.note === "string" ? entry.pricing.note : "";
     if (LIVE_QUOTE_RE.test(note)) {
       refusals.push({
-        code: "LIVE_PRICED_MODEL", nodeId: n.id, type: n.type, model,
-        message: `${label(n)} uses model "${model}", whose exact price is only set by a live provider quote at run time, so this server cannot hold a deposit that covers it; pick another ${kind} model listed by noodle_guide`,
+        code: "LIVE_PRICED_MODEL", nodeId: n.id, type: n.type, model: clipName(model),
+        message: `${label(n)} uses model "${clipName(model)}", whose exact price is only set by a live provider quote at run time, so this server cannot hold a deposit that covers it; pick another ${kind} model listed by noodle_guide`,
       });
     }
     if (n.type === "llm" && (f.maxTokens == null || String(f.maxTokens).trim() === "")) {
@@ -597,28 +1226,62 @@ export function bindPaidGraph(workflowGraph, catalogs) {
       f.maxTokens = cap && cap > 0 ? Math.min(DEFAULT_CHAT_OUTPUT_TOKENS, cap) : DEFAULT_CHAT_OUTPUT_TOKENS;
     } else if (n.type === "llm") {
       f.maxTokens = Number(String(f.maxTokens).trim());
+      // A 400-digit maxTokens parses to Infinity: the run would send no max_tokens
+      // and the provider's own limit would apply, far above what was priced.
+      if (!Number.isSafeInteger(f.maxTokens) || f.maxTokens < 1) {
+        // Only a number above the range is told why: a zero, a fraction or a word is simply not one of those.
+        refusals.push({
+          code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
+          message: `${label(n)}: fields.maxTokens must be a whole number of tokens from 1 to ${Number.MAX_SAFE_INTEGER}` +
+            (f.maxTokens > Number.MAX_SAFE_INTEGER ? "; a larger value cannot be sent as a limit" : ""),
+        });
+      }
     }
-    if ((n.type === "tvideo" || n.type === "ivideo") && (f.duration == null || String(f.duration).trim() === "")) {
-      const p = (entry && entry.supported_parameters && entry.supported_parameters.parameters) || {};
+    if (n.type === "tvideo" || n.type === "ivideo") {
+      const sp = (entry && entry.supported_parameters) || {};
+      const p = sp.parameters || {};
       const dP = p.duration || p.seconds;
-      if (dP && dP.default != null && String(dP.default).trim() !== "") f.duration = String(dP.default);
+      if ((f.duration == null || String(f.duration).trim() === "") && dP && dP.default != null && String(dP.default).trim() !== "") f.duration = String(dP.default);
+      else if (dP && typeof dP === "object" && !videoDurationsOffered(dP).length) {
+        // A duration outside the model's range: the provider clamps it (and bills the
+        // clamped length) or refuses it. Send the clamped value, the one priced.
+        const lo = num(dP.min), hi = num(dP.max), d = parseFloat(f.duration);
+        if (Number.isFinite(d) && ((lo != null && d < lo) || (hi != null && d > hi))) f.duration = String(Math.min(hi ?? d, Math.max(lo ?? d, d)));
+      }
+      // The run sends a resolution only when the node sets one; otherwise the provider
+      // picks its own default tier. Write the default in, so the tier billed is the tier priced.
+      if (p.resolution && (f.resolution == null || String(f.resolution).trim() === "")) {
+        const res = p.resolution.default ?? (sp.defaults && sp.defaults.resolution) ?? (entry.pricing && entry.pricing.default_resolution);
+        if (res != null && String(res).trim() !== "") f.resolution = String(res);
+      }
     }
-    if (n.type === "music" && (f.duration == null || String(f.duration).trim() === "")) {
+    if (n.type === "music") {
       const sp = (entry && entry.supported_parameters) || {};
       const lo = num(sp.min_duration), hi = num(sp.max_duration);
-      if (lo != null && hi != null) f.duration = Math.min(hi, Math.max(lo, 30));
+      if (lo != null && hi != null) {
+        const d = parseFloat(f.duration);
+        if (f.duration == null || String(f.duration).trim() === "") f.duration = Math.min(hi, Math.max(lo, 30));
+        else if (Number.isFinite(d) && (d < lo || d > hi)) f.duration = Math.min(hi, Math.max(lo, d));
+      }
     }
   }
   return { graph: g, refusals };
 }
 
 /**
- * Upper bound, in characters, of the text each node outputs. Text nodes give
- * their value; choice its longest option; join the sum of its inputs plus the
- * separator; llm its maxTokens; decide a short label. Anything else that
- * outputs text is unbounded (MAX_TEXT_CHARS); the allowlist refuses those.
+ * Upper bound, in UTF-8 bytes, of the text each node outputs. A wire into a
+ * node's field replaces that field at run time, but only when the wire brings a
+ * value: an upstream skipped on error (onError "skip"), a branch not taken or an
+ * empty output port leaves the field's own value in place. So every field a node's
+ * output is made from counts at the larger of its static value and its wired bound:
+ * text its value (or the text wired into it); choice its longest option (or the
+ * options wired into it); join the sum of its inputs plus the separator (static
+ * or wired); llm its maxTokens × 4; decide a short label, its longest option or
+ * level (choose and score modes answer with one), or, as a branch, the text it forwards.
+ * Anything else that outputs text is unbounded (MAX_TEXT_CHARS); the allowlist
+ * refuses those. A forecast passes `otherText: 0` instead (see forecastGraphCost).
  */
-function textBounds(g) {
+function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
   const out = new Map();
   let order;
   try { order = topoSort(g); } catch { order = g.nodes; }
@@ -631,12 +1294,13 @@ function textBounds(g) {
     const f = n.fields || {};
     let b;
     switch (n.type) {
-      case "text": b = textLen(f.text); break;
-      case "choice": b = Math.max(0, ...String(f.options || "").split("\n").map((s) => s.trim().length)); break;
-      case "join": b = inBound(n.id, "a") + inBound(n.id, "b") + String(f.sep != null ? f.sep : " ").length; break;
+      case "text": b = Math.max(textBytes(f.text), inBound(n.id, "text")); break;
+      case "choice": b = Math.max(longestLineBytes(f.options), inBound(n.id, "options")); break;
+      case "join": b = inBound(n.id, "a") + inBound(n.id, "b") + Math.max(textBytes(f.sep != null ? f.sep : " "), inBound(n.id, "sep")); break;
       case "llm": b = (Number(f.maxTokens) > 0 ? Number(f.maxTokens) : DEFAULT_CHAT_OUTPUT_TOKENS) * CHARS_PER_TOKEN; break;
-      case "decide": b = f.branch === true ? Math.max(DECIDE_OUT_CHARS, inBound(n.id, "text")) : DECIDE_OUT_CHARS; break;
-      default: b = ((NODE_TYPES[n.type] && NODE_TYPES[n.type].outputs) || []).some((o) => o.type === "text") ? MAX_TEXT_CHARS : 0;
+      case "decide": b = Math.max(DECIDE_OUT_CHARS, longestLineBytes(f.options), inBound(n.id, "options"),
+        longestLineBytes(f.levels), inBound(n.id, "levels"), f.branch === true ? inBound(n.id, "text") : 0); break;
+      default: b = ((NODE_TYPES[n.type] && NODE_TYPES[n.type].outputs) || []).some((o) => o.type === "text") ? otherText : 0;
     }
     out.set(n.id, Math.min(MAX_TEXT_CHARS, b));
   }
@@ -646,11 +1310,17 @@ function textBounds(g) {
 /**
  * The pricing copy: the bound graph with the inputs applied and every billed
  * text field replaced by its upper bound, so wired text (inputs, joins, LLM
- * outputs feeding later prompts) is priced at its longest:
+ * outputs feeding later prompts) is priced at its longest. A wired field counts
+ * at the larger of its wired bound and its own value, which the run sends when
+ * the wire brings nothing (see textBounds). Chat input is counted in tokens at
+ * one per UTF-8 byte (see textBytes) and handed to the estimator as 4 × that
+ * many characters:
  *   - llm: system + prompt (+ LLM_IMAGE_TOKENS per wired image), capped at the
  *     model's context length;
- *   - decide: question + the wired text it judges;
- *   - tts / music: the prompt, capped at the model's max_chars.
+ *   - decide: question + the wired text it judges, its options and levels; a
+ *     wired mode is priced as pick, the mode that asks twice;
+ *   - tts / music: the prompt in characters (a wired prompt at its byte bound,
+ *     which is never fewer), capped at the model's max_chars.
  */
 function pricingCopy(boundGraph, inputs, catalogs) {
   const g = applyInputs(boundGraph, inputs);
@@ -659,43 +1329,599 @@ function pricingCopy(boundGraph, inputs, catalogs) {
     if (!isPaidNode(n)) continue;
     const f = n.fields = { ...(n.fields || {}) };
     const wired = (port) => g.links.some((l) => l.to.node === n.id && l.to.port === port);
-    const len = (port) => (wired(port) ? inBound(n.id, port) : textLen(f[port]));
-    const entry = catalogEntry(catalogs, KIND_OF(n), String(f.model || "").trim());
+    const len = (port) => Math.max(textLen(f[port]), wired(port) ? inBound(n.id, port) : 0);
+    const tokens = (port) => Math.max(textBytes(f[port]), wired(port) ? inBound(n.id, port) : 0);
+    const entry = catalogEntry(catalogs, KIND_OF(n), modelIdOf(f.model));
     const ctx = num(entry && entry.context_length);
-    const ctxChars = ctx && ctx > 0 ? ctx * CHARS_PER_TOKEN : Infinity;
+    const ctxTokens = ctx && ctx > 0 ? ctx : Infinity;
     if (n.type === "llm") {
-      const imgs = g.links.filter((l) => l.to.node === n.id && /^img\d+$/.test(l.to.port)).length;
-      const sys = Math.min(len("system"), ctxChars);
-      const prompt = Math.min(len("prompt") + imgs * LLM_IMAGE_TOKENS * CHARS_PER_TOKEN, ctxChars - sys);
-      f.system = lenOnly(sys);
-      f.prompt = lenOnly(prompt);
+      const imgs = g.links.filter((l) => l.to.node === n.id && /^img\d*$/.test(l.to.port)).length;
+      const sys = Math.min(tokens("system"), ctxTokens);
+      const prompt = Math.min(tokens("prompt") + imgs * LLM_IMAGE_TOKENS, ctxTokens - sys);
+      f.system = lenOnly(sys * CHARS_PER_TOKEN);
+      f.prompt = lenOnly(prompt * CHARS_PER_TOKEN);
     } else if (n.type === "decide") {
-      f.question = lenOnly(Math.min(len("question") + inBound(n.id, "text"), ctxChars));
-      if (wired("options")) f.options = lenOnly(inBound(n.id, "options"));
-      if (wired("levels")) f.levels = lenOnly(inBound(n.id, "levels"));
+      f.question = lenOnly(Math.min(tokens("question") + inBound(n.id, "text"), ctxTokens) * CHARS_PER_TOKEN);
+      f.options = lenOnly(tokens("options") * CHARS_PER_TOKEN);
+      f.levels = lenOnly(tokens("levels") * CHARS_PER_TOKEN);
+      if (wired("mode") && f.branch !== true) f.mode = "pick";
     } else if (n.type === "tts" || n.type === "music") {
       const maxChars = num(entry && entry.supported_parameters && entry.supported_parameters.max_chars);
       const c = len("prompt");
       f.prompt = lenOnly(maxChars && maxChars > 0 ? Math.min(c, maxChars) : c);
+      // The other text the request carries is not trimmed by the runner: counted whole.
+      for (const k of AUDIO_TEXT_FIELDS[n.type]) f[k] = lenOnly(len(k));
     }
   }
+  sharePromptCaps(g, catalogs);
   return g;
 }
 
 /**
- * A video model priced as { per_second: { "480p": x, "720p": y } }. The engine's
- * estimator reads per_second only as a number and falls back to one flat
- * value (one second's price), so this shape is priced here: the rate for the
- * node's resolution (else the catalog default, else the highest) x duration.
+ * Nodes on one per-character audio model share one prompt limit at run time:
+ * the run's catalog lowers that model's max_chars to the largest prompt priced
+ * among them (withPricedPromptCaps), since the engine trims by model, not by
+ * node. A wired prompt is generated text, priced at 4 bytes a token, and English
+ * runs longer than that, so on such a node it is trimmed only at that shared
+ * limit and can come out longer than its own price. The send-time guard
+ * (guardPricedRequests) knows requests by model, not by node, so it then took a
+ * larger node's limit, and the larger node's own request was refused mid-run.
+ * So each node with a wired prompt on a model it shares is priced at the shared
+ * limit: every request fits its own node's limit, and the guard's smallest-fit
+ * choice can never run out (a literal prompt is sent as priced). Mutates `g`.
  */
-function perSecondByResolutionUsd(entry, fields) {
-  const p = (entry && entry.pricing) || {};
-  if (!p.per_second || typeof p.per_second !== "object") return 0;
-  const params = (entry.supported_parameters && entry.supported_parameters.parameters) || {};
-  const res = fields.resolution || (params.resolution && params.resolution.default) || p.default_resolution;
-  const rates = Object.values(p.per_second).map(num).filter((v) => v != null);
-  const rate = num(p.per_second[res]) ?? (rates.length ? Math.max(...rates) : null);
-  return rate == null ? 0 : rate * videoSeconds(p, fields);
+function sharePromptCaps(g, catalogs) {
+  const byModel = new Map();
+  for (const n of g.nodes) {
+    if ((n.type !== "tts" && n.type !== "music") || !isPaidNode(n)) continue;
+    const model = modelIdOf(n.fields.model);
+    const p = (catalogEntry(catalogs, KIND_OF(n), model) || {}).pricing || {};
+    if (!(num(p.per_thousand_chars) > 0 || num(p.per_prompt_char_block) > 0)) continue; // not billed per character
+    if (!byModel.has(model)) byModel.set(model, []);
+    byModel.get(model).push(n);
+  }
+  for (const nodes of byModel.values()) {
+    if (nodes.length < 2) continue;
+    // audioPrice's own prompt count: an empty prompt is priced at the estimator's 600.
+    const shared = Math.max(...nodes.map((n) => textLen(n.fields.prompt) || 600));
+    for (const n of nodes) {
+      if (g.links.some((l) => l.to.node === n.id && l.to.port === "prompt")) n.fields.prompt = lenOnly(shared);
+    }
+  }
+}
+
+/**
+ * The catalog forecast of one call, with its inputs: the engine's estimator, which a
+ * deposit quoted with no inputs comes from (the Nano rail quotes saved tools that way),
+ * run on a copy of the graph in which each text field a paid node bills by holds the
+ * text that can reach it (see textBounds), in UTF-8 bytes. The estimator counts four of
+ * them a token. So a call whose inputs make the run cost more than that deposit holds is
+ * refused before any model work, while priceGraph's worst-case bound (every byte a token,
+ * the dearest size), which such a deposit never held, would refuse honest calls after they
+ * paid. It is a forecast, not a bound: text from a node the paid allowlist refuses adds
+ * nothing. The graph is forecast as a paid run sends it (bindPaidGraph): an llm that sets
+ * no maxTokens is counted at the limit the run sends (2,000 tokens, or the model's own
+ * lower limit), not the 500 the estimator assumes, because the provider's invoice is a
+ * prepayment at that limit. Like the pricing copy, chat input stops at the model's context
+ * length and a tts or music prompt at its max_chars (the runner trims it there). Pure.
+ */
+export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {}) {
+  const g = applyInputs(bindPaidGraph(workflowGraph, catalogs).graph, inputs);
+  const { inBound } = textBounds(g, { otherText: 0 });
+  for (const n of g.nodes) {
+    if (!isPaidNode(n)) continue;
+    const f = n.fields = { ...(n.fields || {}) };
+    const wired = (port) => g.links.some((l) => l.to.node === n.id && l.to.port === port);
+    const bytes = (port) => Math.max(textBytes(f[port]), wired(port) ? inBound(n.id, port) : 0);
+    const entry = catalogEntry(catalogs, KIND_OF(n), modelIdOf(f.model));
+    const ctx = num(entry && entry.context_length);
+    const ctxBytes = ctx && ctx > 0 ? ctx * CHARS_PER_TOKEN : Infinity;
+    if (n.type === "llm") {
+      const sys = Math.min(bytes("system"), ctxBytes);
+      f.system = lenOnly(sys);
+      f.prompt = lenOnly(Math.min(bytes("prompt"), ctxBytes - sys));
+    } else if (n.type === "decide") {
+      f.question = lenOnly(Math.min(bytes("question") + inBound(n.id, "text"), ctxBytes));
+      f.options = lenOnly(bytes("options"));
+      f.levels = lenOnly(bytes("levels"));
+    } else if (n.type === "tts" || n.type === "music") {
+      const maxChars = num(entry && entry.supported_parameters && entry.supported_parameters.max_chars);
+      const c = Math.max(textLen(f.prompt), wired("prompt") ? inBound(n.id, "prompt") : 0);
+      f.prompt = lenOnly(maxChars && maxChars > 0 ? Math.min(c, maxChars) : c);
+    }
+  }
+  return estimateGraphCost(g, catalogs);
+}
+
+// ---------------------------------------------------------------------------
+// Server prices: each paid node at the tier its bound request will carry
+// ---------------------------------------------------------------------------
+//
+// The engine's estimator forecasts for the editor. Where it does not recognise
+// a catalog shape it takes the smallest number it finds, and it skips fees and
+// multipliers it has no rule for. A paid server needs an upper bound on what
+// the bound graph's request can be billed, so every paid node is priced here
+// from catalog terms this server knows, at the tier the request will carry.
+// A term it does not know refuses the model as unpriced (deny by default).
+// Terms it ignores are listed with the reason a paid graph cannot reach them:
+// they need fields.modelOpts or extraJson (refused), or media the node cannot send.
+
+/**
+ * Thrown inside a pricer: the node is refused as unpriced, for this reason. `fix` names a
+ * change to the node that makes it priceable (a listed size or duration), when there is one.
+ */
+class Unpriced extends Error {
+  constructor(message, fix) {
+    super(message);
+    this.fix = fix || null;
+  }
+}
+const numbers = (o) => (o && typeof o === "object" ? Object.values(o).map(num).filter((v) => v != null) : []);
+const highest = (vals) => { const v = vals.filter((x) => x != null); return v.length ? Math.max(...v) : null; };
+const wiredInto = (g, id, re) => g.links.filter((l) => l.to.node === id && re.test(l.to.port)).length;
+const blank = (v) => v == null || String(v).trim() === "";
+/** Whether the node sends a LoRA (the runner sends only rows that carry a URL). */
+const hasLora = (f) => (Array.isArray(f.loras) && f.loras.some((r) => r && !blank(r.url))) || !blank(f.loraUrl);
+function assertKnownTerms(pricing, known) {
+  const extra = Object.keys(pricing).filter((k) => !known(k));
+  if (extra.length) {
+    throw new Unpriced(`its catalog price has terms this server does not price (${extra.slice(0, 4).join(", ")}${extra.length > 4 ? ", …" : ""})`);
+  }
+}
+
+/**
+ * Chat terms. A cache read bills less than an input token, so input is held at the
+ * dearest of the input price and the cache-write prices (a provider may cache on its
+ * own). audio_input and video_request price media a paid llm does not send (a wired
+ * audio is refused); max_billable_prompt_tokens only lowers a bill.
+ */
+const CHAT_TERMS = new Set(["currency", "unit", "note", "prompt", "completion", "request", "cached_request", "image_output",
+  "max_billable_prompt_tokens", "audio_input", "video_request", "highContextThresholdTokens", "inputPer1kTokensAbove200k",
+  "outputPer1kTokensAbove200k", "firstContextThresholdTokens", "inputPer1kTokensAboveFirstThreshold", "outputPer1kTokensAboveFirstThreshold"]);
+/** Long-context tiers: [threshold, input $/1k, output $/1k, key suffix]. Past the threshold the whole request is held at the tier's rate. */
+const CHAT_TIERS = [
+  ["firstContextThresholdTokens", "inputPer1kTokensAboveFirstThreshold", "outputPer1kTokensAboveFirstThreshold", 0, "AboveFirstThreshold"],
+  ["highContextThresholdTokens", "inputPer1kTokensAbove200k", "outputPer1kTokensAbove200k", 200_000, "Above200k"],
+];
+
+/** USD for inTok input and outTok output tokens, at the long-context rate when the input passes its threshold, plus any per-request fee. */
+function chatUsd(p, inTok, outTok) {
+  assertKnownTerms(p, (k) => CHAT_TERMS.has(k) || /^cache(?:Read|Write)InputPer1kTokens/.test(k));
+  if (p.unit != null && p.unit !== "per_million_tokens") throw new Unpriced(`it bills ${p.unit}, which this server does not price`);
+  let pin = num(p.prompt), pout = num(p.completion);
+  if (pin == null && pout == null && num(p.request) == null) throw new Unpriced("its catalog lists no token price");
+  const tiers = CHAT_TIERS.filter(([at, inKey, outKey, dflt]) => (num(p[inKey]) != null || num(p[outKey]) != null) && inTok > (num(p[at]) ?? dflt));
+  // Cache-write prices, per 1k tokens: the base ones always, a tier's once the input passes its threshold.
+  const writes = Object.keys(p).filter((k) => /^cacheWriteInputPer1kTokens/.test(k)
+    && (!/Above/.test(k) || tiers.some((t) => k.endsWith(t[4]))));
+  pin = Math.max(pin ?? 0, ...writes.map((k) => (num(p[k]) ?? 0) * 1000));
+  pout = Math.max(pout ?? 0, num(p.image_output) ?? 0); // image output tokens count against maxTokens too
+  for (const [, inKey, outKey] of tiers) {
+    pin = Math.max(pin, (num(p[inKey]) ?? 0) * 1000);
+    pout = Math.max(pout, (num(p[outKey]) ?? 0) * 1000);
+  }
+  return (pin * inTok + pout * outTok) / 1e6 + (num(p.request) ?? 0);
+}
+
+/** An llm on the pricing copy: the input tokens the estimator counts there, output at the bound maxTokens. */
+function llmPrice(n, entry, g) {
+  const f = n.fields || {};
+  if (wiredInto(g, n.id, /^audio$/)) throw new Unpriced("wired audio is billed by its length, which is not known up front; remove the audio wire");
+  const inTok = Math.max(200, Math.round((textLen(f.system) + textLen(f.prompt)) / CHARS_PER_TOKEN) + 200);
+  const outTok = Number.isFinite(+f.maxTokens) && +f.maxTokens > 0 ? Math.trunc(+f.maxTokens) : DEFAULT_CHAT_OUTPUT_TOKENS;
+  return { usd: chatUsd(entry.pricing || {}, inTok, outTok), request: { endpoint: "chat", measure: "tokens", limit: outTok } };
+}
+
+/**
+ * A decide: input tokens per ask (the estimator's own count, with each wired image
+ * held at LLM_IMAGE_TOKENS like an llm's), twice in pick mode.
+ */
+function decidePrice(n, entry, g) {
+  const f = n.fields || {};
+  const imgs = wiredInto(g, n.id, /^img\d*$/);
+  const inTok = 120 + Math.round((textLen(f.question) + textLen(f.options) + textLen(f.levels)) / CHARS_PER_TOKEN) + 250 + imgs * LLM_IMAGE_TOKENS;
+  const asks = (f.branch === true || f.mode === "choose" || f.mode === "score" || f.mode === "yesno") ? 1 : 2;
+  return { usd: asks * chatUsd(entry.pricing || {}, inTok, 0), basis: `up to ${inTok} input tokens per ask, ${asks} ask${asks === 1 ? "" : "s"} (usually less)`,
+    request: { endpoint: "decide", measure: null, limit: 0, uses: asks } };
+}
+
+/**
+ * Image terms. A LoRA price applies only when the node sends a LoRA (refused below);
+ * the speed and quality tiers (by_rendering_speed, pro, fast, flash) are chosen only
+ * through fields.modelOpts (refused), so the request bills the main per_image tier.
+ */
+const IMAGE_TERMS = new Set(["currency", "per_image", "per_image_with_references", "per_image_with_references_by_resolution",
+  "included_reference_images", "extra_reference_image_per_output", "extra_reference_image_per_output_by_resolution",
+  "per_processed_megapixel_with_references", "per_megapixel", "megapixel_pixels", "lora", "by_rendering_speed", "pro", "fast", "flash"]);
+/** What the runner sends when a node sets no size. */
+const RUNNER_IMAGE_SIZE = "1024x1024";
+
+/**
+ * An image or edit node at the size the runner sends, for the number of images the
+ * provider returns. When the listed sizes cost different amounts, a size the catalog
+ * does not list is refused; when every listed size costs the same, the size does not
+ * change the price. A node without a size is sent 1024x1024, and when that is not
+ * listed it is held at the highest listed price. An edit always sends its source
+ * images: the with-references price and each reference past the included ones are
+ * added. Edit sends one request for one image (no variations).
+ */
+function imagePrice(n, entry, g) {
+  const p = entry.pricing || {}, sp = entry.supported_parameters || {}, f = n.fields || {};
+  assertKnownTerms(p, (k) => IMAGE_TERMS.has(k));
+  if (hasLora(f) && p.lora != null) throw new Unpriced("a LoRA changes its price in ways its catalog does not state exactly; remove the LoRA");
+  const per = {};
+  const table = p.per_image && typeof p.per_image === "object" ? p.per_image : num(p.per_image) != null ? { "any size": p.per_image } : {};
+  for (const [k, v] of Object.entries(table)) if (num(v) != null) per[k] = num(v);
+  const prices = Object.values(per);
+  if (!prices.length) throw new Unpriced("its catalog lists no per-image price");
+  // The runner sends fields.size, or 1024x1024 when it is empty, so writing 1024x1024 is the
+  // same request as leaving it empty and is priced alike.
+  const size = f.size ? String(f.size) : RUNNER_IMAGE_SIZE;
+  let unit, at = size;
+  if (Math.min(...prices) === Math.max(...prices)) unit = prices[0];
+  else if (Object.hasOwn(per, size)) unit = per[size];
+  else if (size === RUNNER_IMAGE_SIZE) { unit = Math.max(...prices); at = `the highest listed size (${RUNNER_IMAGE_SIZE} is not listed)`; }
+  else throw new Unpriced(`size "${size}" is not one of the sizes its catalog prices (${Object.keys(per).join(", ")})`, "set fields.size to one of them");
+  const fixedCount = num(sp.fixed_image_count) || 0;
+  const count = fixedCount > 1 ? fixedCount
+    : n.type === "edit" ? 1 : Math.min(num(sp.max_output_images) || 1, Math.max(1, parseInt(f.variations, 10) || 1));
+  let refs = 0;
+  if (n.type === "edit") {
+    if (p.per_processed_megapixel_with_references != null) throw new Unpriced("it bills its source images by their megapixels, which are not known up front");
+    const cap = num(sp.max_input_images) > 0 ? num(sp.max_input_images) : 1;
+    refs = Math.min(cap, Math.max(1, wiredInto(g, n.id, /^image\d*$/)));
+    unit = Math.max(unit, highest([num(p.per_image_with_references), ...numbers(p.per_image_with_references_by_resolution)]) ?? 0);
+    const extra = highest([num(p.extra_reference_image_per_output), ...numbers(p.extra_reference_image_per_output_by_resolution)]);
+    if (extra != null) unit += Math.max(0, refs - (num(p.included_reference_images) ?? 0)) * extra;
+  }
+  const refPart = refs ? ` from ${refs} source image${refs === 1 ? "" : "s"}` : "";
+  return { usd: unit * count, basis: `${count} image${count === 1 ? "" : "s"} at ${at}${refPart} (fixed price)`,
+    request: { endpoint: "image", measure: "images", limit: count } };
+}
+
+/** Video terms that describe a request's length, tier or price, all read below. */
+const VIDEO_TERMS = new Set([
+  "currency", "unit", "note", "notes", "billing", "variant", "available", "resolution", "outputs", "generated_audio", "audio_included",
+  "num_inference_steps", "duration_meter", "default_resolution", "default_duration", "default_duration_seconds", "fixed_duration_seconds",
+  "supported_durations", "min_duration", "max_duration", "minimum_duration", "maximum_duration", "minimum_duration_seconds",
+  "maximum_duration_seconds", "minimum_billable_duration", "maximum_billable_duration", "minimum_request_duration", "maximum_request_duration",
+  "per_second", "high_resolution_per_second", "per_second_by_resolution", "per_second_by_mode_and_resolution",
+  "text_to_video_per_second", "image_to_video_per_second", "text_to_video_with_audio_per_second", "text_to_video_without_audio_per_second",
+  "image_to_video_with_audio_per_second", "image_to_video_without_audio_per_second", "text_image_with_audio_per_second",
+  "text_image_without_audio_per_second", "with_audio_per_second_by_resolution", "without_audio_per_second_by_resolution",
+  "per_second_with_audio", "per_second_without_audio",
+  "per_duration", "text_to_video_per_duration", "image_to_video_per_duration", "first_last_frame_per_duration", "per_duration_by_resolution",
+  "per_video", "per_video_by_mode", "with_audio", "without_audio", "per_resolution", "base_price", "base_duration", "per_extra_second",
+  "base_prices_by_resolution", "duration_multipliers", "duration_multiplier", "duration_overrides",
+  "minimum", "minimum_price", "minimum_price_by_resolution", "fixed_per_request", "image_input_fee", "audio_multiplier", "audio_surcharge",
+  "multiplier_parameter", "multiplier_min", "multiplier_max", "multiplier_default", "per_second_by_mode", "price_per_second",
+  "prices_by_duration", "output_per_second", "output_per_second_by_resolution", "generated_per_second", "minimum_per_second_by_resolution", "maximum",
+]);
+/** Terms that price a source, driving or reference video: a tvideo or ivideo node never sends one. */
+const VIDEO_INPUT_TERM_RE = /video_(?:edit|reference|extend|input)|reference_video|source_video|input_video|motion_control|lipsync/;
+/** Terms that price reference images or modes; they apply only when refs are wired, and wired refs are refused. */
+const VIDEO_REF_TERM_RE = /(?:^|_)referen|^mode_billing$/;
+/** Billing units that count the output a request asks for (any other unit measures input media). */
+const VIDEO_UNITS = new Set(["per_second", "per_video", "per_output_second", "USD/output_video_second", "USD/requested_second", "USD/clip", "generated_video_second"]);
+const isDurationKeyed = (o) => { const ks = Object.keys(o); return ks.length > 0 && ks.every((k) => /^\d+(?:\.\d+)?$/.test(k)); };
+/** The durations, in seconds, a video model's duration setting lists ("5", "10s"); none when it takes any value in a range. */
+function videoDurationsOffered(dP) {
+  const opts = Array.isArray(dP.options) ? dP.options : Array.isArray(dP.enum) ? dP.enum : [];
+  return opts.map((o) => parseFloat(o && typeof o === "object" ? o.value : o)).filter((x) => Number.isFinite(x) && x > 0);
+}
+
+/**
+ * Whether the request will have audio: the catalog default of the model's audio switch,
+ * since the switch can only be flipped through fields.modelOpts (refused). null when
+ * the catalog has no such switch; the price then holds the audio rate.
+ */
+function videoAudioDefault(entry) {
+  const sp = entry.supported_parameters || {}, params = sp.parameters || {}, defaults = sp.defaults || {};
+  let seen = false, on = false;
+  for (const [k, d] of Object.entries(params)) {
+    if (!d || typeof d !== "object" || (d.type !== "switch" && d.type !== "boolean")) continue;
+    // Switches about a source or reference clip's sound say nothing about generated audio.
+    if (!/audio|sound/i.test(`${k} ${d.label || ""}`) || /^(no|disable|without|mute)/i.test(k) || /keep|original|source|refer/i.test(k)) continue;
+    const v = defaults[k] != null ? defaults[k] : d.default;
+    seen = true;
+    if (v === true || v === "true" || v === 1 || v === "1" || v === "on" || v === "yes") on = true;
+  }
+  if (seen) return on;
+  const p = entry.pricing || {};
+  if (p.generated_audio === "required" || p.audio_included === true) return true;
+  return null;
+}
+
+/** Speed or quality tiers a video catalog prices separately (standard_…, fast_…, full_…, draft_…). */
+const VIDEO_TIER_RE = /^(standard|std|fast|turbo|quality|speed|full|draft)_(.+)$/;
+const tierName = (t) => (t === "std" ? "standard" : String(t));
+
+/**
+ * The catalog's price terms for the tier a request runs at. The tier is chosen only
+ * through fields.modelOpts (refused), so the request runs the model's default tier;
+ * when the catalog does not say which tier that is, every tier is priced and the
+ * dearest is held.
+ */
+function videoTierViews(entry) {
+  const p = entry.pricing || {}, sp = entry.supported_parameters || {}, d = sp.defaults || {}, params = sp.parameters || {};
+  const tiers = new Map(), base = { ...p };
+  const add = (t, key, v) => { if (!tiers.has(t)) tiers.set(t, {}); tiers.get(t)[key] = v; };
+  for (const k of Object.keys(p)) {
+    const m = VIDEO_TIER_RE.exec(k);
+    if (!m || VIDEO_INPUT_TERM_RE.test(k) || VIDEO_REF_TERM_RE.test(k)) continue;
+    add(tierName(m[1]), m[2], p[k]);
+    delete base[k];
+  }
+  if (p.rates_per_second && typeof p.rates_per_second === "object") {
+    for (const [t, v] of Object.entries(p.rates_per_second)) {
+      if (VIDEO_INPUT_TERM_RE.test(t) || VIDEO_REF_TERM_RE.test(t)) continue;
+      add(tierName(t), v && typeof v === "object" ? "per_second_by_resolution" : "per_second", v);
+    }
+    delete base.rates_per_second;
+  }
+  if (!tiers.size) return [p];
+  delete base.default_mode;
+  const draft = d.draft ?? (params.draft && params.draft.default);
+  const named = [p.default_mode, d.variant, d.mode, d.quality, params.variant && params.variant.default,
+    params.mode && params.mode.default, params.quality && params.quality.default,
+    draft === false ? "full" : draft === true ? "draft" : null].filter((x) => x != null).map(tierName);
+  const pick = [...tiers.keys()].filter((t) => named.includes(t));
+  return (pick.length ? pick : [...tiers.keys()]).map((t) => ({ ...base, ...tiers.get(t) }));
+}
+
+/**
+ * A tvideo or ivideo node at the resolution and duration its bound request carries
+ * (bindPaidGraph writes the model's defaults in), with the catalog's minimums,
+ * per-request fees and multipliers applied. When the request carries no resolution
+ * or duration and the catalog names no default, the highest listed price is held.
+ * A model with no duration setting may ignore the duration sent, so it is held at
+ * the longer of that and the length the catalog says it renders.
+ * A resolution or duration the catalog does not list is refused, as are wired
+ * reference images and a LoRA on a model with LoRA prices: the catalog does not
+ * state their price exactly.
+ */
+function videoPrice(n, entry, g) {
+  let best = null;
+  for (const pricing of videoTierViews(entry)) {
+    const r = videoTierPrice(n, { ...entry, pricing }, g);
+    if (!best || r.usd > best.usd) best = r;
+  }
+  return best;
+}
+
+function videoTierPrice(n, entry, g) {
+  const p = entry.pricing || {}, sp = entry.supported_parameters || {}, params = sp.parameters || {}, f = n.fields || {};
+  assertKnownTerms(p, (k) => VIDEO_TERMS.has(k) || VIDEO_INPUT_TERM_RE.test(k) || VIDEO_REF_TERM_RE.test(k) || k === "lora");
+  if (p.unit != null && !VIDEO_UNITS.has(String(p.unit))) throw new Unpriced(`it bills ${p.unit}, which depends on media this server cannot measure up front`);
+  if (wiredInto(g, n.id, /^ref\d*$/)) throw new Unpriced("wired reference images change its price in ways its catalog does not state exactly; remove the ref wires");
+  if (hasLora(f) && Object.keys(p).some((k) => /lora/i.test(k))) throw new Unpriced("a LoRA changes its price in ways its catalog does not state exactly; remove the LoRA");
+  const image = n.type === "ivideo";
+  const endframe = image && wiredInto(g, n.id, /^endframe$/) > 0;
+  const audio = videoAudioDefault(entry);
+  // The tier: the resolution the request carries, else the provider's default.
+  const requested = params.resolution && !blank(f.resolution) ? String(f.resolution) : null;
+  const tier = params.resolution ? requested : (p.default_resolution ?? (sp.defaults && sp.defaults.resolution) ?? p.resolution ?? null);
+  // The length: the duration the request carries, else the provider's default.
+  const secsOf = (v) => (parseFloat(v) > 0 ? parseFloat(v) : null);
+  const sentSecs = secsOf(f.duration);
+  if (!blank(f.duration) && sentSecs == null) throw new Unpriced(`duration ${JSON.stringify(String(f.duration))} is not a number of seconds`);
+  const dP = params.duration || params.seconds;
+  const hasSetting = !!dP && typeof dP === "object";
+  // A duration the model does not offer is clamped, rounded or refused by the provider in ways
+  // its catalog does not state: only the listed durations are priced. A catalog that bills the
+  // requested seconds from a stated minimum says what any duration costs, so it is priced.
+  const offered = hasSetting ? videoDurationsOffered(dP)
+    : (Array.isArray(p.supported_durations) ? p.supported_durations.map(secsOf).filter((x) => x != null) : []);
+  if (sentSecs != null && offered.length && !offered.includes(sentSecs) && num(p.minimum_billable_duration) == null) {
+    throw new Unpriced(`a ${sentSecs}s duration is not one of the durations its catalog prices (${offered.join(", ")})`,
+      "set fields.duration to one of them or leave it empty for the model's default");
+  }
+  const fixedSecs = secsOf(p.fixed_duration_seconds);
+  const catalogSecs = fixedSecs ?? secsOf(p.default_duration) ?? secsOf(p.default_duration_seconds) ?? secsOf(sp.defaults && sp.defaults.duration);
+  const longest = highest([p.max_duration, p.maximum_duration, p.maximum_duration_seconds, p.maximum_billable_duration, p.maximum_request_duration,
+    ...(Array.isArray(p.supported_durations) ? p.supported_durations : [])].map(num));
+  // A model with no duration setting is still sent the node's duration, but may render its own
+  // length instead ("Fixed 5-second"): the longer of the two is held. When the catalog states
+  // no length it renders, a price that depends on the length is not known up front.
+  const unknownLength = !hasSetting && sentSecs != null && catalogSecs == null && longest == null;
+  const lengthUnknown = () => new Unpriced("it has no duration setting and its catalog states no length it renders, so the duration sent may not be the length billed");
+  const secs = hasSetting ? highest([fixedSecs, sentSecs]) ?? catalogSecs : highest([sentSecs, catalogSecs ?? longest]);
+  const billedSecs = () => {
+    if (unknownLength) throw lengthUnknown();
+    const s = secs ?? longest;
+    if (s == null) throw new Unpriced("its catalog states no duration, and the request sets none");
+    const floors = [p.minimum_billable_duration, p.min_duration, p.minimum_duration, p.minimum_duration_seconds, p.minimum_request_duration,
+      hasSetting ? dP.min : null].map(num);
+    return highest([Math.ceil(s), ...floors]);
+  };
+  // A price table keyed by resolution and/or duration, read at the request's tier and length.
+  const read = (v) => {
+    if (v == null) return null;
+    if (typeof v !== "object" || Array.isArray(v)) return num(v);
+    if (isDurationKeyed(v)) {
+      if (unknownLength) throw lengthUnknown();
+      if (secs == null) return highest(Object.values(v).map(read));
+      const k = String(secs);
+      if (Object.hasOwn(v, k)) return read(v[k]);
+      if (sentSecs == null) return highest(Object.values(v).map(read));
+      throw new Unpriced(`a ${secs}s duration is not one of the durations its catalog prices (${Object.keys(v).join(", ")})`,
+        "set fields.duration to one of them or leave it empty for the model's default");
+    }
+    if (tier != null && Object.hasOwn(v, tier)) return read(v[tier]);
+    if (requested != null) {
+      throw new Unpriced(`resolution "${requested}" is not one of the resolutions its catalog prices (${Object.keys(v).join(", ")})`,
+        "set fields.resolution to one of them or leave it empty for the model's default");
+    }
+    return highest(Object.values(v).map(read));
+  };
+  // with/without-audio pairs: the default's rate, or the higher one when the catalog has no switch.
+  const pair = (on, off) => (audio === true ? [p[on] ?? p[off]] : audio === false ? [p[off] ?? p[on]] : [p[on], p[off]]);
+  const mode = image ? "image_to_video" : "text_to_video";
+  // A table keyed by generation mode, read at this node's mode.
+  const byMode = (o) => {
+    if (o == null) return null;
+    if (Object.hasOwn(o, mode)) return o[mode];
+    throw new Unpriced(`its catalog lists no ${mode.replace(/_/g, " ")} rate`);
+  };
+  // Durations written "5s" in some catalogs.
+  const bySeconds = (o) => (o && typeof o === "object" ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k.replace(/s$/, ""), v])) : o);
+  const perSecond = [
+    byMode(p.per_second_by_mode_and_resolution), byMode(p.per_second_by_mode),
+    p[`${mode}_per_second`], ...pair(`${mode}_with_audio_per_second`, `${mode}_without_audio_per_second`),
+    ...pair("text_image_with_audio_per_second", "text_image_without_audio_per_second"),
+    ...pair("with_audio_per_second_by_resolution", "without_audio_per_second_by_resolution"),
+    ...pair("per_second_with_audio", "per_second_without_audio"),
+    p.per_second_by_resolution, p.per_second, p.high_resolution_per_second, p.price_per_second,
+    p.output_per_second, p.output_per_second_by_resolution, p.generated_per_second, p.minimum_per_second_by_resolution,
+  ].map(read);
+  const perVideo = [
+    image ? p.image_to_video_per_duration ?? p.per_duration : p.text_to_video_per_duration ?? p.per_duration,
+    endframe ? p.first_last_frame_per_duration : null,
+    p.per_duration_by_resolution, bySeconds(p.prices_by_duration), ...pair("with_audio", "without_audio"),
+    byMode(p.per_video_by_mode), p.per_video, p.per_resolution,
+  ].map(read);
+  let usd = highest(perSecond.map((rate) => (rate == null ? null : rate * billedSecs())));
+  usd = highest([usd, ...perVideo]);
+  if (p.base_price != null) {
+    usd = highest([usd, (num(p.base_price) ?? 0) + Math.max(0, billedSecs() - (num(p.base_duration) ?? 0)) * (num(p.per_extra_second) ?? 0)]);
+  }
+  if (p.base_prices_by_resolution) {
+    const k = secs == null ? null : String(secs);
+    let v;
+    if (k != null && p.duration_overrides && p.duration_overrides[k]) v = read(p.duration_overrides[k]);
+    else {
+      const mults = p.duration_multipliers && typeof p.duration_multipliers === "object" ? p.duration_multipliers : null;
+      const mult = num(p.duration_multiplier) ?? (mults ? (k != null && Object.hasOwn(mults, k) ? num(mults[k])
+        : sentSecs == null ? highest(numbers(mults)) : (() => { throw new Unpriced(`a ${secs}s duration is not one of the durations its catalog prices (${Object.keys(mults).join(", ")})`, "set fields.duration to one of them or leave it empty for the model's default"); })()) : 1);
+      v = (read(p.base_prices_by_resolution) ?? 0) * (mult ?? 1);
+    }
+    usd = highest([usd, v]);
+  }
+  if (usd == null) throw new Unpriced("its catalog lists no rate this server can apply to the request");
+  usd = highest([usd, num(p.minimum), num(p.minimum_price), read(p.minimum_price_by_resolution)]);
+  if (audio !== false) {
+    usd *= Math.max(1, num(p.audio_multiplier) ?? 1);
+    if (num(p.audio_surcharge) > 0) usd += num(p.audio_surcharge) * billedSecs(); // per second or per clip: the larger
+  }
+  if (p.multiplier_parameter != null) {
+    const m = num(p.multiplier_default) ?? num(p.multiplier_max);
+    if (m == null) throw new Unpriced(`it bills per ${p.multiplier_parameter}, and its catalog states no default count`);
+    usd *= Math.max(1, m);
+  }
+  usd += (num(p.fixed_per_request) ?? 0) + (image ? (num(p.image_input_fee) ?? 0) * (endframe ? 2 : 1) : 0);
+  // The seconds billed: the request's, raised to the catalog's minimum.
+  let shown = unknownLength ? null : secs ?? longest;
+  if (shown != null) shown = billedSecs();
+  const what = shown != null ? (tier != null ? `${shown}s of ${tier} video` : `${shown}s video`) : `one ${tier != null ? `${tier} ` : ""}video`;
+  // The request carries the bound duration, or none (the provider's default, priced above).
+  return { usd, basis: `${what} at catalog price (varies)`, request: { endpoint: "video", measure: "seconds", limit: sentSecs ?? 0 } };
+}
+
+/**
+ * Audio terms. A count multiplier (num_samples, number_of_songs) bills each sample:
+ * the runner strips the song counts from a music request (one track), and any other
+ * count is held at its catalog default, else its maximum. A promotion only lowers the
+ * price, and billing and note are prose, so the price is read without them.
+ */
+const AUDIO_TERMS = new Set(["currency", "per_thousand_chars", "per_generation", "per_second", "minimum", "per_billing_interval",
+  "billing_interval_seconds", "billing_interval_label", "per_prompt_char_block", "prompt_char_block_size", "multiplier_parameter",
+  "multiplier_min", "multiplier_max", "multiplier_default", "min_duration", "max_duration", "duration_step", "default_duration",
+  "standard_per_second", "promotion", "billing", "note"]);
+const SONG_COUNT_RE = /^(number_of_songs|n|num_songs|song_count|generation_count|generation_count_parameter)$|generation_count|num_?songs|song_?count/i;
+/**
+ * Text a tts or music request carries besides its prompt. A model billed per character
+ * may count it too, so it is priced, and held at send time, with the prompt.
+ */
+const AUDIO_TEXT_FIELDS = Object.freeze({ tts: ["instructions"], music: ["lyrics", "negative_prompt"] });
+
+/**
+ * A tts or music node: characters for text-priced models (the bound prompt and the
+ * other text the request carries), seconds for time-priced music (the bound duration,
+ * which the run sends). A tts model billed by the length of the speech it produces is
+ * refused: that length is not bounded by the catalog.
+ */
+function audioPrice(n, entry) {
+  const p = entry.pricing || {}, sp = entry.supported_parameters || {}, f = n.fields || {};
+  assertKnownTerms(p, (k) => AUDIO_TERMS.has(k));
+  const prompt = textLen(f.prompt) || 600; // an empty prompt never runs; the estimator's own allowance
+  const chars = prompt + (AUDIO_TEXT_FIELDS[n.type] || []).reduce((sum, k) => sum + textLen(f[k]), 0);
+  let usd, request = { endpoint: "audio", measure: null, limit: 0 };
+  if (num(p.per_thousand_chars) > 0 || num(p.per_prompt_char_block) > 0) request = { endpoint: "audio", measure: "chars", limit: chars, promptChars: prompt };
+  if (p.per_thousand_chars != null) usd = Math.max((num(p.per_thousand_chars) ?? 0) * chars / 1000 + (num(p.per_generation) ?? 0), num(p.minimum) ?? 0);
+  else if (p.per_prompt_char_block != null) usd = Math.max(Math.ceil(chars / (num(p.prompt_char_block_size) || 1)) * (num(p.per_prompt_char_block) ?? 0), num(p.minimum) ?? 0);
+  else if (p.per_generation != null) usd = num(p.per_generation);
+  else if (p.per_second != null || p.per_billing_interval != null) {
+    if (n.type !== "music") throw new Unpriced("it bills by the length of the audio it produces, which is not known up front");
+    const lo = num(sp.min_duration), hi = num(sp.max_duration);
+    const sent = lo != null && hi != null; // the run sends a duration only to a model with a range
+    const d = parseFloat(f.duration);
+    const secs = sent ? Math.min(hi, Math.max(lo, Number.isFinite(d) ? d : 30)) : num(p.default_duration) ?? num(sp.default_duration);
+    if (secs == null) throw new Unpriced("it bills by duration, and its catalog states no duration the request will have");
+    usd = p.per_second != null ? Math.max((num(p.per_second) ?? 0) * Math.ceil(secs), num(p.minimum) ?? 0)
+      : Math.max(Math.ceil(secs / (num(p.billing_interval_seconds) || 60)) * (num(p.per_billing_interval) ?? 0), num(p.minimum) ?? 0);
+    request = { endpoint: "audio", measure: "seconds", limit: secs };
+  } else throw new Unpriced(`its catalog lists no price this server can apply to a ${n.type} node`);
+  if (p.multiplier_parameter != null && !(n.type === "music" && SONG_COUNT_RE.test(String(p.multiplier_parameter)))) {
+    const m = num(p.multiplier_default) ?? num(p.multiplier_max);
+    if (m == null) throw new Unpriced(`it bills per ${p.multiplier_parameter}, and its catalog states no default count`);
+    usd *= Math.max(1, m);
+  }
+  const perChar = p.per_thousand_chars != null || p.per_prompt_char_block != null;
+  return { usd, request, ...(perChar ? { basis: `up to ${chars} characters at catalog price` } : {}) };
+}
+
+/** 3D terms; the PBR, rigging and companion terms are informational or chosen only through fields.modelOpts (refused). */
+const MODEL3D_TERMS = new Set(["currency", "unit", "per_run", "per_run_by_variant", "default_variant", "per_generation", "per_request",
+  "requests_per_generation", "pbr_included", "pbr_surcharge_usd", "animations_included_with_rig", "rigging_failure", "unsupported_clips",
+  "companion_artifacts_included", "per_started_input_megapixel", "minimum_megapixels", "pixels_per_megapixel", "per_run_is_minimum",
+  "max_input_width", "max_input_height"]);
+const MODEL3D_INPUT_RE = /^(text|image|multiview):/;
+/** A 3D job goes through the video submit endpoint; its price holds for one job of the model priced. */
+const MODEL3D_REQUEST = Object.freeze({ endpoint: "video", measure: null, limit: 0 });
+
+/**
+ * A model3d node at its default variant, switched to the input the run sends (an
+ * image when one is wired and the model takes images, else text): a catalog that
+ * keys its variants by input prices tripo3d/p1 from an image at image:standard,
+ * not at its text default. A model billed per input megapixel is held at its
+ * largest input size.
+ */
+function model3dPrice(n, entry, g, estimate) {
+  const p = entry.pricing || {};
+  assertKnownTerms(p, (k) => MODEL3D_TERMS.has(k));
+  const by = p.per_run_by_variant && typeof p.per_run_by_variant === "object" ? p.per_run_by_variant : {};
+  if (p.per_run_is_minimum === true || p.per_started_input_megapixel != null) {
+    const w = num(p.max_input_width), h = num(p.max_input_height), rate = num(p.per_started_input_megapixel);
+    if (w == null || h == null || rate == null) throw new Unpriced("it bills by the size of its input image, and its catalog gives no largest size");
+    const mp = Math.max(num(p.minimum_megapixels) ?? 0, Math.ceil((w * h) / (num(p.pixels_per_megapixel) || 1e6)));
+    return { usd: Math.max(num(p.per_run) ?? 0, rate * mp), request: MODEL3D_REQUEST };
+  }
+  const variant = p.default_variant != null ? String(p.default_variant) : null;
+  if (variant && MODEL3D_INPUT_RE.test(variant)) {
+    const mods = entry.modalities || (entry.architecture && entry.architecture.input_modalities);
+    const input = wiredInto(g, n.id, /^image$/) && (!Array.isArray(mods) || mods.includes("image")) ? "image" : "text";
+    const key = variant.replace(MODEL3D_INPUT_RE, `${input}:`);
+    const v = Object.hasOwn(by, key) ? num(by[key]) : highest(Object.entries(by).filter(([k]) => k.startsWith(`${input}:`)).map(([, x]) => num(x)));
+    if (v == null) throw new Unpriced(`its catalog lists no price for ${input} input`);
+    return { usd: v, request: MODEL3D_REQUEST };
+  }
+  return { usd: highest([estimate.usd, variant != null ? num(by[variant]) : null]), request: MODEL3D_REQUEST };
+}
+
+/** The server's price for one paid node of the pricing copy, or { reason } when it is refused as unpriced. */
+function serverPrice(n, kind, entry, g, estimate) {
+  try {
+    if (n.type === "llm") return llmPrice(n, entry, g);
+    if (n.type === "decide") return decidePrice(n, entry, g);
+    if (kind === "image") return imagePrice(n, entry, g);
+    if (n.type === "tvideo" || n.type === "ivideo") return videoPrice(n, entry, g);
+    if (n.type === "tts" || n.type === "music") return audioPrice(n, entry);
+    if (kind === "model3d") return model3dPrice(n, entry, g, estimate);
+  } catch (e) {
+    if (e instanceof Unpriced) return { reason: e.message, ...(e.fix ? { fix: e.fix } : {}) };
+    throw e;
+  }
+  return { reason: `a ${n.type} node is not priced on a paid server` };
 }
 
 /** Single-node graph the estimator prices exactly as it would inside the full graph. */
@@ -714,53 +1940,97 @@ function nodeSlice(g, n) {
 /**
  * Itemized forecast for a materialized graph. Pure.
  * The graph is first bound (bindPaidGraph), then each paid node is priced alone
- * with estimateGraphCost on the pricing copy (pricingCopy), so the items add up
- * to the engine's own total for that copy. Chat steps are priced at their
- * maxTokens and at the longest text that can reach them.
+ * on the pricing copy (pricingCopy): the engine's estimator must be able to
+ * price it, and a node type allowed on a paid server is then priced by this
+ * server (serverPrice) at the tier its bound request carries, as an upper
+ * bound. Chat steps are priced at their maxTokens and at the longest text that
+ * can reach them. A node the server cannot bound, or whose catalog price is $0
+ * (a router billed at the model it picks), is listed as unpriced.
  */
 export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   const cats = catalogs || {};
   const bound = bindPaidGraph(workflowGraph, cats);
   const g = pricingCopy(bound.graph, inputs, cats);
-  const items = [], unpriced = [];
+  const items = [], unpriced = [], requestLimits = [], lines = [];
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
     const kind = KIND_OF(n);
-    const model = String((n.fields && n.fields.model) || "").trim();
+    const model = modelIdOf(n.fields && n.fields.model);
+    const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
+    const entry = catalogEntry(cats, kind, runs);
     const e = estimateGraphCost(nodeSlice(g, n), cats);
+    let reason = null, fix = null, catalogMissing = false, priced = null;
     if (e.unpriced >= 1 || !(e.priced >= 1)) {
-      let reason, catalogMissing = false;
       if (!Array.isArray(cats[kind])) { reason = `the ${kind} model catalog could not be loaded`; catalogMissing = true; }
       else if (!model && n.type !== "model3d" && n.type !== "cleanvoice") reason = "no model is set on this node";
-      else if (model && !catalogEntry(cats, kind, model)) reason = `model is missing from the NanoGPT ${kind} catalog`;
+      else if (model && !entry) reason = `model is missing from the NanoGPT ${kind} catalog`;
+      else if (!entry) reason = `this node has no model set, and the default model "${runs}" is missing from the NanoGPT ${kind} catalog`;
       else reason = "the catalog lists a pricing shape the estimator does not recognise";
-      unpriced.push({ nodeId: n.id, node: displayName(n), type: n.type, model: model || "(default)", kind, reason, ...(catalogMissing ? { catalogMissing } : {}) });
+    } else {
+      // Node types a paid server refuses keep the estimator's forecast (operator-installed graphs may hold them).
+      priced = NODE_POLICY[n.type] && NODE_POLICY[n.type].allowed ? serverPrice(n, kind, entry || {}, g, e) : { usd: e.usd };
+      if (priced.reason) { reason = priced.reason; fix = priced.fix || null; }
+      else if (!(Number.isFinite(priced.usd) && priced.usd > 0)) {
+        reason = "its catalog price is $0, which for a router means it bills the price of the model it picks, unknown up front";
+      }
+    }
+    // A caller's names and model ids are repeated in the answer (items, refusals, text): cut to a
+    // readable length, so a long one cannot multiply the answer's size. A request limit keeps the
+    // model it is matched against whole.
+    const shown = { nodeId: typeof n.id === "string" ? clipName(n.id) : n.id, node: clipName(displayName(n)), type: n.type, model: model ? clipName(model) : "(default)" };
+    if (reason) {
+      unpriced.push({ ...shown, kind, reason, ...(fix ? { fix } : {}), ...(catalogMissing ? { catalogMissing } : {}) });
       continue;
     }
-    const entry = catalogEntry(cats, kind, model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : ""));
-    const usd = kind === "video" ? Math.max(e.usd, perSecondByResolutionUsd(entry, n.fields || {})) : e.usd;
+    const usd = priced.usd;
     items.push({
-      nodeId: n.id, node: displayName(n), type: n.type, model: model || "(default)",
-      basis: basisFor(n, n, entry || {}, g), usd, fixedPrice: !!e.exact,
+      ...shown,
+      basis: priced.basis || basisFor(n, n, entry || {}, g), usd, fixedPrice: !!e.exact,
     });
+    // The same line in whole nano-dollars, under the node's own id. An image or video
+    // tier is the exact price its request carries (the engine calls some catalog video
+    // prices "varies", as they vary by tier), so it counts as fixed.
+    lines.push({ nodeId: n.id, usdNano: ceilNanoUsd(usd), fixed: !!e.exact || kind === "image" || n.type === "tvideo" || n.type === "ivideo" });
     estimatedCostUsd += usd;
+    // What this node's requests may carry (a node type a paid server refuses has none: its requests are refused).
+    if (priced.request) {
+      const { uses = 1, ...limit } = priced.request;
+      for (let i = 0; i < uses; i++) requestLimits.push({ nodeId: n.id, node: shown.node, model: runs, ...limit });
+    }
   }
   const fixedPrice = items.length > 0 && items.every((i) => i.fixedPrice);
   const headroom = fixedPrice ? 1.25 : 2;
-  return {
+  const pricing = {
     estimatedCostUsd, fixedPrice, items, unpriced,
     ...(g.nodes.some(n => n.type === "decide" && n.fields.branch === true) ? { conditional: true } : {}),
     /** Refusals found while binding (models priced only by a live quote). */
     refusals: bound.refusals,
     /** The graph to run: what was priced, with maxTokens and durations written in. */
     boundGraph: bound.graph,
+    /** What each of its provider requests may carry, as priced (see guardPricedRequests). */
+    requestLimits,
     serviceFeeRate: SERVICE_FEE_RATE,
     likelyChargeUsd: estimatedCostUsd * (1 + SERVICE_FEE_RATE),
     headroom,
     depositUsd: depositUsdFor(estimatedCostUsd, fixedPrice),
   };
+  // A gate or a branch can skip a step, and a skipped step costs nothing.
+  PRICED_LINES.set(pricing, { lines, skippable: g.nodes.some((n) => n.type === "decide") });
+  return pricing;
 }
+
+/**
+ * The priced lines of a pricing priceGraph returned: [{ nodeId, usdNano, fixed }]
+ * for each priced paid node, in nano-USD (ceilNanoUsd), and whether a gate or
+ * branch can skip a step. What an exact-1 sale's estimate is summed from
+ * (src/sale/terms.mjs saleEstimate). Kept beside the pricing, not in it, so no
+ * answer built from a pricing changes. null for any other object.
+ */
+export function pricedLines(pricing) {
+  return (pricing && typeof pricing === "object" && PRICED_LINES.get(pricing)) || null;
+}
+const PRICED_LINES = new WeakMap();
 
 /** Refusals that stop a quote: models priced only live, unpriced nodes, and a deposit above the server's maximum. */
 export function refusalsForQuote(pricing, { maxDepositUsd = DEFAULT_LIMITS.maxDepositUsd } = {}) {
@@ -774,7 +2044,7 @@ export function refusalsForQuote(pricing, { maxDepositUsd = DEFAULT_LIMITS.maxDe
         ? `node "${u.node}" (${u.type}) cannot be priced right now: ${u.reason}; try again in a minute`
         : noModel
           ? `node "${u.node}" (${u.type}) has no model set; set fields.model to a ${u.kind} model listed by noodle_guide`
-          : `node "${u.node}" (${u.type}) uses model "${u.model}", which this server cannot price: ${u.reason}; pick a ${u.kind} model listed by noodle_guide`,
+          : `node "${u.node}" (${u.type}) uses model "${u.model}", which this server cannot price: ${u.reason}; ${u.fix ? `${u.fix}, or pick` : "pick"} a ${u.kind} model listed by noodle_guide`,
     });
   }
   if (pricing && pricing.depositUsd > maxDepositUsd) {
@@ -784,6 +2054,145 @@ export function refusalsForQuote(pricing, { maxDepositUsd = DEFAULT_LIMITS.maxDe
     });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Paid runs: every provider request held to what was priced, as it is sent
+// ---------------------------------------------------------------------------
+//
+// Some of what a request carries is only known at run time. The text an llm writes
+// is priced at 4 bytes a token, but a tokenizer can put a whole line of dashes, or
+// 128 spaces, in one or two tokens, and a model billed per character bills every one
+// of them. So a paid run hands the engine a fetch (guardPricedRequests) that checks
+// each provider request before it leaves the server, against the limits priceGraph
+// priced for the graph that runs (pricing.requestLimits): the model, and the one
+// quantity its price grows with, at the value priced: the characters a per-character
+// model was priced for, max_tokens, the image count, the duration. A request that
+// fits none of them is refused before it is sent, so nothing is billed for it, in
+// either funding mode (an x402 invoice is only issued for a request that was sent).
+// The run's catalog also gets the priced characters as each such model's limit
+// (withPricedPromptCaps), so the engine trims an over-long generated prompt to fit,
+// at a sentence boundary and with a notice, instead of the node failing.
+
+/** Provider paths a priced request is sent to (the engine's NanoClient), and the endpoint each limit names. */
+const BILLED_PATHS = [
+  ["/api/v1/chat/completions", "chat"], ["/api/v1/decisions", "decide"], ["/v1/images/generations", "image"],
+  ["/api/generate-video", "video"], ["/api/v1/audio/speech", "audio"], ["/api/v1/audio/transcriptions", "transcribe"],
+];
+/** Keys of an audio request that a per-character model does not bill as text: the model, the voice and the file format. */
+const UNBILLED_AUDIO_KEYS = new Set(["model", "voice", "response_format", "output_format"]);
+const MEASURE_UNIT = { tokens: "output tokens (max_tokens)", images: "images", seconds: "seconds", chars: "characters" };
+
+/** How much of a limit's measure a request body carries. Anything that cannot be read as such counts as too much. */
+function requestSize(measure, body) {
+  const whole = (v, absent) => (v == null ? absent : Number.isSafeInteger(v) && v >= 1 ? v : Infinity);
+  if (measure === "tokens") return whole(body.max_tokens, Infinity); // a request with no limit is unbounded
+  if (measure === "images") return whole(body.n, 1);
+  if (measure === "seconds") {
+    let s = 0;
+    for (const v of [body.duration, body.seconds]) {
+      if (v == null || v === "") continue;
+      const x = parseFloat(v);
+      s = Math.max(s, Number.isFinite(x) && x >= 0 ? x : Infinity);
+    }
+    return s;
+  }
+  if (measure === "chars") {
+    let c = 0;
+    for (const [k, v] of Object.entries(body)) {
+      if (UNBILLED_AUDIO_KEYS.has(k) || v == null || typeof v === "number" || typeof v === "boolean") continue;
+      c += typeof v === "string" ? v.length : (JSON.stringify(v) ?? "").length;
+    }
+    return c;
+  }
+  return 0;
+}
+
+const overQuote = (message) => Object.assign(new Error(`${message}; it was not sent, so nothing was billed for it`), { code: "REQUEST_EXCEEDS_QUOTE" });
+
+/**
+ * A fetch for a paid run of the priced graph: it passes every request on to `fetch`, except
+ * that a POST to a billed provider path must fit one of `limits` (pricing.requestLimits) not
+ * already used: the same endpoint and model, and no more of the limit's measure than was
+ * priced. The smallest limit that fits is used up; a request that fits none is refused
+ * before it is sent (an Error with code REQUEST_EXCEEDS_QUOTE, which fails the node). A
+ * request answered 402 keeps its limit for its x402 replay (the same body, stamped with
+ * the settled payment id), which is the same billed request.
+ *
+ * `sent` (optional, { count }) counts the billed requests that left: an exact-1 sale's
+ * meter (src/sale/meter.mjs) reads it as evidence of which steps reached the provider.
+ * The guard sets `sent.counting` so a count of 0 is known to mean none was sent.
+ */
+export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
+  limits = Array.isArray(limits) ? limits : [];
+  if (sent) sent.counting = true;
+  const open = limits.map((l) => ({ ...l }));
+  const awaitingReplay = new Map(); // request body → limits held by its 402 answers, in order
+  const take = (endpoint, model, body) => {
+    let best = null, over = null;
+    for (const l of open) {
+      if (l.endpoint !== endpoint || l.model !== model) continue;
+      const size = requestSize(l.measure, body), limit = l.measure ? l.limit : 0;
+      if (size <= limit) { if (!best || limit < best.limit) best = l; }
+      else if (!over || limit > over.limit) over = { ...l, size };
+    }
+    if (best) { open.splice(open.indexOf(best), 1); return best; }
+    if (over) throw overQuote(`this request to "${model}" carries ${over.size} ${MEASURE_UNIT[over.measure]}, more than the ${over.limit} this run was priced for`);
+    const again = limits.some((l) => l && l.endpoint === endpoint && l.model === model);
+    throw overQuote(`this run was not priced for ${again ? "another" : "a"} ${endpoint} request to "${model}"`);
+  };
+  return async (input, init) => {
+    init = init || {};
+    const req = input && typeof input === "object" && !(input instanceof URL) ? input : null;
+    const method = String((init && init.method) || (req && req.method) || "GET").toUpperCase();
+    let path = "";
+    try { path = new URL(String(req ? req.url : input)).pathname; } catch { /* not an absolute URL: not a provider request */ }
+    const billed = method === "POST" ? BILLED_PATHS.find(([p]) => path.endsWith(p)) : null;
+    if (!billed) return fetch(input, init);
+    // Only a JSON body can be measured; anything else (a stream, a form) is refused.
+    let body = null;
+    if (init && typeof init.body === "string") { try { body = JSON.parse(init.body); } catch { body = null; } }
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw overQuote(`this run cannot read the ${billed[1]} request it was about to send`);
+    const model = typeof body.model === "string" ? body.model : "";
+    let replay = false;
+    try { replay = new Headers(init.headers || {}).has("x-x402-payment-id"); } catch { /* unreadable headers: not a replay */ }
+    const held = replay && awaitingReplay.get(init.body);
+    const limit = held && held.length ? held.shift() : take(billed[1], model, body);
+    // Counted as it leaves, before any answer: a request that fails in transit may still have arrived.
+    if (sent) sent.count = (sent.count || 0) + 1;
+    const response = await fetch(input, init);
+    if (!replay && response && response.status === 402) {
+      if (!awaitingReplay.has(init.body)) awaitingReplay.set(init.body, []);
+      awaitingReplay.get(init.body).push(limit);
+    }
+    return response;
+  };
+}
+
+/**
+ * The run's catalog with each per-character audio model's max_chars lowered to the
+ * characters its prompt was priced for (the largest, when nodes share the model), so the
+ * engine trims a longer prompt to fit, at a sentence boundary, and reports it. A model
+ * whose catalog entry has no supported_parameters is left alone (adding them would change
+ * what the engine sends); guardPricedRequests still refuses its over-long requests. Pure.
+ */
+export function withPricedPromptCaps(catalogs, limits) {
+  const caps = new Map();
+  for (const l of Array.isArray(limits) ? limits : []) {
+    if (l && l.endpoint === "audio" && l.measure === "chars" && Number.isFinite(l.promptChars) && l.promptChars >= 1) {
+      caps.set(l.model, Math.max(caps.get(l.model) ?? 0, Math.floor(l.promptChars)));
+    }
+  }
+  if (!caps.size || !catalogs || !Array.isArray(catalogs.audio)) return catalogs;
+  return {
+    ...catalogs,
+    audio: catalogs.audio.map((m) => {
+      const sp = m && m.supported_parameters;
+      if (!m || !caps.has(String(m.id)) || !sp || typeof sp !== "object" || Array.isArray(sp)) return m;
+      const listed = num(sp.max_chars), cap = caps.get(String(m.id));
+      return listed != null && listed > 0 && listed <= cap ? m : { ...m, supported_parameters: { ...sp, max_chars: cap } };
+    }),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -906,20 +2315,29 @@ export function rateExtrasText(x) {
 
 const itemLine = (i) => `- ${i.node} (${i.model}): $${estUsd(i.usd)} — ${i.basis}`;
 
-function pricingLines(p, near) {
+/**
+ * The figures of a price. `otherServer` names the server the fee, charge and
+ * deposit lines describe when it is not the one answering (a free listener
+ * shows what a NEAR-paid server would charge): those lines are then labelled
+ * as its, here, rather than by matching the text afterwards, which a node
+ * name could imitate.
+ */
+function pricingLines(p, near, { otherServer = null } = {}) {
   const lines = ["Estimated cost:"];
   if (p.items.length) for (const i of p.items) lines.push(itemLine(i));
   else lines.push("- no paid model steps");
   lines.push(`Total estimated cost: $${estUsd(p.estimatedCostUsd)}`);
+  if (otherServer) lines.push(`${otherServer}:`);
+  const most = otherServer ? "the most it can charge" : "the most you can be charged";
   lines.push(`Service fee: 20% of the actual model cost (likely $${estUsd(p.estimatedCostUsd * SERVICE_FEE_RATE)})`);
   lines.push(`Likely charge: $${estUsd(p.likelyChargeUsd)}${near ? ` (${near.likelyChargeNear} NEAR)` : ""} (estimated cost + 20% service fee)`);
   if (near && !near.depositApprox) {
     const dust = near.dustNear ? `: the $${exactUsd(p.depositUsd)} deposit plus ${near.dustNear} NEAR that makes the amount unique and comes back with the refund` : "";
-    lines.push(`Deposit: ${near.depositNear} NEAR (about $${near.depositUsdSent} at the locked rate${dust}); the most you can be charged`);
+    lines.push(`Deposit: ${near.depositNear} NEAR (about $${near.depositUsdSent} at the locked rate${dust}); ${most}`);
   } else if (near) {
-    lines.push(`Deposit: $${exactUsd(p.depositUsd)} (about ${near.depositNear} NEAR before the quote's unique dust); the most you can be charged`);
+    lines.push(`Deposit: $${exactUsd(p.depositUsd)} (about ${near.depositNear} NEAR before the quote's unique dust); ${most}`);
   } else {
-    lines.push(`Deposit: $${exactUsd(p.depositUsd)}; the most you can be charged`);
+    lines.push(`Deposit: $${exactUsd(p.depositUsd)}; ${most}`);
   }
   lines.push(`Refund: the deposit minus what is actually charged, returned automatically (likely $${estUsd(Math.max(0, p.depositUsd - p.likelyChargeUsd))}${near && !near.depositApprox && near.dustNear ? " plus the dust" : ""})`);
   if (near) lines.push(`Rate: 1 NEAR = $${near.nearUsd} (${near.rateSource}, ${near.rateAt})${rateExtrasText(near.rateExtras)}, ${near.depositApprox ? "locked when you ask for a quote" : "locked for this quote"}; network ${near.network}`);
@@ -930,8 +2348,9 @@ function pricingLines(p, near) {
  * Text + structured pricing for price_noodle (and the pricing half of a quote).
  * near (optional, strings): { network, nearUsd, rateSource, rateAt, likelyChargeNear, depositNear,
  *   rateExtras? (XNO/USD, swap rate, margin; see rateExtras) }
+ * otherServer (optional): the server the charge lines describe, when not this one (pricingLines).
  */
-export function pricingVocabulary(pricing, { near = null, safety = { ok: true, refusals: [] } } = {}) {
+export function pricingVocabulary(pricing, { near = null, safety = { ok: true, refusals: [] }, otherServer = null } = {}) {
   const p = pricing;
   const summary = summarySentence(p, near);
   const sp = structuredPricing(p, safety);
@@ -951,7 +2370,7 @@ export function pricingVocabulary(pricing, { near = null, safety = { ok: true, r
   if (safety && safety.ok === false) {
     lines.push(`This workflow cannot run on this server as written: ${refusals.length} problem${refusals.length === 1 ? "" : "s"}, listed at the end. The figures below are what it would cost once fixed.`);
   }
-  lines.push(summary, depositWhySentence(p), "", ...pricingLines(p, near));
+  lines.push(summary, depositWhySentence(p), "", ...pricingLines(p, near, { otherServer }));
   if (p.conditional) lines.push("", "The estimate reserves for all branches. The run settles on observed charges from the selected paths.");
   if (refusals.length) {
     lines.push("", "Problems to fix before this can run:");
@@ -1046,13 +2465,59 @@ export function shortNear(near) {
 }
 
 /** Receipt text + the receipt object, for every outcome. */
+/**
+ * Exact-1 (src/sale/meter.mjs basis "b"): the steps a metered run charged at
+ * their line, the most each can cost, because the provider reported no price
+ * for them. A sentence that follows the charge, or "" when there are none.
+ */
+function boundStepsWords(cost) {
+  if (cost.billedAs !== "metered" || cost.exact !== false) return "";
+  const steps = Array.isArray(cost.bound) ? cost.bound : [];
+  if (!steps.length) return " The provider did not report every price, so the run is charged at the most its models can cost.";
+  const label = (st) => (st.name ? `"${clipName(st.name)}" (step ${clipName(st.nodeId)})` : `step ${clipName(st.nodeId)}`);
+  if (steps.length === 1) return ` The provider reported no price for ${label(steps[0])}, so it is charged at the most it can cost, $${steps[0].usd}.`;
+  return ` The provider reported no price for ${steps.length} steps, so each is charged at the most it can cost: ${steps.map((st) => `${label(st)}, $${st.usd}`).join("; ")}.`;
+}
+
+/** At most this many outputs are named in a receipt; the rest are counted. */
+const NAMED_OUTPUTS = 10;
+
+/**
+ * A failed_partial receipt of a workflow whose recipe is not the caller's (a
+ * creator-hosted workflow, an operator's saved tool; settlement.deliver
+ * "sinks"): it returned only its finished outputs, named here as the gate
+ * named them (src/near-gate.mjs partialView), and kept its other steps
+ * private. "" for a caller's own graph, which returns every finished step.
+ */
+function sinksReturnedWords(settlement) {
+  if (settlement?.deliver !== "sinks") return "";
+  const labels = (Array.isArray(settlement.partial?.outputs) ? settlement.partial.outputs : [])
+    .map((o) => o?.label).filter((l) => typeof l === "string" && l !== "");
+  const shown = labels.slice(0, NAMED_OUTPUTS).join(", ") + (labels.length > NAMED_OUTPUTS ? `, and ${labels.length - NAMED_OUTPUTS} more` : "");
+  return ` You received this workflow's finished outputs${shown ? ` (${shown})` : ""}; its other steps stay private.`;
+}
+
 export function formatReceipt(receipt) {
   const r = receipt || {};
   const dep = r.deposit || {}, ref = r.refund || {}, ch = r.charged || {}, cost = r.actualCost || {}, rate = r.rate || {};
+  // Exact-1 (src/sale/terms.mjs) calls its cap the most the quote allows; it holds no deposit above it.
+  const capName = r.terms === "exact-1" ? "the most this quote allows" : "the deposit";
+  // A failed_partial answer says what each step costs and why just before this receipt
+  // (src/sale/words.mjs partialStepsWords), steps charged at their most included: said once.
+  const partialBound = r.settlement?.kind === "failed_partial" ? "" : boundStepsWords(cost);
   if (r.asset === "USDC") {
+    const billed = cost.billedAs === "estimate"
+      ? `The provider reported ${knownUsd(cost.reportedUsd) != null ? `only $${cost.reportedUsd}` : "no cost"}, so the estimated model cost $${cost.usd} is billed`
+      : `Model cost $${cost.usd}`;
+    // The cost rounds up to a whole micro-USDC and the fee down (src/near/amount.mjs settleYocto).
     const charge = cost.usd == null ? "No model cost was reported, so nothing was charged."
-      : `Model cost $${cost.usd}; charged ${ch.amount} USDC including the 20% service fee, rounded to token precision${ch.capped ? " and capped at the deposit" : ""}.`;
-    const outcome = r.outcome === "succeeded" ? charge : "The workflow did not run successfully. Nothing was charged; the whole received deposit is refunded.";
+      : `${billed}; charged ${ch.amount} USDC including the 20% service fee, the cost rounded up and the fee rounded down to whole micro-USDC` +
+        `${ch.capped ? `, capped at ${capName} ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.${boundStepsWords(cost)}`;
+    // Exact-1, failed after billable steps ran: their model cost was charged, with no fee.
+    const partial = `The run failed after some steps ran. Charged ${ch.amount} USDC: the model cost of the steps that ran ($${cost.usd}), rounded up to whole micro-USDC, with no service fee` +
+      `${ch.capped ? `, capped at ${capName}` : ""}${ch.unsentRefund ? `, including ${ch.unsentRefund.amount} USDC of change too small to send` : ""}.${partialBound}${sinksReturnedWords(r.settlement)}`;
+    const outcome = r.outcome === "succeeded" ? charge : r.outcome === "failed_partial" ? partial
+      : `The workflow did not run successfully. Nothing was charged; ${r.terms === "exact-1" ? "everything you sent" : "the whole received deposit"} is refunded.`;
     return { text: [
       `Paid ${dep.amount} USDC on ${r.network} (tx ${dep.txHash}${dep.explorerUrl ? ", " + dep.explorerUrl : ""}). ${outcome}`,
       `Refund ${ref.amount} USDC to ${ref.to}: ${refundStatusText(ref, r.paymentId)}.`,
@@ -1060,28 +2525,65 @@ export function formatReceipt(receipt) {
       ...legLines(r.legs || [], r.paymentId),
     ].join("\n"), structured: { receipt: r } };
   }
-  const paid = `Paid ${shortNear(dep.near)} NEAR deposit (tx ${dep.txHash}${dep.explorerUrl ? `, ${dep.explorerUrl}` : ""}).`;
+  // An exact-1 quote never calls the payment a deposit: it is what was sent, and what is not charged comes back.
+  const exactTerms = r.terms === "exact-1";
+  const paid = `Paid ${shortNear(dep.near)} NEAR${exactTerms ? "" : " deposit"} (tx ${dep.txHash}${dep.explorerUrl ? `, ${dep.explorerUrl}` : ""}).`;
+  const wholeBack = exactTerms ? "everything you sent is refunded" : "the whole deposit is refunded";
   const refundLine = `Refund ${shortNear(ref.near)} NEAR to ${ref.to}: ${refundStatusText(ref, r.paymentId)}.`;
-  const rateLine = `Rate ${rate.nearUsd} USD/NEAR (${rate.source}, ${rate.at})${rateExtrasText(rateExtras(rate))}, locked when quoted.`;
+  // A record whose locked rate cannot be read has a receipt in NEAR alone (src/near-gate.mjs receiptFor).
+  const rateLine = r.rate
+    ? `Rate ${rate.nearUsd} USD/NEAR (${rate.source}, ${rate.at})${rateExtrasText(rateExtras(rate))}, locked when quoted.`
+    : "This quote's stored rate could not be read, so this receipt has no dollar figures.";
   const costKnown = knownUsd(cost.usd) != null;
   let body;
   switch (r.outcome) {
     case "succeeded":
       if (!costKnown) {
         body = `${paid} The model reported no cost for this run, so nothing was charged (${shortNear(ch.near ?? "0")} NEAR). ${refundLine}`;
-      } else if (cost.billedAs === "estimate") {
-        const rep = knownUsd(cost.reportedUsd) != null ? `only $${cost.reportedUsd}` : "no cost";
-        body = `${paid} The provider reported ${rep} for this run, so you are charged the estimated cost $${cost.usd} + 20% service fee = $${ch.usd} (${shortNear(ch.near)} NEAR). ${refundLine}`;
       } else {
-        const capped = ch.capped ? ", capped at the deposit" : "";
-        body = `${paid} Actual model cost $${cost.usd} + 20% service fee = $${ch.usd} (${shortNear(ch.near)} NEAR) charged${capped}. ${refundLine}`;
+        // Every figure here is money that moved: a capped charge is not cost + 20%,
+        // and change below the minimum refund is named, not hidden in the total.
+        const estimate = cost.billedAs === "estimate";
+        const rep = knownUsd(cost.reportedUsd) != null ? `only $${cost.reportedUsd}` : "no cost";
+        // A metered cost with steps charged at their line is not all the provider's own figure.
+        const bounded = cost.billedAs === "metered" && cost.exact === false;
+        const what = estimate ? `The provider reported ${rep} for this run, so you are charged the estimated cost $${cost.usd}`
+          : `${bounded ? "Model cost" : "Actual model cost"} $${cost.usd}`;
+        const amount = `$${ch.usd} (${shortNear(ch.near)} NEAR)${estimate ? "" : " charged"}`;
+        const fee = `$${(r.serviceFee || {}).usd ?? "0"}`;
+        const unsent = ch.unsentRefund ? `$${ch.unsentRefund.usd}` : null;
+        const belowMinimum = "change below the 0.00001 NEAR minimum refund (not sent)";
+        let charge;
+        if (ch.capped) {
+          charge = `${estimate ? ` + 20% service fee, capped at ${capName}` : ` + 20% service fee is more than ${capName}, so the charge is capped at ${capName}`}: ` +
+            `${amount}, of which ${fee} is service fee${unsent ? ` and ${unsent} is ${belowMinimum}` : ""}.`;
+        } else if (unsent) {
+          charge = ` + 20% service fee ${fee}, plus ${unsent} of ${belowMinimum}: ${amount}.`;
+        } else {
+          charge = ` + 20% service fee = ${amount}.`;
+        }
+        const pct = rate.spreadBps ? `${bpsPct(rate.spreadBps)}% ` : "";
+        const margin = ch.marketUsd != null
+          ? ` NEAR amounts include the ${pct}swap margin, so the NEAR charged is worth $${ch.marketUsd} at the market rate of 1 NEAR = $${rate.nearUsd}.` : "";
+        body = `${paid} ${what}${charge}${margin}${boundStepsWords(cost)} ${refundLine}`;
       }
       break;
     case "run_failed":
-      body = `${paid} The run failed, so nothing was charged and the whole deposit is refunded. ${refundLine}`;
+      body = `${paid} The run failed, so nothing was charged and ${wholeBack}. ${refundLine}`;
       break;
+    case "failed_partial": {
+      // Exact-1, failed after billable steps ran (design D3): their model cost, no fee, never above the cap.
+      const unsent = ch.unsentRefund ? `, plus $${ch.unsentRefund.usd} of change below the 0.00001 NEAR minimum refund (not sent)` : "";
+      const pct = rate.spreadBps ? `${bpsPct(rate.spreadBps)}% ` : "";
+      const margin = ch.marketUsd != null
+        ? ` NEAR amounts include the ${pct}swap margin, so the NEAR charged is worth $${ch.marketUsd} at the market rate of 1 NEAR = $${rate.nearUsd}.` : "";
+      body = `${paid} The run failed after some steps ran: charged ${ch.usd != null ? `$${ch.usd} ` : ""}(${shortNear(ch.near)} NEAR), ` +
+        `the model cost of the steps that ran${cost.usd != null ? ` ($${cost.usd})` : ""} with no service fee${ch.capped ? `, capped at ${capName}` : ""}${unsent}.` +
+        `${margin}${partialBound}${sinksReturnedWords(r.settlement)} ${refundLine}`;
+      break;
+    }
     case "interrupted":
-      body = `${paid} The server restarted during the run, so nothing was charged and the whole deposit is refunded. The run was not repeated. ${refundLine}`;
+      body = `${paid} The server restarted during the run, so nothing was charged and ${wholeBack}. The run was not repeated. ${refundLine}`;
       break;
     case "wrong_amount":
       body = `Received ${shortNear(dep.near)} NEAR (tx ${dep.txHash}), which is not the quoted amount, so nothing ran and nothing was charged. Everything you sent is refunded. ${refundLine} Ask for a new quote and send its exact amount.`;
@@ -1096,6 +2598,14 @@ export function formatReceipt(receipt) {
   return { text: [`${body} ${rateLine}`, ...legs].join("\n"), structured: { receipt: r } };
 }
 
+/** Why Leg 2 is a lower bound (the NEAR gate's model leg lowerBoundWhy; unpriced when it gives none). */
+const LOWER_BOUND_WHY = {
+  unpriced: "some calls reported no price",
+  // Exact-1, through an API key: a step the provider failed with a server error may have been billed.
+  failed_at_provider: "a step that failed at the provider may have been billed",
+  unpriced_and_failed_at_provider: "some calls reported no price and a step that failed at the provider may have been billed",
+};
+
 /** The receipt's three money legs as three short lines (r.legs from the NEAR gate). */
 function legLines(legs, paymentId) {
   const [caller, model, refund, author] = legs;
@@ -1109,7 +2619,11 @@ function legLines(legs, paymentId) {
     let t;
     if (model.status === "none") t = "none (nothing ran)";
     else if (model.status === "unknown") t = `unknown (${model.basis})`;
-    else t = `$${model.usd} (${model.fundedBy === "wallet" ? "paid from the operator's wallet" : model.basis})`;
+    else {
+      // What the provider reported, never the estimate a run may be billed at.
+      const paidBy = model.fundedBy === "wallet" ? "paid from the operator's wallet" : model.basis;
+      t = model.lowerBound ? `at least $${model.usd} (${paidBy}; a lower bound, as ${LOWER_BOUND_WHY[model.lowerBoundWhy] ?? LOWER_BOUND_WHY.unpriced})` : `$${model.usd} (${paidBy})`;
+    }
     out.push(`Leg 2, model payment to NanoGPT: ${t}.`);
   }
   if (refund) {
@@ -1142,12 +2656,12 @@ const GUIDE_PORTS = {
   join: { text: ["a", "b"], fields: "sep (separator, default a space)" },
   comment: { text: [], fields: "text (a note; does nothing)" },
   llm: { text: ["prompt", "system"], media: "img1, img2, ... (images, for a model that can see them)", fields: `model (a chat model), maxTokens (output limit; default ${DEFAULT_CHAT_OUTPUT_TOKENS})` },
-  decide: { text: ["text", "question"], media: "img1, img2, ... (candidate images)", fields: "model (a decision model), mode (pick, choose, score or yesno), question, options (choose), levels (score)" },
-  image: { text: ["prompt"], fields: "model (an image model), size, variations" },
-  edit: { text: ["prompt"], media: "image, image2, ... (source images)", fields: "model (an image model), size" },
+  decide: { text: ["text", "question", "options", "levels"], media: "img1, img2, ... (candidate images)", fields: "model (a decision model), mode (pick, choose, score or yesno), question, options (choose), levels (score)" },
+  image: { text: ["prompt", "negativePrompt"], fields: "model (an image model), size, variations" },
+  edit: { text: ["prompt", "negativePrompt"], media: "image, image2, ... (source images)", fields: "model (an image model), size" },
   tvideo: { text: ["prompt"], media: "ref1, ref2, ... (reference images)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
   ivideo: { text: ["prompt"], media: "image (first frame), endframe (last frame)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
-  music: { text: ["prompt"], fields: "model (an audio model), duration (seconds)" },
+  music: { text: ["prompt", "lyrics", "negative_prompt"], fields: "model (an audio model), duration (seconds)" },
   tts: { text: ["prompt"], fields: "model (an audio model), voice" },
   model3d: { text: ["prompt"], media: "image", fields: "model (a model3d model; default tripo3d/v2.5)" },
 };
@@ -1195,7 +2709,9 @@ function guideSupports(type, kind, entry) {
     links: [],
   };
   const safety = checkGraphSafety(graph);
-  if (!safety.ok) return false;
+  // The probe asks whether the model can be priced. Alone, an edit or ivideo
+  // node has no image wired, so it would not run; that is not the question.
+  if (safety.refusals.some((r) => r.code !== "CANNOT_RUN")) return false;
   const pricing = priceGraph(safety.workflowGraph, { [kind]: [entry] });
   return pricing.items.length === 1 && !pricing.refusals.length && !pricing.unpriced.length &&
     Number.isFinite(pricing.estimatedCostUsd) && pricing.estimatedCostUsd >= 0;
@@ -1204,15 +2720,16 @@ function guideSupports(type, kind, entry) {
 const MODEL_KINDS_LINE = "Model kinds: chat -> llm; decision -> decide, decide-branch; image -> image, edit; video -> tvideo, ivideo; audio -> music, tts; model3d -> model3d.";
 
 const WIRING_RULES = [
-  "A wire into a text port (prompt, system, a join's a/b, a decide's text) replaces that field at run time. An unwired prompt, or a text node's text, becomes a caller input keyed by the node's name.",
+  "A wire into a text port (prompt, system, a join's a/b, a decide's text, question, options or levels, an image or edit node's negativePrompt, a music node's lyrics or negative_prompt) replaces that field at run time, and only a text output may feed one (an image node's images list may not). An unwired prompt, or a text node's text, becomes a caller input keyed by the node's name.",
   "To run exactly one branch, use a node of type decide-branch with the same model and question as Decide. Wire its yes and no outputs to branch entry points. The selected port forwards its text input, or the answer when no text was supplied.",
-  "A link may feed a media port (image, endframe, or a numbered img*, image*, ref* port) only from a media output (image, video, audio, model3d) of an allowed NanoGPT node, and a media output may feed only a media port.",
-  "Set pricing and provider options as literal fields, not edges: model, size, variations, duration, resolution and maxTokens. Leave media fields empty and wire to a declared media input from an upstream generated output.",
+  "A link may feed a media port (image, endframe, or a numbered img1, image2, ref1 ... port) only from an image generated by an allowed NanoGPT node (a model3d node's model port takes a generated 3D model), and a media output may feed only a media port.",
+  "Set every other option as a literal field, not an edge: a wire into model, size, variations, duration, resolution, maxTokens, mode, extraJson, voice, instructions, timeoutMs or any other setting is refused, because it would change the call after it was priced. Leave media fields empty and wire to a declared media input from an upstream generated output.",
+  "A node that cannot run as wired is refused before a quote: an edit or ivideo with no image wired, a decide in pick mode (the default) with fewer than two images or with nothing to judge, a choice with no options.",
   "No node field may hold a value starting with http:, https:, data:, file: or blob:. The exception is a LoRA URL on tvideo or ivideo, which must be https:.",
   `fields.modelOpts and fields.extraJson are refused. maxTokens must be a whole number (an llm without one is limited to ${DEFAULT_CHAT_OUTPUT_TOKENS} output tokens, the most it is priced for). duration must be a number of seconds.`,
-  "Every paid node must use a model the NanoGPT catalog can price; models whose catalog price is set by a live quote at run time are refused. Each refusal names the node and the model.",
-  "Chat steps are priced at their maxTokens and at the longest text that can reach them (inputs, joins, upstream LLM output at its maxTokens), so a lower maxTokens lowers the deposit.",
-  "A url argument must be a full share link that carries its #g=, #j= or #a= fragment; short links are refused.",
+  "Every paid node must use a model the NanoGPT catalog can price at the size, resolution and duration the run sends; models whose catalog price is set by a live quote at run time, is $0 (a router), or has terms this server does not price are refused. Each refusal names the node and the model.",
+  "Chat steps are priced at their maxTokens and at the longest text that can reach them (inputs, joins, relays, upstream LLM output at its maxTokens), one input token per UTF-8 byte, so a lower maxTokens lowers the deposit.",
+  "A url argument must be a full share link whose first # fragment is #g=, #j= or #a=; short links, and links damaged in transit, are refused.",
 ];
 
 const EXAMPLE_GRAPH = Object.freeze({

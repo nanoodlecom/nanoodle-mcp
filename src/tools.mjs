@@ -21,6 +21,7 @@ import { workflowExample } from "./workflow-examples.mjs";
 import { HUMANIZE_TOOL, HUMANIZE_FALLBACKS, HUMANIZE_INPUT_CAPS, ONE_THREAD_PREFIX, humanizeWriterRecord, checkHumanizeInputs, rebuildHumanizeResult, humanizeFetch, humanizeRunNotes, humanizeExtraProperties, humanizeGraphArgs, humanizeCallOpts, collectSpans, applyHumanizeFallback } from "./humanize.mjs";
 import { humanizeCeilingDepositUsd, humanizeDeciderReserveUsd, humanizeDepositUsd, humanizePriceTable } from "./humanize-deposit.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
+import { guardCostReports } from "./provider-costs.mjs";
 import { FundingError } from "./run-funding.mjs";
 import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "./hosted-run.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
@@ -28,8 +29,14 @@ import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSide
 import { createWorkflowProgress } from "./workflow-progress.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
-import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds } from "nanoodle";
-import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS } from "./custom-workflow.mjs";
+import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
+import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, withPricedPromptCaps } from "./custom-workflow.mjs";
+import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES } from "./custom-workflow.mjs";
+import { estUsd, exactUsd } from "./custom-workflow.mjs";
+import { gunzipSync } from "node:zlib";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { NanoodleError, dataUrlBytes } from "nanoodle";
+import { fetchPublicBytes, requestOnce } from "./subnano.mjs";
 
 /**
  * A graph file → the editor share link that opens it: #g=<b64url(gzip(JSON))>,
@@ -483,13 +490,14 @@ function withObservedCost(description, rec) {
 
 export { keyedInputs };
 
-export function buildInputSchema(wf, inputs = keyedInputs(wf)) {
+export function buildInputSchema(wf, inputs = keyedInputs(wf), { remote = false } = {}) {
   const properties = {};
   const required = [];
   for (const { inp, safe, optional, hasDef } of inputs) {
     const prop = { type: "string" };
     const bits = [];
-    if (MEDIA_KINDS.has(inp.kind)) bits.push(`${inp.kind === "inpaint" ? "image" : inp.kind} — file path or https URL`);
+    // Over HTTP a path would name a file on the server, so it is refused (see resolveInputs).
+    if (MEDIA_KINDS.has(inp.kind)) bits.push(`${inp.kind === "inpaint" ? "image" : inp.kind} — ${remote ? "https URL or data: URL" : "file path or https URL"}`);
     else if (inp.label && inp.label !== safe) bits.push(inp.label);
     else if (safe !== inp.key) bits.push(inp.key);
     if (inp.options) prop.enum = inp.options.map(String);
@@ -533,13 +541,18 @@ export const NOODLE_GUIDE_NAME = "noodle_guide";
 /** Model catalog kinds noodle_guide can list. */
 const GUIDE_KINDS = ["chat", "decision", "image", "video", "audio", "model3d"];
 
-/** `url` / `graph` / `inputs`: the arguments run_noodle and price_noodle share. */
-const graphArgProperties = () => ({
+/**
+ * `url` / `graph` / `inputs`: the arguments run_noodle and price_noodle share.
+ * `remote`: an HTTP listener, which follows no short link and reads no local file.
+ */
+const graphArgProperties = ({ remote = false } = {}) => ({
   url: {
     type: "string",
-    description:
-      "A nanoodle share link — a full URL (nanoodle.com/#g=…, /play.html#a=…, or a " +
-      "da.gd/TinyURL short link) or a bare #g=/#j=/#a= fragment. Pass url OR graph.",
+    description: remote
+      ? "A nanoodle share link — a full URL (nanoodle.com/#g=…, /play.html#a=…) or a bare #g=/#j=/#a= fragment. " +
+        "This server does not follow short links. Pass url OR graph."
+      : "A nanoodle share link — a full URL (nanoodle.com/#g=…, /play.html#a=…, or a " +
+        "da.gd/TinyURL short link) or a bare #g=/#j=/#a= fragment. Pass url OR graph.",
   },
   graph: {
     type: ["object", "string"],
@@ -552,7 +565,7 @@ const graphArgProperties = () => ({
     type: "object",
     description:
       'Workflow inputs keyed by their friendly names — the same keys the graph would take, ' +
-      'e.g. { "Idea": "a lighthouse at dawn" }. Media inputs take a file path or https URL. ' +
+      `e.g. { "Idea": "a lighthouse at dawn" }. Media inputs take ${remote ? "an https URL or a data: URL" : "a file path or https URL"}. ` +
       "Omit to run the graph with its saved defaults.",
     additionalProperties: { type: "string" },
   },
@@ -580,22 +593,25 @@ const toolTitle = (name) => name.replace(/[_-]+/g, " ").replace(/^./, (c) => c.t
  * The one tool that isn't tied to a saved file: it takes any nanoodle share
  * link, or a graph the caller composed, and runs it.
  */
-const runNoodleTool = (spendSource) => ({
+const runNoodleTool = (spendSource, { remote = false, checked = remote } = {}) => ({
   name: RUN_NOODLE_NAME,
   title: "Run a workflow",
   annotations: EXECUTE_ANNOTATIONS,
   description:
     "Run any nanoodle workflow: pass a share link as `url` (a nanoodle.com/#g=… workflow link, a " +
-    "nanoodle.com/play.html#a=… app link, or a da.gd/TinyURL short link to one) OR a custom " +
+    `nanoodle.com/play.html#a=… app link${remote ? "" : ", or a da.gd/TinyURL short link to one"}) OR a custom ` +
     "workflow graph you composed as `graph`, plus any workflow inputs as `inputs`. Design with " +
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. Runs on NanoGPT — every call spends real " +
-    `credit from ${spendSource}. Direct share links decode locally; only fragment-less ` +
-    "short links trigger a network read, and it carries no credentials.",
-  inputSchema: { type: "object", properties: graphArgProperties() },
+    `credit from ${spendSource}. Direct share links decode locally; ` +
+    (remote
+      ? "this server follows no short link and reads no file on its own disk" +
+        (checked ? ", and it runs only graphs that pass its safety checks (price_noodle lists what stops a run here; allowed node types: see noodle_guide)." : ".")
+      : "only fragment-less short links trigger a network read, and it carries no credentials."),
+  inputSchema: { type: "object", properties: graphArgProperties({ remote }) },
 });
 
 /** Free: the itemized price of a graph, without running it or creating a quote. */
-const priceNoodleTool = () => ({
+const priceNoodleTool = ({ remote = false } = {}) => ({
   name: PRICE_NOODLE_NAME,
   title: "Price a workflow (free)",
   // openWorldHint: resolving a fragment-less short link reads the network.
@@ -607,7 +623,7 @@ const priceNoodleTool = () => ({
     "hold (the most a run can be charged), the likely refund, and every problem that would stop the " +
     "graph from running; iterate until pricing.safety.ok is true. It never " +
     "runs anything and creates no payment. Workflow: design with noodle_guide → price_noodle → run_noodle.",
-  inputSchema: { type: "object", properties: graphArgProperties() },
+  inputSchema: { type: "object", properties: graphArgProperties({ remote }) },
 });
 
 /** Free: how to author a graph, plus the priced models. */
@@ -634,11 +650,226 @@ const noodleGuideTool = () => ({
 });
 
 /**
+ * The media URLs a caller over HTTP passed to the call in progress, each with
+ * its input's kind (a Map per tools/call, see loadTools' callTool). Kept per
+ * call so a URL one caller chose never changes how another call's provider
+ * media is fetched.
+ */
+const callerMediaUrls = new AsyncLocalStorage();
+const CALLER_MEDIA_MAX_BYTES = 200 * 1024 * 1024;
+const CALLER_MEDIA_TIMEOUT_MS = 300_000;
+
+function hrefOf(input) {
+  try { return new URL(typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "")).href; } catch { return null; }
+}
+
+function noteCallerMedia(value, kind) {
+  const href = hrefOf(value);
+  if (href) callerMediaUrls.getStore()?.set(href, kind);
+}
+
+/**
+ * What a caller's media is, read from its first bytes, or null. Only real
+ * image, audio and video containers are recognised (and, for a 3D model
+ * input, a binary glTF): never a playlist, SVG, HTML, text or anything else
+ * ffmpeg would read as a script or a list of other files. The library hands
+ * a caller's media to ffmpeg on this machine for some steps, and ffmpeg picks
+ * how to read a file from its content and its name, so bytes that are not one
+ * of these containers could make it open other files on this server (an HLS
+ * playlist naming them). The type returned is the bytes', never one a far end
+ * or a data: URL claimed. ID3 tags are skipped as ffmpeg skips them, so a
+ * playlist behind one is not taken for an MP3.
+ */
+function callerMediaType(bytes, kind) {
+  const b = bytes;
+  const at = (off, s) => {
+    if (b.length < off + s.length) return false;
+    for (let i = 0; i < s.length; i++) if (b[off + i] !== s.charCodeAt(i)) return false;
+    return true;
+  };
+  if (kind === "model3d") return at(0, "glTF") && b.length >= 12 ? "model/gltf-binary" : null;
+  if (at(0, "\x89PNG\r\n\x1a\n")) return "image/png";
+  if (at(0, "\xff\xd8\xff")) return "image/jpeg";
+  if (at(0, "GIF87a") || at(0, "GIF89a")) return "image/gif";
+  if (at(0, "RIFF") && at(8, "WEBP")) return "image/webp";
+  if (at(0, "RIFF") && at(8, "WAVE")) return "audio/wav";
+  if (at(0, "OggS")) return "audio/ogg";
+  if (at(0, "fLaC")) return "audio/flac";
+  if (at(0, "\x1a\x45\xdf\xa3")) return "video/webm";
+  if (at(4, "ftyp") && b.length >= 12) {
+    const brand = String.fromCharCode(b[8], b[9], b[10], b[11]);
+    if (["M4A ", "M4B ", "M4P ", "F4A "].includes(brand)) return "audio/mp4";
+    if (["avif", "avis"].includes(brand)) return "image/avif";
+    if (["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1"].includes(brand)) return "image/heic";
+    return brand === "qt  " ? "video/quicktime" : "video/mp4";
+  }
+  let i = 0;
+  while (at(i, "ID3") && b.length >= i + 10) {
+    i += 10 + ((b[i + 6] & 0x7f) << 21 | (b[i + 7] & 0x7f) << 14 | (b[i + 8] & 0x7f) << 7 | (b[i + 9] & 0x7f)) + (b[i + 5] & 0x10 ? 10 : 0);
+  }
+  // An MPEG audio frame (MP3) or an ADTS frame (AAC) must follow.
+  if (b.length >= i + 2 && b[i] === 0xff && (b[i + 1] & 0xe0) === 0xe0) return (b[i + 1] & 0xf6) === 0xf0 ? "audio/aac" : "audio/mpeg";
+  return null;
+}
+
+/** Recognised types, for refusal texts. */
+const CALLER_MEDIA_TYPES = "PNG, JPEG, GIF, WebP, AVIF or HEIC images; WAV, MP3, AAC, M4A, Ogg or FLAC audio; MP4, MOV, WebM or MKV video; a binary glTF (.glb) for a 3D model";
+
+/**
+ * Node types the engine marks `local` that read no media wired into them: the
+ * text steps, a note, and the input nodes, where a caller's media enters.
+ */
+export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze(["text", "choice", "join", "comment", "upload", "aupload", "vupload", "mupload"]);
+/**
+ * Provider steps that also read media on this machine, and the input ports it
+ * comes through: inpaint composites its mask onto the image (any port), decide
+ * shrinks every image it judges (its img ports), and lipsync trims audio a model
+ * refused as too long (its audio port). Each runs ffmpeg on it.
+ */
+export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({ inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio$/ });
+/**
+ * Provider steps that send their media on as it came: a URL by reference (an
+ * image they inline is shrunk only when it already came inline).
+ */
+export const PROVIDER_STEPS_SENDING_MEDIA = Object.freeze(["llm", "vision", "image", "edit", "tvideo", "ivideo", "vedit", "model3d",
+  "music", "remix", "tts", "transcribe", "cleanvoice", "endpoint"]);
+
+/**
+ * Node types that read media on this machine, each with the input ports it
+ * comes through (null: every port): ffmpeg (resize, frames, combine,
+ * soundtrack, trim, extract-audio), the library's own 3D and sprite readers,
+ * and the provider steps above. Built from the engine's own node table: every
+ * type it marks `local` counts unless it is listed as reading no media, so a
+ * local step the engine adds later is covered without being named here.
+ * tests/serve-media-egress.test.mjs fails when the engine gains a provider
+ * step that none of the lists above sorts.
+ */
+const LOCAL_MEDIA_PORTS = new Map([
+  ...Object.entries(NODE_TYPES).filter(([type, spec]) => spec && spec.local && !LOCAL_STEPS_WITHOUT_MEDIA.includes(type)).map(([type]) => [type, null]),
+  ...Object.entries(PROVIDER_STEPS_READING_MEDIA),
+]);
+/** The node types that read media on this machine (LOCAL_MEDIA_PORTS), for tests. */
+export const LOCAL_MEDIA_STEPS = Object.freeze([...LOCAL_MEDIA_PORTS.keys()]);
+
+/**
+ * True when media entering a graph at node `id` can reach a step that reads
+ * it on this machine, through any chain of wires (a node may pass its input
+ * media on: decide hands on the image it judged). A provider step that reads
+ * media here only through some ports (decide, lipsync) counts only for those.
+ */
+function reachesLocalMedia(graph, id) {
+  const byId = new Map(graph.nodes.filter(Boolean).map((n) => [n.id, n]));
+  if (LOCAL_MEDIA_PORTS.has(byId.get(id)?.type)) return true;
+  const seen = new Set([id]);
+  for (const from of seen) {
+    for (const l of graph.links) {
+      if (!l || !l.from || !l.to || l.from.node !== from) continue;
+      const type = byId.get(l.to.node)?.type;
+      const ports = LOCAL_MEDIA_PORTS.get(type);
+      if (LOCAL_MEDIA_PORTS.has(type) && (ports === null || ports.test(String(l.to.port)))) return true;
+      seen.add(l.to.node);
+    }
+  }
+  return false;
+}
+
+/**
+ * The fetch the library downloads media with, on a server reached over HTTP.
+ * A URL a caller passed as a media input (noteCallerMedia) is fetched by
+ * fetchPublicBytes: only from a public address, every redirect checked again,
+ * the socket opened to the address that was checked (so a DNS answer cannot
+ * change in between), and the body capped. Before, the library fetched it
+ * with the plain fetch, which follows redirects anywhere: an https URL that
+ * answered with a redirect to http://127.0.0.1/ or cloud metadata had this
+ * server GET that and publish the answer under /out/. The bytes must then be
+ * a media container (callerMediaType), and the library gets the type the
+ * bytes show. Every other request (the provider, the provider's media,
+ * catalogs) goes to `fetch` unchanged. `opts` is passed to fetchPublicBytes
+ * (tests inject its lookup and request).
+ */
+export function callerMediaFetch(fetch = globalThis.fetch, opts = {}) {
+  return async (input, init = {}) => {
+    const urls = callerMediaUrls.getStore();
+    const href = urls && urls.size ? hrefOf(input) : null;
+    if (!href || !urls.has(href)) return fetch(input, init);
+    const method = String(init.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+    if (method !== "GET") throw new NanoodleError("couldn't download media: this server only reads a caller's media URL, it does not send to it");
+    const signal = init.signal || (input instanceof Request ? input.signal : null);
+    signal?.throwIfAborted();
+    let body, status = null;
+    // Each hop's answer passes through here, so `status` ends as the status of the last answer.
+    const request = opts.request || requestOnce;
+    const noteStatus = async (url, ip, o) => {
+      const res = await request(url, ip, o);
+      status = res ? res.status : null;
+      return res;
+    };
+    try {
+      const download = fetchPublicBytes(href, { byteCap: CALLER_MEDIA_MAX_BYTES, timeoutMs: CALLER_MEDIA_TIMEOUT_MS,
+        overMsg: `media is over ${CALLER_MEDIA_MAX_BYTES / 1048576} MB`, ...opts, request: noteStatus });
+      body = await (signal ? Promise.race([download, new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      })]) : download);
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason;
+      // No error text is read to tell these apart. The far end answered with an
+      // error status: the library words that as it always has. A socket error
+      // (it carries a system code) is one the library retries. Anything else
+      // (an address that is not public, a redirect to one, the size cap, the
+      // time limit, too many redirects) is final.
+      if (Number.isInteger(status) && status >= 400 && status <= 599) return new Response(null, { status });
+      if (e && typeof e.code === "string") throw e;
+      throw new NanoodleError(`couldn't download media: this server fetches a caller's media URL only from a public address ` +
+        `(every redirect is checked again), up to ${CALLER_MEDIA_MAX_BYTES / 1048576} MB within ${CALLER_MEDIA_TIMEOUT_MS / 1000} seconds, ` +
+        `and this one could not be fetched that way (${String(e?.message || e)})`);
+    }
+    const type = callerMediaType(body, urls.get(href));
+    if (!type) {
+      throw new NanoodleError(`couldn't use media: the caller's media URL did not answer with a file this server recognises (${CALLER_MEDIA_TYPES}). ` +
+        "It does not pass on anything else, such as a playlist, SVG, HTML or text.");
+    }
+    return new Response(body, { status: 200, headers: { "content-type": type } });
+  };
+}
+
+/**
+ * Why a media input a caller over HTTP gave is refused (see resolveInputs), or
+ * null. `graph` is the Workflow's graph and `inp` one of its inputs.
+ */
+function remoteMediaRefusal(graph, inp, key, value) {
+  if (!MEDIA_KINDS.has(inp.kind) || typeof value !== "string") return null;
+  if (!/^(data:|https:)/i.test(value)) {
+    return `input "${key}" must be an https URL or a data: URL. A server reached over HTTP does not read local files, and it fetches a caller's media only over https, from a public address.`;
+  }
+  if (/^data:/i.test(value)) {
+    let bytes = null;
+    try { bytes = dataUrlBytes("data:" + value.slice(5)).bytes; } catch { /* not decodable: refused below */ }
+    return bytes && callerMediaType(bytes, inp.kind) ? null
+      : `input "${key}" is not a file this server recognises (${CALLER_MEDIA_TYPES}). It does not pass on anything else, such as a playlist, SVG, HTML or text.`;
+  }
+  return reachesLocalMedia(graph, inp.nodeId)
+    ? `input "${key}" must be a data: URL for this workflow: it processes this media on the server (with ffmpeg), and this server hands that only media sent inline, never a file downloaded from a URL.`
+    : null;
+}
+
+/**
  * Map friendly-keyed tool arguments onto a workflow's derived inputs, resolving
  * local media paths to inline data via the library. Throws ParamsError (→ -32602)
  * for unknown keys, conflicting assignments, non-string values, or a missing required input.
+ *
+ * `remote`: the caller reached this server over HTTP. A media input must then be
+ * an https: or data: URL: a path would name a file on this server, not on the
+ * caller's machine, and reading it would publish the server's own files (its
+ * .env, its wallet seed) under /out/. Only stdio reads local files. The URL
+ * is noted for the call in progress, so that when the library downloads it,
+ * callerMediaFetch fetches it from a public address only and checks its bytes.
+ * Inline data must be a media container too (callerMediaType). When the graph
+ * hands the input to a step that reads media on this machine
+ * (reachesLocalMedia), it must come inline: the library names the file it
+ * gives ffmpeg after a URL's extension (an https URL ending .m3u8 is read as a
+ * playlist), and after the bytes' own type only for inline data.
  */
-async function resolveInputs(wf, args, label) {
+async function resolveInputs(wf, args, label, { remote = false } = {}) {
   const keyed = keyedInputs(wf);
   const { assignments, unknown, duplicates, missing } = matchInputs(keyed, args);
   if (unknown.length) {
@@ -655,6 +886,10 @@ async function resolveInputs(wf, args, label) {
     if (typeof value !== "string") {
       throw new ParamsError(`input "${key}" must be a string`);
     }
+    // Refused before any stat, so a missing path and a real one get the same answer.
+    const refusal = remote ? remoteMediaRefusal(wf.graph, inp, key, value) : null;
+    if (refusal) throw new ParamsError(refusal);
+    if (remote && MEDIA_KINDS.has(inp.kind) && /^https:/i.test(value)) noteCallerMedia(value, inp.kind);
     const localMedia = MEDIA_KINDS.has(inp.kind) && !/^(data:|https?:)/i.test(value) && existsSync(value);
     inputs.push([inp.key, localMedia ? await mediaFromFile(value) : value]);
   }
@@ -684,6 +919,77 @@ export function describeRunFailure(e) {
 }
 
 /**
+ * A failed run where a model step paid the provider per request (x402). The
+ * library words those failures for whoever holds the paying wallet ("may
+ * already have sent a transfer… Payment <id>. Check <status URL> before
+ * paying again"). On a paid server the wallet is the operator's, so a gate
+ * shows its caller what happened instead, with no provider payment id or URL,
+ * and keeps `paymentIds` for the operator's log. Which steps paid, and on
+ * which side of the payment they failed, is read from the library's records
+ * (a step's own payment reference and the run's list of payments), never from
+ * error text, which carries node names and provider replies a caller can
+ * shape. The stage says which side of the payment a step failed on:
+ *   - "payment": the payment never went through (a run budget refusing the
+ *     invoice, a wallet callback that failed, an invoice that expired). The
+ *     library does not keep the wallet's own reason, so a refusal and an
+ *     ambiguous send read the same: the payment did not complete.
+ *   - "completion" / "replay": the operator's wallet paid and the provider then
+ *     failed or refused the request (its HTTP status is given), or the run was
+ *     stopped (its time limit, a cancel) while the provider was still working
+ *     on it.
+ * A paid step's own error text is not shown, since it holds the wallet advice;
+ * other failed steps are listed with theirs.
+ * `error` is the sentence for the payer's receipt (`why`, then that the full
+ * deposit comes back); `why` is what happened alone, for a sale that words
+ * its own refund; `operatorNote` is for the log.
+ * Returns null when no provider payment was involved.
+ * @returns {{ details: string, error: string, why: string, operatorNote: string, paymentIds: string[] } | null}
+ */
+export function providerPaymentFailure(e) {
+  const afterPayment = (stage) => stage === "completion" || stage === "replay";
+  // Stopped from this side (the run's time limit, a cancel), not failed by the provider.
+  const STOPPED = new Set(["aborted", "HOSTED_RUN_TIMEOUT"]);
+  for (let x = e, depth = 0; x && depth < 5; x = x.cause, depth++) {
+    const errs = x.result && Array.isArray(x.result.errors) ? x.result.errors.filter(Boolean) : null;
+    if (!errs) continue;
+    const payments = Array.isArray(x.result.payments) ? x.result.payments.filter(Boolean) : [];
+    const paymentsOf = (r) => payments.filter((p) => p.nodeId != null && p.nodeId === r.nodeId);
+    const paid = errs.filter((r) => (typeof r.paymentId === "string" && r.paymentId) || paymentsOf(r).length);
+    if (!paid.length) return null;
+    // The failing payment's own stage when the step names one, else how far any of its payments got.
+    const paidThen = (r) => (r.stage ? afterPayment(r.stage) : paymentsOf(r).some((p) => afterPayment(p.stage)));
+    const stopped = (r) => STOPPED.has(r.code) || STOPPED.has(x.code);
+    const steps = errs.map((r) => {
+      if (!paid.includes(r)) return `"${r.name}": ${r.message}`;
+      if (!paidThen(r)) return `"${r.name}": its payment to the model provider did not complete`;
+      return stopped(r)
+        ? `"${r.name}": the run stopped while the provider was still working on this paid step`
+        : `"${r.name}": the model provider did not complete it after it was paid` + (Number.isInteger(r.status) ? ` (HTTP ${r.status})` : "");
+    });
+    const after = paid.filter(paidThen);
+    const paymentIds = [...new Set(paid.flatMap((r) => [r.paymentId, ...paymentsOf(r).map((p) => p.paymentId)])
+      .filter((id) => typeof id === "string" && id))];
+    // What happened, without what comes back: a sale on other terms says its own refund first (an
+    // exact-1 sale has no "deposit"), then this.
+    const why = !after.length
+      ? "A model step's payment to the provider did not complete, so the run stopped. That payment is the operator's and needs nothing from you."
+      : after.every(stopped)
+        ? "The run stopped while a model step the operator had paid for was still running at the provider. That cost is the operator's and needs nothing from you."
+        : "A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you.";
+    return {
+      details: `run stopped at ${steps.join("; ")}`,
+      error: `${why} The full deposit is being returned.`,
+      why,
+      operatorNote: `provider payment ${paymentIds.join(", ") || "(no id)"} ` +
+        (after.length ? "was paid, then the step did not complete" : "did not complete") +
+        "; the run stopped and the deposit is refunded",
+      paymentIds,
+    };
+  }
+  return null;
+}
+
+/**
  * Run-time notices the caller has to see, collected off the library's progress channel.
  *
  * `nanoodle` >= 0.8.0 caps prompt length: an image or video prompt over the model's
@@ -710,9 +1016,12 @@ export function runNotices(wf, ctx = null) {
     if (!evt || evt.type !== "prompt-trimmed") return;
     const node = byId.get(evt.nodeId);
     const model = node && node.fields && node.fields.model ? ` (${shortModel(node.fields.model)})` : "";
+    // On a paid run the limit can be the characters the run was priced for (withPricedPromptCaps).
+    const priced = (ctx?.pricedRequests || []).some((l) => l && l.measure === "chars" && l.promptChars === evt.cap
+      && node && node.fields && l.model === String(node.fields.model || "").trim());
     notices.push(
-      `note: prompt trimmed for "${evt.name}"${model} — the prompt was ${evt.from} characters and this model ` +
-      `accepts at most ${evt.cap}, so nanoodle cut it to ${evt.to} characters at a sentence boundary. ` +
+      `note: prompt trimmed for "${evt.name}"${model} — the prompt was ${evt.from} characters and ` +
+      `${priced ? "this run was priced for" : "this model accepts"} at most ${evt.cap}, so nanoodle cut it to ${evt.to} characters at a sentence boundary. ` +
       `The run used the shortened prompt.`);
   };
   return { onProgress, notices, finish: (result, error) => progress.finish(result, error) };
@@ -765,6 +1074,48 @@ function* resultPorts(wf, result) {
 }
 
 /**
+ * Save one media output under `outDir` and return the content blocks that
+ * point at it. Locally (stdio) that is the file path; when `publicBase` is set
+ * (--serve, remote callers can't read our disk) the file gets an unguessable
+ * name, is referenced by its /out/ URL, and a small image also rides inline so
+ * it renders right in the caller's terminal. The path goes on `list` before a
+ * byte is written, so whoever owns the list can also remove a partial file.
+ * The name and extension are the ones the --out-ttl sweep removes (sweep.mjs).
+ */
+async function saveArtifact(value, key, prefix, outDir, list, publicBase) {
+  await mkdir(outDir, { recursive: true });
+  // bytes() before naming: for hosted media the mime is only known after the fetch
+  const bytes = await value.bytes(hostedRunOptions());
+  const safeKey = key.replace(/[^\w.-]+/g, "_");
+  const ext = extForMedia(bytes, value.mime);
+  const stamp = `${Date.now()}-${++saveSeq}` + (publicBase ? `-${randomBytes(6).toString("hex")}` : "");
+  const suffix = `-${stamp}.${ext}`;
+  // Both stem parts are ASCII. Leave space for the full collision suffix and extension.
+  const stem = `${prefix}-${safeKey}`.slice(0, MAX_ARTIFACT_NAME_BYTES - suffix.length);
+  const path = resolve(outDir, `${stem}${suffix}`);
+  const { signal } = hostedRunOptions();
+  // Take ownership before writing so rollback can also remove a partial
+  // file. Exclusive creation preserves an existing result on a collision.
+  const artifact = await open(path, "wx");
+  list.push(path);
+  try {
+    await artifact.writeFile(bytes, { signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    await artifact.close();
+  }
+  if (!publicBase) return [{ type: "text", text: `${key}: saved ${path}` }];
+  const blocks = [{ type: "text", text: `${key}: ${publicBase}/out/${basename(path)}` }];
+  const mime = /^image\//.test(value.mime || "") ? value.mime : EXT_MIME[ext];
+  if (mime && bytes.length <= INLINE_IMAGE_MAX) {
+    blocks.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: mime });
+  }
+  return blocks;
+}
+
+/**
  * Turn a completed run into MCP tool-result content: media saved to disk, text
  * inline, cost line. Locally (stdio) media is referenced by file path; when
  * `publicBase` is set (--serve, remote callers can't read our disk) the file
@@ -773,8 +1124,12 @@ function* resultPorts(wf, result) {
  *
  * `notices` lead the content (see runNotices): a caller who scrolls no further
  * than the first block still learns the run did not do exactly what they asked.
+ *
+ * `failedReads`: a node whose media output could not be read or saved is added
+ * to it before the failure is thrown, so a salvage that must not read an
+ * address twice knows which one already failed (emitPartial `unpaid`).
  */
-async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, notices }) {
+async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, notices, exactCost = false, failedReads = null }) {
   const content = notices.map((text) => ({ type: "text", text }));
   for (const text of gateNotices(wf, result)) content.push({ type: "text", text });
   const gateName = (id) => {
@@ -799,37 +1154,11 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
       continue;
     }
     if (value instanceof MediaRef) {
-      await mkdir(outDir, { recursive: true });
-      // bytes() before naming: for hosted media the mime is only known after the fetch
-      const bytes = await value.bytes(hostedRunOptions());
-      const safeKey = o.key.replace(/[^\w.-]+/g, "_");
-      const ext = extForMedia(bytes, value.mime);
-      const stamp = `${Date.now()}-${++saveSeq}` + (publicBase ? `-${randomBytes(6).toString("hex")}` : "");
-      const suffix = `-${stamp}.${ext}`;
-      // Both stem parts are ASCII. Leave space for the full collision suffix and extension.
-      const stem = `${prefix}-${safeKey}`.slice(0, MAX_ARTIFACT_NAME_BYTES - suffix.length);
-      const path = resolve(outDir, `${stem}${suffix}`);
-      const { signal } = hostedRunOptions();
-      // Take ownership before writing so rollback can also remove a partial
-      // file. Exclusive creation preserves an existing result on a collision.
-      const artifact = await open(path, "wx");
-      artifacts.push(path);
       try {
-        await artifact.writeFile(bytes, { signal });
-      } catch (error) {
-        signal?.throwIfAborted();
-        throw error;
-      } finally {
-        await artifact.close();
-      }
-      if (publicBase) {
-        content.push({ type: "text", text: `${o.key}: ${publicBase}/out/${basename(path)}` });
-        const mime = /^image\//.test(value.mime || "") ? value.mime : EXT_MIME[ext];
-        if (mime && bytes.length <= INLINE_IMAGE_MAX) {
-          content.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: mime });
-        }
-      } else {
-        content.push({ type: "text", text: `${o.key}: saved ${path}` });
+        content.push(...await saveArtifact(value, o.key, prefix, outDir, artifacts, publicBase));
+      } catch (e) {
+        failedReads?.add(o.nodeId);
+        throw e;
       }
     } else {
       content.push({ type: "text", text: String(value) });
@@ -837,7 +1166,11 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
     }
   }
   if (typeof result.costUsd === "number" && Number.isFinite(result.costUsd)) {
-    content.push({ type: "text", text: `cost: $${formatCostUsd(result.costUsd)}${result.costExact === false ? " (a lower bound — some calls did not report a price, so the actual cost may be higher)" : ""}` });
+    // An exact-1 sale's receipt states the model cost to the nano-dollar ($0.001605): this line says
+    // it the same way there (ctx.exactCost), so the two never read as different figures. Elsewhere
+    // it keeps four decimal places (formatCostUsd).
+    const usd = exactCost ? exactUsd(knownUsd(result.costUsd) ?? 0) : formatCostUsd(result.costUsd);
+    content.push({ type: "text", text: `cost: $${usd}${result.costExact === false ? " (a lower bound — some calls did not report a price, so the actual cost may be higher)" : ""}` });
   } else if (result.costUsd === null && result.costExact === false) {
     content.push({ type: "text", text: "cost: unavailable (some provider calls did not report a price)" });
   }
@@ -849,6 +1182,181 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   return { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
 }
 
+/** The most characters of a node id one operator log line repeats (logSafeId). */
+const LOG_ID_CHARS = 80;
+/**
+ * A node id for one operator log line. Ids are the caller's on run_noodle: a
+ * plain one (letters, digits, `_`, `.`, `-`) is written as it is; any other is
+ * quoted, every character outside printable ASCII escaped (so a newline can
+ * never start a line of its own), and cut at LOG_ID_CHARS characters.
+ */
+function logSafeId(id) {
+  const s = String(id);
+  if (s.length <= LOG_ID_CHARS && /^[\w.-]+$/.test(s)) return s;
+  let out = "";
+  for (const c of s) {
+    const cp = c.codePointAt(0);
+    const e = cp >= 0x20 && cp <= 0x7e && c !== '"' && c !== "\\" ? c
+      : cp <= 0xffff ? `\\u${cp.toString(16).padStart(4, "0")}` : `\\u{${cp.toString(16)}}`;
+    if (out.length + e.length > LOG_ID_CHARS) return `"${out}"… (cut)`;
+    out += e;
+  }
+  return `"${out}"`;
+}
+/** An error for one operator log line: its code or class name, never its text (which can hold a caller's URL), and an HTTP status. */
+function logSafeCode(e) {
+  const word = [e?.code, e?.name].find((v) => typeof v === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(v)) ?? "error";
+  return Number.isInteger(e?.status) && e.status >= 100 && e.status <= 599 ? `${word} (HTTP ${e.status})` : word;
+}
+
+/**
+ * The fetch a failed run's outputs are read again with (emitPartial): the
+ * run's own fetch, held to reading. Salvage downloads only what the run
+ * already produced. Every billed provider request is a POST (guardPricedRequests,
+ * nanoGptBackupFetch), so a request that sends anything is refused before it
+ * leaves the server: salvage can never start or pay for model work.
+ */
+export function readOnlyFetch(fetch) {
+  return async (input, init = {}) => {
+    const method = String(init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      throw Object.assign(new Error(`a failed run's outputs are only read again, never sent: this ${method} request was not made`),
+        { code: "SALVAGE_READ_ONLY" });
+    }
+    return fetch(input, init);
+  };
+}
+
+/**
+ * A failed run's finished outputs, written for its caller (callTool's
+ * salvage). The engine's run record (`result`, from RunError.result, or the
+ * whole result when the deadline or emitResult failed after the engine
+ * returned) says which nodes finished; this writes them the way emitResult
+ * would have:
+ *   - every finished sink first, with emitResult's labels;
+ *   - with `deliver: "all"`, then the finished paid steps (engine network
+ *     nodes that are not sinks), the first output of each, labelled
+ *     `partial: <node name>` (`partial: <node name> (step <id>)` when another
+ *     step has the same name). A hosted recipe keeps its steps private, so a
+ *     rail that salvages one should ask for "sinks" only.
+ * `wf` names the sinks (the Workflow emitResult would be given) and `ran` is
+ * the Workflow that ran: its graph holds the nodes `result` describes, and its
+ * client's fetch is the one the run fetched with, so the same rules hold (a
+ * caller's media URL from a public address only, the priced-request guard,
+ * the backup key), held to reading (readOnlyFetch). Downloads take the
+ * deadline of the scope this is called in: none outside a hosted scope, and
+ * none at all in one that has closed or timed out (every output then fails).
+ * Nodes whose outputs are all text are written before any media is read, so a
+ * read that stalls until that deadline fails only the nodes still to be read.
+ *
+ * The files it writes are listed in its own `files`, never on the list
+ * callTool's discardResult removes, so the failure cleanup never deletes
+ * them; their names and extensions are the ones the --out-ttl sweep removes.
+ * A node is kept whole or not at all: one whose output cannot be read or
+ * written is reported in `failed`, the files it had written are removed, and
+ * the other nodes are still written. Nothing is thrown for a node; nothing
+ * is charged or refunded here.
+ *
+ * `unpaid` ({ failedReads, callerMedia }) is for a run nobody paid for (stdio,
+ * a free listener: src/sale/salvage.mjs unpaidFailure). Such a run gives back
+ * what its model steps made, and this server reads no address a second time
+ * on its behalf. A media output at a web address is read only when a model
+ * step of this run that finished produced it, it is not one of the caller's
+ * own media URLs (`callerMedia`, over HTTP), and this call has not already
+ * failed to read it (`failedReads`, emitResult). Any other node with such an
+ * output is reported in `failed` without a read: it is the caller's own media
+ * passed through, an address written into the graph, or one that just failed.
+ * Without it a caller could make the server fetch, or wait on, an address of
+ * their choosing again, for up to the salvage's own deadline, after the run
+ * itself had given up on it. A paid sale's salvage (no `unpaid`) reads every
+ * finished output again in its fresh scope, as design 4.1 has it.
+ * @returns {Promise<{ content: Array, delivered: Set<string>, failed: Set<string>, files: string[] }>}
+ */
+async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notices = [], deliver = "sinks", log = () => {}, unpaid = null }) {
+  if (deliver !== "sinks" && deliver !== "all") throw new TypeError(`salvage deliver must be "sinks" or "all", not ${JSON.stringify(deliver)}`);
+  const read = readOnlyFetch(ran.client.fetch);
+  const again = (value) => (value instanceof MediaRef ? new MediaRef(value.url, { fetch: read, mime: value.mime || undefined }) : value);
+  // Unpaid: the web addresses this run's finished model steps produced (any output port), the only ones read again.
+  let made = null;
+  if (unpaid) {
+    made = new Set();
+    for (const n of ran.graph.nodes) {
+      if (!n || !NODE_TYPES[n.type]?.network) continue;
+      const rec = result.nodes && result.nodes[n.id];
+      if (!rec || !(rec.status === "done" || rec.status === "gated") || !rec.out || typeof rec.out !== "object") continue;
+      for (const v of Object.values(rec.out)) for (const s of Array.isArray(v) ? v : [v]) if (typeof s === "string") made.add(s);
+    }
+  }
+  const unreadable = (value) => unpaid != null && value instanceof MediaRef && !String(value.url).startsWith("data:")
+    && (!made.has(value.url) || (unpaid.callerMedia?.size > 0 && unpaid.callerMedia.has(hrefOf(value.url))));
+  const items = [];
+  for (const o of resultPorts(wf, result)) {
+    if (o.value !== undefined) items.push({ nodeId: o.nodeId, key: o.key, value: again(o.value), partial: false });
+  }
+  if (deliver === "all") {
+    const sinks = new Set(wf.outputs.map((o) => o.nodeId));
+    // Two steps can share a name (two unnamed llm steps are both "LLM"): those are told apart by their step id.
+    const named = new Map();
+    for (const n of ran.graph.nodes) if (n) named.set(displayName(n), (named.get(displayName(n)) ?? 0) + 1);
+    for (const n of ran.graph.nodes) {
+      if (!n || sinks.has(n.id) || !NODE_TYPES[n.type]?.network) continue;
+      const rec = result.nodes && result.nodes[n.id];
+      if (!rec || !(rec.status === "done" || (rec.status === "gated" && rec.out))) continue;
+      const port = (NODE_TYPES[n.type].outputs || [])[0];
+      const raw = port && rec.out ? rec.out[port.name] : undefined;
+      if (raw == null) continue;
+      const media = port.type !== "text" && typeof raw === "string" && raw !== "";
+      const name = displayName(n), key = named.get(name) > 1 ? `partial: ${name} (step ${n.id})` : `partial: ${name}`;
+      items.push({ nodeId: n.id, key, value: media ? new MediaRef(raw, { fetch: read }) : raw, partial: true });
+    }
+  }
+  const byNode = Map.groupBy(items, (item) => item.nodeId);
+  // Each node kept whole or not at all: its blocks and files, or null when it could not be kept.
+  const kept = new Map();
+  const keep = async (nodeId, group) => {
+    const blocks = [], written = [];
+    // Unpaid: a node this server must not read again is not kept, and nothing is read or logged for it.
+    if (unpaid && (unpaid.failedReads?.has(nodeId) || group.some(({ value }) => unreadable(value)))) {
+      kept.set(nodeId, null);
+      return;
+    }
+    try {
+      for (const { key, value, partial } of group) {
+        hostedRunOptions(); // throws once the scope this is called in has closed or timed out
+        if (value instanceof MediaRef) blocks.push(...await saveArtifact(value, key, prefix, outDir, written, publicBase));
+        else blocks.push({ type: "text", text: partial ? `${key}: ${String(value)}` : String(value) });
+      }
+    } catch (e) {
+      await Promise.allSettled(written.map(async (path) => {
+        try { await unlink(path); }
+        catch (err) { if (err.code !== "ENOENT") log(`cannot remove partial output ${basename(path)}: ${err.message}`); }
+      }));
+      // A fixed-size line: the node id is the caller's (escaped and cut short), and the error's own
+      // text, which can hold a caller's URL, is left out for its code.
+      log(`cannot keep the output of node ${logSafeId(nodeId)} of a failed run: ${logSafeCode(e)}`);
+      kept.set(nodeId, null);
+      return;
+    }
+    kept.set(nodeId, { blocks, written });
+  };
+  // Text is already in hand; media must be read again. Nodes with text only go first, so a download
+  // that stalls until the scope's deadline costs only the nodes still waiting for one, never a
+  // finished step's text. The answer keeps the order above (sinks first) either way.
+  const needsRead = (group) => group.some(({ value }) => value instanceof MediaRef);
+  for (const [nodeId, group] of byNode) if (!needsRead(group)) await keep(nodeId, group);
+  for (const [nodeId, group] of byNode) if (needsRead(group)) await keep(nodeId, group);
+  const content = notices.map((text) => ({ type: "text", text }));
+  const delivered = new Set(), failed = new Set(), files = [];
+  for (const nodeId of byNode.keys()) {
+    const node = kept.get(nodeId);
+    if (!node) { failed.add(nodeId); continue; }
+    content.push(...node.blocks);
+    files.push(...node.written);
+    delivered.add(nodeId);
+  }
+  return { content, delivered, failed, files };
+}
+
 /**
  * Everything run_noodle does before it runs: read `url` or `graph` and
  * `inputs`, decode, load the catalogs, build the Workflow and resolve the
@@ -858,24 +1366,58 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
  *
  * `read` is an already-read readGraphArgs() result, so a caller that has
  * checked the graph first does not decode it twice.
- * @returns {Promise<{ graph: object, workflowGraph: object, inputs: object, wf: Workflow, catalogs: object, source: string, url: string|null }>}
+ *
+ * `remote`: the caller reached this server over HTTP, so it is a stranger.
+ * No share link is resolved over the network (whatever allowShortLinks
+ * says), a link's graph is size-checked before it is inflated, and media
+ * inputs must be URLs, never paths on this server. `checkGraph` also applies
+ * the paid-server safety check (custom-workflow.mjs): no endpoint node that
+ * POSTs to internal addresses, no upload or local-media node. Its size limits
+ * are RUN_CHECK_LIMITS. Free and paid listeners apply the same check.
+ * `boundRun`: the graph is one the sale core bound for a free listener's run
+ * (src/sale/workflow-sale.mjs, stage S10) after this same check passed the
+ * caller's graph. Binding writes a few fields into each paid step (a
+ * maxTokens, a duration, a resolution), and a free listener holds no node
+ * count against its callers, so the byte limit allows 512 bytes a node for
+ * every node the engine may load (MAX_LOAD_NODES): a graph that passed must
+ * not fail here for what binding wrote. Every other rule is the same.
+ * `callerInputs` in the answer are the inputs as the caller named them, before
+ * they were matched to the workflow's (`inputs`).
+ * @returns {Promise<{ graph: object, workflowGraph: object, inputs: object, callerInputs: object, wf: Workflow, catalogs: object, source: string, url: string|null }>}
  */
 export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGPT_API_ORIGIN, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
-  allowShortLinks = true, read = null, requireFreshCatalogs = false, executionFetch = hostedRunFetch(fetch) } = {}) {
+  allowShortLinks = true, read = null, requireFreshCatalogs = false, executionFetch = hostedRunFetch(fetch),
+  remote = false, checkGraph = false, boundRun = false } = {}) {
   if (args == null) args = {};
   if (typeof args !== "object" || Array.isArray(args)) {
     throw new ParamsError("tools/call arguments must be an object");
   }
   // Decode: direct #g=/#j=/#a= links and inline graphs are offline; only
   // fragment-less short links fetch, and those are redirect-header reads with
-  // no credentials attached.
-  const r = read || await readGraphArgs(args, { allowShortLinks, fetch });
+  // no credentials attached. Over HTTP nothing fetches: a look-alike link the
+  // short-link test lets through still meets a fetch that refuses.
+  // A gate that decoded the link itself (`read`) is held to the same intact-gzip
+  // rule its price_noodle applies, so the two never disagree about a damaged link.
+  if (remote && read) assertIntactShareLink(args, DEFAULT_LIMITS.maxGraphBytes);
+  // A free listener holds no count of input names against its callers (RUN_CHECK_LIMITS); the
+  // read still refuses more than custom-workflow.mjs MAX_LOAD_INPUTS before it reads any.
+  const r = read || await (remote ? readRemoteGraphArgs(args, { maxInputKeys: RUN_CHECK_LIMITS.maxInputKeys }) : readGraphArgs(args, { allowShortLinks, fetch }));
+  if (checkGraph) {
+    try {
+      assertGraphSafe(r.graph, { inputs: r.inputs, limits: boundRun ? BOUND_RUN_CHECK_LIMITS : RUN_CHECK_LIMITS });
+    } catch (e) {
+      if (!(e instanceof GraphRefusedError)) throw e;
+      e.refusals = e.refusals.map(onThisServer);
+      e.message = `this server runs only workflows that pass its safety checks (price_noodle lists the problems that stop a run here; noodle_guide lists the allowed node types): ${e.refusals.map((x) => x.message).join("; ")}`;
+      throw e;
+    }
+  } else if (remote) assertLoadable(r);
   const wf = new Workflow(r.graph, { apiKey, payment, baseUrl, quiet: true, fetch: executionFetch });
   // Older SDKs silently drop null nodes. Reject them before running any sibling.
   const nullNode = r.graph.nodes.indexOf(null);
   if (nullNode !== -1) throw new Error(`node at position ${nullNode + 1} must be an object`);
   if (wf.warnings.length) {
-    throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${wf.warnings.join("; ")}`);
+    throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${warningRefusals(wf.warnings).map((w) => w.message).join("; ")}`);
   }
   // The graph is a stranger's, so the catalog matters MOST here: it's what
   // clamps variations to the model's real max_output_images and refs to
@@ -893,30 +1435,149 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
     consequence: requireFreshCatalogs ? ", so graphs using it cannot be quoted" : ", so this link runs with whatever payload it asked for",
   });
   wf.catalog = catalogs;
-  const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`);
-  return { graph: r.graph, workflowGraph: wf.graph, inputs, wf, catalogs, source: r.source, url: r.url };
+  const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`, { remote });
+  return { graph: r.graph, workflowGraph: wf.graph, inputs, callerInputs: r.inputs, wf, catalogs, source: r.source, url: r.url, ...(r.recovered ? { recovered: true } : {}) };
+}
+
+/** run_noodle's result line for a share link the library repaired (readGraphArgs `recovered`). */
+const REPAIRED_LINK_NOTICE = "note: this share link was damaged or cut short and was repaired as best it could be, so check that this " +
+  "was the workflow you meant; copy the whole link again or pass the graph itself as \"graph\" to be sure.";
+
+/**
+ * The limits of the safety check an HTTP registry applies to the graph it is
+ * asked to run (prepareRunNoodle's checkGraph). The node, wiring and field
+ * rules are the paid servers' own; two kinds of size limit are looser:
+ *   - A paid gate (NEAR, NanoUSD) checks the caller's graph against the exact
+ *     limits, then hands this registry the bound graph it priced. The engine's
+ *     loader and the binding make that a little larger (an empty `fields`, a
+ *     maxTokens, duration or resolution per paid node), so the byte limit here
+ *     allows 512 bytes a node for it: a graph that passed the gate must not
+ *     fail here after it was paid for.
+ *   - Node count and input length bound a paid deposit. A free listener quotes
+ *     nothing, so they are not held against its callers; a paid gate applies
+ *     them itself before it quotes. The byte limit still bounds the graph, and
+ *     the engine is never asked to load more than MAX_LOAD_NODES nodes
+ *     (custom-workflow.mjs preloadCheck): its loader's time grows with the
+ *     square of the node count, and one free price_noodle or NanoUSD quote of
+ *     8,000 tiny nodes held every caller's requests for 25 s. Nor are more
+ *     than MAX_LOAD_INPUTS input names read: two million held them for 16 s.
+ * Exported for tests: the dispatcher's MAX_ARGUMENT_VALUES must stay above
+ * what a graph of this byte limit can hold (tests/caller-name-caps.test.mjs).
+ */
+export const RUN_CHECK_LIMITS = Object.freeze({
+  ...DEFAULT_LIMITS,
+  maxGraphBytes: DEFAULT_LIMITS.maxGraphBytes + DEFAULT_LIMITS.maxNodes * 512,
+  maxNodes: Infinity, maxInputKeys: Infinity, maxInputChars: Infinity, maxTotalInputChars: Infinity,
+});
+
+/** RUN_CHECK_LIMITS for a graph the sale core bound for a free listener (prepareRunNoodle `boundRun`). */
+const BOUND_RUN_CHECK_LIMITS = Object.freeze({ ...RUN_CHECK_LIMITS, maxGraphBytes: RUN_CHECK_LIMITS.maxGraphBytes + MAX_LOAD_NODES * 512 });
+
+/**
+ * A refusal of the run check, worded for the server it runs on. The check's
+ * rules are a NEAR-paid server's, and its messages say "a paid server"; a free
+ * listener applies them too, and its callers were told about a paid server
+ * that does not exist. "This server" is true of either.
+ */
+const onThisServer = (r) => ({ ...r, message: String(r.message).replace(/\ba paid server\b/g, "this server") });
+
+/**
+ * A stranger's graph on a server that skips the safety check
+ * (--allow-unsafe-graphs, a trusted network) is still not loaded when it is
+ * far over a node or link count (preloadCheck under RUN_CHECK_LIMITS: at most
+ * MAX_LOAD_NODES nodes): the engine would hold the process for seconds.
+ */
+function loadableRefusals(read) {
+  const pre = preloadCheck(read.graph, { limits: RUN_CHECK_LIMITS });
+  return pre.loadable ? [] : pre.refusals;
+}
+function assertLoadable(read) {
+  const refusals = loadableRefusals(read);
+  if (refusals.length) {
+    const e = new GraphRefusedError(refusals);
+    e.message = `this server does not load a graph this large: ${e.message}`;
+    throw e;
+  }
+}
+
+/**
+ * The share-link fetch for a caller over HTTP: it refuses. A server answering
+ * strangers must not GET a URL they chose (an internal address, a redirect
+ * chain), so only links that carry their graph decode there.
+ */
+async function refuseLinkFetch() {
+  throw new Error("this server does not follow short links; pass the full share link that carries its #g=, #j= or #a= fragment, or pass the graph itself as \"graph\"");
+}
+
+/**
+ * A share link from a caller over HTTP must carry intact gzip. The library
+ * repairs a damaged #g= or #a= payload by inflating it with no size limit, and
+ * the size check in readGraphArgs leaves damaged payloads to that repair, so a
+ * small link with its reserved gzip header bits set inflated tens of megabytes
+ * on this machine before it was refused. Here the payload the library would
+ * decode (its own rule: the text from an http(s) URL's first "#", or a bare
+ * fragment) is inflated once with a cap, and anything that is not intact gzip
+ * within the graph limit is refused before the library sees it.
+ */
+function assertIntactShareLink(args, maxGraphBytes) {
+  // Only a lone url is decoded; readGraphArgs words every other shape of arguments.
+  if (!args || typeof args !== "object" || typeof args.url !== "string" || (args.graph != null && args.graph !== "")) return;
+  const url = args.url.trim();
+  if (url.length > maxGraphBytes * 2) return; // readGraphArgs refuses it as too large
+  const hash = url.indexOf("#");
+  const frag = /^https?:\/\//i.test(url) ? (hash === -1 ? null : url.slice(hash + 1)) : url.replace(/^#/, "");
+  const m = frag && /^(g|a)=(.*)$/s.exec(frag);
+  if (!m || (m[1] === "a" && m[2][0] === "u")) return; // #j= and #a=u are plain base64: the length cap covers them
+  if (!/^[A-Za-z0-9_-]+$/.test(m[2])) return; // the library refuses it before decoding anything
+  try {
+    gunzipSync(Buffer.from(m[2], "base64url"), { maxOutputLength: maxGraphBytes + 4096 });
+  } catch (e) {
+    const tooBig = e && (e.code === "ERR_BUFFER_TOO_LARGE" || e instanceof RangeError);
+    throw new GraphRefusedError([tooBig
+      ? { code: "GRAPH_TOO_LARGE", message: `the share link's graph is too large; this server accepts graphs of at most ${maxGraphBytes} bytes of JSON` }
+      : { code: "BAD_GRAPH", message: `could not read the share link: its #${m[1]}= payload is not intact gzip data, so the link is damaged or cut short; copy the whole link again or pass the graph itself as "graph"` }]);
+  }
+}
+
+/**
+ * readGraphArgs for a caller over HTTP: no share link is fetched (look-alike
+ * links meet a fetch that refuses), the graph is size-checked, and a gzip
+ * link must be intact (assertIntactShareLink).
+ */
+export async function readRemoteGraphArgs(args, limits = DEFAULT_LIMITS) {
+  assertIntactShareLink(args, { ...DEFAULT_LIMITS, ...limits }.maxGraphBytes);
+  return readGraphArgs(args, { allowShortLinks: false, fetch: refuseLinkFetch, limits });
 }
 
 /**
  * Report bad runtime inputs as refusals so price_noodle can show every problem
  * in one answer.
  */
-function inputRefusals(workflowGraph, given) {
+function inputRefusals(workflowGraph, given, { remote = false } = {}) {
   let wf;
   try { wf = new Workflow(workflowGraph, { quiet: true }); } catch { return []; }
   const keyed = keyedInputs(wf);
-  const { unknown, duplicates, missing } = matchInputs(keyed, given);
+  const { assignments, unknown, duplicates, missing } = matchInputs(keyed, given);
   const out = [];
-  for (const key of unknown) {
-    out.push({ code: "BAD_INPUTS", message: `unknown input "${key}" — this graph's inputs: ${keyed.map(({ safe }) => `"${safe}"`).join(", ") || "(none)"}` });
+  // Over HTTP, the media inputs resolveInputs would refuse.
+  for (const [{ inp }, { key, value }] of remote ? assignments : []) {
+    const refusal = remoteMediaRefusal(wf.graph, inp, key, value);
+    if (refusal) out.push({ code: "BAD_INPUTS", message: refusal });
   }
+  // The graph's inputs are named on the first line only: on every line, a few
+  // dozen unknown names made a small request's answer megabytes long. Only as
+  // many as a refusal list shows are built; the rest are counted (limitRefusals).
+  // A free listener holds no count of input names against its callers (RUN_CHECK_LIMITS).
+  const names = keyed.map(({ safe }) => `"${safe}"`).join(", ") || "(none)";
+  const shown = unknown.slice(0, MAX_REFUSALS);
+  shown.forEach((key, i) => out.push({ code: "BAD_INPUTS", message: i ? `unknown input "${key}"` : `unknown input "${key}" — this graph's inputs: ${names}` }));
   for (const { safe } of duplicates) {
     out.push({ code: "BAD_INPUTS", message: `input "${safe}" has conflicting values` });
   }
   if (missing.length) {
     out.push({ code: "BAD_INPUTS", message: `missing required input${missing.length > 1 ? "s" : ""}: ${missing.map(({ safe }) => `"${safe}"`).join(", ")}` });
   }
-  return out;
+  return limitRefusals(out, unknown.length - shown.length);
 }
 
 /** Price an operator-installed graph from public catalogs without running it. */
@@ -935,19 +1596,25 @@ export async function priceSavedWorkflow(graph, { inputs, baseUrl, fetch, log, c
  * check it against the paid-server rules (report only), load the catalogs it
  * needs and price it node by node. Never runs anything. Argument-shape errors
  * throw GraphArgsError (-32602); everything else is reported, not thrown.
+ * `linkFetch` resolves share links (default `fetch`, which also loads the catalogs).
  * @returns {Promise<{ read: object|null, safety: {ok, refusals}, pricing: object|null, catalogs: object }>}
  */
 export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
-  allowShortLinks = true, limits = DEFAULT_LIMITS, requireFreshCatalogs = false, catalogMaxAgeMs } = {}) {
+  allowShortLinks = true, limits = DEFAULT_LIMITS, requireFreshCatalogs = false, catalogMaxAgeMs, linkFetch = fetch, paid = false } = {}) {
   let read;
   try {
-    read = await readGraphArgs(args == null ? {} : args, { allowShortLinks, fetch, limits });
+    // A server that follows no short link answers strangers: their gzip links must be intact too.
+    if (!allowShortLinks) assertIntactShareLink(args, { ...DEFAULT_LIMITS, ...(limits || {}) }.maxGraphBytes);
+    read = await readGraphArgs(args == null ? {} : args, { allowShortLinks, fetch: linkFetch, limits });
   } catch (e) {
     if (e instanceof GraphRefusedError) return { read: null, safety: { ok: false, refusals: e.refusals }, pricing: null, catalogs: {} };
     throw e;
   }
-  const check = checkGraphSafety(read.graph, { inputs: read.inputs, limits });
-  const refusals = [...check.refusals];
+  // `paid`: the paid intake an exact-1 sale applies (custom-workflow.mjs checkGraphSafety), so price_noodle agrees with its quote.
+  const check = checkGraphSafety(read.graph, { inputs: read.inputs, limits, ...(paid && { paid: true }) });
+  // Only a server that follows short links repairs a damaged share link; a paid one refuses it, and says so here.
+  const repaired = read.recovered ? [{ code: "BAD_GRAPH", message: "the share link is damaged or cut short and was repaired as best it could be, so check that this is the workflow you meant; a paid server does not repair damaged links, so copy the whole link again or pass the graph itself as \"graph\"" }] : [];
+  const refusals = [...repaired, ...check.refusals];
   if (!check.workflowGraph) return { read, safety: { ok: false, refusals }, pricing: null, catalogs: {} };
   refusals.push(...inputRefusals(check.workflowGraph, read.inputs));
   const catalogs = await fetchCatalogs(graphModelKinds(check.workflowGraph), {
@@ -991,15 +1658,113 @@ export function priceNoodleResult(computed, { near = null, note = null } = {}) {
   };
 }
 
-/** price_noodle on a free server: the operator pays, so the figures are what the run costs. */
+/**
+ * price_noodle on a server that collects no payment. Nobody pays a service fee
+ * or a deposit here, so those figures are labelled as what a NEAR-paid server
+ * would charge and hold, and its refusals as what it would refuse. Over HTTP
+ * the operator pays for runs; over stdio the caller is the operator, paying
+ * with their own key or wallet. What stops a run on this server is listed on
+ * its own (thisServer), since it is not the same list.
+ */
 const FREE_PRICE_NOTE =
-  "This server is free to call: runs spend the operator's NanoGPT balance, so the estimated cost is what a run costs " +
-  "the operator and you are charged nothing. The deposit, refund and safety figures describe what a NEAR-paid " +
-  "nanoodle-mcp server would hold and refuse for this graph.";
+  "This server is free to call: runs spend the operator's NanoGPT balance, so you are charged nothing. The service fee, " +
+  "likely charge, deposit and refund figures are what a NEAR-paid nanoodle-mcp server would charge and hold for this graph, " +
+  "and the problems it lists are what that server would refuse. What stops a run on this server is listed separately (thisServer).";
+const LOCAL_PRICE_NOTE =
+  "Runs on this server spend your own NanoGPT balance (your API key or Nano wallet), with no service fee and no deposit. " +
+  "The service fee, likely charge, deposit and refund figures are what a NEAR-paid nanoodle-mcp server would charge and " +
+  "hold for this graph, and the problems it lists are what that server would refuse. What stops a run on this server is " +
+  "listed separately (thisServer).";
+const UNCHECKED_NOTE = " This operator turned the graph safety checks off for a trusted network.";
 
-async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs }) {
-  const computed = await computePrice(params.arguments, { baseUrl, log, catalogTimeoutMs, allowShortLinks: true });
-  return priceNoodleResult(computed, { note: FREE_PRICE_NOTE });
+/**
+ * The problems that stop run_noodle on this server, mirroring
+ * prepareRunNoodle: with `checked`, the registry's safety check
+ * (RUN_CHECK_LIMITS); without it, only what the engine cannot load. Missing
+ * or unknown inputs stop a run either way.
+ */
+function runStoppers(read, { checked, remote }) {
+  if (checked) {
+    const c = checkGraphSafety(read.graph, { inputs: read.inputs, limits: RUN_CHECK_LIMITS });
+    return [...c.refusals.map(onThisServer), ...(c.workflowGraph ? inputRefusals(c.workflowGraph, read.inputs, { remote }) : [])];
+  }
+  // As prepareRunNoodle: a stranger's graph far over the load cap is refused unloaded.
+  const tooLarge = remote ? loadableRefusals(read) : [];
+  if (tooLarge.length) return tooLarge;
+  let wf;
+  try { wf = new Workflow(read.graph, { quiet: true }); } catch (e) {
+    return [{ code: "BAD_GRAPH", message: `not a usable nanoodle graph: ${(e && e.message) || e}` }];
+  }
+  return [...warningRefusals(wf.warnings), ...inputRefusals(wf.graph, read.inputs, { remote })];
+}
+
+/**
+ * The engine's load warnings as a refusal list, cut like any other
+ * (limitRefusals). The engine writes one per wire, each naming its node in
+ * full, so with the safety check off (--allow-unsafe-graphs) 1,600 wires into
+ * a node with a 20,000-character name made a 100 kB request's answer 64 MB.
+ */
+function warningRefusals(warnings) {
+  const shown = warnings.slice(0, MAX_REFUSALS).map((w) => ({ code: "CANNOT_RUN", message: w }));
+  return limitRefusals(shown, warnings.length - shown.length);
+}
+
+/**
+ * The price_noodle answer on a server that collects no payment
+ * (priceNoodleResult's shape, plus thisServer). The text leads with what a
+ * run costs here and who pays it; the NEAR figures follow, labelled as such,
+ * then the NEAR server's refusals and, apart, what stops a run here.
+ */
+function freePriceResult(computed, { remote, checked }) {
+  const note = (remote ? FREE_PRICE_NOTE : LOCAL_PRICE_NOTE) + (remote && !checked ? UNCHECKED_NOTE : "");
+  const { pricing, safety, read } = computed;
+  const stoppers = read ? runStoppers(read, { checked, remote }) : safety.refusals;
+  const list = (rs) => rs.map((r) => `- ${r.message}`);
+  const hereLines = stoppers.length
+    ? ["", "These stop a run on this server:", ...list(stoppers)]
+    : safety.refusals.length ? ["", "None of these stops a run on this server."] : [];
+  const paid = pricing && ((pricing.items && pricing.items.length) || (pricing.unpriced && pricing.unpriced.length));
+  // What a NEAR-paid server would do; no figures for a workflow it would refuse.
+  const nearSentence = !pricing ? null : safety.refusals.length
+    ? "A NEAR-paid nanoodle-mcp server would refuse this workflow as written (the problems are listed below); its figures below are what it would charge and hold once they are fixed."
+    : `On a NEAR-paid nanoodle-mcp server you would most likely pay about $${estUsd(pricing.likelyChargeUsd)} (the estimated cost plus a 20% service fee), with a deposit of $${exactUsd(pricing.depositUsd)} held and the rest refunded.`;
+  const summary = !pricing ? null
+    : (!paid ? "This workflow calls no paid models, so a run here costs nothing."
+      : remote ? `A run here costs you nothing: the operator's NanoGPT balance pays about $${estUsd(pricing.estimatedCostUsd)} (the estimated cost).`
+        : `A run here spends about $${estUsd(pricing.estimatedCostUsd)} (the estimated cost) of your own NanoGPT balance, with no service fee and no deposit.`) +
+      ` ${nearSentence}`;
+  const thisServer = { ...(summary ? { summary } : {}), ok: stoppers.length === 0, refusals: stoppers.map((r) => ({ ...r })) };
+  if (!pricing) {
+    const lines = [note, "",
+      read ? "A NEAR-paid server would refuse this workflow before pricing it:" : "This workflow cannot be read, so it cannot be priced or run as written:",
+      ...list(safety.refusals), ...(read ? hereLines : []), "",
+      "Call noodle_guide for the graph format, the allowed node types and a complete example."];
+    return {
+      content: [{ type: "text", text: lines.join("\n") }],
+      structuredContent: { pricing: null, safety: { ok: false, refusals: safety.refusals.map((r) => ({ ...r })) }, note, thisServer },
+    };
+  }
+  // The NEAR server's text without its refusal lines; this server's own lines replace them.
+  // Its charge lines are labelled as that server's: nobody here is charged a fee or holds a deposit.
+  const voc = pricingVocabulary(pricing, { safety });
+  const body = pricingVocabulary(pricing, { otherServer: "On a NEAR-paid nanoodle-mcp server" }).text
+    .replace(voc.structured.pricing.summary, () => summary);
+  const lines = [note, ""];
+  if (stoppers.length) lines.push(`This workflow cannot run on this server as written: ${stoppers.length} problem${stoppers.length === 1 ? "" : "s"}, listed at the end.`);
+  lines.push(body);
+  if (safety.refusals.length) lines.push("", "A NEAR-paid server would refuse it for:", ...list(safety.refusals));
+  lines.push(...hereLines);
+  return {
+    content: [{ type: "text", text: lines.join("\n") }],
+    structuredContent: { ...voc.structured, pricing: { ...voc.structured.pricing, summary: nearSentence }, note, thisServer },
+  };
+}
+
+async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote = false, checked = remote }) {
+  // Over HTTP no share link is resolved over the network (see prepareRunNoodle).
+  const computed = await computePrice(params.arguments, { baseUrl, log, catalogTimeoutMs, allowShortLinks: !remote,
+    ...(remote && { linkFetch: refuseLinkFetch }) });
+  return freePriceResult(computed, { remote, checked });
 }
 
 /**
@@ -1098,11 +1863,18 @@ export class HumanizeUnpriceableError extends Error {
   constructor(m) { super(m); this.name = "HumanizeUnpriceableError"; this.refuse = true; }
 }
 
-export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBackup, baseUrl = NANOGPT_API_ORIGIN, outDir, publicBase = null, log = (line) => console.error("nanoodle-mcp: " + line), catalogTimeoutMs, hosted = false, remote = false, runTimeoutMs = null, humanizeFallbacks = null }) {
+export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBackup, baseUrl = NANOGPT_API_ORIGIN, outDir, publicBase = null, log = (line) => console.error("nanoodle-mcp: " + line), catalogTimeoutMs, hosted = false, remote = false, runTimeoutMs = null, humanizeFallbacks = null, allowUnsafeGraphs = false, callerMediaOptions = {} }) {
   const executionLimit = hosted || remote ? hostedRunTimeout(runTimeoutMs ?? undefined) : null;
+  // An HTTP caller is a stranger: its run_noodle graphs get the paid-server
+  // safety check, on a free listener as on a paid one, unless the operator
+  // turned it off for a trusted network (--allow-unsafe-graphs). Local paths
+  // and short links stay refused either way.
+  const checkCallerGraphs = remote && !allowUnsafeGraphs;
   if (backupKey && (apiKey || !payment)) throw new TypeError("NanoGPT backup requires x402 as the primary funding method");
   if (backupKey) apiKey = null; // Keep the executor from loading a primary key from its own environment.
-  const scopedFetch = hostedRunFetch();
+  // Over HTTP, media URLs a caller passed are fetched from public addresses only (callerMediaFetch;
+  // callerMediaOptions is for tests, which inject its DNS lookup and request).
+  const scopedFetch = hostedRunFetch(remote ? callerMediaFetch(globalThis.fetch, callerMediaOptions) : undefined);
   const runtimeFetch = backupKey ? nanoGptBackupFetch({ baseUrl, key: backupKey, authorize: authorizeBackup, fetch: scopedFetch }) : scopedFetch;
   // Wallet mode (payment callback, no key) changes only where money comes from.
   const spendSource = apiKey || !payment ? "your API key's balance" : "your x402 Nano wallet";
@@ -1177,7 +1949,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         // instead of re-parsing the one-line description.
         card: { intent: graphIntent(wf.graph), steps: chainSteps(wf.graph), sample: savedSample(wf) },
         description: buildDescription(wf, spendSource, { cost: renderCost(costs[name]), name }),
-        inputSchema: buildInputSchema(wf),
+        inputSchema: buildInputSchema(wf, undefined, { remote }),
         // humanize-comment: input caps + writer record + exact ranked texts (src/humanize.mjs)
         humanize,
         // Quoted per request from length and maxChars. The gate reads quoteDeposit.
@@ -1325,8 +2097,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           inputSchema: t.inputSchema,
           ...(t.pricedPerRequest ? { pricedPerRequest: true, depositNote: t.depositNote } : {}),
         })),
-        runNoodleTool(spendSource),
-        priceNoodleTool(),
+        runNoodleTool(spendSource, { remote, checked: checkCallerGraphs }),
+        priceNoodleTool({ remote }),
         noodleGuideTool(),
       ];
     },
@@ -1375,23 +2147,52 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         return { tool, inputs: null };
       }
       if (tool.humanize) checkHumanizeInputs(args);
-      const inputs = await resolveInputs(tool.wf, tool.humanize ? humanizeGraphArgs(args) : args, `tool "${tool.name}"`);
+      const inputs = await resolveInputs(tool.wf, tool.humanize ? humanizeGraphArgs(args) : args, `tool "${tool.name}"`, { remote });
       return { tool, inputs };
     },
 
     /**
      * run_noodle's checks with this server's NanoGPT settings, without running
      * (see prepareRunNoodle). The NEAR gate calls it at quote time.
+     * On an HTTP listener the stranger checks come last, so no caller option
+     * (allowShortLinks included) can switch them off.
      */
     prepareRunNoodle(args, opts = {}) {
       return prepareRunNoodle(args, { apiKey, payment, baseUrl, log, catalogTimeoutMs,
-        ...(backupKey && { executionFetch: runtimeFetch }), ...opts });
+        ...((backupKey || remote) && { executionFetch: runtimeFetch }), ...opts,
+        ...(remote && { remote: true, checkGraph: checkCallerGraphs }) });
     },
 
-    /** tools/call handler. Throws ParamsError for malformed params; other errors mean the run failed. */
+    /**
+     * tools/call handler. Throws ParamsError for malformed params; other errors mean the run failed.
+     *
+     * When the engine ran and the call then failed (the engine threw, the hosted
+     * deadline struck, or writing the outputs failed after it returned, here or in
+     * an enclosing scope this call's result was deferred to), the error also
+     * carries, as non-enumerable properties a caller that ignores them never sees:
+     *   - `runResult`: the engine's run record (every node's status, output, cost);
+     *   - `salvage({ deliver, unpaid })`: writes the run's finished outputs
+     *     (emitPartial) and resolves to `{ content, delivered, failed, files }`. It
+     *     reads with the run's own fetch and this call's caller-media rule, never
+     *     sends a request, and takes the deadline of the scope it is called in (a
+     *     paid rail calls it in a fresh withHostedRun). Each call writes its own
+     *     copies, so one that failed (a scope that had closed) can be tried again.
+     *     `unpaid: true` (a run nobody paid for) reads no address a second time:
+     *     only what the run's model steps produced, never the caller's own media
+     *     nor an output this call already failed to read (emitPartial `unpaid`).
+     * The failure itself is unchanged: the same error, and this call's own outputs
+     * are still discarded before it is thrown. Only salvage's files stay, for the
+     * --out-ttl sweep. A failure before the engine ran carries neither.
+     */
     async callTool(params, ctx = null) {
       let progress, runResult;
+      // What ran (runWorkflow): the Workflow, the one emitResult names the sinks from, and the artifact prefix.
+      let ran = null;
       const artifacts = [];
+      // Over HTTP, the media URLs this call's caller passes (resolveInputs); salvage reads under the same rule.
+      const mediaUrls = new Map();
+      // The nodes whose media output emitResult could not read or save: an unpaid salvage does not try them again.
+      const failedReads = new Set();
       const discardResult = async error => {
         await Promise.allSettled(artifacts.map(async path => {
           try { await unlink(path); }
@@ -1399,9 +2200,29 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         }));
         progress?.finish(runResult, error);
       };
-      const runWorkflow = async (wf, inputs) => {
+      const salvageFor = (result, { wf, sinks, prefix }, notices) => (opts) => {
+        const write = () => emitPartial(sinks, wf, result, prefix, outDir, { publicBase, notices, deliver: opts?.deliver ?? "sinks", log,
+          ...(opts?.unpaid === true && { unpaid: { failedReads, callerMedia: remote ? mediaUrls : null } }) });
+        return remote ? callerMediaUrls.run(mediaUrls, write) : write();
+      };
+      // The first call to reach an error describes it: a nested call never replaces what an inner one attached.
+      // Never throws, so the failure a caller sees is the one it saw before.
+      const attachSalvage = error => {
+        if (!runResult || !ran || error === null || typeof error !== "object") return;
         try {
-          runResult = await wf.run(inputs, hostedRunOptions({ onProgress: progress.onProgress }));
+          if (!Object.isExtensible(error) || Object.hasOwn(error, "salvage") || Object.hasOwn(error, "runResult")) return;
+          Object.defineProperties(error, {
+            runResult: { value: runResult, enumerable: false, writable: true, configurable: true },
+            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || [])]), enumerable: false, writable: true, configurable: true },
+          });
+        } catch { /* an error object that refuses new properties is thrown as it is */ }
+      };
+      const runWorkflow = async (wf, inputs, { sinks = wf, prefix }) => {
+        ran = { wf, sinks, prefix };
+        try {
+          // A negative or non-finite per-call price cannot lower the total that settles a paid run.
+          // An exact-1 sale paid through an API key also passes its spend meter (ctx.spend).
+          runResult = await guardCostReports(wf, { spend: ctx?.spend ?? null }).run(inputs, hostedRunOptions({ onProgress: progress.onProgress }));
           return runResult;
         } catch (error) {
           runResult = error?.result;
@@ -1411,12 +2232,30 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       const execute = async () => {
         if (params != null && typeof params === "object" && !Array.isArray(params)) {
           if (params.name === RUN_NOODLE_NAME) {
-            const { wf, inputs } = await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true });
+            // A paid run (the NEAR gate passes the limits its quote priced) holds each provider
+            // request to them as it is sent, whichever way the run is funded (guardPricedRequests),
+            // and the engine trims a generated tts or music prompt to the characters priced.
+            // The guard wraps the fetch this registry runs with otherwise: over HTTP that is
+            // runtimeFetch, which fetches a caller's media URLs from public addresses only.
+            // An exact-1 sale also has it count the provider requests that left (ctx.requestsSent).
+            const limits = Array.isArray(ctx?.pricedRequests) ? ctx.pricedRequests : null;
+            // A free listener's sale core hands over the graph it bound (ctx.boundRun; see prepareRunNoodle).
+            const { wf, inputs, recovered } = await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true,
+              ...(ctx?.boundRun === true && { boundRun: true }),
+              ...(limits && { executionFetch: guardPricedRequests(backupKey || remote ? runtimeFetch : hostedRunFetch(), limits, { sent: ctx?.requestsSent ?? null }) }) });
+            if (limits) wf.catalog = withPricedPromptCaps(wf.catalog, limits);
             progress = runNotices(wf, ctx);
-            const result = await runWorkflow(wf, inputs);
-            return emitResult(wf, result, RUN_NOODLE_NAME, outDir, { artifacts, publicBase, notices: progress.notices });
+            // Only a server that repairs damaged links (stdio) runs one; it says so, as its price_noodle does.
+            if (recovered) progress.notices.push(REPAIRED_LINK_NOTICE);
+            const result = await runWorkflow(wf, inputs, { prefix: RUN_NOODLE_NAME });
+            const output = await emitResult(wf, result, RUN_NOODLE_NAME, outDir, { artifacts, publicBase, notices: progress.notices,
+              exactCost: ctx?.exactCost === true, failedReads });
+            // An exact-1 sale meters the run step by step (src/sale/meter.mjs): it asks for the
+            // engine's run record, kept out of the answer itself.
+            if (ctx?.keepRunResult && output && typeof output === "object") Object.defineProperty(output, "runResult", { value: result, enumerable: false });
+            return output;
           }
-          if (params.name === PRICE_NOODLE_NAME) return priceNoodle(params, { baseUrl, log, catalogTimeoutMs });
+          if (params.name === PRICE_NOODLE_NAME) return priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote, checked: checkCallerGraphs });
           if (params.name === NOODLE_GUIDE_NAME) return noodleGuide(params.arguments, { baseUrl, log, catalogTimeoutMs });
         }
         const { tool, inputs } = await registry.prepareCall(params);
@@ -1445,14 +2284,24 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (pricing.refusals.length || pricing.unpriced.some(node => node.catalogMissing)) {
             throw new FundingError("QUOTE_CATALOG_UNAVAILABLE", "The current model catalogs could not verify this quote's budget. No model work started.");
           }
-          if (!Number.isFinite(pricing.estimatedCostUsd)
-            || parseUsdNano(pricing.estimatedCostUsd, { roundUp: true }) > parseUsdNano(ctx.fundedMaxUsd)) {
-            throw new FundingError("QUOTE_BUDGET_EXCEEDED", "The current model estimate exceeds this quote's budget. No model work started.");
-          }
           // Preserve prior binding for operator-priced nodes that the public
           // catalogs cannot price. Their actual invoices still need wallet approval.
           const catalog = { ...tool.wf.catalog, ...registry.catalogs, ...fresh };
           const graph = pricing.unpriced.length ? bindPaidGraph(tool.wf.graph, catalog).graph : pricing.boundGraph;
+          // This rail quotes a saved tool off the catalog forecast with no inputs (attachEstimates),
+          // so the budget is checked against that forecast at today's prices, for the graph this
+          // run sends (an llm with no maxTokens is sent 2,000) and with this call's inputs carried
+          // along the wires: a run that would cost more than the deposit holds is refused here,
+          // before any model work, instead of failing part way at a provider invoice.
+          // priceGraph's estimate is a worst-case bound (every caller byte a token, an unlisted
+          // size at the dearest listed), and comparing it with a deposit quoted from the forecast
+          // would refuse honest calls after they paid. The run budget still holds every provider
+          // invoice to the quote.
+          const forecast = forecastGraphCost(graph, { ...registry.catalogs, ...fresh }, { inputs });
+          if (!Number.isFinite(pricing.estimatedCostUsd) || !Number.isFinite(forecast.usd)
+            || parseUsdNano(forecast.usd, { roundUp: true }) > parseUsdNano(ctx.fundedMaxUsd)) {
+            throw new FundingError("QUOTE_BUDGET_EXCEEDED", "The current model estimate exceeds this quote's budget. No model work started.");
+          }
           runWf = new Workflow(graph, { apiKey: apiKey ?? null, payment, baseUrl, quiet: true, catalog, fetch: runtimeFetch });
         }
         if (tool.humanize) {
@@ -1509,7 +2358,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           hf.state.onLate = (c) => log(`humanize-comment: late x402 settlement for writer ${c.letter} (${c.kind}), invoice ${c.paymentId}, $${c.amountUsd}; result not used`);
           runWf = Workflow.fromJSON(tool.rawText, { apiKey, payment, baseUrl, quiet: true, catalog: tool.wf.catalog, fetch: hf.fetch });
         }
-        const result = await runWorkflow(runWf, inputs);
+        const result = await runWorkflow(runWf, inputs, { sinks: tool.wf, prefix: tool.name });
         if (tool.humanize) {
           notices.push(...humanizeRunNotes(hf.state));
           const note = rebuildHumanizeResult(runWf, result, tool.humanize, hf.state.answered, hf.state);
@@ -1526,16 +2375,20 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (result.costExact === false && result.costUsd === 0) result.costUsd = null;
         }
         await recordCost(tool, result, Date.now() - t0); // run_noodle never reaches here — its costs aren't tracked
-        return emitResult(tool.wf, result, tool.name, outDir, { artifacts, publicBase, notices });
+        return emitResult(tool.wf, result, tool.name, outDir, { artifacts, publicBase, notices, failedReads });
       };
       try {
-        const output = await (executionLimit === null ? execute() : withHostedRun(execute, executionLimit));
+        // Over HTTP, the media URLs this call's caller passes are collected here (resolveInputs).
+        const call = remote ? () => callerMediaUrls.run(mediaUrls, execute) : execute;
+        const output = await (executionLimit === null ? call() : withHostedRun(call, executionLimit));
         if (progress) {
           const finish = () => progress.finish(runResult);
-          if (!deferHostedResult(finish, discardResult)) finish();
+          // An enclosing scope that fails later rolls this result back: its error gets the salvage too.
+          if (!deferHostedResult(finish, error => { attachSalvage(error); return discardResult(error); })) finish();
         }
         return output;
       } catch (error) {
+        attachSalvage(error);
         await discardResult(error);
         throw error;
       }
