@@ -1,7 +1,8 @@
 # Shared Nano run funding
 
-Hosted wallet-funded Nano checkout, NEAR/USDC saved and custom workflows, and
-Market workers use one controller on the wallet's block queue. A run reserves
+Hosted wallet-funded Nano checkout, NEAR/USDC saved and custom workflows,
+NanoUSD door runs, and Market workers use one controller on the wallet's block
+queue. A run reserves
 working capital before inference. Each provider invoice must fit both its
 cumulative USD maximum and its exact raw Nano maximum. Terms come from the paid
 quote or accepted job; caller arguments cannot grant spending authority.
@@ -9,7 +10,9 @@ quote or accepted job; caller arguments cannot grant spending authority.
 `createNanoWallet` exposes `ops.withFunding(terms, execute)` and
 `ops.fundingStatus()`. Server-created terms contain a stable run identity, a
 maximum USD prepayment, an exact raw Nano limit and optional creator overhead.
-The quote's locked exchange pair determines these limits. Creator markup stays
+The quote's locked exchange pair determines these limits; a NanoUSD quote is
+priced in USD at the 1:1 peg and locks no XNO pair, so its run's raw limit is
+priced at the XNO/USD rate read when the run starts. Creator markup stays
 outside model authority. Provider maximum prepayments differ from final model
 cost: a provider refund increases future spendable capital and never resets the
 current run's cap. Failed or ambiguous payments still consume authority.

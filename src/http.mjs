@@ -846,7 +846,7 @@ export async function serveHttp({
       ...(gate ? [{ rail: "nano-x402", asset: "Nano (XNO)", status: "live" }] : []),
       ...(nearGate ? [{ rail: "near", asset: "NEAR", status: "live" }] : []),
       ...(nearGate && usdc?.enabled ? [{ rail: "near-usdc", asset: "USDC on NEAR", status: "live" }] : []),
-      ...(nanusdGate ? [{ rail: "nanusd", asset: "NanoUSD (NANUSD)", status: "live" }] : []),
+      ...(nanusdGate ? [{ rail: "nanusd", asset: "NanoUSD (NANUSD)", status: nanusdHealth?.draining ? "draining" : "live" }] : []),
     ],
     note: "Hosted endpoints charge per call on the rails composed on them. Local stdio mode is BYOK: calls spend from the operator's own NanoGPT API key (NANOGPT_API_KEY).",
   };
@@ -1123,7 +1123,7 @@ export async function serveHttp({
         return send(200, `Sitemap: ${sitemap}\n`, "text/plain; charset=utf-8");
       }
       if (url.pathname === "/") {
-        if (nanusdSite) return send(200, nanusdSitePage({ publicBase: publicBase || publicOrigin }), "text/html; charset=utf-8");
+        if (nanusdSite) return send(200, nanusdSitePage({ publicBase: publicBase || publicOrigin, active: !!nanusdGate }), "text/html; charset=utf-8");
         await refreshCosts?.();
         if (nanoLanding) {
           res.setHeader("Content-Security-Policy", NANO_LANDING_CSP);
@@ -1165,7 +1165,9 @@ export async function serveHttp({
       }
       if (url.pathname === "/nanusd/health" && nanusdHealth) {
         res.setHeader("Cache-Control", "no-store");
-        return send(nanusdGate ? 200 : 503, JSON.stringify({ merchant: nanusdHealth.merchant, network: "NanUSD", active: !!nanusdGate }));
+        // A draining door (NANOODLE_NANUSD_ENABLED=drain) still settles and refunds, so it answers 200, and says it quotes nothing new.
+        return send(nanusdGate ? 200 : 503, JSON.stringify({ merchant: nanusdHealth.merchant, network: "NanUSD", active: !!nanusdGate,
+          ...(nanusdGate && nanusdHealth.draining ? { draining: true } : {}) }));
       }
       const nanusdStatusMatch = url.pathname.match(/^\/nanusd\/status\/([^/]+)$/);
       if (nanusdStatusMatch && nanusdGate) {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, readFile, writeFile, symlink, link, stat } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, readFile, writeFile, symlink, link, stat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writePrivateStateSync } from "../src/private-state.mjs";
@@ -36,6 +36,20 @@ for (const [kind, makeLink] of [["symlink", symlink], ["hardlink", link]]) test(
   assert.throws(() => writePrivateStateSync(file, "new state", { temporary }));
   assert.equal(await readFile(target, "utf8"), "KEEP");
   assert.equal((await stat(target)).mode & 0o777, 0o640);
+});
+
+test("a write that fails before its rename leaves no staging file behind, and never removes a directory", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "financial-staging-cleanup-")); t.after(() => rm(dir, { recursive: true, force: true }));
+  // The rename fails (the destination is a directory that is not empty) after the staging file was written.
+  const file = join(dir, "state.json");
+  await mkdir(file); await writeFile(join(file, "keep"), "KEEP");
+  assert.throws(() => writePrivateStateSync(file, "new state"));
+  assert.deepEqual((await readdir(dir)).sort(), ["state.json"], "the staging file is gone");
+  // A directory where the staging file goes is refused and left as it is.
+  const other = join(dir, "other.json"), temporary = join(dir, "staging-dir");
+  await mkdir(temporary);
+  assert.throws(() => writePrivateStateSync(other, "new state", { temporary }));
+  assert.equal((await stat(temporary)).isDirectory(), true);
 });
 
 test("a directory that cannot be synced is rejected before any state is replaced", async t => {

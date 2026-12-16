@@ -11,7 +11,7 @@ import { mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { rollbackCheck, PARTIAL_REPLAY_MS } from "../scripts/rollback-check.mjs";
+import { rollbackCheck, PARTIAL_REPLAY_MS, nanusdRollbackCheck, NANUSD_LATE_PAYMENT_MS } from "../scripts/rollback-check.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/rollback-check.mjs", import.meta.url));
 const NOW = Date.UTC(2026, 11, 15, 12);
@@ -270,4 +270,99 @@ test("a ledger whose shape the server's own loader refuses is unreadable (exit 2
   assert.equal(r.status, 2, r.stdout);
   assert.match(r.stderr, /not a NEAR ledger/);
   assert.equal(r.stdout, "");
+});
+
+// ---- --nanusd (stage S7): the NanoUSD door's store, before a release whose door kept its state in memory ----
+
+// A drained door's meta: its last receive an hour ago, and a later count of what is receivable, 0.
+const DRAINED = { lastReceiveAt: NOW - 3_600_000, drain: { checkedAt: NOW - 3_000_000, receivable: 0 } };
+const doorStore = (quotes, { sends = {}, blocks = {}, meta = DRAINED } = {}) => ({ v: 1, kind: "nanusd-door", owner: { network: "NanUSD", merchant: "usd_m" },
+  tables: { quotes, refs: {}, sends, strays: {}, blocks }, meta });
+const doorQ = (id, extra) => ({ id, status: "settled", tool: "run_noodle", depositAtomic: "1000", createdMs: NOW - 7_200_000, expiresMs: NOW - 5_400_000, ...extra });
+
+test("--nanusd refuses while the door holds a quote or money an older door would forget, and passes when it holds none", () => {
+  const paid = { ref: "R", payer: "usd_p", amountAtomic: "1000" };
+  const cases = [
+    ["pending", doorQ("q", { status: "pending", expiresMs: NOW + 60_000 }), {}, {}, "quote pending (a payment could still arrive)"],
+    ["paid", doorQ("q", { status: "paid", payment: paid }), {}, {}, "quote paid, not run or refunded"],
+    ["running", doorQ("q", { status: "running", payment: paid }), {}, {}, "quote running"],
+    ["expired within the late window", doorQ("q", { status: "expired", expiresMs: NOW - 1000 }), {}, {}, "quote expired less than 24 hours ago (a late payment is refunded by this release only)"],
+    ["expired, time in seconds", doorQ("q", { status: "expired", expiresMs: Math.floor(NOW / 1000) }), {}, {}, "quote expired less than 24 hours ago (a late payment is refunded by this release only)"],
+    ["failed, refund not recorded", doorQ("q", { status: "failed", outcome: "run_failed", payment: paid }), {}, {}, "quote owed a refund not yet recorded"],
+    ["refund owed, not sent", doorQ("q", { status: "failed", outcome: "run_failed", payment: paid, refundId: "q:refund" }),
+      { q: { quoteId: "q", status: "owed", amountAtomic: "1000" } }, {}, "send (refund or change) not yet sent"],
+    ["wallet block not published", doorQ("q", { status: "settled", payment: paid, refundId: "q:refund" }),
+      { q: { quoteId: "q", status: "sent", amountAtomic: "10" } }, { "q:refund": { hash: "H", done: false } }, "wallet block prepared, not yet published"],
+    ["a status the door does not write", doorQ("q", { status: "Paid" }), {}, {}, "quote status not known"],
+  ];
+  for (const [label, q, sends, blocks, reason] of cases) {
+    const r = nanusdRollbackCheck(doorStore({ q }, { sends, blocks }), { now: NOW });
+    assert.equal(r.ok, false, label);
+    assert.deepEqual(r.blocking.map((b) => [b.reason, b.count]), [[reason, 1]], label);
+  }
+  const clear = doorStore({
+    a: doorQ("a", { status: "settled", payment: paid, refundId: "a:refund" }),
+    b: doorQ("b", { status: "failed", outcome: "run_failed", payment: paid, refundId: "b:refund" }),
+    c: doorQ("c", { status: "expired", expiresMs: NOW - NANUSD_LATE_PAYMENT_MS - 1 }),
+    d: doorQ("d", { status: "rejected", outcome: "late_payment", payment: paid, refundId: "d:refund" }),
+  }, { sends: { a: { quoteId: "a", status: "sent" }, b: { quoteId: "b", status: "sent" }, d: { quoteId: "d", status: "sent" } },
+    blocks: { "a:refund": { hash: "H", done: true } } });
+  const r = nanusdRollbackCheck(clear, { now: NOW });
+  assert.equal(r.ok, true, JSON.stringify(r.blocking));
+  assert.equal(r.quotes, 4);
+  // A transfer an older door would match by amount alone: one still receivable, or one received within
+  // its 40-minute history (45 with the clocks' margin). Only a draining door's count, made after its
+  // last receive, says none is left.
+  const metaCases = [
+    ["never drained", {}, "no count of receivable transfers by a draining door since its last receive (an older door would match any left by amount)"],
+    ["transfers left", { ...DRAINED, drain: { checkedAt: NOW - 60_000, receivable: 2 } },
+      "transfers still receivable on the merchant account (2 at the draining door's last count; an older door would match them by amount)"],
+    ["counted before the last receive", { lastReceiveAt: NOW - 3_600_000, drain: { checkedAt: NOW - 7_200_000, receivable: 0 } },
+      "no count of receivable transfers by a draining door since its last receive (an older door would match any left by amount)"],
+    ["received 44 minutes ago", { lastReceiveAt: NOW - 44 * 60_000, drain: { checkedAt: NOW - 60_000, receivable: 0 } },
+      "a transfer was received less than 45 minutes ago (an older door matches received transfers that recent by amount)"],
+    ["a count in seconds", { drain: { checkedAt: Math.floor(NOW / 1000), receivable: 0 } },
+      "no count of receivable transfers by a draining door since its last receive (an older door would match any left by amount)"],
+  ];
+  for (const [label, meta, reason] of metaCases) {
+    const m = nanusdRollbackCheck({ ...clear, meta }, { now: NOW });
+    assert.equal(m.ok, false, label);
+    assert.deepEqual(m.blocking.map((b) => [b.reason, b.count]), [[reason, 1]], label);
+  }
+  assert.equal(nanusdRollbackCheck({ ...clear, meta: { lastReceiveAt: NOW - 46 * 60_000, drain: { checkedAt: NOW - 60_000, receivable: 0 } } }, { now: NOW }).ok, true,
+    "46 minutes after the last receive");
+  assert.equal(nanusdRollbackCheck({ ...clear, meta: { drain: { checkedAt: NOW - 60_000, receivable: 0 } } }, { now: NOW }).ok, true, "a door that never received");
+  const unreadable = nanusdRollbackCheck({ ...clear, meta: { ...DRAINED, lastReceiveAt: "yesterday" } }, { now: NOW });
+  assert.equal(unreadable.ok, false);
+  assert.ok(unreadable.blocking.some((b) => b.reason === "the door's last receive time is not readable"));
+  // A store this check cannot read is not clear.
+  assert.throws(() => nanusdRollbackCheck({ v: 1, kind: "other", tables: {} }), /not a NanoUSD door store/);
+  assert.throws(() => nanusdRollbackCheck({ ...clear, v: 2 }), /does not read/);
+  assert.throws(() => nanusdRollbackCheck({ ...clear, tables: { ...clear.tables, quotes: [] } }), /not a table/);
+});
+
+test("--nanusd on the command line reads <out>/nanusd-door.json: exit 1 refused, 0 clear, 2 missing or unreadable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rollback-nanusd-"));
+  const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", timeout: 30_000 });
+  const missing = run("--nanusd", "--out", dir);
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.match(missing.stderr, /no NanoUSD door store/);
+  assert.equal(run("--nanusd", "--out", dir, "--allow-missing").status, 0);
+  const file = join(dir, "nanusd-door.json");
+  await writeFile(file, JSON.stringify(doorStore({ q: doorQ("q", { status: "paid", payment: { ref: "R", payer: "usd_p", amountAtomic: "1" } }) })));
+  const before = await readFile(file, "utf8");
+  const refused = run("--nanusd", "--out", dir);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stdout, /REFUSED/);
+  assert.match(refused.stdout, /NANOODLE_NANUSD_ENABLED=drain/);
+  assert.match(refused.stdout, /quote paid, not run or refunded: 1 \(q\)/);
+  assert.equal(await readFile(file, "utf8"), before, "it never writes");
+  await writeFile(file, JSON.stringify(doorStore({})));
+  const clear = run("--nanusd", "--state", file, "--json");
+  assert.equal(clear.status, 0, clear.stderr);
+  assert.equal(JSON.parse(clear.stdout).ok, true);
+  await writeFile(file, "{ torn");
+  assert.equal(run("--nanusd", "--out", dir).status, 2);
+  assert.equal(run("--nanusd", "--nano", "--out", dir).status, 2, "one file at a time");
+  assert.equal(run("--nanusd", "--target", "post-fixes", "--out", dir).status, 2);
 });

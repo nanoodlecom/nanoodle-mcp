@@ -42,6 +42,7 @@ import { readGraphArgs, checkGraphSafety, jsonBytesAtLeast, GraphRefusedError, M
 import { createNearGate } from "../src/near-gate.mjs";
 import { createNearRpc, openNearLedger, createNearUsdRate, createRefunder, parseNearSecretKey, parseNearToYocto } from "../src/near/index.mjs";
 import { createNanusdDoor } from "../src/nanusd/host.mjs";
+import { recordedDoorState } from "./fixtures/nanusd-door-state.mjs";
 import { createMockNanusdNode } from "../src/nanusd/rpc.mjs";
 import { hashNanusdBlock } from "../src/nanusd/wallet.mjs";
 import { createFakeChain, throwawayNearKey, WORKED_GRAPH, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
@@ -137,7 +138,8 @@ test("NEAR gate and NanoUSD door: a quote for thousands of input names is refuse
   }
   assert.equal(ledger.quotes().length, 0, "nothing was quoted");
 
-  const door = await createNanusdDoor({ registry: reg, transport: createMockNanusdNode({ hashBlock: hashNanusdBlock }).transport,
+  const doorNode = createMockNanusdNode({ hashBlock: hashNanusdBlock });
+  const door = await createNanusdDoor({ registry: reg, transport: doorNode.transport, stateDir: await recordedDoorState(doorNode),
     baseUrl: nano.url, log: () => {}, config: { serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
       seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
   const c = countedInputs(MAX_LOAD_INPUTS + 1);
@@ -293,7 +295,8 @@ test("behind the dispatcher no payment gate hashes an argument holding more valu
   }
 
   // NanoUSD: the same resume on the door.
-  const door = await createNanusdDoor({ registry: reg, transport: createMockNanusdNode({ hashBlock: hashNanusdBlock }).transport,
+  const doorNode = createMockNanusdNode({ hashBlock: hashNanusdBlock });
+  const door = await createNanusdDoor({ registry: reg, transport: doorNode.transport, stateDir: await recordedDoorState(doorNode),
     baseUrl: nano.url, log: () => {}, config: { serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
       seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
   const doorFront = front(door.wrapped);

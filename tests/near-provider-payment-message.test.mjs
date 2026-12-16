@@ -32,6 +32,7 @@ import { createRunFunding } from "../src/run-funding.mjs";
 import { createNearRpc, openNearLedger, createNearRates, createRefunder, parseNearSecretKey, parseNearToYocto } from "../src/near/index.mjs";
 import { createFakeChain, throwawayNearKey, WORKED_CATALOGS } from "./fixtures/near-fake-chain.mjs";
 import { createNanusdDoor } from "../src/nanusd/host.mjs";
+import { recordedDoorState } from "./fixtures/nanusd-door-state.mjs";
 import { createMockNanusdNode } from "../src/nanusd/rpc.mjs";
 import { hashNanusdBlock, nanusdAddressForSecret, resolveWalletKey } from "../src/nanusd/wallet.mjs";
 
@@ -150,7 +151,7 @@ test("the NanoUSD door's payer is told the same, without the advice written for 
     baseUrl: providerUrl, outDir: out, publicBase: "http://127.0.0.1:1", remote: true, log: () => {} });
   const node = createMockNanusdNode({ hashBlock: hashNanusdBlock });
   const logs = [];
-  const door = await createNanusdDoor({ registry, transport: node.transport, baseUrl: providerUrl, log: (l) => logs.push(l), config: {
+  const door = await createNanusdDoor({ registry, transport: node.transport, baseUrl: providerUrl, stateDir: await recordedDoorState(node), log: (l) => logs.push(l), config: {
     serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
     seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
   const args = { graph: GRAPH, inputs: { Idea: "REFUSE_AFTER_PAY: a lighthouse at dawn" } };
@@ -164,8 +165,12 @@ test("the NanoUSD door's payer is told the same, without the advice written for 
 
   assert.equal(sent.length, 1, "the wallet paid the provider's invoice");
   assert.equal(res.isError, true);
-  assert.match(text, /The run failed \(run stopped at "Writer": the model provider did not complete it after it was paid \(.*HTTP 400/);
-  assert.match(text, /refunded in full/);
+  // Since stage S7 the door's run_noodle is settled by the sale core on exact-1 terms, in its words.
+  assert.match(text, /^The run failed at "Writer"\./);
+  assert.match(text, /Details: run stopped at "Writer": the model provider did not complete it after it was paid \(.*HTTP 400/);
+  const receipt = res.structuredContent.receipt;
+  assert.equal(BigInt(receipt.chargedRaw) + BigInt(receipt.refundRaw), BigInt(q.depositAtomic), "charge + refund = what was sent");
+  assert.equal(receipt.feeRaw, "0", "no service fee on a failed run");
   assert.doesNotMatch(text, /may already have sent a transfer|before paying again|provider-inv-|x402\/status/);
   assert.ok(logs.some((l) => /nanusd: provider payment provider-inv-\d+ was paid, then the step did not complete/.test(l)), logs.join("\n"));
 });

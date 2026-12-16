@@ -9,7 +9,10 @@
  * against the 6,000 priced (tests/near-priced-requests.test.mjs). On the door
  * the run trims the prompt to the characters priced where the model's catalog
  * lets it, and otherwise refuses the request before it is sent; the run then
- * fails and the deposit is refunded in full, with nothing billed for the tts.
+ * fails with nothing billed for the tts. Since stage S7 the door sells
+ * run_noodle on exact-1 terms through the sale core: the writer step that ran
+ * is settled failed_partial (its model cost, no fee, its output delivered),
+ * and the rest of what was sent comes back, to the raw unit.
  *
  * Offline: the in-process mock NanoUSD node and a mocked NanoGPT behind
  * globalThis.fetch, with API-key and Nano wallet (x402) funding.
@@ -21,8 +24,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadTools } from "../src/tools.mjs";
 import { createNanusdDoor } from "../src/nanusd/host.mjs";
+import { PARTIAL_IN_MEMORY } from "../src/nanusd/sale.mjs";
 import { createMockNanusdNode } from "../src/nanusd/rpc.mjs";
 import { hashNanusdBlock, nanusdAddressForSecret, resolveWalletKey } from "../src/nanusd/wallet.mjs";
+import { recordedDoorState } from "./fixtures/nanusd-door-state.mjs";
 
 const BASE = "https://nanogpt.nanusd-priced.invalid";
 const CHAT = { id: "openai/gpt-4o-mini", context_length: 128000, max_output_tokens: 16384,
@@ -96,7 +101,9 @@ async function door({ wallet }) {
   const registry = await loadTools({ dirs: [], ...(wallet ? { apiKey: null, payment } : { apiKey: "test-key" }), baseUrl: BASE,
     outDir: join(work, "out"), publicBase: "http://127.0.0.1:1", remote: true, log: () => {} });
   const node = createMockNanusdNode({ hashBlock: hashNanusdBlock });
-  const d = await createNanusdDoor({ registry, transport: node.transport, baseUrl: BASE, config: {
+  const stateDir = await recordedDoorState(node);
+  dirs.push(stateDir);
+  const d = await createNanusdDoor({ registry, transport: node.transport, baseUrl: BASE, stateDir, config: {
     serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
     seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
   assert.equal(d.active, true);
@@ -108,7 +115,7 @@ async function door({ wallet }) {
     node.injectSend({ hash: (++sends).toString(16).toUpperCase().padStart(64, "B"), from: payer, to: q.merchant, amountRaw: q.depositAtomic });
     const before = nano.sent.length;
     const res = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph, _payment_id: paymentId } });
-    return { res, sent: nano.sent.slice(before), text: (res.content || []).map((c) => c.text || "").join("\n") };
+    return { res, sent: nano.sent.slice(before), text: (res.content || []).map((c) => c.text || "").join("\n"), node, q };
   };
 }
 
@@ -130,12 +137,31 @@ for (const wallet of [false, true]) {
     assert.equal(r.sent.every((s) => s.wallet === wallet), true, `${mode}: every provider request funded as configured`);
   });
 
-  test(`${mode}: a NanoUSD paid run refuses a request it cannot trim before it is sent, and refunds the deposit in full`, async () => {
+  test(`${mode}: a NanoUSD paid run refuses a request it cannot trim before it is sent; the step that ran is settled failed_partial to the raw unit`, async () => {
     const run = await door({ wallet });
     const r = await run(direct(BARE.id));
-    assert.equal(r.res.isError, true, r.text);
+    assert.equal(r.res.isError, true);
     assert.equal(r.sent.filter((s) => s.path.endsWith("/speech")).length, 0, "no tts request (and no tts invoice) left the server");
-    assert.match(r.text, /was refunded in full/);
-    assert.match(r.text, /carries 86249 characters, more than the 6000 this run was priced for; it was not sent/);
+    assert.ok(r.text.startsWith('The run failed at "Speech". What the finished steps produced is below. You pay only the model cost of the steps that ran, with no service fee'),
+      "the core's failed_partial words");
+    assert.ok(r.text.includes("carries 86249 characters, more than the 6000 this run was priced for; it was not sent"), "the details name the refused request");
+    // This door keeps the outputs in memory only: it says so, and promises no 24-hour replay of them.
+    assert.ok(r.text.includes(PARTIAL_IN_MEMORY), "the in-memory words");
+    assert.doesNotMatch(r.text, /within 24 hours/);
+    // The writer's output is delivered; the tts costs nothing; the receipt is raw that moved.
+    const receipt = r.res.structuredContent.receipt;
+    assert.equal(receipt.kind, "failed_partial");
+    assert.equal(receipt.feeRaw, "0");
+    assert.equal(receipt.chargedRaw, receipt.costRaw, "the model cost of the steps that ran, no fee");
+    assert.equal(receipt.paidRaw, r.q.depositAtomic);
+    assert.equal(BigInt(r.q.depositAtomic) % 10n ** 24n, 0n, "the amount asked is on the micro-NANUSD grid");
+    assert.equal(BigInt(receipt.chargedRaw) + BigInt(receipt.refundRaw), BigInt(receipt.paidRaw), "charge + refund = what was sent");
+    assert.ok(BigInt(receipt.refundRaw) >= 10n ** 24n, "at least one micro-NANUSD comes back");
+    const back = r.node.outbound.filter((o) => o.to === payer);
+    assert.equal(back.length, 1, "one send back");
+    assert.equal(back[0].amountRaw, receipt.refundRaw, "the refund on the chain is the receipt's, to the raw unit");
+    assert.equal(receipt.legs.refund.ref, back[0].hash);
+    assert.deepEqual(receipt.nodes.map((n) => [n.nodeId, n.basis]), [["a", "reported"], ["s", "not_sent"]], "the writer at its reported cost; the tts never sent");
+    assert.equal(receipt.nodes[1].usd, "0");
   });
 }

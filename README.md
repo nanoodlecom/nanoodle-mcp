@@ -73,8 +73,11 @@ nanusd.nanoodle.com will take NanoUSD (NANUSD): a USD-pegged asset on its own
 Nano-protocol network (accounts start with `usd_`), issued by Nanswap against
 USDC reserves — not a token on Nano, and not USDC. Its gate is an instance of
 the shared payment route (`src/pay/route-core.mjs`) with its own adapter
-(`src/nanusd/`), the same quote → settle → change lifecycle as the other
-rails, with the rate locked at the 1:1 peg so no oracle is involved. Design:
+(`src/nanusd/`) and a durable store, the same quote → settle → change lifecycle as
+the other rails, with the rate locked at the 1:1 peg so no oracle is involved;
+`run_noodle` is sold through the same sale core as on NEAR and Nano. The rail flag
+turns it on only after the operator has recorded a live 0.01 NANUSD transfer that
+proves the raw unit (`scripts/nanusd-unit-check.mjs`). Design:
 [docs/nanusd-payments.md](docs/nanusd-payments.md).
 
 **Status.**

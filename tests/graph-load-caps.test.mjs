@@ -29,6 +29,7 @@ import { loadTools, ParamsError } from "../src/tools.mjs";
 import { checkGraphSafety, preloadCheck, MAX_LOAD_NODES } from "../src/custom-workflow.mjs";
 import { createHostedWorkflows } from "../src/hosted-workflows.mjs";
 import { createNanusdDoor } from "../src/nanusd/host.mjs";
+import { recordedDoorState } from "./fixtures/nanusd-door-state.mjs";
 import { createMockNanusdNode } from "../src/nanusd/rpc.mjs";
 import { hashNanusdBlock } from "../src/nanusd/wallet.mjs";
 import { nanoGptMock } from "./fixtures/near-fake-chain.mjs";
@@ -120,7 +121,8 @@ test("free --serve listener with --allow-unsafe-graphs: a graph far over the loa
 test("NanoUSD door: a quote for thousands of nodes is refused by the door's own limits before the registry loads it", async () => {
   for (const allowUnsafeGraphs of [false, true]) {
     const reg = await registry({ remote: true, allowUnsafeGraphs });
-    const door = await createNanusdDoor({ registry: reg, transport: createMockNanusdNode({ hashBlock: hashNanusdBlock }).transport,
+    const doorNode = createMockNanusdNode({ hashBlock: hashNanusdBlock });
+    const door = await createNanusdDoor({ registry: reg, transport: doorNode.transport, stateDir: await recordedDoorState(doorNode),
       baseUrl: nano.url, log: () => {}, config: { serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
         seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
     assert.equal(door.active, true);

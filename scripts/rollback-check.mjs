@@ -8,6 +8,7 @@
  *   node scripts/rollback-check.mjs --state <near-state.json>
  *     [--target pre-fixes | post-fixes] [--allow-missing] [--json]
  *   node scripts/rollback-check.mjs --nano (--out <dir> | --state <gate-state.json>) [--allow-missing] [--json]
+ *   node scripts/rollback-check.mjs --nanusd (--out <dir> | --state <nanusd-door.json>) [--allow-missing] [--json]
  *
  * --out and --state both name the file to read; given both, the last one wins.
  *
@@ -55,6 +56,27 @@
  * NANOODLE_CUSTOM_RAILS first: new quotes stop, and a paid one is refunded in
  * full at its run deadline, never run. Saved tools' quotes are left out:
  * every release reads them alike.
+ *
+ * --nanusd checks the NanoUSD door's store, nanusd-door.json (src/sale/json-store.mjs,
+ * stage S7), before going back to a release whose door kept its quotes, payment
+ * references and owed refunds in memory. Such a binary never reads this file: a
+ * quote it holds is forgotten, a payment to it never run or refunded, a refund not
+ * yet sent never sent. It also matches a payment by its amount alone, against
+ * every transfer still receivable on the merchant account and every one received
+ * in the last 40 minutes, and restarts its tags at the first: a transfer that
+ * already paid a quote here would pay a new caller's quote of the same amount
+ * there. So it must not run while any door quote is pending, paid, running,
+ * expired less than 24 hours ago with no payment (a late payment is refunded by
+ * this release only), owed a refund not yet recorded, or owed a send not yet sent,
+ * or while the door's wallet holds a block it prepared and has not published; nor
+ * until a draining door has received every transfer on the account (its last
+ * count of those still receivable, recorded in the store, is 0 and is newer than
+ * its last receive), and its last receive is more than 45 minutes old.
+ * Start the server with NANOODLE_NANUSD_ENABLED=drain first: the door then settles
+ * and refunds what it holds, quotes nothing new and receives every transfer it has
+ * seen. Then wait, and run this until it passes. A record it cannot read, or a
+ * status the door does not write, counts as open. Transfers received by another
+ * wallet that holds the merchant's seed are not seen here: do not open one.
  *
  * Exit codes: 0 the ledger is clear for the target; 1 refused; 2 the ledger
  * could not be read, or is not there. A ledger whose shape the server's own
@@ -205,6 +227,93 @@ export function nanoRollbackCheck(state) {
   return { ok: blocking.length === 0, target: "pre-custom-nano", custom, blocking };
 }
 
+/** The statuses the NanoUSD door writes for a quote (src/pay/route-core.mjs, the sale core); any other is read as open. */
+const NANUSD_STATUSES = new Set(["pending", "paid", "running", "settled", "failed", "rejected", "expired"]);
+/** How long the door refunds a payment that came after its quote expired (route-core.mjs LATE_PAYMENT_MS). */
+export const NANUSD_LATE_PAYMENT_MS = 86_400_000;
+/** The store versions this check reads (json-store.mjs JSON_STORE_VERSION). */
+const NANUSD_STORE_VERSIONS = new Set([1]);
+/**
+ * How long after the door's last receive a release before stage S7 could still
+ * match that transfer: its history walk reaches back 40 minutes (its adapter's
+ * HISTORY_WINDOW_MS), plus five for the node's clock and this one's.
+ */
+export const NANUSD_PRE_STORE_HISTORY_MS = 45 * 60 * 1000;
+
+/**
+ * Decide from a NanoUSD door store snapshot (--nanusd). Pure.
+ * @param {object} state  a nanusd-door.json store
+ * @param {{ now?: number }} [o]
+ * @returns {{ ok: boolean, target: "pre-store-nanusd", quotes: number, blocking: Array<{ reason, count, ids }> }}
+ */
+export function nanusdRollbackCheck(state, { now = Date.now() } = {}) {
+  // The shape the door's own store refuses to open otherwise: such a file is not clear either.
+  if (!plainObject(state) || state.kind !== "nanusd-door" || !plainObject(state.tables)) throw new Error("not a NanoUSD door store (nanusd-door.json)");
+  if (!NANUSD_STORE_VERSIONS.has(state.v)) throw new Error(`a NanoUSD door store of version ${JSON.stringify(state.v)}, which this check does not read`);
+  const table = (name) => {
+    const t = state.tables[name];
+    if (t === undefined) return [];
+    if (!plainObject(t)) throw new Error(`the door store's ${name} table is not a table`);
+    return Object.entries(t);
+  };
+  const reasons = new Map();
+  const block = (reason, id) => {
+    const r = reasons.get(reason) ?? { reason, count: 0, ids: [] };
+    r.count++;
+    if (r.ids.length < NAMED) r.ids.push(id);
+    reasons.set(reason, r);
+  };
+  const quotes = table("quotes");
+  for (const [key, q] of quotes) {
+    if (!plainObject(q)) { block("quote record not readable", key); continue; }
+    const id = typeof q.id === "string" ? q.id : key;
+    if (!NANUSD_STATUSES.has(q.status)) { block("quote status not known", id); continue; }
+    if (q.status === "pending") { block("quote pending (a payment could still arrive)", id); continue; }
+    if (q.status === "paid") { block("quote paid, not run or refunded", id); continue; }
+    if (q.status === "running") { block("quote running", id); continue; }
+    if (q.status === "expired" && !q.payment) {
+      // A time the door did not write (text, seconds) reads as a window still open.
+      if (!epochMs(q.expiresMs) || now <= q.expiresMs + NANUSD_LATE_PAYMENT_MS) block("quote expired less than 24 hours ago (a late payment is refunded by this release only)", id);
+      continue;
+    }
+    if (q.payment && q.status !== "settled" && !q.refundId && q.refundWaived !== true) block("quote owed a refund not yet recorded", id);
+  }
+  for (const [key, e] of table("sends")) {
+    if (!plainObject(e)) { block("send record not readable", key); continue; }
+    if (e.status !== "sent" && e.status !== "none") block("send (refund or change) not yet sent", typeof e.quoteId === "string" ? e.quoteId : key);
+  }
+  for (const [key, e] of table("blocks")) {
+    if (!plainObject(e)) { block("wallet block record not readable", key); continue; }
+    if (e.hash && e.done !== true) block("wallet block prepared, not yet published", key);
+  }
+  // Transfers an older door would match by amount: none still receivable (a draining door's
+  // count, made after its last receive), and none received within its history window.
+  const meta = plainObject(state.meta) ? state.meta : {};
+  const last = meta.lastReceiveAt === undefined ? null : meta.lastReceiveAt;
+  if (last !== null && !epochMs(last)) block("the door's last receive time is not readable", "meta.lastReceiveAt");
+  const drain = meta.drain;
+  if (!plainObject(drain) || !epochMs(drain.checkedAt) || drain.receivable !== 0 || (epochMs(last) && drain.checkedAt < last)) {
+    block(plainObject(drain) && Number.isSafeInteger(drain.receivable) && drain.receivable > 0
+      ? `transfers still receivable on the merchant account (${drain.receivable} at the draining door's last count; an older door would match them by amount)`
+      : "no count of receivable transfers by a draining door since its last receive (an older door would match any left by amount)", "meta.drain");
+  }
+  if (epochMs(last) && now <= last + NANUSD_PRE_STORE_HISTORY_MS) {
+    block(`a transfer was received less than ${NANUSD_PRE_STORE_HISTORY_MS / 60_000} minutes ago (an older door matches received transfers that recent by amount)`, "meta.lastReceiveAt");
+  }
+  const blocking = [...reasons.values()];
+  return { ok: blocking.length === 0, target: "pre-store-nanusd", quotes: quotes.length, blocking };
+}
+
+function nanusdReport(r) {
+  const lines = [`Target: a release whose NanoUSD door kept its state in memory (before stage S7). Door quotes on record: ${r.quotes}`];
+  if (r.ok) lines.push("OK: no door quote is pending, paid, running, recently expired or owed money, the door's wallet has nothing unpublished, and the draining door left no transfer an older door could match. Stop the server before starting the older release.");
+  else {
+    lines.push("REFUSED: the door still holds quotes or money, or transfers an older door would match by amount. Restart with NANOODLE_NANUSD_ENABLED=drain (it settles and refunds what it holds, quotes nothing new and receives every transfer it has seen), wait, and run this again.");
+    for (const b of r.blocking) lines.push(`  - ${b.reason}: ${b.count}${b.ids.length ? ` (${b.ids.join(", ")}${b.count > b.ids.length ? ", …" : ""})` : ""}`);
+  }
+  return lines.join("\n");
+}
+
 function nanoReport(r) {
   const lines = [`Target: a release from before custom graphs were sold for Nano (NANOODLE_CUSTOM_RAILS). run_noodle quotes: ${r.custom}`];
   if (r.ok) lines.push("OK: no run_noodle quote is pending, paid and not yet run or refunded, running, or owed a send.");
@@ -243,26 +352,28 @@ function report(r) {
 }
 
 const USAGE = "usage: rollback-check.mjs (--out <dir> | --state <near-state.json>) [--target pre-fixes|post-fixes] [--allow-missing] [--json]\n" +
-  "       rollback-check.mjs --nano (--out <dir> | --state <gate-state.json>) [--allow-missing] [--json]\n";
+  "       rollback-check.mjs --nano (--out <dir> | --state <gate-state.json>) [--allow-missing] [--json]\n" +
+  "       rollback-check.mjs --nanusd (--out <dir> | --state <nanusd-door.json>) [--allow-missing] [--json]\n";
 
 function main(argv) {
   let file = null, json = false, allowMissing = false, target = TARGETS[0], targetGiven = false;
-  // --nano may come anywhere, so it is read first: it says which file --out names.
-  const nano = argv.includes("--nano");
+  // --nano and --nanusd may come anywhere, so they are read first: they say which file --out names.
+  const nano = argv.includes("--nano"), nanusd = argv.includes("--nanusd");
+  if (nano && nanusd) { process.stderr.write(`--nano and --nanusd check different files; give one\n${USAGE}`); return 2; }
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--nano") continue;
+    if (argv[i] === "--nano" || argv[i] === "--nanusd") continue;
     // --state and --out both name the file to read: the last one given wins, as before --nano.
     if (argv[i] === "--state") file = argv[++i];
-    else if (argv[i] === "--out") file = join(argv[++i] ?? "", nano ? "gate-state.json" : "near-state.json");
+    else if (argv[i] === "--out") file = join(argv[++i] ?? "", nano ? "gate-state.json" : nanusd ? "nanusd-door.json" : "near-state.json");
     else if (argv[i] === "--json") json = true;
     else if (argv[i] === "--allow-missing") allowMissing = true;
     else if (argv[i] === "--target") { target = argv[++i]; targetGiven = true; }
     else { process.stderr.write(`unknown argument ${argv[i]}\n${USAGE}`); return 2; }
   }
   if (!file) { process.stderr.write(USAGE); return 2; }
-  if (nano) {
-    if (targetGiven) { process.stderr.write(`--target applies to the NEAR ledger, not --nano\n${USAGE}`); return 2; }
-    return mainNano(file, { json, allowMissing });
+  if (nano || nanusd) {
+    if (targetGiven) { process.stderr.write(`--target applies to the NEAR ledger, not ${nano ? "--nano" : "--nanusd"}\n${USAGE}`); return 2; }
+    return nano ? mainNano(file, { json, allowMissing }) : mainNanusd(file, { json, allowMissing });
   }
   if (!TARGETS.includes(target)) { process.stderr.write(`--target must be ${TARGETS.join(" or ")}\n${USAGE}`); return 2; }
   let text;
@@ -306,6 +417,28 @@ function mainNano(file, { json, allowMissing }) {
     return 2;
   }
   process.stdout.write((json ? JSON.stringify(r) : nanoReport(r)) + "\n");
+  return r.ok ? 0 : 1;
+}
+
+function mainNanusd(file, { json, allowMissing }) {
+  let text;
+  try { text = readFileSync(file, "utf8"); } catch (e) {
+    if (e?.code === "ENOENT" && allowMissing) {
+      const r = { ok: true, target: "pre-store-nanusd", missing: true, quotes: 0, blocking: [] };
+      process.stdout.write((json ? JSON.stringify(r) : `No NanoUSD door store at ${file}; --allow-missing: this server never ran the NanoUSD door with its store, so there is nothing to check.`) + "\n");
+      return 0;
+    }
+    process.stderr.write(e?.code === "ENOENT"
+      ? `rollback-check: no NanoUSD door store at ${file}. Check --out or --state (the server's --out directory holds nanusd-door.json); pass --allow-missing only for a server whose NanoUSD rail never ran.\n`
+      : `rollback-check: cannot read ${file}: ${e?.message || e}\n`);
+    return 2;
+  }
+  let r;
+  try { r = nanusdRollbackCheck(JSON.parse(text)); } catch (e) {
+    process.stderr.write(`rollback-check: cannot read ${file}: ${e?.message || e}\n`);
+    return 2;
+  }
+  process.stdout.write((json ? JSON.stringify(r) : nanusdReport(r)) + "\n");
   return r.ok ? 0 : 1;
 }
 

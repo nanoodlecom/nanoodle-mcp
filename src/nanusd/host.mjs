@@ -3,12 +3,19 @@
  *
  * Activation is CONFIG-ONLY. The door exists when an operator configures
  * it (NANUSD_SERVE + NANUSD_PUBLIC_URL, flags or env — the NEAR door's
- * shape), and the rail itself turns on only when ALL of these are set:
+ * shape), and the rail itself turns on only when ALL of these hold:
  *
- *   NANOODLE_NANUSD_ENABLED=1   the rail flag (ships OFF everywhere)
+ *   NANOODLE_NANUSD_ENABLED=1   the rail flag (ships OFF everywhere;
+ *                               "drain" settles what the door holds and
+ *                               takes no new quote, before a rollback)
  *   NANUSD_RPC_URL              the NanUSD node RPC (M-N3: provisioning)
  *   NANUSD_MERCHANT_SEED or NANUSD_MERCHANT_KEY   the merchant secret
  *                               (Secure Vault → env; never a value in code)
+ *   a state directory           the server's --out: the door's durable
+ *                               store (nanusd-door.json) lives there
+ *   the recorded unit check     a live 0.01 NANUSD transfer the node shows
+ *                               as 10^28 raw, recorded by the operator with
+ *                               scripts/nanusd-unit-check.mjs (unit-check.mjs)
  *
  * With the door configured but the rail off or incompletely configured,
  * the door still serves its front page and llms.txt and answers
@@ -17,28 +24,65 @@
  * custodial risk, ceiling/float, node provisioning, DNS attach) is a
  * value or an operator action, never a code change.
  *
+ * State (stage S7): quotes, consumed payment references, the owed-send
+ * journal and the wallet's prepared blocks live in one fsync'd store
+ * (src/sale/json-store.mjs). At start the door finishes what a restart cut
+ * off (the sale core's recover(): a run in progress is refunded whole, a
+ * recorded settlement finished, owed sends pushed), and about once a minute
+ * it expires quotes and refunds paid ones nobody ran by their deadline.
+ * run_noodle is sold on exact-1 terms through the sale core (./sale.mjs);
+ * saved tools keep the deposit terms below.
+ *
  * Router semantics, preserved explicitly: this door is its OWN listener
  * with the registry wrapped by the NanoUSD gate directly. The main
  * server's rail router still seats exactly one composition rail (NEAR
- * or NanoUSD) — nothing here changes it, and NanoUSD never touches NEAR:
- * no NEAR module is imported, no NEAR state is read.
+ * or NanoUSD) — nothing here changes it, and NanoUSD never touches NEAR
+ * state: no NEAR ledger or chain is read (the sale core's shared money
+ * and admission helpers are plain functions).
  */
-import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { lstatSync } from "node:fs";
 import { createNanusdGate } from "./gate.mjs";
 import { createNanusdRpc, createHttpTransport } from "./rpc.mjs";
-import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret } from "./wallet.mjs";
+import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret, readLegacyJournalText } from "./wallet.mjs";
 import { parseNanusdAddress } from "./address.mjs";
-import { assertGraphSafe, priceGraph, refusalsForQuote, GraphRefusedError, DEFAULT_LIMITS } from "../custom-workflow.mjs";
-import { computePrice, priceNoodleResult, readRemoteGraphArgs, providerPaymentFailure } from "../tools.mjs";
-import { canonicalJson } from "../pay/route-core.mjs";
+import { providerPaymentFailure } from "../tools.mjs";
+import { openJsonStore } from "../sale/json-store.mjs";
+import { ROUTE_TABLES } from "../pay/route-core.mjs";
+import { createNanusdSale } from "./sale.mjs";
+import { unitCheckRefusal } from "./unit-check.mjs";
 
 export const NANUSD_INSTRUCTIONS =
   "Every tool on this server is paid per call in NanoUSD (NANUSD) on the NanUSD network — no account or API key needed. " +
   "When a tools/call returns PAYMENT REQUIRED, send exactly the quoted amount in one transfer to the merchant account it names " +
   "(NanChat can pay the link), then call the same tool again with identical arguments plus \"_payment_id\". " +
-  "The amount paid is a DEPOSIT: the real price is the run's actual metered model cost + 20%, and the difference is sent back " +
-  "to the paying account as change after the run. If a run fails after payment, the whole deposit is refunded automatically. " +
+  "A run_noodle quote asks for the most the run can cost (the most its models can cost + 20%) plus a small tag that always comes back: " +
+  "you are charged the model cost the run actually uses + 20%, and the rest is sent back to the paying account right after the run. " +
+  "If the run fails after some steps ran, you pay only those steps' model cost with no fee and receive what they produced; if nothing ran, everything comes back. " +
+  "Saved tools hold a deposit instead: you pay the actual model cost + 20%, the rest comes back as change, and a failed run refunds the whole deposit. " +
   "Quotes expire after 30 minutes. NanoUSD is not Nano (XNO): its accounts start with usd_ and it is issued by Nanswap against USDC reserves.";
+
+/** The door's durable store, in the server's state directory. */
+export const NANUSD_STORE_FILE = "nanusd-door.json";
+/** The wallet journal file of releases before stage S7; read once into the store, never written again. */
+export const LEGACY_WALLET_JOURNAL = "nanusd-wallet-journal.json";
+/** What a draining door (NANOODLE_NANUSD_ENABLED=drain) answers a call that would need a new quote. */
+export const DRAINING_WORDS = "This NanoUSD door is closing and takes no new payments. A payment already sent for a quote is still run or refunded: call again with its \"_payment_id\". Nothing was quoted or charged.";
+/** How often the door's sweep runs (unref'd: it never keeps a process alive). */
+const SWEEP_MS = 60_000;
+/**
+ * Transfers the door's wallet receives per sweep: payments it has matched and
+ * strays it has noted, so they leave the receivable list (where a release
+ * before stage S7 would match them by amount alone) without a flood of them
+ * holding up the sweep.
+ */
+export const POCKET_PER_SWEEP = 50;
+/** Store meta: when the door's wallet last published a receive (written before it, to the minute: RECEIVE_RECORD_MS). */
+export const LAST_RECEIVE_META = "lastReceiveAt";
+/** How far before a receive the recorded time may be; the rollback check waits 5 minutes longer than it must. */
+const RECEIVE_RECORD_MS = 60_000;
+/** Store meta: a draining door's last count of transfers still receivable, and when it was made. */
+export const DRAIN_META = "drain";
 
 /** Read the door's config from flags/env. Returns null when no NanoUSD door is configured at all. */
 export function nanusdConfig({ serveSpec = null, publicUrl = null, env = process.env } = {}) {
@@ -56,28 +100,27 @@ export function nanusdConfig({ serveSpec = null, publicUrl = null, env = process
     privateKey: env.NANUSD_MERCHANT_KEY || null,
     merchant,
     enabled: env.NANOODLE_NANUSD_ENABLED === "1",
+    // "drain": the door settles what it holds (payments to its open quotes, runs, refunds, owed
+    // sends) and takes no new quote: the way down before a rollback (scripts/rollback-check.mjs --nanusd).
+    draining: env.NANOODLE_NANUSD_ENABLED === "drain",
     openingDepositUsd: opening != null && opening !== "" ? opening : "0.50",
   };
 }
 
 /**
- * The deposit (USD string) a quote asks for, from the same signals the
- * Nano gate prices off: a per-request quote wins, then the graph's own
- * pinned x402.usd, then the larger of the catalog forecast and the
- * observed cost high-water with the family's headroom (1.25× when the
+ * The deposit (USD string) a saved tool's quote asks for, from the same
+ * signals the Nano gate prices off: a per-request quote wins, then the
+ * graph's own pinned x402.usd, then the larger of the catalog forecast and
+ * the observed cost high-water with the family's headroom (1.25× when the
  * forecast is exact, 2× otherwise), floored at the opening deposit.
- * run_noodle asks for its graph's own deposit, priced and capped exactly as
- * the NEAR gate prices it (see prepareNanusdRun); a graph that cannot be
- * priced, or whose deposit is over the cap, is refused and never quoted.
+ * run_noodle is not priced here: the sale core quotes it on exact-1 terms
+ * from its bound graph (./sale.mjs).
  */
-export function createNanusdEstimator({ registry, openingDepositUsd = "0.50", log = () => {}, prepareRun = prepareNanusdRun(registry) }) {
+export function createNanusdEstimator({ registry, openingDepositUsd = "0.50", log = () => {} }) {
   const opening = Number(openingDepositUsd);
   const pins = new Map((registry.tools || []).map((t) => [t.name, t.x402 && Number(t.x402.usd) > 0 ? Number(t.x402.usd) : null]));
   return async (name, args) => {
-    if (name === "run_noodle") {
-      const { pricing } = await prepareRun(args);
-      return pricing.depositUsd.toFixed(2);
-    }
+    if (name === "run_noodle") throw new TypeError("run_noodle is quoted by the sale core on this door, not by the deposit estimator");
     try {
       const quoted = typeof registry.quoteDeposit === "function" ? registry.quoteDeposit(name, args) : null;
       if (Number.isFinite(quoted) && quoted > 0) return quoted.toFixed(2);
@@ -100,69 +143,42 @@ export function createNanusdEstimator({ registry, openingDepositUsd = "0.50", lo
   };
 }
 
-/** The share-link fetch on this door: it refuses, so a caller's link never makes this server GET a URL. */
-async function refuseLinkFetch() {
-  throw new Error("this server does not follow short links; pass the full share link that carries its #g=, #j= or #a= fragment, or pass the graph itself as \"graph\"");
-}
-
 /**
- * run_noodle on the NanoUSD door, checked and priced as the NEAR gate does
- * it (src/near-gate.mjs prepare): no short links, the paid-server safety
- * check (no endpoint, upload or local-media nodes), fresh catalogs, the
- * graph's own deposit refused over the cap. Returns the pricing, the exact
- * call to run (the bound graph, whose limits keep the run inside the
- * deposit) and its `fingerprint`.
- * Runs at quote time and again before the paid run, so a graph is never run
- * on a check made against a different graph. Before the paid run, `quoted`
- * is the fingerprint of the run the quote priced. The resume repeated the
- * quoted graph and inputs (route-core's callKey), so a pricing refusal then
- * can only come from the catalog moving since the quote. A higher price, or a
- * deposit now over the cap, is honoured at the quoted terms: the deposit
- * still caps the charge. It is refused when binding now gives a different run
- * from the one quoted, when a catalog cannot be read to tell, or when a model
- * the quote priced can no longer be priced at all (it left the catalog, or
- * its terms are ones this server cannot bound): the run's every request is
- * held to what the pay-time pricing allows (guardPricedRequests), so that
- * model's requests would be refused one by one, part way through the run.
- * Then nothing runs and the deposit is refunded in full, as on the NEAR rail.
+ * The wallet journal a release before stage S7 kept in its own file: its
+ * entries are copied into the store once (keys the store already has are
+ * left alone), so a send it prepared and may have published is finished
+ * under the same key, never signed again. A file that cannot be read stops
+ * the door rather than being taken for empty.
  */
-export function prepareNanusdRun(registry, { limits = DEFAULT_LIMITS } = {}) {
-  return async (args, { quoted = null } = {}) => {
-    const read = await readRemoteGraphArgs(args == null ? {} : args, limits);
-    assertGraphSafe(read.graph, { inputs: read.inputs, limits });
-    const prep = await registry.prepareRunNoodle(args, { read, allowShortLinks: false, requireFreshCatalogs: true });
-    const pricing = priceGraph(prep.workflowGraph, prep.catalogs, { inputs: read.inputs });
-    const refusals = refusalsForQuote(pricing, { maxDepositUsd: quoted ? Infinity : limits.maxDepositUsd });
-    if (refusals.length) {
-      const e = new GraphRefusedError(refusals);
-      if (quoted && refusals.some((r) => r.code !== "CATALOG_UNAVAILABLE")) {
-        e.message = `the model catalog changed since the quote and this server can no longer price the run it quoted, so it was not run: ${e.message}`;
-      }
-      throw e;
-    }
-    const run = { name: "run_noodle", arguments: { graph: pricing.boundGraph, inputs: read.inputs } };
-    const fingerprint = createHash("sha256").update(canonicalJson(run.arguments)).digest("hex");
-    if (quoted && quoted !== fingerprint) {
-      throw new GraphRefusedError([{ code: "QUOTE_GRAPH_CHANGED", message: "the workflow this payment would run is no longer the one its quote priced (the model catalog changed a limit the graph is bound to), so it was not run" }]);
-    }
-    return { pricing, run, fingerprint };
-  };
+function importLegacyJournal(store, stateDir) {
+  const file = join(stateDir, LEGACY_WALLET_JOURNAL);
+  const text = readLegacyJournalText(file);
+  if (text === null) return 0;
+  let entries;
+  try { entries = JSON.parse(text); } catch { throw new Error(`the NanoUSD wallet journal ${file} is not valid JSON; refusing to start without it`); }
+  if (!entries || typeof entries !== "object" || Array.isArray(entries)) throw new Error(`the NanoUSD wallet journal ${file} does not have the expected shape; refusing to start without it`);
+  const fresh = Object.entries(entries).filter(([key, e]) => key && e && typeof e === "object" && !store.has("blocks", key));
+  if (fresh.length) store.transact((tx) => { for (const [key, e] of fresh) tx.put("blocks", key, e); });
+  return fresh.length;
 }
-
-const NANUSD_PRICE_NOTE =
-  "This server is paid in NanoUSD (NANUSD), 1 NANUSD = 1 USD. Call run_noodle with the same arguments for a quote: it asks " +
-  "for the deposit above plus a few millionths of a NANUSD that make the amount unique. Nothing is charged until you send " +
-  "the transfer, and a workflow with any safety problem listed here is not quoted.";
 
 /**
  * Build the door. `transport` is injectable for tests (an in-process
  * mock node); production passes nothing and gets HTTP to NANUSD_RPC_URL.
  * `baseUrl` is the NanoGPT origin price_noodle reads catalogs from (the
- * registry's own). Returns { merchant, active, gate, wrapped, health,
- * instructions, reason } — gate/wrapped are null while the rail is inactive,
- * with `reason` saying why.
+ * registry's own). `stateDir` holds the door's store and the recorded unit
+ * check (the server's --out). `lockWriter({ stateDir, merchant })`, when
+ * given, takes this process's exclusive hold on the door's store and merchant
+ * account before the store is opened (the bin passes the payment writer
+ * locks of src/process-lock.mjs): two processes on one store, or two stores
+ * on one merchant, would each claim the same payment and each refund it. A
+ * hold it cannot take leaves the rail off with the reason named. Returns
+ * { merchant, active, gate, wrapped, health, instructions, reason, store,
+ * close } — gate/wrapped are null while the rail is inactive, with `reason`
+ * saying why. A store that exists but cannot be read throws: the door never
+ * starts on an empty one.
  */
-export async function createNanusdDoor({ registry, config, stateDir = null, transport = null, log = () => {}, baseUrl, fetch = globalThis.fetch }) {
+export async function createNanusdDoor({ registry, config, stateDir = null, transport = null, log = () => {}, baseUrl, fetch = globalThis.fetch, now = Date.now, sweepMs = SWEEP_MS, lockWriter = null, funding = null }) {
   const secretKey = resolveWalletKey({ privateKey: config.privateKey || undefined, seed: config.seed || undefined });
   const merchant = secretKey ? nanusdAddressForSecret(secretKey) : config.merchant || null;
   if (secretKey && config.merchant && config.merchant !== merchant) {
@@ -170,67 +186,149 @@ export async function createNanusdDoor({ registry, config, stateDir = null, tran
   }
   if (!merchant) throw new Error("the NanoUSD door needs a merchant: NANUSD_MERCHANT_SEED / NANUSD_MERCHANT_KEY (or NANUSD_MERCHANT for a watch-only door)");
   const health = { merchant };
-  const inactive = (reason) => ({ merchant, active: false, gate: null, wrapped: null, health, instructions: null, reason });
+  // `reason` is answered to callers (the bin's unavailable reply), so it names no path; `detail`,
+  // when there is more for the operator, goes to the log only.
+  const inactive = (reason, detail = null) => {
+    if (detail) log(`nanusd: rail off: ${detail}`);
+    return { merchant, active: false, draining: false, gate: null, wrapped: null, health, instructions: null, reason, store: null, close: () => {} };
+  };
 
-  if (!config.enabled) return inactive("rail flag NANOODLE_NANUSD_ENABLED is not 1 — the rail ships OFF");
+  const flagOff = "rail flag NANOODLE_NANUSD_ENABLED is not 1 — the rail ships OFF";
+  if (!config.enabled && !config.draining) return inactive(flagOff);
+  // "drain" over a door that never kept a store (it was never on) has nothing to drain: it is off, as before stage S7.
+  if (config.draining && !(stateDir && storeExists(join(stateDir, NANUSD_STORE_FILE)))) return inactive(flagOff);
   if (!config.rpcUrl && !transport) return inactive("NANUSD_RPC_URL is not set — no NanUSD node to watch or pay through");
   if (!secretKey) return inactive("no merchant secret configured — the door can watch but never refund, so the rail stays off");
+  if (!stateDir) return inactive("no state directory for the door's durable store — the rail stays off");
+  if (funding && (typeof funding.run !== "function" || typeof funding.pair !== "function")) {
+    return inactive("model calls are paid from the Nano wallet, and this server has no XNO/USD rate to budget each NanoUSD run with — the rail stays off");
+  }
 
   const rpc = createNanusdRpc(transport ? { transport } : { transport: createHttpTransport(config.rpcUrl) });
-  const wallet = createNanusdWallet({
-    secretKey, rpc,
-    journalFile: stateDir ? `${stateDir}/nanusd-wallet-journal.json` : null,
-    log,
-  });
-  const gate = createNanusdGate({ rpc, merchantAccount: wallet.address, broadcast: wallet.broadcast });
-  const prepareRun = prepareNanusdRun(registry);
-  const estimateDeposit = createNanusdEstimator({ registry, openingDepositUsd: config.openingDepositUsd, log, prepareRun });
-  // run_noodle's quote keeps the fingerprint of the run it priced (64 characters, not the graph).
-  const estimate = async (name, args) => {
-    if (name !== "run_noodle") return estimateDeposit(name, args);
-    const { pricing, fingerprint } = await prepareRun(args);
-    return { usd: pricing.depositUsd.toFixed(2), prepared: fingerprint };
-  };
-  // A paid run_noodle executes the bound graph, checked and bound again just
-  // before it runs. The resume repeated the quoted call (route-core's
-  // callKey); when binding gives the run the quote priced, a catalog price
-  // that moved since the quote does not turn the honest payer away: the
-  // deposit still caps the charge. When it does not, or a check fails (see
-  // prepareNanusdRun), the run fails and the whole deposit is refunded.
-  const execute = async (name, args, ctx, { prepared = null } = {}) => {
+  // The go/no-go: a recorded live transfer proves the raw unit every amount is converted with.
+  const unitRefusal = await unitCheckRefusal({ stateDir, merchant, rpc });
+  if (unitRefusal) return inactive(unitRefusal.reason, unitRefusal.detail);
+  let held = null;
+  if (lockWriter) {
+    try { held = lockWriter({ stateDir, merchant }); }
+    catch (e) {
+      return inactive("another process owns this door's state or merchant account — the rail stays off here",
+        `another process owns this door's state or merchant account (${String(e?.message || e).slice(0, 300)})`);
+    }
+  }
+
+  let store;
+  try {
+    store = openJsonStore({ file: join(stateDir, NANUSD_STORE_FILE), kind: "nanusd-door", owner: { network: "NanUSD", merchant },
+      tables: [...ROUTE_TABLES, "blocks"] });
+  } catch (e) { held?.close?.(); throw e; }
+  let route = null, wallet = null;
+  try {
+    const imported = importLegacyJournal(store, stateDir);
+    if (imported) log(`nanusd: ${imported} wallet journal entr${imported === 1 ? "y" : "ies"} from ${LEGACY_WALLET_JOURNAL} moved into the door's store`);
+    wallet = createNanusdWallet({
+      secretKey, rpc, log,
+      journal: {
+        get: (key) => store.get("blocks", key),
+        set: (key, entry) => { if (store.has("blocks", key)) store.update("blocks", key, entry); else store.put("blocks", key, entry); },
+        pending: () => store.entries("blocks").filter(([, e]) => e && e.hash && !e.done),
+      },
+      // Only a transfer the route has seen is received: a payment it matched, or one it noted as a stray.
+      // One it has not seen yet stays receivable, where its next scan finds it (route-core.mjs).
+      pocketable: (hash) => store.has("refs", hash) || store.has("strays", hash),
+      // Recorded before the receive is published, at most once a minute (each write rewrites the store):
+      // the time kept is then never more than a minute before a receive, inside the rollback check's margin.
+      beforeReceive: () => {
+        const t = now(), last = store.getMeta(LAST_RECEIVE_META);
+        if (!(Number.isSafeInteger(last) && last <= t && last >= t - RECEIVE_RECORD_MS)) store.setMeta(LAST_RECEIVE_META, t);
+      },
+    });
+    // Checks every stored record first (route-core.mjs routeRecordProblem): a door never starts over one it cannot settle.
+    route = createNanusdGate({ rpc, merchantAccount: wallet.address, broadcast: wallet.broadcast, now, store, log });
+  } catch (e) { held?.close?.(); throw e; }
+  const publicBase = (config.publicUrl || "").replace(/\/+$/, "");
+  const sale = createNanusdSale({ registry, route, baseUrl, fetch, log, now, publicBase, funding });
+  route.setRecovery(sale.recover);
+  // Before any call: what a restart cut off is finished or refunded, payments that came meanwhile
+  // are matched, owed sends go out, and the transfers the door has seen are received.
+  await route.resume();
+  await collect();
+
+  /**
+   * After each sweep: receive the transfers the route has seen (POCKET_PER_SWEEP
+   * at a time), so a settled payment leaves the receivable list. A draining
+   * door also records how many transfers are still receivable, and when: the
+   * rollback check (scripts/rollback-check.mjs --nanusd) passes only once that
+   * count is 0 after the last receive, and the last receive is older than the
+   * history a release before stage S7 matches payments from.
+   */
+  async function collect() {
+    let left = null;
+    try { ({ left } = await wallet.collect({ limit: POCKET_PER_SWEEP })); } catch (e) {
+      if (e?.code === "STATE_DURABILITY_UNCERTAIN") throw e;
+      log(`nanusd: receiving settled payments will retry (${String(e?.message || e).slice(0, 200)})`);
+      return;
+    }
+    if (!config.draining || left == null) return;
+    const prev = store.getMeta(DRAIN_META), last = store.getMeta(LAST_RECEIVE_META) ?? 0;
+    if (!prev || prev.receivable !== left || !(prev.checkedAt >= last)) store.setMeta(DRAIN_META, { checkedAt: now(), receivable: left });
+  }
+
+  const estimate = createNanusdEstimator({ registry, openingDepositUsd: config.openingDepositUsd, log });
+  // A saved tool runs as it always has; a model step the operator's Nano wallet paid per request
+  // is worded for the payer, not the wallet's owner (audit critic-3), as on the NEAR rail. Paid from
+  // that wallet, its invoices stay within the call's deposit, as on the Nano rail: one past it is
+  // refused before it is paid, and the call fails and is refunded in full.
+  const execute = async (name, args, ctx, { record = null } = {}) => {
     try {
-      if (name !== "run_noodle") return await registry.callTool({ name, arguments: args }, ctx);
-      // As on the NEAR rail, every provider request must fit what this graph was priced for
-      // (custom-workflow.mjs guardPricedRequests); one that does not is refused before it is sent.
-      const { pricing, run } = await prepareRun(args, { quoted: prepared });
-      return await registry.callTool(run, { ...ctx, pricedRequests: pricing.requestLimits || [] });
+      if (!funding) return await registry.callTool({ name, arguments: args }, ctx);
+      const budget = record && await sale.walletBudget(record.id, record.depositUsd);
+      if (!budget) throw new Error("this server cannot read the XNO/USD rate it budgets model calls with right now, so nothing was run");
+      return await funding.run(budget, () => registry.callTool({ name, arguments: args }, { ...ctx, fundedMaxUsd: budget.maxUsd }));
     } catch (e) {
-      // A model step the operator's Nano wallet paid per request: the library words
-      // its failure for the wallet's owner (a provider payment id, a status URL to
-      // check "before paying again"). The payer is told what happened instead, as on
-      // the NEAR rail (audit critic-3); the operator's log keeps the payment id.
       const provider = providerPaymentFailure(e);
       if (!provider) throw e;
       log(`nanusd: ${provider.operatorNote}`);
       throw new Error(provider.details);
     }
   };
-  // A run_noodle call is checked by its estimate (prepareRun): against this door's own
-  // limits first, then through the registry. Checking it through the registry first, as
-  // the route does by default, loaded a graph of any node count under the registry's
-  // looser run limits before the door's own check could refuse it.
   const validate = async (name, args) => {
-    if (name !== "run_noodle" && typeof registry.prepareCall === "function") await registry.prepareCall({ name, arguments: args });
+    if (typeof registry.prepareCall === "function") await registry.prepareCall({ name, arguments: args });
   };
-  const routed = gate.wrapRegistry(registry, { estimate, validate, execute, publicBase: (config.publicUrl || "").replace(/\/+$/, "") });
-  // price_noodle answers with this door's figures and refusals, never the free-server note.
-  const priceNanusd = async (args) => priceNoodleResult(
-    await computePrice(args, { baseUrl, fetch, log, allowShortLinks: false, linkFetch: refuseLinkFetch, requireFreshCatalogs: true }),
-    { note: NANUSD_PRICE_NOTE });
+  // A draining door finishes paid calls and refunds; it asks nobody for a new payment.
+  const routed = route.wrapRegistry(registry, { estimate, validate, execute, publicBase, sale, closed: config.draining ? DRAINING_WORDS : null });
   const wrapped = {
     ...routed,
-    callTool: (params, ctx) => params && params.name === "price_noodle" ? priceNanusd(params.arguments) : routed.callTool(params, ctx),
+    // price_noodle answers with this door's exact-1 figures and refusals, never the free-server note.
+    callTool: (params, ctx) => params && params.name === "price_noodle" ? sale.price(params.arguments) : routed.callTool(params, ctx),
   };
-  log(`nanusd: rail ACTIVE — merchant ${wallet.address}, node ${config.rpcUrl || "(injected transport)"}`);
-  return { merchant, active: true, gate, wrapped, health, instructions: NANUSD_INSTRUCTIONS, reason: null };
+  // The status page and tests read records through the gate; a sale's carries its receipt.
+  const gate = { ...route, quote: (id) => sale.statusRecord(id) };
+
+  /** One sweep of the door: the route's (detect, expire, recover, push owed sends, prune), then collect(). */
+  const maintain = async () => { await route.sweep(); await collect(); };
+  let timer = null;
+  if (sweepMs > 0) {
+    let sweeping = false;
+    timer = setInterval(() => {
+      if (sweeping) return;
+      sweeping = true;
+      maintain().catch((e) => log(`nanusd: sweep will retry (${String(e?.message || e).slice(0, 200)})`)).finally(() => { sweeping = false; });
+    }, sweepMs);
+    timer.unref?.();
+  }
+  if (config.draining) health.draining = true;
+  log(`nanusd: rail ${config.draining ? "DRAINING (no new quotes)" : "ACTIVE"} — merchant ${wallet.address}, node ${config.rpcUrl || "(injected transport)"}, store ${store.file}`);
+  return { merchant, active: true, draining: config.draining === true, gate: { ...gate, maintain }, wrapped, health, instructions: NANUSD_INSTRUCTIONS, reason: null, store,
+    close: () => { if (timer) clearInterval(timer); timer = null; } };
+}
+
+/** Whether a store file is there (a link or anything else counts: opening it decides what it is). */
+function storeExists(file) {
+  try { lstatSync(file); return true; } catch (e) { return e?.code !== "ENOENT"; }
+}
+
+/** The payment writer resources a door holds (process-lock.mjs): its store's directory and its merchant. */
+export function nanusdWriterResources({ stateDir, merchant, canonical = (p) => p }) {
+  return [`nanusd-state:${canonical(stateDir)}`, `nanusd:${merchant}`];
 }

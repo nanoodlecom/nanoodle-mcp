@@ -8,14 +8,15 @@
  *
  * What must hold, against a REAL loadTools registry (not a fake that returns
  * whatever the estimator wants to read), offline:
- *   - a run_noodle quote asks for the graph's own deposit, the figure
- *     price_noodle reports and the NEAR gate would hold;
- *   - a graph whose deposit is over the cap, or that fails the paid-server
+ *   - a run_noodle quote asks for the most its bound graph can cost + 20%
+ *     (exact-1, through the sale core since stage S7), the figure
+ *     price_noodle reports, plus a tag;
+ *   - a graph whose most is over the cap, or that fails the paid-server
  *     safety check, is refused with nothing quoted, and nothing reaches the
  *     internal service;
  *   - the paid run executes the bound graph (its maxTokens cap is sent),
- *     the one its quote priced: a catalog price that moved after the quote
- *     does not turn the honest payer away;
+ *     the one its quote priced; a price that rose after the quote refunds
+ *     everything before any model work (exact-1 has no headroom);
  *   - a payment id runs only the call it was quoted for;
  *   - the door's price_noodle speaks for this door, not the free server.
  */
@@ -26,14 +27,19 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadTools, computePrice } from "../src/tools.mjs";
+import { parseUsdNano } from "../src/usd.mjs";
+import { MICRO_RAW } from "../src/nanusd/units.mjs";
 import { createNanusdDoor } from "../src/nanusd/host.mjs";
 import { createMockNanusdNode } from "../src/nanusd/rpc.mjs";
 import { hashNanusdBlock, nanusdAddressForSecret, resolveWalletKey } from "../src/nanusd/wallet.mjs";
 import { WORKED_GRAPH, WORKED_CATALOGS, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
+import { recordedDoorState } from "./fixtures/nanusd-door-state.mjs";
 
 const PRICEY = "pricey/image-xl";
+// $1.75 an image: with the 20% fee the most this graph can cost passes the $2 cap. (Before stage S7 the
+// door held a deposit-1 deposit with headroom, and $1.50 was enough to pass it; exact-1 holds E + 20%.)
 const CATALOGS = { ...WORKED_CATALOGS, image: [...WORKED_CATALOGS.image,
-  { id: PRICEY, pricing: { per_image: { "1024x1024": 1.5 }, currency: "USD" }, supported_parameters: { max_output_images: 4 } }] };
+  { id: PRICEY, pricing: { per_image: { "1024x1024": 1.75 }, currency: "USD" }, supported_parameters: { max_output_images: 4 } }] };
 const INPUTS = { Idea: "a lighthouse at dawn" };
 const PRICEY_GRAPH = structuredClone(WORKED_GRAPH);
 PRICEY_GRAPH.nodes[2].fields.model = PRICEY;
@@ -63,7 +69,7 @@ before(async () => {
   registry = await loadTools({ dirs: [work], apiKey: "test-key", baseUrl: nano.url, outDir: join(work, "out"),
     publicBase: "http://127.0.0.1:1", remote: true, log: () => {} });
   mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
-  door = await createNanusdDoor({ registry, transport: mock.transport, baseUrl: nano.url, config: {
+  door = await createNanusdDoor({ registry, transport: mock.transport, baseUrl: nano.url, stateDir: await recordedDoorState(mock), config: {
     serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
     seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
   assert.equal(door.active, true);
@@ -81,19 +87,33 @@ function pay(paymentId) {
 }
 const cents = (usd) => Math.floor(Number(usd) * 100) / 100;
 
-test("a run_noodle quote asks for the graph's own deposit, the one price_noodle reports", async () => {
-  const priced = await computePrice({ graph: WORKED_GRAPH, inputs: INPUTS }, { baseUrl: nano.url, requireFreshCatalogs: true });
-  assert.equal(priced.pricing.depositUsd, 0.03);
+test("a run_noodle quote is priced from its bound graph on exact-1 terms: the most price_noodle states, plus a tag", async () => {
+  // Stage S7: the sale core prices the bound graph (the llm step at the catalog's default output
+  // limit binding writes in), and the quote asks for its cap E + 20% in raw at the peg, on the
+  // micro-NANUSD grid, plus this quote's own tag. Before, the door asked for the deposit-1 deposit.
+  const priced = await door.wrapped.callTool({ name: "price_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS } });
+  assert.equal(priced.structuredContent.terms, "exact-1");
   const quote = await door.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS } });
-  const payment = quote.structuredContent.payment;
-  assert.equal(cents(payment.amountUsd), 0.03, `quoted ${payment.amountUsd}`);
+  const { terms, price, payment } = quote.structuredContent;
+  assert.equal(terms, "exact-1");
+  const llm = price.estimatedCost.items.find((i) => i.nodeId === "n2");
+  assert.match(llm.basis, /2000 output tokens/, "priced at the bound maxTokens");
+  assert.equal(price.maxUsd, priced.structuredContent.price.maxUsd);
+  assert.equal(price.estimatedCost.usd, priced.structuredContent.price.estimatedCost.usd);
+  const capRaw = parseUsdNano(price.maxUsd) * 10n ** 21n; // one nano-dollar is 10^21 raw at the peg
+  assert.equal(payment.maxChargeRaw, capRaw.toString());
+  const base = ((capRaw + MICRO_RAW - 1n) / MICRO_RAW) * MICRO_RAW;
+  const tag = BigInt(payment.tagRaw);
+  assert.ok(tag >= MICRO_RAW && tag % MICRO_RAW === 0n, "a whole number of micro-NANUSD, at least one");
+  assert.equal(BigInt(payment.amountRaw), base + tag);
+  assert.equal(door.gate.quote(payment.paymentId).depositAtomic, payment.amountRaw);
 });
 
 test("a graph whose deposit is over the cap is refused and never quoted", async () => {
   const priced = await computePrice({ graph: PRICEY_GRAPH, inputs: INPUTS }, { baseUrl: nano.url, requireFreshCatalogs: true });
   assert.ok(priced.pricing.depositUsd > 2);
   await assert.rejects(door.wrapped.callTool({ name: "run_noodle", arguments: { graph: PRICEY_GRAPH, inputs: INPUTS } }),
-    (e) => { assert.ok(e.refusals.some((r) => r.code === "DEPOSIT_TOO_HIGH"), e.message); return true; });
+    (e) => { assert.ok(e.refusals.some((r) => r.code === "PRICE_TOO_HIGH"), e.message); return true; });
 });
 
 test("an endpoint graph is refused before any quote, and the internal service is never reached", async () => {
@@ -106,7 +126,8 @@ test("the door checks graphs itself, even when the shared registry runs a free -
   const work = await mkdtemp(join(tmpdir(), "nanusd-door-unsafe-"));
   const unsafe = await loadTools({ dirs: [work], apiKey: "test-key", baseUrl: nano.url, outDir: join(work, "out"),
     publicBase: "http://127.0.0.1:1", remote: true, allowUnsafeGraphs: true, log: () => {} });
-  const d = await createNanusdDoor({ registry: unsafe, transport: createMockNanusdNode({ hashBlock: hashNanusdBlock }).transport,
+  const node = createMockNanusdNode({ hashBlock: hashNanusdBlock });
+  const d = await createNanusdDoor({ registry: unsafe, transport: node.transport, stateDir: await recordedDoorState(node),
     baseUrl: nano.url, config: { serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
       seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
   const before = hits.length;
@@ -162,11 +183,11 @@ test("the door's price_noodle speaks for this door: NanoUSD, the cap enforced, n
   assert.deepEqual(hits.slice(before), []);
 });
 
-test("a paid run is honoured at its quoted terms when only the catalog price moved: the quoted bound graph runs", async () => {
-  // Fix verifier, pass 2: the door priced the graph again at pay time, and when
-  // the catalog price had risen past the deposit cap since the quote, it refused
-  // the honest payer's unchanged graph and refunded the deposit. The quote now
-  // keeps the run it priced; only a different call (callKey) is refused.
+test("a paid run whose price rose since the quote, or whose catalog cannot be read, is refunded in full before any model work; a limit the catalog changed keeps its quoted value", async () => {
+  // Fix verifier, pass 2 made the deposit-1 door honour a quote whose catalog price had risen, the
+  // deposit capping the charge. Stage S7 sells run_noodle on exact-1 terms through the sale core,
+  // whose cap has no headroom to absorb a rise: the same graph priced higher at pay time is refused
+  // before any work and everything sent comes back (PRICE_ROSE, as on the NEAR and Nano rails).
   const catalogs = structuredClone(WORKED_CATALOGS);
   const moving = nanoGptMock({ catalogs });
   await moving.listen();
@@ -178,25 +199,29 @@ test("a paid run is honoured at its quoted terms when only the catalog price mov
     const reg = await loadTools({ dirs: [work], apiKey: "test-key", baseUrl: moving.url, outDir: join(work, "out"),
       publicBase: "http://127.0.0.1:1", remote: true, log: () => {} });
     const node = createMockNanusdNode({ hashBlock: hashNanusdBlock });
-    const d = await createNanusdDoor({ registry: reg, transport: node.transport, baseUrl: moving.url, config: {
+    const d = await createNanusdDoor({ registry: reg, transport: node.transport, baseUrl: moving.url, stateDir: await recordedDoorState(node), config: {
       serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
       seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
     const quote = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS } });
     const { paymentId } = quote.structuredContent.payment;
-    // The image price rises far past what the $2 cap allows, after the quote and before the payment.
+    // The image price rises after the quote and before the payment.
     catalogs.image[0].pricing.per_image["1024x1024"] = 3.0;
     skew += 6 * 60_000; // past the paid-catalog freshness window, inside the quote's
-    const fresh = await computePrice({ graph: WORKED_GRAPH, inputs: INPUTS }, { baseUrl: moving.url, requireFreshCatalogs: true });
-    assert.ok(fresh.pricing.depositUsd > 2, `a new quote would be refused now (deposit $${fresh.pricing.depositUsd})`);
     const q = d.gate.quote(paymentId);
     node.injectSend({ hash: "C".repeat(64), from: payer, to: q.merchant, amountRaw: q.depositAtomic });
-    const done = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS, _payment_id: paymentId } });
-    assert.ok(!done.isError, JSON.stringify(done.content));
-    assert.equal(done.structuredContent.receipt.chargedUsd, "0.011292", "settled at actual cost + 20%, within the quoted deposit");
-    assert.equal(moving.chatBodies().at(-1).max_tokens, 2000, "the quoted bound graph ran");
+    const runs0 = moving.runs(), chats0 = moving.chatBodies().length;
+    const rose = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS, _payment_id: paymentId } });
+    assert.equal(rose.isError, true);
+    assert.match(rose.content[0].text, /^Prices rose since your quote, so nothing ran and everything you sent is being returned/);
+    assert.match(rose.content[0].text, /refunded in full/);
+    assert.equal(rose.structuredContent.receipt.legs.refund.amountAtomic, q.depositAtomic, "everything sent");
+    assert.equal(node.outbound.at(-1).amountRaw, q.depositAtomic, "and it moved on the chain");
+    assert.equal(moving.runs(), runs0, "nothing ran");
+    assert.equal(moving.chatBodies().length, chats0);
 
-    // When the catalog changes what the graph is bound to (here the model's output
-    // cap), the run is no longer the one quoted: it is refused and refunded in full.
+    // When the catalog changes a limit the graph was bound to (here the model's output cap), the
+    // sale core binds the quote's own values in again (catalogDefaults): the quoted bound graph runs
+    // at its quoted terms. (The deposit-1 door re-bound without them and refunded the payer.)
     catalogs.image[0].pricing.per_image["1024x1024"] = 0.009;
     skew += 6 * 60_000;
     const again = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS } });
@@ -205,11 +230,11 @@ test("a paid run is honoured at its quoted terms when only the catalog price mov
     skew += 6 * 60_000;
     const q2 = d.gate.quote(second);
     node.injectSend({ hash: "D".repeat(64), from: payer, to: q2.merchant, amountRaw: q2.depositAtomic });
+    const bound = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS, _payment_id: second } });
+    assert.ok(!bound.isError, JSON.stringify(bound.content));
+    assert.equal(moving.chatBodies().at(-1).max_tokens, 2000, "the quoted bound graph ran");
+    assert.equal(bound.structuredContent.receipt.kind, "success");
     const runs = moving.runs();
-    const changed = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS, _payment_id: second } });
-    assert.equal(changed.isError, true);
-    assert.match(changed.content[0].text, /no longer the one its quote priced.*refunded in full/s);
-    assert.equal(moving.runs(), runs, "nothing ran");
 
     // A catalog that cannot be read at pay time cannot tell whether the run is the
     // one quoted: it is refused for that reason (not as a changed graph) and refunded.
@@ -226,7 +251,7 @@ test("a paid run is honoured at its quoted terms when only the catalog price mov
     finally { globalThis.fetch = realFetch; }
     assert.equal(down.isError, true);
     assert.match(down.content[0].text, /cannot be priced right now.*refunded in full/s);
-    assert.doesNotMatch(down.content[0].text, /no longer the one its quote priced/);
+    assert.doesNotMatch(down.content[0].text, /not the workflow this quote priced/);
     assert.equal(moving.runs(), runs, "nothing ran");
   } finally {
     Date.now = realNow;
@@ -250,7 +275,7 @@ test("a paid run whose quoted model has left the catalog is refunded in full bef
     const reg = await loadTools({ dirs: [work], apiKey: "test-key", baseUrl: moving.url, outDir: join(work, "out"),
       publicBase: "http://127.0.0.1:1", remote: true, log: () => {} });
     const node = createMockNanusdNode({ hashBlock: hashNanusdBlock });
-    const d = await createNanusdDoor({ registry: reg, transport: node.transport, baseUrl: moving.url, config: {
+    const d = await createNanusdDoor({ registry: reg, transport: node.transport, baseUrl: moving.url, stateDir: await recordedDoorState(node), config: {
       serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null,
       seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
     const quote = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS } });
@@ -263,7 +288,7 @@ test("a paid run whose quoted model has left the catalog is refunded in full bef
     const runs = moving.runs(), chats = moving.chatBodies().length;
     const gone = await d.wrapped.callTool({ name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: INPUTS, _payment_id: paymentId } });
     assert.equal(gone.isError, true);
-    assert.match(gone.content[0].text, /catalog changed since the quote and this server can no longer price the run it quoted, so it was not run/);
+    assert.match(gone.content[0].text, /^The run did not start, so no model work was done\. Everything you sent is being returned/);
     assert.match(gone.content[0].text, new RegExp(`uses model "${imageModel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}", which this server cannot price: model is missing from the NanoGPT image catalog`));
     assert.match(gone.content[0].text, /refunded in full/);
     assert.equal(gone.structuredContent.receipt.legs.refund.amountAtomic, q.depositAtomic, "the whole deposit");

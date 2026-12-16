@@ -8,7 +8,16 @@
  */
 import { PRODUCT_HEAD, productBar, NANO_SURFACE_CSS, previewTags } from "./brand.mjs";
 
-export function nanusdSitePage({ publicBase = "https://nanusd.nanoodle.com" } = {}) {
+/**
+ * How a run is paid for, in two versions. While the rail is off the page keeps
+ * the words it had before stage S7, so nothing a visitor reads changes before
+ * the door can take a payment; once it is on, the terms it sells under: an
+ * exact-1 run_noodle quote, and a failed run charged for the steps that ran.
+ */
+const PAY_PER_RUN_OFF = "<p><strong>Model cost + 20%.</strong> The quote includes the service fee. Your deposit is the most you can be charged. Unused funds return to the paying wallet in NanoUSD. A failed run refunds the whole deposit, in NanoUSD.</p>";
+const PAY_PER_RUN_ON = "<p><strong>Model cost + 20%.</strong> The quote includes the service fee and states the most you can be charged. Unused funds return to the paying wallet in NanoUSD. A workflow run with <code>run_noodle</code> that fails after some of its steps ran charges only those steps' model cost, with no fee, and gives you what they produced; any other failed run returns everything you sent, in NanoUSD.</p>";
+
+export function nanusdSitePage({ publicBase = "https://nanusd.nanoodle.com", active = false } = {}) {
   const origin = String(publicBase).replace(/\/+$/, "");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -55,7 +64,7 @@ ${productBar(null)}
 </ul>
 <h2>Pay per run</h2>
 <p>Quote first. Pay for one run. Get your change. No provider API keys.</p>
-<p><strong>Model cost + 20%.</strong> The quote includes the service fee. Your deposit is the most you can be charged. Unused funds return to the paying wallet in NanoUSD. A failed run refunds the whole deposit, in NanoUSD.</p>
+${active ? PAY_PER_RUN_ON : PAY_PER_RUN_OFF}
 <h2>Build your own workflow</h2>
 <p>Build a graph in the <a href="https://nanoodle.com">visual editor</a>, or let your agent compose one with <code>run_noodle</code>. <code>price_noodle</code> and <code>noodle_guide</code> are free.</p>
 <h2>Get NanoUSD</h2>

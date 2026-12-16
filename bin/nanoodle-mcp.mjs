@@ -195,8 +195,11 @@ Paid in NanoUSD (its own route; see docs/nanusd-payments.md):
                      The door serves its front page and llms.txt as soon as it is
                      configured, but the rail stays OFF until NANOODLE_NANUSD_ENABLED=1
                      with NANUSD_RPC_URL and NANUSD_MERCHANT_SEED (or NANUSD_MERCHANT_KEY)
-                     set — while off, /nanusd/health answers 503 {active:false} and no
-                     tool can be paid. The merchant secret is env/--env-file only,
+                     set and a live 0.01 NANUSD transfer recorded in --out by
+                     scripts/nanusd-unit-check.mjs — while off, /nanusd/health answers
+                     503 {active:false} and no tool can be paid. The door's state is
+                     <out>/nanusd-door.json; NANOODLE_NANUSD_ENABLED=drain settles it
+                     and quotes nothing new. The merchant secret is env/--env-file only,
                      never a command-line value, never logged.
 
 No API key? Set NANO_SEED or NANO_PRIVATE_KEY (env or --env-file) to run accountless:
@@ -1019,7 +1022,7 @@ async function main() {
       // (src/nanusd/host.mjs). A door problem never takes the other
       // endpoints down.
       try {
-        const { nanusdConfig, createNanusdDoor } = await import("../src/nanusd/host.mjs");
+        const { nanusdConfig, createNanusdDoor, nanusdWriterResources } = await import("../src/nanusd/host.mjs");
         const nanusdEnv = { ...process.env };
         if (envText) {
           const entry = (name) => envFileEntry(envText, name);
@@ -1030,7 +1033,36 @@ async function main() {
         const doorConfig = nanusdConfig({ serveSpec: nanusdServeSpec, publicUrl: nanusdPublicUrl, env: nanusdEnv });
         // Cost forecasts so the door's first quotes price off the catalog, like the charge gate's.
         await attachEstimates(registry, { baseUrl: catalogOrigin, log: (line) => console.error("nanoodle-mcp: " + line) }).catch(() => {});
-        const door = await createNanusdDoor({ registry, config: doorConfig, stateDir: resolvedOut, baseUrl: catalogOrigin, log: (line) => console.error("nanoodle-mcp: " + line) });
+        // An active door holds its store and merchant as a payment writer, as the other rails hold
+        // theirs: a second process on either would claim and refund the same payments. The hold lasts
+        // the process's life (released by the kernel at exit), like the writer locks above.
+        const lockWriter = ({ stateDir, merchant }) => {
+          const held = acquireWriterLocks({ resources: nanusdWriterResources({ stateDir, merchant, canonical: canonicalStatePath }) });
+          process.once("exit", held.close);
+          return held;
+        };
+        // Model steps paid from the Nano wallet (no API key) run inside a budget of each quote's most, as on
+        // the Nano and NEAR rails: the wallet's funding scope, priced at an XNO/USD rate this server reads
+        // (the Nano rail's, the NEAR rail's, --xno-usd, or else NanoGPT's own x402 invoice pair, read at
+        // most once a minute). A run that cannot read one does not start (src/nanusd/sale.mjs).
+        let doorFunding = null;
+        if (!apiKey && wallet) {
+          const { parseUsdNano } = await import("../src/usd.mjs");
+          const { probeX402Pair, x402ProbeUrl } = await import("../src/gate.mjs");
+          let probed = null;
+          const probe = async () => {
+            if (probed && Date.now() - probed.at < 60_000) return probed.pair;
+            const pair = await probeX402Pair({ fetch: globalThis.fetch, url: x402ProbeUrl(catalogOrigin) });
+            probed = { pair, at: Date.now() };
+            return pair;
+          };
+          const pair = gate?.fundingPair
+            || (near ? async () => ({ usdNano: parseUsdNano((await near.rates.currentUsdc()).xnoUsd), raw: 10n ** 30n }) : null)
+            || (xnoUsd != null ? async () => ({ usdNano: parseUsdNano(String(xnoUsd)), raw: 10n ** 30n }) : probe);
+          doorFunding = { run: wallet.ops.withFunding, pair, debited: wallet.ops.fundingDebited ?? null,
+            overBudget: wallet.ops.fundingOverBudget ?? null, rateMoved: wallet.ops.fundingRateMoved ?? null };
+        }
+        const door = await createNanusdDoor({ registry, config: doorConfig, stateDir: resolvedOut, baseUrl: catalogOrigin, lockWriter, funding: doorFunding, log: (line) => console.error("nanoodle-mcp: " + line) });
         const unavailable = () => ({ content: [{ type: "text", text: `NanoUSD payments are not active on this door yet (${door.reason || "the rail is off"}). The front door is open for information; the paying endpoints are the Nano and NEAR doors today.` }], isError: true });
         httpServers.push(await serveHttp({
           host: nanusdServeHost, port: nanusdServePort, name: "nanoodle-mcp", version: pkg.version,
@@ -1043,7 +1075,9 @@ async function main() {
           publicBase: nanusdPublicUrl.replace(/\/+$/, ""),
           log: (...a) => console.error(...a),
         }));
-        console.error(`nanoodle-mcp: NanoUSD endpoint ${nanusdPublicUrl}/mcp on ${nanusdServeHost}:${nanusdServePort} — ${door.active ? `rail ACTIVE, paid in NanoUSD to ${door.merchant}` : `door open, rail OFF (${door.reason})`}`);
+        console.error(`nanoodle-mcp: NanoUSD endpoint ${nanusdPublicUrl}/mcp on ${nanusdServeHost}:${nanusdServePort} — ${door.active
+          ? (door.draining ? `rail DRAINING (no new quotes; settling what it holds), paid in NanoUSD to ${door.merchant}` : `rail ACTIVE, paid in NanoUSD to ${door.merchant}`)
+          : `door open, rail OFF (${door.reason})`}`);
       } catch (e) {
         console.error(`nanoodle-mcp: NanoUSD endpoint ${nanusdPublicUrl} could not start: ${e.message}`);
         console.error("nanoodle-mcp: the other endpoints remain available; fix the NANUSD_* setting above and restart to enable the door.");

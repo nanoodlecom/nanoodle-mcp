@@ -35,3 +35,19 @@ export function rawToUsd(raw) {
 
 /** Exact amount in NANUSD (1:1 USD peg) for a quoted USD cost. No oracle. */
 export const nanusdForUsd = (usd) => usdToRaw(usd);
+
+/** One micro-NANUSD in raw: the grid quote amounts and tags are on (design 2.4). */
+export const MICRO_RAW = RAW_PER_NANUSD / MICRO_PER_NANUSD;
+
+/**
+ * raw BigInt -> NANUSD as an exact decimal, trailing zeros trimmed. A charge or
+ * a change is settled to the raw unit, below display precision: a receipt
+ * states it exactly, never rounded to the micro-unit rawToUsd shows.
+ */
+export function rawToUsdExact(raw) {
+  const r = BigInt(raw);
+  if (r < 0n) throw new RangeError("an amount cannot be negative");
+  const whole = r / RAW_PER_NANUSD;
+  const frac = (r % RAW_PER_NANUSD).toString().padStart(RAW_EXPONENT_UNVERIFIED, "0").replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : `${whole}`;
+}
