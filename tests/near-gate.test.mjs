@@ -652,6 +652,49 @@ test("a stored paid quote from before saved-workflow binding still resumes", asy
   assert.equal(mock.runs(), runs + 1);
 });
 
+test("tools/list leaves out a saved graph the catalogs give no price for, and lists it again once they do", async (t) => {
+  const image = WORKED_CATALOGS.image[0];
+  const noPrice = nanoGptMock({ catalogs: { ...WORKED_CATALOGS, image: [{ ...image, pricing: { currency: "USD" } }] } });
+  let provider = noPrice;
+  const fetch = (...a) => provider.fetch(...a);
+  const names = (w) => w.listTools().map((x) => x.name).sort();
+  const before = globalThis.fetch;
+  globalThis.fetch = fetch; // the registry's own catalog reads share the cache
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    const world1 = await world({ catalogFetch: fetch, baseUrl: "https://no-price.test" });
+    const w = world1.gate.wrapRegistry(world1.registry);
+    await w.savedPricesChecked();
+    assert.deepEqual(names(w), ["noodle_guide", "price_noodle", "run_noodle"]);
+    // Asking for it by name still answers why it cannot be quoted.
+    const refused = await w.callTool({ name: "idea-poster", arguments: INPUTS });
+    assert.equal(refused.isError, true);
+    assert.match(text(refused), /cannot price/);
+    // The provider lists a price again: the next check after the interval lists the workflow.
+    provider = mock;
+    assert.deepEqual(names(w), ["noodle_guide", "price_noodle", "run_noodle"], "not checked again before the interval");
+    t.mock.timers.tick(11 * 60_000);
+    w.listTools();
+    await w.savedPricesChecked();
+    assert.deepEqual(names(w), ["idea-poster", "noodle_guide", "price_noodle", "run_noodle"]);
+  } finally { globalThis.fetch = before; }
+});
+
+test("tools/list keeps a saved graph listed while the catalogs cannot be read", async () => {
+  const down = async (url, init) => {
+    if (/-models(\?|$)/.test(String(url))) throw new Error("catalog down");
+    return mock.fetch(url, init);
+  };
+  const before = globalThis.fetch;
+  globalThis.fetch = down;
+  try {
+    const world1 = await world({ catalogFetch: down, baseUrl: "https://catalog-down.test" });
+    const w = world1.gate.wrapRegistry(world1.registry);
+    await w.savedPricesChecked();
+    assert.deepEqual(w.listTools().map((x) => x.name).sort(), ["idea-poster", "noodle_guide", "price_noodle", "run_noodle"]);
+  } finally { globalThis.fetch = before; }
+});
+
 test("tools/list offers run_noodle, the free helpers and safe saved graphs, with payment arguments", async () => {
   const w = await world();
   const names = w.listTools().map((t) => t.name).sort();

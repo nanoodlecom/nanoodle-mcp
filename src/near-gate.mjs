@@ -41,7 +41,7 @@ import {
   PRICE_NOODLE_NAME, NOODLE_GUIDE_NAME,
 } from "./tools.mjs";
 import {
-  DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, checkGraphSafety,
+  DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, checkGraphSafety, priceGraph, refusalsForQuote,
   formatQuote, formatReceipt, exactUsd, estUsd, shortNear, rateExtras, rateExtrasText, pricedLines,
 } from "./custom-workflow.mjs";
 import { parseUsdNano } from "./gate.mjs";
@@ -85,6 +85,8 @@ const TEXT_NOT_RETAINED = "The result text was not retained across a server rest
 const RESULT_UNAVAILABLE = "The saved result is temporarily unavailable. Keep your original payment ID for recovery.";
 const RESULT_EXPIRED = "The 24-hour result retention window has expired.";
 const ERROR_NOT_RETAINED = "Details: (error details not retained across restarts)";
+/** How often the saved workflows on offer are priced again against the provider's catalogs. */
+const SAVED_PRICE_CHECK_MS = 10 * 60_000;
 /** Ledger meta: "exact-1" once this ledger has held an exact-1 record (scripts/rollback-check.mjs reads it). */
 export const SALE_TERMS_SEEN = "saleTermsSeen";
 
@@ -1989,11 +1991,38 @@ export function createNearGate({
     const savedSet = new Set(paidSaved);
     const paidNames = new Set([RUN_NOODLE, ...paidSaved]);
     const offeredNames = new Set([...paidNames, PRICE_NOODLE_NAME, NOODLE_GUIDE_NAME]);
+
+    // A saved workflow whose models the provider's catalogs give no price for is not listed:
+    // its quote can only refuse. Checked in the background, never while answering a request,
+    // and again every SAVED_PRICE_CHECK_MS so it is listed again once it can be priced.
+    // Catalogs out of reach leave the list as it was.
+    const unpriced = new Map();
+    let priceCheckAt = -Infinity, priceCheck = null;
+    async function checkSavedPrices() {
+      for (const name of paidSaved) {
+        const tool = registry.tools.find((x) => x.name === name);
+        // The models decide this, not the caller's inputs, so the graph is priced with none.
+        let refusals;
+        try { refusals = refusalsForQuote(priceGraph(tool.wf.graph, await catalogsFor(tool.wf.graph), { inputs: {} }), { maxDepositUsd: Infinity }); }
+        catch { continue; }
+        if (refusals.some((r) => r.code === "CATALOG_UNAVAILABLE")) continue;
+        const reason = refusals.find((r) => r.code === "UNPRICED_NODE")?.message ?? null;
+        if (reason && !unpriced.has(name)) log(`NEAR mode: not offering ${name}: ${reason}`);
+        if (!reason && unpriced.has(name)) log(`NEAR mode: offering ${name} again: its models can be priced`);
+        if (reason) unpriced.set(name, reason); else unpriced.delete(name);
+      }
+    }
+    function refreshSavedPrices() {
+      if (priceCheck || now() - priceCheckAt < SAVED_PRICE_CHECK_MS) return;
+      priceCheckAt = now();
+      priceCheck = checkSavedPrices().catch(() => {}).finally(() => { priceCheck = null; });
+    }
+    if (paidSaved.length) refreshSavedPrices();
     const paidLine = `paid in ${usdcEnabled ? "NEAR or USDC" : "NEAR"} on ${network}: a deposit is held up front, you are charged the actual model cost + 20% service fee, ` +
       "and the rest is refunded automatically — call price_noodle first for the itemized estimate";
 
-    const listTools = () => registry.listTools()
-      .filter((t) => offeredNames.has(t.name))
+    const listTools = () => (paidSaved.length && refreshSavedPrices(), registry.listTools())
+      .filter((t) => offeredNames.has(t.name) && !unpriced.has(t.name))
       .map((t) => {
         if (t.name === PRICE_NOODLE_NAME) return { ...t, inputSchema: { ...t.inputSchema, properties: nearGraphProps(t.inputSchema.properties || {}) } };
         if (!paidNames.has(t.name)) return t;
@@ -2039,7 +2068,7 @@ export function createNearGate({
         // A creator-hosted workflow's price_workflow (hosted-workflows.mjs names it as ctx.paymentTool) prices a recipe that is not the caller's.
         if (name === PRICE_NOODLE_NAME) return await priceNear(rawArgs, { sinksOnly: /^[a-zA-Z0-9_-]{1,64}$/.test(ctx?.paymentTool || "") });
         if (!paidNames.has(name)) {
-          throw new ParamsError(`unknown tool "${name}" — available: ${[...offeredNames].join(", ")}`);
+          throw new ParamsError(`unknown tool "${name}" — available: ${[...offeredNames].filter((n) => !unpriced.has(n)).join(", ")}`);
         }
         const { _payment_id, _payment_tx, _payment_sender, _pay_with, ...args } = rawArgs;
         if (_pay_with != null && !["near", "usdc"].includes(_pay_with)) throw new GraphArgsError("_pay_with must be near or usdc");
@@ -2084,7 +2113,8 @@ export function createNearGate({
     }
 
     // Which names this gate sells and which only it offers (the dual-rail router reads these).
-    return { listTools, callTool: maintenance ? (params, ctx) => maintenance.run(() => callTool(params, ctx)) : callTool, sells: (n) => paidNames.has(n), nearOnly: new Set([RUN_NOODLE, PRICE_NOODLE_NAME, NOODLE_GUIDE_NAME]),
+    return { listTools, savedPricesChecked: () => priceCheck ?? Promise.resolve(),
+      callTool: maintenance ? (params, ctx) => maintenance.run(() => callTool(params, ctx)) : callTool, sells: (n) => paidNames.has(n), nearOnly: new Set([RUN_NOODLE, PRICE_NOODLE_NAME, NOODLE_GUIDE_NAME]),
       assets: new Set(["near", ...(usdcEnabled ? ["usdc"] : [])]) };
   }
 
