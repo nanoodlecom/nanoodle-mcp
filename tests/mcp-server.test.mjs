@@ -320,9 +320,10 @@ test("failed run comes back as isError content, not a protocol error", async () 
   }
 });
 
-test("refuses to start when the graphs directory has no runnable graphs", async () => {
+// Over stdio an empty folder is not fatal any more (tests/stdio-first-run.test.mjs); a hosted listener still refuses.
+test("--serve refuses to start when the graphs directory has no runnable graphs", async () => {
   const emptyDir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-empty-"));
-  const child = spawn(process.execPath, [BIN, "--graphs", emptyDir], {
+  const child = spawn(process.execPath, [BIN, "--graphs", emptyDir, "--serve", "127.0.0.1:0", "--out", emptyDir], {
     env: { ...process.env, NANOGPT_API_KEY: "test-key" },
     stdio: ["pipe", "pipe", "pipe"],
   });

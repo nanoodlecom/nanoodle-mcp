@@ -179,7 +179,7 @@ the reference and parts images, not the complete game.
 
 [Download the character workflow](https://nanoodle.com/examples/gallery/character-sprites/workflow.json)
 and save it as `character-sprites.json` in your server’s `--graphs` directory.
-Restart the server, then check `tools/list` for `character-sprites` and its
+A local server picks it up within a few seconds (restart a `--serve` server), then check `tools/list` for `character-sprites` and its
 `Character` input. [See the saved art and limitations](https://nanoodle.com/guide/examples/character-sprites)
 before paying for a new generation. To generate a character, call the mounted tool.
 
@@ -1587,10 +1587,22 @@ The full list is in [docs/near-payments.md](docs/near-payments.md#limitations).
 
 ## Making graphs
 
-Build and test workflows in the [nanoodle editor](https://nanoodle.com), hit
-💾, and drop the downloaded `noodle-graph.json` into your `--graphs` folder
-(rename it — the filename becomes the tool name). Restart the server (or your
-MCP client) to pick up new files.
+Build and test workflows in the [nanoodle editor](https://nanoodle.com), click
+**Save**, and drop the downloaded `.json` file into your `--graphs` folder (the
+filename becomes the tool name). A local (stdio) server watches its folders: a
+file saved, changed or removed there shows up in `tools/list` within a few
+seconds, announced with `notifications/tools/list_changed`, no restart needed.
+Restart a `--serve` server to pick up new files.
+
+A stdio server starts even before you have saved anything: with no `--graphs`,
+an empty folder, or a missing one (it creates `~/noodles` when `~` exists), it
+serves `run_noodle`, `price_noodle` and `noodle_guide`, and its `initialize`
+instructions tell the agent what is missing. A leading `~` in `--graphs`,
+`--out` and `--env-file` means your home folder even in a JSON client config,
+where no shell expands it. When the client starts the server in a folder it
+cannot write (Claude Desktop uses `/`) and no `--out` is given, outputs go to
+`~/nanoodle-out`; a `--out` that cannot be written refuses runs before anything
+is spent.
 
 ### Describing your tools
 

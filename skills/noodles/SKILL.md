@@ -38,15 +38,17 @@ files at startup and serves **each file as one MCP tool**.
 
 # Adding or changing noodles
 
-The server loads graphs **once at startup** — the tool list never changes
-mid-session. To add or edit a tool:
+The local server watches its noodles folder: a graph saved, changed or
+removed there shows up in the tool list within a few seconds, and the server
+sends `notifications/tools/list_changed`. To add or edit a tool:
 
-1. Build and test the workflow at [nanoodle.com](https://nanoodle.com), press
-   💾, and save the downloaded `noodle-graph.json` into the configured noodles
+1. Build and test the workflow at [nanoodle.com](https://nanoodle.com), click
+   **Save**, and save the downloaded `.json` file into the configured noodles
    folder. The filename (minus `.json`, sanitized to `[a-z0-9_-]`) becomes the
    tool name.
-2. Restart the MCP server (in Claude Code: `/mcp` → reconnect, or restart the
-   session) to pick it up.
+2. List the tools again. If your client ignores the change notification,
+   reconnect the server (in Claude Code: `/mcp` → reconnect). A `--serve`
+   server loads graphs once at startup and needs a restart.
 
 The built-in `sfw_check` tool is available whenever a graph is loaded. It judges
 a still image or sampled video frames. Video sampling needs ffmpeg. In charge
