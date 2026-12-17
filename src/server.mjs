@@ -218,6 +218,34 @@ export function createDispatcher({ name, version, commit, listTools, refreshCost
  * @param {(...args) => void} [opts.log]  stderr logger
  * @param {() => void} [opts.onClose]     called when stdin ends (default: exit 0)
  */
+/**
+ * One line for the answer a cancelled request no longer gets (serveMcp): the error,
+ * or the result's text, and any payment or job id it carries, so a run paid for before
+ * the cancel can still be traced. Capped, so a long answer cannot flood stderr.
+ */
+export function droppedAnswer(response) {
+  const ids = [];
+  const collect = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    for (const key of ["paymentId", "jobId", "requestId", "runId"]) {
+      if (typeof obj[key] === "string" || typeof obj[key] === "number") ids.push(`${key}=${obj[key]}`);
+    }
+  };
+  let text;
+  if (response.error && typeof response.error === "object") {
+    text = `error ${response.error.code}: ${response.error.message}`;
+    collect(response.error.data);
+  } else {
+    const result = response.result && typeof response.result === "object" ? response.result : {};
+    const parts = Array.isArray(result.content) ? result.content.filter((c) => c && c.type === "text").map((c) => String(c.text)) : [];
+    text = `${result.isError ? "error: " : "result: "}${parts.join(" ") || "(no text)"}`;
+    collect(result.structuredContent);
+    collect(result._meta);
+  }
+  const line = (ids.length ? `[${ids.join(" ")}] ` : "") + text.replace(/\s+/g, " ").trim();
+  return line.length > 2000 ? line.slice(0, 2000) + "…" : line;
+}
+
 export function serveMcp({
   input = process.stdin,
   output = process.stdout,
@@ -234,15 +262,17 @@ export function serveMcp({
   const dispatch = createDispatcher({ name, version, listTools, refreshCosts, callTool, instructions, log });
   // tools/call requests still running, by request id. A client that gives up on one
   // (Esc in Claude Code, a closed chat) sends notifications/cancelled: the run's
-  // signal then stops every step that has not started, so it spends nothing more,
-  // and, as the MCP spec asks, the cancelled request gets no response.
+  // signal then stops the step that is running and every step that has not started,
+  // so it spends nothing more, and, as the MCP spec asks, the cancelled request gets
+  // no response. Its answer goes to stderr instead (droppedAnswer), so a step that was
+  // paid for before the cancel can still be traced by the payment or job id it names.
   const running = new Map();
   const cancel = (params) => {
     const requestId = params && typeof params === "object" ? params.requestId : undefined;
     const controller = running.get(requestId);
     if (!controller || controller.signal.aborted) return;
     const reason = params && typeof params.reason === "string" && params.reason ? params.reason.slice(0, 200) : "";
-    log(`nanoodle-mcp: the client cancelled request ${JSON.stringify(requestId)}${reason ? ` (${reason})` : ""}; steps not yet started will not run`);
+    log(`nanoodle-mcp: the client cancelled request ${JSON.stringify(requestId)}${reason ? ` (${reason})` : ""}; its running step is stopped and steps not yet started will not run`);
     controller.abort(Object.assign(new Error(`cancelled by the client${reason ? `: ${reason}` : ""}`), { name: "AbortError" }));
   };
   const handle = async (msg) => {
@@ -272,7 +302,8 @@ export function serveMcp({
     } finally {
       if (controller) running.delete(id);
     }
-    if (response && !controller?.signal.aborted) write(response);
+    if (response && controller?.signal.aborted) log(`nanoodle-mcp: answer to cancelled request ${JSON.stringify(id)} not sent: ${droppedAnswer(response)}`);
+    else if (response) write(response);
   };
 
   let buf = "";

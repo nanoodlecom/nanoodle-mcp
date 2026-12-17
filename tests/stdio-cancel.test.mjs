@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { serveMcp } from "../src/server.mjs";
+import { serveMcp, droppedAnswer } from "../src/server.mjs";
 import { loadTools } from "../src/tools.mjs";
 
 // Idea -> LLM -> LLM: the second step starts only after the first answers.
@@ -28,7 +28,7 @@ const chatAnswer = () => new Response(JSON.stringify({
   usage: { prompt_tokens: 1, completion_tokens: 1 }, x_nanogpt_pricing: { cost: 0.001 },
 }), { status: 200, headers: { "Content-Type": "application/json" } });
 
-async function start(t, { holdChat = true } = {}) {
+async function start(t, { holdChat = true, remote = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-cancel-"));
   await writeFile(join(dir, "chain.json"), JSON.stringify(CHAIN));
   const chats = [];
@@ -48,7 +48,7 @@ async function start(t, { holdChat = true } = {}) {
       signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
   };
-  const registry = await loadTools({ dirs: [dir], apiKey: "test-key", outDir: dir, baseUrl: "https://nanogpt.invalid", log: () => {}, catalogTimeoutMs: 500 });
+  const registry = await loadTools({ dirs: [dir], apiKey: "test-key", outDir: dir, baseUrl: "https://nanogpt.invalid", log: () => {}, catalogTimeoutMs: 500, remote });
   const input = new PassThrough(), output = new PassThrough();
   const lines = [], logs = [];
   let buf = "";
@@ -73,7 +73,7 @@ async function start(t, { holdChat = true } = {}) {
     for (let i = 0; i < 400; i++) { if (pred()) return; await new Promise((r) => setTimeout(r, 5)); }
     assert.fail(`timed out waiting for ${what}`);
   };
-  return { send, lines, logs, chats, until };
+  return { send, lines, logs, chats, until, registry };
 }
 
 test("a cancelled tools/call stops before its next step and gets no response", async t => {
@@ -87,7 +87,29 @@ test("a cancelled tools/call stops before its next step and gets no response", a
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(chats.length, 1, "the second step never started");
   assert.deepEqual(lines.filter((m) => m.id === 7), [], "no response for the cancelled request");
-  assert.ok(logs.some((line) => /cancelled request 7 \(user pressed Esc\)/.test(line)));
+  assert.ok(logs.some((line) => /cancelled request 7 \(user pressed Esc\); its running step is stopped/.test(line)));
+  // The answer it no longer gets goes to stderr, so a paid step stays traceable.
+  await until(() => logs.some((line) => /answer to cancelled request 7 not sent: error: /.test(line)), "the dropped answer's log line");
+});
+
+test("a dropped answer names any payment or job id it carries", () => {
+  const line = droppedAnswer({ jsonrpc: "2.0", id: 3, result: { isError: true,
+    content: [{ type: "text", text: "Step \"Clip\" failed:\n cancelled by the client" }],
+    structuredContent: { paymentId: "pay_123", jobId: "job-9" } } });
+  assert.match(line, /^\[paymentId=pay_123 jobId=job-9\] error: Step "Clip" failed: cancelled by the client$/);
+  assert.equal(droppedAnswer({ jsonrpc: "2.0", id: 3, error: { code: -32603, message: "internal error: x", data: { paymentId: "p" } } }),
+    "[paymentId=p] error -32603: internal error: x");
+  assert.ok(droppedAnswer({ jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: "y".repeat(5000) }] } }).length <= 2001);
+});
+
+test("a server reached over HTTP ignores the caller's signal: a run that may be paid for finishes", async t => {
+  const { registry, chats } = await start(t, { holdChat: false, remote: true });
+  const controller = new AbortController();
+  controller.abort(new Error("cancelled"));
+  const answer = await registry.callTool({ name: "chain", arguments: { Idea: "x" } }, { signal: controller.signal });
+  assert.equal(answer.isError, undefined);
+  assert.equal(answer.content[0].text, "pong");
+  assert.equal(chats.length, 2, "both steps ran");
 });
 
 test("a cancel for another id, or after the answer, changes nothing", async t => {
