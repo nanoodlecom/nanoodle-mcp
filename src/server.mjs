@@ -131,7 +131,8 @@ export function gitShortSha() {
  * @param {() => Array} opts.listTools
  * @param {() => Promise<void>} [opts.refreshCosts]  load observations before listing tools
  * @param {(params: object) => Promise<object>} opts.callTool  may throw; err.mcpCode → JSON-RPC error
- * @param {string} [opts.instructions]  server-level guidance surfaced to the client on initialize
+ * @param {string|(() => string|undefined)} [opts.instructions]  server-level guidance surfaced to the client on
+ *   initialize; a function is asked again for each initialize (stdio describes what is missing right now)
  * @param {(...args) => void} [opts.log]
  * @returns {(msg: any, ctx?: object|null) => Promise<object|null>} resolves to a JSON-RPC response,
  *   or null when the message is a notification (or a malformed non-request) and gets no reply.
@@ -163,11 +164,12 @@ export function createDispatcher({ name, version, commit, listTools, refreshCost
       if (method === "initialize") {
         const requested = params && params.protocolVersion;
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : LATEST_PROTOCOL_VERSION;
+        const text = typeof instructions === "function" ? instructions() : instructions;
         return reply(id, {
           protocolVersion,
           capabilities: { tools: { listChanged: true } },
           serverInfo: { name, version, ...(sha ? { commit: sha } : {}) },
-          ...(instructions ? { instructions } : {}),
+          ...(text ? { instructions: text } : {}),
         });
       }
       if (method.startsWith("notifications/")) return null; // notifications/initialized, cancelled, ... — never answered

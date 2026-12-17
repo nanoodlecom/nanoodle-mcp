@@ -60,6 +60,8 @@ import { createServiceLifecycle, moneyStateStatus } from "../src/service-lifecyc
 import { createMoneyLog } from "../src/money-log.mjs";
 import { verifyStartupState } from "../src/startup-state.mjs";
 import { createMarketRateReader } from "../src/market-rates.mjs";
+import { expandHome, prepareGraphDir, readableGraphDirs, graphDirsProblems, graphDirsSignature, watchGraphDirs,
+  chooseStdioOutDir, outDirProblem } from "../src/stdio-graphs.mjs";
 /*
  * src/wallet.mjs and src/gate.mjs are the ONLY modules that reach `nanocurrency`,
  * and they load on demand (see loadWalletMod / loadGateMod below). `nanocurrency`
@@ -84,9 +86,13 @@ function usage(code = 1) {
                [--near-rate-max-age-min n] [--near-quotes-per-client n]
   nanoodle-mcp --version
 
-  --graphs dir   directory of noodle-graph.json saves — each becomes an MCP tool (required;
-                 repeat to serve several dirs — scanned in order, so an earlier dir wins name clashes)
-  --out dir      where media outputs are saved (default ./nanoodle-out)
+  --graphs dir   directory of noodle-graph.json saves — each becomes an MCP tool (repeat to serve
+                 several dirs — scanned in order, so an earlier dir wins name clashes). Required
+                 with --serve. Over stdio the server also starts with none, or with an empty or
+                 missing dir (it makes a missing one when its parent exists), and loads
+                 workflows saved there later without a restart
+  --out dir      where media outputs are saved (default ./nanoodle-out; over stdio,
+                 ~/nanoodle-out when the working directory is not writable)
   --out-ttl h    privacy: auto-delete generated media older than h hours (fractions ok;
                  0 disables). Default 24 in --serve mode (a hosted server must not hoard
                  customers' generations), off in stdio mode (local files are yours to keep).
@@ -232,11 +238,12 @@ async function main() {
   };
   for (; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--graphs") graphDirs.push(val("--graphs"));
-    else if (a === "--out") outDir = val("--out");
+    // A JSON client config passes "~/noodles" with no shell to expand it.
+    if (a === "--graphs") graphDirs.push(expandHome(val("--graphs")));
+    else if (a === "--out") outDir = expandHome(val("--out"));
     else if (a === "--out-ttl") outTtlFlag = val("--out-ttl");
     else if (a === "--key") keyFlag = val("--key");
-    else if (a === "--env-file") envFile = val("--env-file");
+    else if (a === "--env-file") envFile = expandHome(val("--env-file"));
     else if (a === "--nano-rpc") nanoRpcFlag = val("--nano-rpc");
     else if (a === "--work-rpc") workRpcFlag = val("--work-rpc");
     else if (a === "--max-usd") maxUsdFlag = val("--max-usd");
@@ -278,7 +285,10 @@ async function main() {
       process.exit(0);
     } else { console.error("unknown argument: " + a); usage(); }
   }
-  if (!graphDirs.length) { console.error("--graphs <dir> is required"); usage(); }
+  // A hosted listener serves a folder of graphs and needs one. Over stdio the server starts without
+  // one too (the client would otherwise just show "failed to start"): it serves run_noodle,
+  // price_noodle and noodle_guide, and its initialize instructions say how to add --graphs.
+  if (!graphDirs.length && serveSpec !== null) { console.error("--graphs <dir> is required"); usage(); }
   let maxUsd = null;
   if (maxUsdFlag != null) {
     maxUsd = knownUsd(maxUsdFlag);
@@ -500,7 +510,22 @@ async function main() {
     }
   }
 
-  const resolvedOut = resolve(outDir || "./nanoodle-out");
+  let resolvedOut = resolve(outDir || "./nanoodle-out");
+  // stdio: the client picks the working directory, and it may be one nobody can write ("/").
+  // Without --out the outputs then go to ~/nanoodle-out, so a paid run never loses its media.
+  let stdioOutProblem = null;
+  if (serveSpec === null) {
+    const chosen = await chooseStdioOutDir({ outFlag: outDir, cwdDefault: "./nanoodle-out" });
+    resolvedOut = chosen.dir;
+    stdioOutProblem = chosen.problem;
+    if (chosen.fellBack) {
+      console.error(`nanoodle-mcp: cannot write ${chosen.wanted} (${chosen.wantedProblem}) — the working directory ${process.cwd()} ` +
+        `is not writable, so outputs go to ${chosen.dir} (pass --out <dir> to choose)`);
+    } else if (chosen.problem) {
+      console.error(`nanoodle-mcp: warning — cannot write --out ${chosen.dir} (${chosen.problem}); ` +
+        "tool calls are refused before they run until it is writable");
+    }
+  }
   const maintenance = serveSpec === null ? null : createMaintenanceBarrier(maintenanceConfig());
   return maintenance ? maintenance.start(initialize, { onWait: () => console.error("nanoodle-mcp: startup paused; waiting for a process-bound operator permit") }) : initialize();
 
@@ -658,8 +683,17 @@ async function main() {
     }
 
     const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-    const registry = await loadTools({
-      dirs: graphDirs,
+    // stdio: make a missing graphs folder (its parent must exist), and load the folders that can be read.
+    if (serveSpec === null) {
+      for (const dir of graphDirs) {
+        const state = await prepareGraphDir(dir);
+        if (state === "created") console.error(`nanoodle-mcp: created ${resolve(dir)} — save workflows there from the nanoodle editor (Save downloads a .json file)`);
+        else if (state === "missing") console.error(`nanoodle-mcp: --graphs ${resolve(dir)} does not exist and its parent folder does not either; serving the built-in tools until it appears`);
+        else if (state.startsWith("cannot create")) console.error(`nanoodle-mcp: --graphs ${resolve(dir)} does not exist and ${state}; serving the built-in tools until it appears`);
+        else if (state !== "exists") console.error(`nanoodle-mcp: cannot read --graphs ${resolve(dir)} (${state}); serving the built-in tools until it can be read`);
+      }
+    }
+    const toolOptions = {
       apiKey,
       payment: wallet && !apiKey ? wallet.payment : undefined,
       backupKey,
@@ -674,7 +708,11 @@ async function main() {
       hosted: chargeUsd != null,
       remote: serveSpec !== null,
       allowUnsafeGraphs,
-    });
+    };
+    const loadGraphs = async () => loadTools({ ...toolOptions, dirs: serveSpec === null ? await readableGraphDirs(graphDirs) : graphDirs });
+    // The signature is taken before the load, so a file saved during it is picked up by the next check.
+    const graphsAtStart = serveSpec === null ? await graphDirsSignature(graphDirs) : null;
+    let registry = await loadGraphs();
 
     // With several dirs in play, a bare filename is ambiguous — qualify it with its dir.
     const multiDir = graphDirs.length > 1;
@@ -684,11 +722,12 @@ async function main() {
       console.error(`nanoodle-mcp: skipping ${label(f)}: ${f.reason}`);
     }
     // A NEAR-paid server sells run_noodle (custom workflows), so it may start with no saved graphs.
-    if (!registry.tools.length && !nearMode) {
+    // stdio always starts (see src/stdio-graphs.mjs); it says what is missing below.
+    if (!registry.tools.length && !nearMode && serveSpec !== null) {
       console.error(`nanoodle-mcp: no runnable graphs in ${dirList} — ` +
         (registry.failures.length
           ? "every .json file was skipped (reasons above)."
-          : "no .json files found. Save workflows from the nanoodle editor (💾 → noodle-graph.json) into that directory."));
+          : "no .json files found. Save workflows into that directory from the nanoodle editor (its Save button downloads a .json file)."));
       process.exit(1);
     }
     if (!apiKey && !wallet) {
@@ -729,7 +768,7 @@ async function main() {
         (workUrl ? `, work via ${redactUrl(workUrl)}${workKey ? " (keyed)" : ""}` : ""));
     }
 
-    console.error(`nanoodle-mcp ${pkg.version}: serving ${registry.tools.length} tool(s) from ${dirList}`);
+    console.error(`nanoodle-mcp ${pkg.version}: serving ${registry.tools.length} tool(s)${graphDirs.length ? ` from ${dirList}` : ""}`);
     for (const t of registry.tools) console.error(`  - ${t.name} (${label(t)}): ${t.description}`);
     if (nearMode) {
       console.error("  - run_noodle: custom workflows enabled (NEAR-paid" + (nanoSellsCustom ? " and Nano-paid (NANOODLE_CUSTOM_RAILS=nano)" : "") +
@@ -759,19 +798,95 @@ async function main() {
     }
 
     if (serveSpec === null) {
+      if (maxUsd != null && !wallet) {
+        console.error("nanoodle-mcp: warning — --max-usd caps wallet-mode invoices only; with an API key it limits nothing " +
+          "(the key's own balance is the limit)");
+      }
+      const catalogOpts = { baseUrl: process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN, log: (line) => console.error("nanoodle-mcp: " + line) };
+      const graphTools = () => registry.tools.filter((t) => t.wf).length;
+      if (!graphDirs.length) {
+        console.error("nanoodle-mcp: no --graphs folder given — serving only run_noodle, price_noodle and noodle_guide. " +
+          "Add --graphs <dir> (e.g. --graphs ~/noodles) to serve saved workflows as tools.");
+      } else if (!graphTools()) {
+        console.error(`nanoodle-mcp: no saved workflows in ${dirList} yet — save one there from the nanoodle editor ` +
+          "(Save downloads a .json file); it becomes a tool without a restart");
+      }
+      // What the agent is told at initialize: only what is missing right now, in the words it can act on.
+      const instructions = () => {
+        const lines = [];
+        if (!graphDirs.length) {
+          lines.push("This nanoodle-mcp server was started without --graphs, so none of the user's saved workflows are tools here. " +
+            "To add them, add `--graphs <folder>` to this server's command (for example `npx -y nanoodle-mcp --graphs ~/noodles`) " +
+            "and save workflows into that folder from the nanoodle.com editor (its Save button downloads a .json file).");
+        } else if (!graphTools()) {
+          lines.push(`No saved workflows are loaded yet from ${dirList}. To add one, open a workflow in the nanoodle.com editor, ` +
+            "click Save, and put the downloaded .json file in that folder: it becomes a tool here within a few seconds, with no restart.");
+        }
+        if (registry.failures.length) {
+          const cut = (t) => (t.length > 160 ? t.slice(0, 157) + "..." : t);
+          lines.push(`${registry.failures.length === 1 ? "One file" : `${registry.failures.length} files`} in the --graphs folders could not be loaded as workflows: ` +
+            registry.failures.slice(0, 5).map((f) => `${label(f)} (${cut(f.reason)})`).join("; ") + (registry.failures.length > 5 ? "; …" : "") + ".");
+        }
+        if (!apiKey && !wallet) {
+          lines.push("No NanoGPT API key is set, so tools that call models fail until one is. Set NANOGPT_API_KEY in this server's " +
+            "environment (the \"env\" of its entry in the MCP client's config, or `claude mcp add nanoodle --env NANOGPT_API_KEY=<key> -- …`), " +
+            "or start it with --env-file <file>. Keys come from https://nano-gpt.com. price_noodle and noodle_guide work without one.");
+        }
+        if (stdioOutProblem) {
+          lines.push(`This server cannot write its output folder ${resolvedOut} (${stdioOutProblem}), so it refuses runs until that is fixed: ` +
+            "start it with --out <a writable folder>.");
+        }
+        if (lines.length && !graphTools()) {
+          lines.push("Meanwhile run_noodle runs any nanoodle share link or a graph you compose (noodle_guide explains the format, price_noodle prices it for free).");
+        }
+        return lines.length ? lines.join("\n\n") : undefined;
+      };
+      // Refused before anything runs or spends: a run whose outputs cannot be saved loses what it paid for.
+      const FREE_TOOLS = new Set(["price_noodle", "noodle_guide"]);
+      const outDirReady = async (params) => {
+        const name = params && typeof params === "object" ? params.name : null;
+        if (FREE_TOOLS.has(name)) return null;
+        const problem = await outDirProblem(resolvedOut);
+        if (!problem) return null;
+        return { content: [{ type: "text", text: `Nothing was run or spent: this server cannot save outputs to ${resolvedOut} (${problem}). ` +
+          "Restart it with --out <a folder it can write> (in the MCP client's config for this server)." }], isError: true };
+      };
+      let watcher = null;
+      const runTool = withUnpaidSalvage((params, ctx) => registry.callTool(params, ctx).then(({ costUsd, costExact, textOutput, ...r }) => r));
       const srv = serveMcp({
         name: "nanoodle-mcp",
         version: pkg.version,
+        instructions,
         listTools: () => registry.listTools(),
-        refreshCosts: registry.refreshCosts,
+        // A client that lists again sees a workflow saved a moment ago, before the next poll.
+        refreshCosts: async () => { await watcher?.check(); await registry.refreshCosts(); },
         // strip the gate-facing sidecars (costUsd, costExact, textOutput) — stdio clients get pure MCP content.
         // stdio stays on the registry's own path (its user is the operator: local files and short links
         // work), and takes only the salvage: a run that fails after some steps finished returns their
         // outputs, then the error (src/sale/salvage.mjs; a saved tool returns only its final outputs).
-        callTool: withUnpaidSalvage((params, ctx) => registry.callTool(params, ctx).then(({ costUsd, costExact, textOutput, ...r }) => r)),
+        callTool: async (params, ctx) => (await outDirReady(params)) ?? runTool(params, ctx),
       });
       // A run's observed cost lands in the tool's description — tell the client to re-list.
       registry.onToolsChanged = () => srv.notify("notifications/tools/list_changed");
+      // Workflows saved, changed or removed in the --graphs folders while the server runs: load the
+      // folders again and swap the registry. A call already running keeps the registry it started on.
+      watcher = !graphDirs.length ? null : watchGraphDirs({
+        dirs: graphDirs,
+        initial: graphsAtStart,
+        log: (line) => console.error("nanoodle-mcp: " + line),
+        onChange: async () => {
+          const next = await loadGraphs();
+          for (const f of next.failures) console.error(`nanoodle-mcp: skipping ${label(f)}: ${f.reason}`);
+          for (const p of await graphDirsProblems(graphDirs)) console.error(`nanoodle-mcp: cannot read --graphs ${resolve(p.dir)} (${p.code})`);
+          next.onToolsChanged = () => srv.notify("notifications/tools/list_changed");
+          registry = next;
+          const names = next.tools.filter((t) => t.wf).map((t) => t.name);
+          console.error(`nanoodle-mcp: --graphs changed — now serving ${names.length} saved workflow(s)${names.length ? `: ${names.join(", ")}` : ""}`);
+          srv.notify("notifications/tools/list_changed");
+          await warnIfFfmpegMissing(next.tools);
+          attachCatalogs(next, catalogOpts).catch(() => {});
+        },
+      });
       return;
     }
 
