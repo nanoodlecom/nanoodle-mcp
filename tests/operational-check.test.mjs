@@ -1551,7 +1551,8 @@ test("owned Nano ledger telemetry distinguishes missing blocks from delayed conf
   for (const [scenario, local, metrics, expected] of [
     ["disabled", { count: "1", cemented: "1" }, [], undefined],
     ["healthy", { count: "100005", cemented: "99001" }, [...healthy, ...filtered], null],
-    ["confirmation lag", { count: "100005", cemented: "99000" }, healthy, "nano-ledger-confirmations-behind"],
+    ["settled backlog of old unconfirmed blocks", { count: "100005", cemented: "90001" }, healthy, null],
+    ["confirmation lag", { count: "100005", cemented: "90000" }, healthy, "nano-ledger-confirmations-behind"],
     ["block lag", { count: "99000", cemented: "98995" }, healthy, "nano-ledger-blocks-behind"],
     ["invalid local", { count: "100005", cemented: "100006" }, healthy, "nano-ledger-local-counters-invalid"],
     ["missing peers", { count: "100005", cemented: "100000" }, [healthy[1], ...filtered, healthy[1], healthy[2]], "nano-ledger-peer-telemetry-insufficient"],
@@ -1585,7 +1586,7 @@ test("owned Nano ledger telemetry distinguishes missing blocks from delayed conf
     assert.deepEqual(report.admission, { nano: true, near: true, usdc: true, market: true }, scenario);
     const ledgerCalls = f.calls.filter(call => ["block_count", "telemetry"].includes(call.body?.action));
     assert.equal(ledgerCalls.length, ["disabled", "primary cooldown"].includes(scenario) ? 0 : 2);
-    if (["block lag", "confirmation lag", "healthy"].includes(scenario)) {
+    if (["block lag", "confirmation lag", "healthy", "settled backlog of old unconfirmed blocks"].includes(scenario)) {
       assert.deepEqual(report.nanoLedgerSync, { observedAt: NOW, localBlocks: local.count, localConfirmed: local.cemented,
         peerMedianConfirmed: "100000", peers: 4, unchangedSince: NOW, peerMedianAtStart: "100000" });
     } else assert.equal(report.nanoLedgerSync, undefined);
