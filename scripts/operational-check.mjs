@@ -64,7 +64,10 @@ const MARKET_MAX_PAGES = 5;
 const MARKET_MAX_REPRICES = 20;
 const MARKET_SLA_WARNINGS = ["market-sla-execution-overdue", "market-sla-start-window-ended",
   "market-sla-retry-after-cutoff", "market-sla-delivery-due"];
-const SHARED_SAVED_WORKFLOWS = ["image-model-arena", "mix-the-references", "neon-shrine-duel", "photo-to-video", "sing"];
+const SHARED_SAVED_WORKFLOWS = ["image-model-arena", "mix-the-references", "neon-shrine-duel", "sing"];
+// Sold for Nano only, at its listed deposit: the provider lists no rate for its video model,
+// so there is no fresh price to hold the deposit against and the NEAR rails do not offer it.
+const NANO_DEPOSIT_ONLY_WORKFLOWS = ["photo-to-video"];
 const EXTRA_NANO_WORKFLOW_LIMIT = 8;
 const NANO_SAVED_DEPOSIT = /Runs on NanoGPT — \$(\d+(?:\.\d+)?) deposit per call, paid in Nano \(XNO\) —/;
 const NEAR_WORKFLOW_TEMPLATE = "idea-to-3d-model";
@@ -426,16 +429,18 @@ export async function runOperationalCheck(config, deps = {}) {
     if (assets.includes("nano")) {
       const discovered = new Set(tools.filter(tool => /^[a-z0-9_-]{1,64}$/.test(tool?.name) && tool.name !== "run_noodle"
         && !tool.pricedPerRequest && (tool.inputSchema?.properties?._payment_id || NANO_SAVED_DEPOSIT.test(tool.description))
-        && !names.includes(tool.name)).map(tool => tool.name));
+        && !names.includes(tool.name) && !NANO_DEPOSIT_ONLY_WORKFLOWS.includes(tool.name)).map(tool => tool.name));
       if (discovered.size > EXTRA_NANO_WORKFLOW_LIMIT) await check("saved-nano-workflow-coverage", () => {
         need(false, "saved-nano-workflow-scan-incomplete");
       }, []);
       additional = [...discovered].sort().slice(0, EXTRA_NANO_WORKFLOW_LIMIT);
+      names.push(...NANO_DEPOSIT_ONLY_WORKFLOWS);
     } else {
       names.push(NEAR_WORKFLOW_TEMPLATE);
     }
     for (const name of [...names, ...additional]) {
       const savedOnly = additional.includes(name);
+      const depositOnly = NANO_DEPOSIT_ONLY_WORKFLOWS.includes(name);
       const template = !savedOnly && name === NEAR_WORKFLOW_TEMPLATE;
       // Share the published graph within this site. Run the next graph's price
       // requests after these finish so a cold catalog isn't fetched in a burst.
@@ -447,6 +452,7 @@ export async function runOperationalCheck(config, deps = {}) {
         return value;
       })();
       const fresh = graph.then(async published => {
+        if (depositOnly) return null;
         if (!savedOnly) return freshCharge({ graph: published });
         // Operator-installed graphs can use nodes outside the custom graph allowlist.
         const { pricing } = await pricePublishedWorkflow(published, { fetch: request, baseUrl: config.nanoGptBase });
@@ -457,7 +463,7 @@ export async function runOperationalCheck(config, deps = {}) {
       });
       await Promise.all(assets.map(asset => check(`saved-workflow-${asset}-${name}`, async () => {
         const [published, charge] = await Promise.all([graph, fresh]);
-        const content = savedOnly ? null : savedPricingContent(await mcp("tools/call", {
+        const content = savedOnly || depositOnly ? null : savedPricingContent(await mcp("tools/call", {
           name: "price_noodle", arguments: { graph: published, _pay_with: asset === "nano" ? "near" : asset },
         }, site));
         if (asset === "nano") {
@@ -466,7 +472,7 @@ export async function runOperationalCheck(config, deps = {}) {
           const amount = typeof tool.description === "string" && tool.description.match(NANO_SAVED_DEPOSIT)?.[1];
           need(!tool.pricedPerRequest && positiveDecimal(amount), "saved-nano-deposit-unavailable");
           const deposit = parseUsdNano(amount);
-          need(deposit >= charge && (!content || deposit >= parseUsdNano(content.pricing.likelyCharge.usd)), "saved-nano-deposit-too-low");
+          need(depositOnly || (deposit >= charge && (!content || deposit >= parseUsdNano(content.pricing.likelyCharge.usd))), "saved-nano-deposit-too-low");
           await checkUsdRunCapital(`workflow-nano-capital-nano-${name}`, amount, Boolean(authorAddress(published.x402)));
         } else {
           need(parseUsdNano(content.pricing.deposit.usd) >= charge, "saved-workflow-deposit-too-low");

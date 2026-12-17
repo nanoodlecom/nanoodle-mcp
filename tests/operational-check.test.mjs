@@ -326,10 +326,11 @@ test("operational probes cover live readiness with no inference, signing or Mark
     assert.ok(report.checks.some(c => c.stage === stage && c.ok));
   }
   const saved = report.checks.filter(c => c.stage.startsWith("saved-workflow-"));
-  assert.equal(saved.length, 17);
+  // Nano: four shared workflows and the deposit-only one. NEAR and USDC: the four shared and the template.
+  assert.equal(saved.length, 15);
   assert.ok(saved.every(c => c.ok));
   assert.equal(f.calls.filter(c => c.url.hostname === "nano-site.example" && c.url.pathname.startsWith("/graph/")).length, 5);
-  assert.equal(f.calls.filter(c => c.url.hostname === "site.example" && c.url.pathname.startsWith("/graph/")).length, 5);
+  assert.equal(f.calls.filter(c => c.url.hostname === "site.example" && c.url.pathname.startsWith("/graph/")).length, 4);
   const file = join(f.config.stateDir, "latest.json"), text = readFileSync(file, "utf8");
   assert.doesNotMatch(text, /SYNTHETIC|PRIVATE_BUYER|public|ed25519|assignment|account_id/);
   assert.equal(statSync(file).mode & 0o777, 0o644); assert.equal(JSON.stringify(f.states), before);
@@ -815,7 +816,7 @@ test("a formerly adequate deposit fails when fresh provider pricing rises or a m
     assert.equal(options.allowShortLinks, false);
     localCalls.push(graph.name);
     if (graph.name === "sing") return { safety: { ok: true }, pricing: { likelyChargeUsd: 0.06 } };
-    if (graph.name === "photo-to-video") return { safety: { ok: false }, pricing: null };
+    if (graph.name === "neon-shrine-duel") return { safety: { ok: false }, pricing: null };
     if (inputs?.Marker) return { safety: { ok: true }, pricing: { likelyChargeUsd: 0.04 } };
     return price();
   };
@@ -824,10 +825,15 @@ test("a formerly adequate deposit fails when fresh provider pricing rises or a m
   for (const asset of ["nano", "near", "usdc"]) {
     assert.equal(outcome(`saved-workflow-${asset}-sing`).code,
       asset === "nano" ? "saved-nano-deposit-too-low" : "saved-workflow-deposit-too-low");
-    assert.equal(outcome(`saved-workflow-${asset}-photo-to-video`).code, "workflow-provider-pricing-unavailable");
+    assert.equal(outcome(`saved-workflow-${asset}-neon-shrine-duel`).code, "workflow-provider-pricing-unavailable");
     assert.deepEqual(outcome(`saved-workflow-${asset}-sing`).domains, []);
   }
   assert.equal(localCalls.filter(name => name === "sing").length, 2);
+  // photo-to-video is sold for Nano only at its listed deposit: no fresh price is asked for it,
+  // and the NEAR rails are not expected to offer it.
+  assert.equal(localCalls.includes("photo-to-video"), false);
+  assert.equal(outcome("saved-workflow-nano-photo-to-video").ok, true);
+  for (const asset of ["near", "usdc"]) assert.equal(outcome(`saved-workflow-${asset}-photo-to-video`), undefined);
   for (const asset of ["near", "usdc"]) {
     assert.equal(outcome(`custom-workflow-pricing-${asset}`).code, "custom-workflow-deposit-too-low");
   }
@@ -878,7 +884,7 @@ test("saved NEAR deposit conversion includes the quoted spread and rounds up to 
   const f = fixture(({ url, body }) => {
     const args = body?.params?.arguments;
     if (url.hostname !== "site.example" || args?._pay_with !== "near") return null;
-    if (!["sing", "photo-to-video"].includes(args.graph.name)) return null;
+    if (!["sing", "neon-shrine-duel"].includes(args.graph.name)) return null;
     const preview = pricePreview("near");
     preview.near.rate.nearUsd = "7";
     preview.near.rate.spreadBps = 149;
@@ -889,8 +895,8 @@ test("saved NEAR deposit conversion includes the quoted spread and rounds up to 
   const report = await runOperationalCheck(f.config, f.deps);
   const outcome = stage => report.checks.find(c => c.stage === stage);
   assert.equal(outcome("saved-workflow-near-sing").ok, true);
-  assert.equal(outcome("saved-workflow-near-photo-to-video").code, "near-deposit-conversion-invalid");
-  assert.equal(outcome("saved-workflow-usdc-photo-to-video").ok, true);
+  assert.equal(outcome("saved-workflow-near-neon-shrine-duel").code, "near-deposit-conversion-invalid");
+  assert.equal(outcome("saved-workflow-usdc-neon-shrine-duel").ok, true);
 });
 
 test("the monitor warns before the shared NEAR and USDC quote queue fills and reports it full at the limit", async t => {
