@@ -12,8 +12,9 @@
  * is the `nanoodle` library's; this file only adapts it to the MCP tool shape.
  */
 import { NANOGPT_API_ORIGIN, NANOGPT_ALTERNATE_ORIGIN } from "./nanogpt-origin.mjs";
-import { readdir, readFile, mkdir, open, unlink } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { readdir, readFile, mkdir, open, unlink, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { basename, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -415,18 +416,28 @@ function describeOutputs(wf) {
     : `returns ${joined}; media saved to disk ${pathNote}`;
 }
 
+/** Whether any node of the graph calls the NanoGPT API (and so needs a key or a wallet). */
+export function callsNanoGpt(graph) {
+  return Array.isArray(graph?.nodes) && graph.nodes.some((n) => n && NODE_TYPES[n.type]?.network);
+}
+
 /**
  * One place assembles the whole description so it can be re-run when pieces change.
  * `cost` (last observed run) is an optional segment wired in separately — pass it
  * pre-rendered. A comment-only graph has no chain — the intent stands alone.
  */
-function buildDescription(wf, spendSource, { cost, name } = {}) {
+function buildDescription(wf, spendSource, { cost, name, local = false } = {}) {
   const example = workflowExample(name);
   const intent = graphIntent(wf.graph);
   const chain = typeChain(wf.graph);
   const returns = describeOutputs(wf);
-  return `${intent ? `${intent} ` : ""}${chain ? `${chain}${returns ? `; ${returns}` : ""}. ` : ""}` +
-    `Runs on NanoGPT — every call spends real credit from ${spendSource}${cost ? `; ${cost}` : ""}.` +
+  // A local (stdio) server says plainly when a graph calls no NanoGPT model: such a
+  // call spends nothing. A listener keeps the paid sentence, which its payment gates
+  // rewrite into their own price line.
+  const spend = local && !callsNanoGpt(wf.graph)
+    ? `Calls no NanoGPT model, so a call spends no credit${cost ? `; ${cost}` : ""}.`
+    : `Runs on NanoGPT — every call spends real credit from ${spendSource}${cost ? `; ${cost}` : ""}.`;
+  return `${intent ? `${intent} ` : ""}${chain ? `${chain}${returns ? `; ${returns}` : ""}. ` : ""}` + spend +
     (example ? ` Example: ${example.title} (${example.play}). ${example.description}` + (example.skill ? ` Agent skill: ${example.skill}` : "") : "");
 }
 
@@ -890,10 +901,59 @@ async function resolveInputs(wf, args, label, { remote = false } = {}) {
     const refusal = remote ? remoteMediaRefusal(wf.graph, inp, key, value) : null;
     if (refusal) throw new ParamsError(refusal);
     if (remote && MEDIA_KINDS.has(inp.kind) && /^https:/i.test(value)) noteCallerMedia(value, inp.kind);
-    const localMedia = MEDIA_KINDS.has(inp.kind) && !/^(data:|https?:)/i.test(value) && existsSync(value);
-    inputs.push([inp.key, localMedia ? await mediaFromFile(value) : value]);
+    const localPath = !remote && MEDIA_KINDS.has(inp.kind) && value !== "" && !/^(data:|https?:)/i.test(value)
+      ? await localMediaPath(value, key) : null;
+    inputs.push([inp.key, localPath ? await mediaFromFile(localPath) : value]);
   }
   return Object.fromEntries(inputs);
+}
+
+/**
+ * The engine refuses a workflow that calls NanoGPT when it has neither a key
+ * nor a wallet, before any request leaves, in the words of its own API
+ * ("pass { apiKey } to Workflow.load/fromJSON"). An MCP user never calls that
+ * API: say instead that nothing ran and where the key goes. Rewrites the
+ * message in place, so the error keeps its class and properties.
+ */
+export const NO_KEY_MESSAGE = "Nothing was run or spent: this tool calls NanoGPT models, and this server has no NanoGPT API key. " +
+  "Add NANOGPT_API_KEY=<your key> to this server's environment in your MCP client's config for it " +
+  "(Claude Code: claude mcp add nanoodle --env NANOGPT_API_KEY=<your key> -- npx -y nanoodle-mcp --graphs <dir>), " +
+  "or start it with --env-file <file with NANOGPT_API_KEY=...>, then restart the server. " +
+  "Get a key at https://nano-gpt.com. price_noodle and noodle_guide work without a key.";
+const NO_KEY_REMOTE_MESSAGE = "Nothing was run or spent: this tool calls NanoGPT models, and this server has no way to pay for them (no NanoGPT API key or wallet).";
+
+export function explainMissingKey(error, { remote = false } = {}) {
+  if (!(error instanceof NanoodleError) || !/^no API key — pass \{ apiKey \}/.test(error.message)) return error;
+  try { error.message = remote ? NO_KEY_REMOTE_MESSAGE : NO_KEY_MESSAGE; } catch { /* keep the engine's words */ }
+  return error;
+}
+
+/**
+ * A media input on a local (stdio) server names a file on this machine: an
+ * absolute path, a path relative to the server's working directory, ~/… or a
+ * file: URL. A path that names no file is the caller's mistake, refused before
+ * anything runs, in words an MCP client can act on (the engine's own words
+ * name its JavaScript API: "mediaFromFile(path)").
+ */
+async function localMediaPath(value, key) {
+  let path = value;
+  if (/^file:/i.test(path)) {
+    try { path = fileURLToPath(path); }
+    catch { throw new ParamsError(`input "${key}": ${JSON.stringify(value)} is not a usable file: URL — pass a file path, an https:// URL or a data: URL`); }
+  } else if (path === "~" || /^~[\\/]/.test(path)) {
+    path = join(homedir(), path.slice(1));
+  }
+  const full = resolve(path);
+  let info;
+  try { info = await stat(full); }
+  catch (e) {
+    const where = full === path ? "" : ` (read as ${full}, relative to the server's working directory ${process.cwd()})`;
+    throw new ParamsError(e.code === "ENOENT" || e.code === "ENOTDIR"
+      ? `input "${key}": no file at ${JSON.stringify(value)}${where}. This server reads paths on its own machine: pass an absolute path to an existing file, an https:// URL or a data: URL`
+      : `input "${key}": cannot read ${JSON.stringify(value)} (${e.code || e.message})`);
+  }
+  if (!info.isFile()) throw new ParamsError(`input "${key}": ${JSON.stringify(value)} is a folder, not a file`);
+  return full;
 }
 
 /**
@@ -1728,10 +1788,18 @@ function freePriceResult(computed, { remote, checked }) {
   const nearSentence = !pricing ? null : safety.refusals.length
     ? "A NEAR-paid nanoodle-mcp server would refuse this workflow as written (the problems are listed below); its figures below are what it would charge and hold once they are fixed."
     : `On a NEAR-paid nanoodle-mcp server you would most likely pay about $${estUsd(pricing.likelyChargeUsd)} (the estimated cost plus a 20% service fee), with a deposit of $${exactUsd(pricing.depositUsd)} held and the rest refunded.`;
+  // Steps that could not be priced (a catalog that did not load, an unlisted model) are
+  // left out of the estimate: the figure is then a floor, never "about $0".
+  const unpricedCount = pricing?.unpriced?.length || 0;
+  const unknown = unpricedCount
+    ? `${unpricedCount} step${unpricedCount === 1 ? "" : "s"} could not be priced (see below), so the cost is unknown${pricing.estimatedCostUsd > 0 ? `: at least $${estUsd(pricing.estimatedCostUsd)}` : ""}`
+    : null;
   const summary = !pricing ? null
     : (!paid ? "This workflow calls no paid models, so a run here costs nothing."
-      : remote ? `A run here costs you nothing: the operator's NanoGPT balance pays about $${estUsd(pricing.estimatedCostUsd)} (the estimated cost).`
-        : `A run here spends about $${estUsd(pricing.estimatedCostUsd)} (the estimated cost) of your own NanoGPT balance, with no service fee and no deposit.`) +
+      : remote ? (unknown ? `A run here costs you nothing: the operator's NanoGPT balance pays for it. ${unknown}.`
+        : `A run here costs you nothing: the operator's NanoGPT balance pays about $${estUsd(pricing.estimatedCostUsd)} (the estimated cost).`)
+        : unknown ? `A run here spends your own NanoGPT balance, with no service fee and no deposit. ${unknown}.`
+          : `A run here spends about $${estUsd(pricing.estimatedCostUsd)} (the estimated cost) of your own NanoGPT balance, with no service fee and no deposit.`) +
       ` ${nearSentence}`;
   const thisServer = { ...(summary ? { summary } : {}), ok: stoppers.length === 0, refusals: stoppers.map((r) => ({ ...r })) };
   if (!pricing) {
@@ -1747,8 +1815,10 @@ function freePriceResult(computed, { remote, checked }) {
   // The NEAR server's text without its refusal lines; this server's own lines replace them.
   // Its charge lines are labelled as that server's: nobody here is charged a fee or holds a deposit.
   const voc = pricingVocabulary(pricing, { safety });
-  const body = pricingVocabulary(pricing, { otherServer: "On a NEAR-paid nanoodle-mcp server" }).text
+  let body = pricingVocabulary(pricing, { otherServer: "On a NEAR-paid nanoodle-mcp server" }).text
     .replace(voc.structured.pricing.summary, () => summary);
+  // "no paid model steps" reads as free when the paid steps are only unpriced.
+  if (unpricedCount) body = body.replace("- no paid model steps", () => `- none priced (${unpricedCount} step${unpricedCount === 1 ? "" : "s"} could not be priced)`);
   const lines = [note, ""];
   if (stoppers.length) lines.push(`This workflow cannot run on this server as written: ${stoppers.length} problem${stoppers.length === 1 ? "" : "s"}, listed at the end.`);
   lines.push(body);
@@ -1758,6 +1828,26 @@ function freePriceResult(computed, { remote, checked }) {
     content: [{ type: "text", text: lines.join("\n") }],
     structuredContent: { ...voc.structured, pricing: { ...voc.structured.pricing, summary: nearSentence }, note, thisServer },
   };
+}
+
+/**
+ * On a local (stdio) server, price_noodle also takes the name of one of this
+ * server's saved workflows as "graph" ({ "graph": "poster" }): an agent that
+ * sees the tool in tools/list prices it without pasting its JSON. A string
+ * that names no saved workflow and is not JSON keeps the usual answer, with
+ * the saved names added.
+ */
+function withSavedGraph(params, byName) {
+  const graph = params.arguments?.graph;
+  if (typeof graph !== "string") return params;
+  const name = graph.trim();
+  const tool = byName.get(name);
+  if (tool && !tool.builtin && typeof tool.rawText === "string") {
+    return { ...params, arguments: { ...params.arguments, graph: JSON.parse(tool.rawText) } };
+  }
+  if (/^[[{]/.test(name)) return params;
+  const saved = [...byName.values()].filter((t) => !t.builtin && typeof t.rawText === "string").map((t) => `"${t.name}"`);
+  throw new ParamsError(`"graph" is not valid JSON${saved.length ? ` or the name of a saved workflow on this server (${saved.slice(0, 20).join(", ")}${saved.length > 20 ? ", …" : ""})` : ""}; pass the graph object itself${saved.length ? " or one of those names" : ""}`);
 }
 
 async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote = false, checked = remote }) {
@@ -1948,7 +2038,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         // Description pieces as data — the landing page lays them out as a card
         // instead of re-parsing the one-line description.
         card: { intent: graphIntent(wf.graph), steps: chainSteps(wf.graph), sample: savedSample(wf) },
-        description: buildDescription(wf, spendSource, { cost: renderCost(costs[name]), name }),
+        description: buildDescription(wf, spendSource, { cost: renderCost(costs[name]), name, local: !remote }),
         inputSchema: buildInputSchema(wf, undefined, { remote }),
         // humanize-comment: input caps + writer record + exact ranked texts (src/humanize.mjs)
         humanize,
@@ -1989,7 +2079,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
     for (const tool of changedTools) {
       const rec = costs[tool.name];
       const description = tool.wf
-        ? buildDescription(tool.wf, spendSource, { cost: renderCost(rec), name: tool.name })
+        ? buildDescription(tool.wf, spendSource, { cost: renderCost(rec), name: tool.name, local: !remote })
         : withObservedCost(tool.description, rec);
       if (description !== tool.description) {
         tool.description = description;
@@ -2226,6 +2316,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           return runResult;
         } catch (error) {
           runResult = error?.result;
+          if (!apiKey && !payment) explainMissingKey(error, { remote });
           throw describeRunFailure(error);
         }
       };
@@ -2255,11 +2346,16 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             if (ctx?.keepRunResult && output && typeof output === "object") Object.defineProperty(output, "runResult", { value: result, enumerable: false });
             return output;
           }
-          if (params.name === PRICE_NOODLE_NAME) return priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote, checked: checkCallerGraphs });
+          if (params.name === PRICE_NOODLE_NAME) {
+            return priceNoodle(remote ? params : withSavedGraph(params, byName), { baseUrl, log, catalogTimeoutMs, remote, checked: checkCallerGraphs });
+          }
           if (params.name === NOODLE_GUIDE_NAME) return noodleGuide(params.arguments, { baseUrl, log, catalogTimeoutMs });
         }
         const { tool, inputs } = await registry.prepareCall(params);
         if (tool.builtin) {
+          // A built-in (sfw_check) calls NanoGPT itself: with no key and no wallet its request
+          // would leave unauthenticated and come back as a provider error.
+          if (!apiKey && !payment) throw explainMissingKey(new NanoodleError("no API key — pass { apiKey }"), { remote });
           const t0 = Date.now();
           const result = await tool.run(params.arguments || {}, {
             apiKey, payment, baseUrl, registry, hosted, remote, fetch: runtimeFetch,

@@ -650,7 +650,8 @@ test("tool descriptions: the first comment node leads as the tool's intent", asy
   assert.ok(desc["emoji-long"].isWellFormed());
   assert.equal(desc["pick-first"], `Second comment wins. text -> llm; returns text. ${TAIL}`);
   assert.equal(desc.plain, `text -> llm; returns text. ${TAIL}`);
-  assert.equal(desc["only-comment"], `Just a note. ${TAIL}`);
+  // No node calls NanoGPT, so a local server says a call spends nothing.
+  assert.equal(desc["only-comment"], "Just a note. Calls no NanoGPT model, so a call spends no credit.");
 });
 
 test("a running MCP client sees observed costs committed by another server", async t => {
