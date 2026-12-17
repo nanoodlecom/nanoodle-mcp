@@ -124,11 +124,14 @@ const COMMENT_TAG = /<\s*\/?\s*comment\b/i;
 const LETTERS = ["A", "B", "C", "D", "E"];
 /**
  * Writer fallbacks by primary model (mcp only; the graph itself has no fallback).
- * Retain Cydonia's fallback for older mounted graphs. The current catalog
- * names Starry Ocean directly, so that graph has no fallback to reserve.
+ * Retain Cydonia's fallback for older mounted graphs. The original target,
+ * Starry Ocean, was delisted 2026-12-17 (410 model_retired), so the target
+ * is now the surviving base model of the same Gemma 4 12B family, at the
+ * same catalog rates ($0.05/$0.25 per M). The current graph names Artemis
+ * 31B directly, so it has no fallback to reserve.
  */
 export const HUMANIZE_FALLBACKS = Object.freeze({
-  "TheDrummer/Cydonia-24B-v4.3": "gemma-4-12b-it-starry-ocean",
+  "TheDrummer/Cydonia-24B-v4.3": "gemma-4-12b-it",
 });
 export const NEAR_COPY_RATIO = 0.6;
 export const PRIMARY_TIMEOUT_MS = 30000;
