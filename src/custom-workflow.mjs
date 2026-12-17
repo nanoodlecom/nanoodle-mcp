@@ -1537,11 +1537,22 @@ const IMAGE_TERMS = new Set(["currency", "per_image", "per_image_with_references
 const RUNNER_IMAGE_SIZE = "1024x1024";
 
 /**
+ * True when the model lists `size` among the sizes it accepts, and prices none of the
+ * sizes it accepts by name: its price table is keyed by something the request does not
+ * carry (an output tier such as 1k or 2k, beside aspect-ratio sizes).
+ */
+function pricedApartFromSize(sp, per, size) {
+  const accepted = Array.isArray(sp.resolutions) ? sp.resolutions.map(String) : [];
+  return accepted.includes(size) && !Object.keys(per).some((k) => accepted.includes(k));
+}
+
+/**
  * An image or edit node at the size the runner sends, for the number of images the
  * provider returns. When the listed sizes cost different amounts, a size the catalog
  * does not list is refused; when every listed size costs the same, the size does not
  * change the price. A node without a size is sent 1024x1024, and when that is not
- * listed it is held at the highest listed price. An edit always sends its source
+ * listed it is held at the highest listed price. So is a size the model accepts when
+ * its prices are listed by output tier and not by size. An edit always sends its source
  * images: the with-references price and each reference past the included ones are
  * added. Edit sends one request for one image (no variations).
  */
@@ -1561,6 +1572,7 @@ function imagePrice(n, entry, g) {
   if (Math.min(...prices) === Math.max(...prices)) unit = prices[0];
   else if (Object.hasOwn(per, size)) unit = per[size];
   else if (size === RUNNER_IMAGE_SIZE) { unit = Math.max(...prices); at = `the highest listed size (${RUNNER_IMAGE_SIZE} is not listed)`; }
+  else if (pricedApartFromSize(sp, per, size)) { unit = Math.max(...prices); at = `${size}, at the highest listed price (${Object.keys(per).join(", ")})`; }
   else throw new Unpriced(`size "${size}" is not one of the sizes its catalog prices (${Object.keys(per).join(", ")})`, "set fields.size to one of them");
   const fixedCount = num(sp.fixed_image_count) || 0;
   const count = fixedCount > 1 ? fixedCount

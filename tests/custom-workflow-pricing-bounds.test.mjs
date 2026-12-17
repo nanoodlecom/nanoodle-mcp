@@ -195,6 +195,26 @@ test("intake-9: a size the catalog does not list is refused, naming the sizes it
   assert.match(item(kling).basis, /highest listed size/);
 });
 
+test("intake-9: a size the model accepts, priced by output tier, is held at the highest tier", async () => {
+  // A real catalog entry: aspect-ratio sizes, prices listed by 1k and 2k output.
+  const grok = { id: "xai/grok-imagine-image/v2.0/text-to-image", pricing: { per_image: { "1k": 0.06, "2k": 0.08 }, currency: "USD" },
+    supported_parameters: { resolutions: ["1:1", "16:9", "9:16"], max_images: 4, max_output_images: 4 } };
+  const catalogs = { ...REAL, image: [...REAL.image, grok] };
+  const p = price(one("image", { model: grok.id, prompt: "x", size: "1:1", variations: "2" }), catalogs);
+  assert.equal(p.unpriced.length, 0);
+  assert.ok(near(item(p).usd, 2 * 0.08), String(item(p).usd));
+  assert.equal(item(p).basis, "2 images at 1:1, at the highest listed price (1k, 2k) (fixed price)");
+  const post = (await sent(p.boundGraph, catalogs)).find((b) => /images\/generations/.test(b.path));
+  assert.equal(post.body.size, "1:1");
+  // A size the model does not list is still refused.
+  const other = price(one("image", { model: grok.id, prompt: "x", size: "5:4" }), catalogs);
+  assert.match(unpriced(other).reason, /^size "5:4" is not one of the sizes its catalog prices \(1k, 2k\)/);
+  // A table that prices some of the accepted sizes by name does not cover the rest.
+  const partial = { ...grok, id: "partial-sizes", pricing: { per_image: { "1:1": 0.06, "16:9": 0.08 } } };
+  const part = price(one("image", { model: partial.id, prompt: "x", size: "9:16" }), { ...REAL, image: [...REAL.image, partial] });
+  assert.match(unpriced(part).reason, /^size "9:16" is not one of the sizes its catalog prices \(1:1, 16:9\)/);
+});
+
 test("intake-9: when every listed size costs the same, any size is priced at that price; otherwise an unlisted one is refused", () => {
   // flux-2-flex lists 1024*1024, 1280*720, … all at $0.06: the size does not change the price.
   for (const size of ["7777x7777", "1:1", "1280x720"]) {
