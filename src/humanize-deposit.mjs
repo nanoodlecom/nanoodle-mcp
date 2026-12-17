@@ -43,9 +43,14 @@ export const HUMANIZE_MODEL_PRICES = Object.freeze({
   // Delisted 2026-11-18; row retained so a stale mounted graph still prices
   // (its calls then fail per-writer) instead of failing every quote.
   "TheDrummer/Cydonia-24B-v4.3": [0.12, 0.15],
-  // Replaced as Writer C on 2026-11-23 (humanize-opt cycle 7); row
-  // retained for stale mounts (it also remains the Cydonia fallback).
+  // Replaced as Writer C on 2026-11-23 (humanize-opt cycle 7); delisted
+  // 2026-12-17 (410 model_retired). Row retained for stale mounts; the
+  // Cydonia fallback target moved to the base model below the same day.
   "gemma-4-12b-it-starry-ocean": [0.05, 0.25],
+  // Cydonia's fallback target since the 2026-12-17 delisting repair.
+  // Catalog rate, identical to Starry Ocean's row, so a legacy graph's
+  // quote does not move.
+  "gemma-4-12b-it": [0.05, 0.25],
   "thedrummer/artemis-31b-v1.2": [0.1, 0.45],
   // Replaced as Writer D on 2026-11-23 (humanize-opt cycles 7-8: Hy4 Flash
   // posted 19/20 faithful across two in-set trials vs antislop's 13/20);

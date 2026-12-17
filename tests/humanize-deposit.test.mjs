@@ -41,7 +41,7 @@ function covers(args) {
 }
 
 test("the catalog and a legacy mounted graph keep their respective writer C price reserves", () => {
-  const starryOcean = "gemma-4-12b-it-starry-ocean";
+  const gemmaBase = "gemma-4-12b-it";
   const artemis = "thedrummer/artemis-31b-v1.2";
   const cydonia = "TheDrummer/Cydonia-24B-v4.3";
   const currentWriter = humanizeWriterRecord(graph).C;
@@ -54,7 +54,7 @@ test("the catalog and a legacy mounted graph keep their respective writer C pric
   writerLabel.fields.sep = writerLabel.fields.sep.replace(artemis, cydonia);
   const legacyWriter = humanizeWriterRecord(legacy).C;
   assert.equal(legacyWriter.model, cydonia);
-  assert.equal(legacyWriter.fallbackModel, starryOcean);
+  assert.equal(legacyWriter.fallbackModel, gemmaBase);
   assert.equal(humanizeCeilingDepositUsd(legacy).toFixed(8), "0.05897091");
 });
 
