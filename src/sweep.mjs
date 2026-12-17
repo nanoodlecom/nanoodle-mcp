@@ -39,6 +39,14 @@ function extOf(name) {
 }
 
 /**
+ * The name saveArtifact gives what it writes: `<tool>-<output>-<ms>-<seq>`, a
+ * random suffix on a listener, then the extension. A local server's --out is
+ * often a folder the user keeps other pictures and sounds in (~/Pictures),
+ * so there the sweep deletes only names of this shape (`generatedOnly`).
+ */
+export const GENERATED_NAME = /-\d{10,}-\d+(?:-[0-9a-f]{12})?\.[a-z0-9]+$/i;
+
+/**
  * Delete media artifacts in `dir` whose mtime is older than `ttlMs`. Returns the
  * number of files deleted. Never recurses (subdirs are skipped, not descended)
  * and never throws for the expected races: a missing out dir (nothing generated
@@ -46,7 +54,7 @@ function extOf(name) {
  * per-file failure is logged and the sweep continues — one unreadable file must
  * not strand the rest on disk.
  */
-export async function sweepOutDir({ dir, ttlMs, now = Date.now, log = () => {} }) {
+export async function sweepOutDir({ dir, ttlMs, now = Date.now, log = () => {}, generatedOnly = false }) {
   if (!(ttlMs > 0)) return 0;
   let entries;
   try {
@@ -62,6 +70,7 @@ export async function sweepOutDir({ dir, ttlMs, now = Date.now, log = () => {} }
     // Only plain files, only known media extensions — bookkeeping (json/jsonl)
     // and in-flight *.tmp staging are excluded by both checks.
     if (!ent.isFile() || !MEDIA_EXTS.has(extOf(ent.name))) continue;
+    if (generatedOnly && !GENERATED_NAME.test(ent.name)) continue;
     const path = join(dir, ent.name);
     try {
       const st = await stat(path);
@@ -86,10 +95,10 @@ const SWEEP_INTERVAL_MS = 10 * 60 * 1000;
  * count, never filenames — the whole point is not to keep a record of what was
  * generated). Returns a stop() for tests; the running server never calls it.
  */
-export function startSweeper({ dir, ttlMs, now = Date.now, log = () => {}, intervalMs = SWEEP_INTERVAL_MS }) {
+export function startSweeper({ dir, ttlMs, now = Date.now, log = () => {}, intervalMs = SWEEP_INTERVAL_MS, generatedOnly = false }) {
   if (!(ttlMs > 0)) return { stop() {} };
   const sweep = async () => {
-    const n = await sweepOutDir({ dir, ttlMs, now, log });
+    const n = await sweepOutDir({ dir, ttlMs, now, log, generatedOnly });
     if (n > 0) log(`sweep: deleted ${n} generated file${n > 1 ? "s" : ""} older than the --out-ttl`);
   };
   sweep(); // startup pass — clears anything already stale from a previous run

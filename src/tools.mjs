@@ -2312,7 +2312,10 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         try {
           // A negative or non-finite per-call price cannot lower the total that settles a paid run.
           // An exact-1 sale paid through an API key also passes its spend meter (ctx.spend).
-          runResult = await guardCostReports(wf, { spend: ctx?.spend ?? null }).run(inputs, hostedRunOptions({ onProgress: progress.onProgress }));
+          // A local client's cancel (src/server.mjs) arrives as ctx.signal: the running step stops and the rest never run.
+          // Only a local server honours it: over HTTP a run may already be paid for, and a paid run finishes.
+          runResult = await guardCostReports(wf, { spend: ctx?.spend ?? null }).run(inputs, hostedRunOptions({ onProgress: progress.onProgress,
+            ...(!remote && ctx?.signal instanceof AbortSignal && { signal: ctx.signal }) }));
           return runResult;
         } catch (error) {
           runResult = error?.result;

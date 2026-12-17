@@ -534,7 +534,9 @@ a hosted server doesn't hoard every caller's generations on disk forever. In
 `--serve` mode it defaults to **24h**; pass `--out-ttl <hours>` to change it
 (fractions like `0.5` are fine) or `--out-ttl 0` to keep everything. Stdio mode
 defaults to **off** — files you generated locally are yours to keep — but honors
-the flag if you pass it. The sweep only ever removes media artifacts (images,
+the flag if you pass it, deleting only files named the way it names its outputs
+(`<tool>-<output>-<timestamp>-<n>.<ext>`), so other pictures or sounds in the
+`--out` folder stay. The sweep only ever removes media artifacts (images,
 video, audio); the operator's own `costs.json`, `gate-state.json`, and
 `usage.jsonl` are never touched. Note the 24h default matches the charge gate's
 replay window: a paid result stays replayable for 24h and references its `/out/`
