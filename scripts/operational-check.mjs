@@ -56,6 +56,10 @@ const NEAR_BACKFILL_ALERT_MS = 5 * 60_000;
 const NEAR_DISCOVERY_MAX_PROOF_AGE_MS = 27 * 3600_000;
 const NANO_TELEMETRY_AGE_MS = 90_000;
 const NANO_LEDGER_LAG_BLOCKS = 1_000n;
+// Old blocks can stay unconfirmed on a node that holds every block and confirms new ones as
+// they arrive: nobody votes on them again. Such a backlog passes up to this size; one that
+// grows, or confirmations that stop, fail nano-ledger-confirmation-progress.
+const NANO_LEDGER_UNCONFIRMED_BLOCKS = 10_000n;
 const NANO_CEMENTATION_WINDOW_MS = 10 * 60_000;
 const NANO_CEMENTATION_SAMPLE_MAX_AGE_MS = 12 * 60_000;
 const NANO_PEER_ADVANCE_BLOCKS = 50n;
@@ -732,7 +736,7 @@ export async function runOperationalCheck(config, deps = {}) {
     nanoLedgerSync = { observedAt, localBlocks: local.blocks.toString(), localConfirmed: local.confirmed.toString(),
       peerMedianConfirmed: network.median.toString(), peers: network.peers };
     need(network.median - local.blocks < NANO_LEDGER_LAG_BLOCKS, "nano-ledger-blocks-behind");
-    need(network.median - local.confirmed < NANO_LEDGER_LAG_BLOCKS, "nano-ledger-confirmations-behind");
+    need(network.median - local.confirmed < NANO_LEDGER_UNCONFIRMED_BLOCKS, "nano-ledger-confirmations-behind");
   }, []);
   const ownedView = useOwnedPrimary && nanoNodes.find(row => row.peer === 0 && row.witnessed
     && (row.view.height === row.view.confirmedHeight || (runtimeFunding?.checkpoint.head.hash === row.view.frontier
