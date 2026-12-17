@@ -754,7 +754,8 @@ async function main() {
     // stdio unless --out-ttl was passed); the interval is unref()'d, so it never holds the
     // process open on its own.
     if (outTtlMs > 0) {
-      startSweeper({ dir: resolvedOut, ttlMs: outTtlMs, log: (line) => console.error("nanoodle-mcp: " + line) });
+      // A local --out may be a folder of the user's own media: there only this server's own file names go.
+      startSweeper({ dir: resolvedOut, ttlMs: outTtlMs, generatedOnly: serveSpec === null, log: (line) => console.error("nanoodle-mcp: " + line) });
       console.error(`nanoodle-mcp: --out-ttl ${outTtlHours}h — generated media in ${resolvedOut} is deleted after ${outTtlHours}h`);
     }
 

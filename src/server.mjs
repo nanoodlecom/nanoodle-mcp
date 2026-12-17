@@ -232,18 +232,47 @@ export function serveMcp({
 }) {
   const write = (msg) => output.write(JSON.stringify(msg) + "\n");
   const dispatch = createDispatcher({ name, version, listTools, refreshCosts, callTool, instructions, log });
+  // tools/call requests still running, by request id. A client that gives up on one
+  // (Esc in Claude Code, a closed chat) sends notifications/cancelled: the run's
+  // signal then stops every step that has not started, so it spends nothing more,
+  // and, as the MCP spec asks, the cancelled request gets no response.
+  const running = new Map();
+  const cancel = (params) => {
+    const requestId = params && typeof params === "object" ? params.requestId : undefined;
+    const controller = running.get(requestId);
+    if (!controller || controller.signal.aborted) return;
+    const reason = params && typeof params.reason === "string" && params.reason ? params.reason.slice(0, 200) : "";
+    log(`nanoodle-mcp: the client cancelled request ${JSON.stringify(requestId)}${reason ? ` (${reason})` : ""}; steps not yet started will not run`);
+    controller.abort(Object.assign(new Error(`cancelled by the client${reason ? `: ${reason}` : ""}`), { name: "AbortError" }));
+  };
   const handle = async (msg) => {
+    if (msg && typeof msg === "object" && msg.jsonrpc === "2.0" && msg.method === "notifications/cancelled" && !Object.hasOwn(msg, "id")) {
+      cancel(msg.params);
+      return;
+    }
     const token = progressTokenOf(msg && msg.params);
+    const id = msg && typeof msg === "object" ? msg.id : undefined;
+    const tracked = msg && typeof msg === "object" && msg.method === "tools/call"
+      && (typeof id === "string" || (typeof id === "number" && Number.isFinite(id))) && !running.has(id);
+    const controller = tracked ? new AbortController() : null;
+    if (controller) running.set(id, controller);
     let progress = 0;
     const announce = (message, workflow) => write({ jsonrpc: "2.0", method: "notifications/progress", params: {
       progressToken: token, progress: ++progress, message, ...(workflow ? { _meta: { [WORKFLOW_META_KEY]: workflow } } : {}),
     } });
-    const ctx = token === undefined ? null : {
+    const signal = controller ? { signal: controller.signal } : null;
+    const ctx = token === undefined ? signal : {
       report() {}, announce,
       workflow: state => announce(workflowMessage(state), state),
+      ...signal,
     };
-    const response = await dispatch(msg, ctx);
-    if (response) write(response);
+    let response;
+    try {
+      response = await dispatch(msg, ctx);
+    } finally {
+      if (controller) running.delete(id);
+    }
+    if (response && !controller?.signal.aborted) write(response);
   };
 
   let buf = "";
