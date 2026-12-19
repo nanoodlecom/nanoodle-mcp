@@ -16,6 +16,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +34,95 @@ test("paid catalog lookup fails over between the official public origins", async
   } });
   assert.deepEqual(attempts, [NANOGPT_API_ORIGIN, NANOGPT_ALTERNATE_ORIGIN]);
   assert.deepEqual(catalogs.chat, [{ id: "fixture" }]);
+});
+
+for (const alternate of ["slow", "empty"]) {
+  test(`a fresh chat lookup can finish reading the primary when the fallback is ${alternate}`, async () => {
+    const body = Promise.withResolvers();
+    const attempts = [];
+    let primarySignal;
+    let alternateSignal;
+    const catalogs = await fetchCatalogs(["chat"], {
+      requireFresh: true, maxAgeMs: 0, timeoutMs: 100,
+      fetch: async (url, { signal }) => {
+        const origin = new URL(url).origin;
+        attempts.push(origin);
+        if (origin === NANOGPT_API_ORIGIN) {
+          primarySignal = signal;
+          return { ok: true, json: () => Promise.race([body.promise, delay(1000, null, { signal })]) };
+        }
+        alternateSignal = signal;
+        setImmediate(() => {
+          if (!primarySignal.aborted) body.resolve({ data: [{ id: "primary" }] });
+        });
+        if (alternate === "empty") return Response.json({ data: [] });
+        await delay(1000, null, { signal });
+      },
+    });
+    assert.deepEqual(attempts, [NANOGPT_API_ORIGIN, NANOGPT_ALTERNATE_ORIGIN]);
+    assert.deepEqual(catalogs.chat, [{ id: "primary" }]);
+    assert.ok(alternateSignal.aborted, "stop the outstanding alternate request");
+  });
+}
+
+test("a fresh chat lookup cancels a slow primary when the alternate answers", async () => {
+  let primarySignal;
+  const catalogs = await fetchCatalogs(["chat"], {
+    requireFresh: true, maxAgeMs: 0, timeoutMs: 100,
+    fetch: async (url, { signal }) => {
+      if (new URL(url).origin === NANOGPT_ALTERNATE_ORIGIN) return Response.json({ data: [{ id: "alternate" }] });
+      primarySignal = signal;
+      await delay(1000, null, { signal });
+    },
+  });
+  assert.deepEqual(catalogs.chat, [{ id: "alternate" }]);
+  assert.ok(primarySignal.aborted);
+});
+
+test("both chat requests share one deadline and a failed fresh lookup omits cached data", async () => {
+  const options = { requireFresh: true, maxAgeMs: 0, timeoutMs: 100 };
+  const cached = await fetchCatalogs(["chat"], { ...options, fetch: async () => Response.json({ data: [{ id: "old" }] }) });
+  assert.deepEqual(cached.chat, [{ id: "old" }]);
+  const signals = [];
+  const logs = [];
+  const catalogs = await fetchCatalogs(["chat"], {
+    ...options, log: (line) => logs.push(line),
+    fetch: async (url, { signal }) => {
+      signals.push(signal);
+      await delay(1000, null, { signal });
+    },
+  });
+  assert.deepEqual(catalogs, {});
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0], signals[1]);
+  assert.equal(signals[0].reason.name, "TimeoutError");
+  assert.match(logs[0], /no response in 100ms/);
+});
+
+test("a fresh chat lookup respects rate limiting without trying the alternate", async () => {
+  const attempts = [];
+  const catalogs = await fetchCatalogs(["chat"], {
+    requireFresh: true, maxAgeMs: 0,
+    fetch: async (url) => {
+      attempts.push(new URL(url).origin);
+      return new Response(null, { status: 429 });
+    },
+  });
+  assert.deepEqual(catalogs, {});
+  assert.deepEqual(attempts, [NANOGPT_API_ORIGIN]);
+});
+
+test("a failed custom chat origin never falls back to a public catalog", async () => {
+  const attempts = [];
+  const catalogs = await fetchCatalogs(["chat"], {
+    baseUrl: "https://example.invalid", requireFresh: true, maxAgeMs: 0,
+    fetch: async (url) => {
+      attempts.push(new URL(url).origin);
+      throw new TypeError("fetch failed");
+    },
+  });
+  assert.deepEqual(catalogs, {});
+  assert.deepEqual(attempts, ["https://example.invalid"]);
 });
 
 /** 1x1 transparent PNG. */
