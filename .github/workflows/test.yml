@@ -274,7 +274,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && !inputs.github_source_only
     needs: [package, qualify-github-source]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     concurrency:
       group: npm-publish
       cancel-in-progress: false
@@ -328,9 +328,10 @@ jobs:
               flags=()
               if [[ "$VERSION" == *-* ]]; then flags+=(--tag next); fi
               npm publish ./nanoodle-mcp.tgz --ignore-scripts --access public "${flags[@]}"
-              # npm can acknowledge a publish before the version is visible to reads.
-              curl --fail --silent --show-error --retry 36 --retry-all-errors --retry-delay 5 \
-                --retry-max-time 180 --max-time 10 --output "$registry_metadata" "$registry_url"
+              # npm took over four minutes to list nanoodle-mcp@0.9.0 after accepting it.
+              # Retry only the read for up to ten minutes, then check the exact archive.
+              curl --fail --silent --show-error --retry 60 --retry-all-errors --retry-delay 10 \
+                --retry-max-time 600 --max-time 10 --output "$registry_metadata" "$registry_url"
               verify_registry_archive
               ;;
             *) echo "npm version lookup returned HTTP $status" >&2; exit 1 ;;
