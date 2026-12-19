@@ -32,6 +32,26 @@ env:
   npm_config_strict_ssl: "true"
 
 jobs:
+  release-version:
+    name: Check npm release version
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+      - name: Require a new version for changes users install
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node .github/scripts/check-release.mjs
+      - name: Check SDK provenance, registry manifest and generated identity
+        run: node --test tests/manifest-versions.test.mjs tests/identity.test.mjs
+
   # Main pushes qualify the release. Publication and recovery run after hosted activation.
   qualify-github-source:
     name: Qualify GitHub source release
@@ -84,7 +104,6 @@ jobs:
         run: printf '%s\n' "$RELEASE_VERSION" > "$RUNNER_TEMP/hosted-release-version"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && steps.qualify.outputs.source_version != ''
-        continue-on-error: true
         with:
           name: hosted-release-intent-v${{ steps.qualify.outputs.source_version }}
           path: ${{ runner.temp }}/hosted-release-version
@@ -242,6 +261,7 @@ jobs:
           cd "$RUNNER_TEMP/consumer"
           npm install --omit=dev --ignore-scripts "$RUNNER_TEMP/nanoodle-mcp.tgz"
           test "$(node_modules/.bin/nanoodle-mcp --version)" = "nanoodle-mcp $version"
+          bash "$GITHUB_WORKSPACE/.github/scripts/check-stdio.sh" "$version" node_modules/.bin/nanoodle-mcp
           SDK_IDENTITY="$sdk_identity" node --input-type=module <<'JS'
           import assert from "node:assert/strict";
           import { createRequire } from "node:module";
@@ -346,3 +366,46 @@ jobs:
     permissions:
       contents: read
       id-token: write
+
+  verify-install:
+    name: Verify the public npx install
+    needs: [package, publish-npm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Start the CLI with an empty npm cache outside the checkout
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+          npm_config_ignore_scripts: 'true'
+          npm_config_audit: 'false'
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          export npm_config_cache="$PWD/cache"
+          package=nanoodle-mcp
+          tag=latest
+          spec="$package"
+          if [[ "$VERSION" == *-* ]]; then tag=next; spec="$package@next"; fi
+          # A new version can appear before its dist-tag or archive is visible.
+          for attempt in {1..31}; do
+            if curl -fsS --max-time 8 "https://registry.npmjs.org/$package/$tag" |
+              jq -e --arg name "$package" --arg version "$VERSION" '.name == $name and .version == $version' >/dev/null &&
+              curl -fsSI --max-time 8 "https://registry.npmjs.org/$package/-/$package-$VERSION.tgz" >/dev/null; then
+              break
+            fi
+            if (( attempt == 31 )); then
+              echo "::error::npm $package@$tag does not serve $VERSION. Check the dist-tag and archive before retrying."
+              exit 1
+            fi
+            sleep 10
+          done
+          bash "$GITHUB_WORKSPACE/.github/scripts/check-stdio.sh" "$VERSION" npx --yes "$spec"

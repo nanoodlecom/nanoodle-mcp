@@ -10,26 +10,45 @@ MCP Registry. Each publishing job skips an already registered version.
 
 ## Prepare a release
 
-1. Check that the desired SDK version is on npm with `npm view nanoodle@<version> dist.integrity`.
-   If the hosted server has used a GitHub archive, replace it with the published
-   SDK using `npm install --save-exact nanoodle@<version>`.
-2. Bump the version in `package.json`, `server.json`, and the npm package entry in
-   `server.json`. Run `npm install --package-lock-only` and `npm run build:identity`.
-3. Run `npm ci`, `npm test` and `npm run simulate:market`. Include the lockfile
-   and both generated identity files in the release PR.
-4. Merge the tested version change and follow the deployment and publication
-   jobs below. In an empty directory, check that `npx -y nanoodle-mcp --version`
-   reports the new release and `npm view nanoodle-mcp dependencies.nanoodle`
-   reports the expected SDK version.
+Include a new version in each PR that changes installed code, assets, runtime
+dependencies or the Registry manifest. Docs, tests, CI and development tooling
+alone can keep the current version. **Check npm release version** compares with
+the PR base and current tag. Update the branch and choose a fresh version if
+another release lands first.
 
-The Registry reads the exact npm version and uses its `mcpName` to verify that
-the package belongs to `io.github.nanoodlecom/nanoodle-mcp`. The workflow verifies
-npm before submitting the Registry entry.
+1. For an SDK upgrade, wait for the [tested SDK release](https://github.com/nanoodlecom/nanoodle-js/actions/workflows/test.yml).
+   Run `npm install --save-exact nanoodle@<version>`. The release guard checks
+   the exact npm pin, archive URL and integrity in the lockfile.
+2. Run `node scripts/prepare-release.mjs patch`. Use `minor`, `major` or an
+   exact release version as appropriate. This command works offline, updates
+   the two npm files and `server.json`, and regenerates the two identity files.
+   It leaves commits, tags and publishing to the usual review and CI process.
+3. Review and commit all five files. Run `npm ci`, `npm test` and
+   `npm run simulate:market`. CI installs the packed archive outside the
+   checkout and checks stdio startup and tool discovery without arguments.
+4. Merge the tested bump. Follow the [deployment](https://github.com/nanoodlecom/nanoodle-mcp/actions/workflows/deploy.yml)
+   and the subsequent [publication run](https://github.com/nanoodlecom/nanoodle-mcp/actions/workflows/test.yml).
+   An empty-cache npx check verifies the public install after npm accepts it.
+   Prereleases use the next tag.
 
-**Offline — `npm test`.** `tests/manifest-versions.test.mjs` fails when the
-three version fields disagree, or when `package-lock.json` still records the old
-version or the old dependency set. Run `npm install` after the bump so the
-lockfile follows.
+## Check for drift
+
+Run `node scripts/check-release-sync.mjs` on current main after a release.
+It checks both npm tags, the SDK pin and integrity, the official Registry
+entry and all three hosted versions. Publication runs this check after
+registration. The existing [public availability workflow](https://github.com/nanoodlecom/nanoodle-mcp/actions/workflows/public-check.yml)
+also checks between releases. Scheduled checks show a warning for discrepancies
+during the first 30 minutes after the affected package manifest changes. Later
+discrepancies fail the check. Manual checks are strict immediately.
+
+- If npm serves an old version, inspect the main test run and release jobs.
+  An accepted archive may take several minutes to appear. Rerun the failed
+  jobs on the same commit. The publisher verifies an existing archive before
+  skipping it and refuses different bytes.
+- If the published SDK has moved ahead of the MCP pin, update the exact pin,
+  prepare a new MCP release and rerun compatibility tests.
+- If the hosted versions differ, check activation of the tested main revision.
+  If only registration failed, retry registration as described below.
 
 The npm package carries the server (`src/`, `bin/`) and assets. Run the
 simulations, testnet scripts, chain checker and Agent Market worker CLI from a

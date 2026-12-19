@@ -17,8 +17,8 @@
  * two commands to run. A publisher error is a Go error about a 404 arriving
  * after a login round trip; this is a checklist.
  *
- * The live state as this is written: the repo says 0.6.0, npm's latest is 0.4.0,
- * and the registry's latest entry is 0.3.0.
+ * Run scripts/check-release-sync.mjs to inspect the live defaults after
+ * publication, including which SDK a fresh MCP install will use.
  *
  * tests/manifest-versions.test.mjs cannot catch this. It is offline, and every
  * assertion in it compares repo files to each other. It is happy the moment

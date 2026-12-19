@@ -117,16 +117,17 @@ jobs:
                 break
               fi
             done <<<"$intents"
-            if [[ "$inherited" != true ]]; then
-              echo "No qualified main push requested publication of $version."
-              exit 0
-            fi
             status=$(curl -q --proto '=https' --connect-timeout 5 --max-time 15 --max-filesize 1048576 \
               --silent --show-error --output /dev/null --write-out '%{http_code}' \
               "https://registry.npmjs.org/nanoodle-mcp/$version")
             case "$status" in
               200) echo "Package version $version is already published."; exit 0 ;;
-              404) ;;
+              404)
+                if [[ "$inherited" != true ]]; then
+                  echo "::error::nanoodle-mcp@$version is missing from npm and no qualified release request exists. Check the version-changing main run."
+                  exit 1
+                fi
+                ;;
               *) echo "Package version lookup returned HTTP $status." >&2; exit 1 ;;
             esac
           fi
