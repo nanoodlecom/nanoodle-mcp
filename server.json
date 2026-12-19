@@ -3,7 +3,7 @@
   "name": "io.github.nanoodlecom/nanoodle-mcp",
   "title": "nanoodle",
   "description": "Saved or agent-composed nanoodle workflows as MCP tools: BYOK, pay per call in Nano, or pay in NEAR",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "websiteUrl": "https://nanoodle.com",
   "repository": {
     "url": "https://github.com/nanoodlecom/nanoodle-mcp",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "nanoodle-mcp",
-      "version": "0.8.0",
+      "version": "0.9.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -23,8 +23,8 @@
         {
           "type": "named",
           "name": "--graphs",
-          "description": "Directory of noodle-graph.json saves from the nanoodle.com editor — each file becomes one MCP tool. Repeatable: pass several dirs and earlier ones win name clashes (per-project graphs + a shared library).",
-          "isRequired": true
+          "description": "Folder of saved Nanoodle workflows. Each JSON file becomes a tool. Repeat for more folders. Omit to start with the built-in tools.",
+          "isRequired": false
         },
         {
           "type": "named",
@@ -36,8 +36,8 @@
       "environmentVariables": [
         {
           "name": "NANOGPT_API_KEY",
-          "description": "Your nano-gpt.com API key — every tool call spends from this key's balance",
-          "isRequired": true,
+          "description": "NanoGPT API key for paid model calls. The server can start and show its tools without a key.",
+          "isRequired": false,
           "isSecret": true
         }
       ]

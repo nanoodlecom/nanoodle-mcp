@@ -149,14 +149,19 @@ test("chooseStdioOutDir: with no --out and an unwritable default, outputs go to 
   await assert.rejects(stat(join(root, "deep")));
 });
 
-test("stdio with no --graphs starts, serves the built-in tools and tells the agent how to add workflows", async () => {
-  const out = await mkdtemp(join(tmpdir(), "nanoodle-mcp-nog-"));
-  const srv = start(["--out", out]);
+test("stdio with no arguments or credentials starts, lists tools and answers the guide", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "nanoodle-mcp-nog-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const srv = start([], { cwd, env: { NANOGPT_API_KEY: "", NANOGPT_FALLBACK_API_KEY: "", NANO_SEED: "", NANO_PRIVATE_KEY: "" } });
   try {
     const hello = await init(srv);
     assert.match(hello.result.instructions, /started without --graphs/);
     assert.match(hello.result.instructions, /--graphs ~\/noodles/);
+    assert.match(hello.result.instructions, /No NanoGPT API key/);
     assert.deepEqual(await names(srv), BUILT_INS);
+    const guide = await srv.request("tools/call", { name: "noodle_guide", arguments: { format_only: true } });
+    assert.equal(guide.result.isError, undefined);
+    assert.ok(guide.result.content.length);
     assert.match(srv.stderr, /no --graphs folder given/);
   } finally { assert.equal(await srv.close(), 0); }
 });

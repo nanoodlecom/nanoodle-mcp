@@ -8,15 +8,19 @@ publishes through Trusted Publishing on version-changing main pushes or an
 explicit main dispatch. It then registers that same npm version in the official
 MCP Registry. Each publishing job skips an already registered version.
 
-The hosted service temporarily uses an immutable SDK commit archive with its
-SHA-512 integrity in the lockfile. Before preparing the next MCP npm release,
-publish the SDK, pin its exact npm version, and regenerate the lockfile.
-
 ## Prepare a release
 
-Bump the version in `package.json`, `server.json`, and the npm package entry in
-`server.json`. Run `npm install` to update the lockfile and `npm test` to check the
-release manifests. Open a release PR with those changes.
+1. Check that the desired SDK version is on npm with `npm view nanoodle@<version> dist.integrity`.
+   If the hosted server has used a GitHub archive, replace it with the published
+   SDK using `npm install --save-exact nanoodle@<version>`.
+2. Bump the version in `package.json`, `server.json`, and the npm package entry in
+   `server.json`. Run `npm install --package-lock-only` and `npm run build:identity`.
+3. Run `npm ci`, `npm test` and `npm run simulate:market`. Include the lockfile
+   and both generated identity files in the release PR.
+4. Merge the tested version change and follow the deployment and publication
+   jobs below. In an empty directory, check that `npx -y nanoodle-mcp --version`
+   reports the new release and `npm view nanoodle-mcp dependencies.nanoodle`
+   reports the expected SDK version.
 
 The Registry reads the exact npm version and uses its `mcpName` to verify that
 the package belongs to `io.github.nanoodlecom/nanoodle-mcp`. The workflow verifies

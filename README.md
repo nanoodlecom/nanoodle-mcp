@@ -194,10 +194,17 @@ small playable arena with heavy gravity and impactful combat.”
 
 ## Install
 
-You need: **Node 22.23.5+, 24.22.3+, or 26.13.1+**, a folder of saved graphs (say `~/noodles` — see
-[Making graphs](#making-graphs)), and a [nano-gpt.com](https://nano-gpt.com)
-API key in `NANOGPT_API_KEY` (or passed via `--key` / `--env-file`) — or no
-key at all with a Nano wallet, see
+Use **Node 22.23.5+, 24.22.3+, or 26.13.1+**. Run
+`npx -y nanoodle-mcp --version` to check the installed version.
+
+Starting with 0.9.0, your MCP client can launch `npx -y nanoodle-mcp`
+without a saved workflow or API key. It speaks stdio and waits for the
+client to send requests. You can call `noodle_guide` immediately.
+Add `--graphs ~/noodles` to turn [saved graphs](#making-graphs) into tools
+as you save them, even if the folder starts empty.
+
+To run paid model steps, set `NANOGPT_API_KEY` to your
+[NanoGPT](https://nano-gpt.com) API key or configure
 [wallet mode](#wallet-mode--no-account-no-api-key-x402).
 
 **Optional: `ffmpeg` on PATH.** Tools whose graphs include a local-media node
@@ -1028,10 +1035,10 @@ money is spent**; a run that fails (network, model error, missing key) comes
 back as a normal tool result with `isError: true`.
 
 ```
-usage: nanoodle-mcp --graphs <dir> [--graphs <dir> …] [--out dir] [--key K] [--env-file path] [--nano-rpc url] [--work-rpc url] [--max-usd n]
+usage: nanoodle-mcp [--graphs <dir> …] [--out dir] [--key K] [--env-file path] [--nano-rpc url] [--work-rpc url] [--max-usd n]
 
-  --graphs dir   directory of noodle-graph.json saves (required; repeat to serve
-                 several dirs — scanned in order, so an earlier dir wins name clashes)
+  --graphs dir   folder of saved workflows (optional over stdio, required with --serve)
+                 repeat for more folders, with earlier folders winning name clashes
   --out dir      where media outputs are saved (default ./nanoodle-out)
   --key K        NanoGPT API key (defaults to NANOGPT_API_KEY)
   --env-file p   read NANOGPT_API_KEY / NANO_SEED / NANO_PRIVATE_KEY / NANO_WORK_URL /
@@ -1052,8 +1059,8 @@ line ends, whether the file uses LF, CRLF or CR line ends; a vertical tab, form
 feed, NEL (U+0085) or Unicode line or paragraph separator (U+2028, U+2029) also
 ends a line. An empty `NAME=` placeholder counts as no entry, so another entry
 of that name, or else the environment's value, applies, and the line after it
-is never read as its value. The server refuses to start if no
-directory holds a runnable graph, and says why per file on stderr; stdout is protocol only.
+is never read as its value. The local server reports unreadable graphs on
+stderr and keeps serving the built-in tools. It reserves stdout for MCP messages.
 
 ### Per-project graphs + a shared library
 
