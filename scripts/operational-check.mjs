@@ -418,8 +418,12 @@ export async function runOperationalCheck(config, deps = {}) {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
     need(!result.error && result.result, "mcp-error"); return result.result;
   };
+  // The public catalog reader splits its budget between the primary and
+  // alternate origins. The detailed chat catalog alone can take over six
+  // seconds. Give it eight seconds per origin in this scheduled probe only.
+  const catalogOptions = { fetch: request, baseUrl: config.nanoGptBase, catalogTimeoutMs: 16_000 };
   const freshPriceOptions = {
-    fetch: request, baseUrl: config.nanoGptBase, allowShortLinks: false, requireFreshCatalogs: true, limits: { maxDepositUsd: 1_000_000 },
+    ...catalogOptions, allowShortLinks: false, requireFreshCatalogs: true, limits: { maxDepositUsd: 1_000_000 },
   };
   async function freshCharge(args) {
     const priced = await priceWorkflow(args, freshPriceOptions);
@@ -459,7 +463,7 @@ export async function runOperationalCheck(config, deps = {}) {
         if (depositOnly) return null;
         if (!savedOnly) return freshCharge({ graph: published });
         // Operator-installed graphs can use nodes outside the custom graph allowlist.
-        const { pricing } = await pricePublishedWorkflow(published, { fetch: request, baseUrl: config.nanoGptBase });
+        const { pricing } = await pricePublishedWorkflow(published, catalogOptions);
         const charge = pricing.likelyChargeUsd;
         need(pricing.unpriced.length === 0 && pricing.refusals.length === 0 && Number.isFinite(charge) && charge >= 0,
           "workflow-provider-pricing-unavailable");
