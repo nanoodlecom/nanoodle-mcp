@@ -8,7 +8,7 @@ import { selectNanoCheckpoint } from "./nano-checkpoint.mjs";
 import { readOperatorJson } from "./operator-file.mjs";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const SEALED_NODE_VERSIONS = new Set(["22.23.4", "22.23.5"]);
+const SEALED_NODE_VERSIONS = new Set(["22.23.4", "22.23.5", "22.24.0"]);
 const exact = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
   && Object.keys(value).sort().join(",") === keys.sort().join(",");
 const hex = (value, length) => typeof value === "string" && new RegExp(`^[a-f0-9]{${length}}$`).test(value);
