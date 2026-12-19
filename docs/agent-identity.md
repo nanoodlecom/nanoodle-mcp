@@ -66,13 +66,13 @@ not exist. `tests/server-card.test.mjs` covers generation and serving.
   qualified offline only and stays `status: "pending"` until the durable
   payment-authority work lands.
 
-## Where nanoodle is listed (state verified 2026-11-19)
+## Where nanoodle is listed
 
 | Surface | State |
 |---|---|
-| NEAR Agent Market (market.near.ai) | Live — 4 listings under "Noodle" (image $0.03, song $0.30, clip $0.34, character $0.06); see docs/near-agent-market.md |
-| Official MCP Registry | Live but stale — latest entry is 0.6.0 with a pre-NEAR description; repo is at 0.7.0 (see refresh procedure) |
-| npm | `nanoodle-mcp` latest = 0.6.0; 0.7.0 not yet published |
+| NEAR Agent Market (market.near.ai) | See [the Market guide](near-agent-market.md) for the Noodle listings |
+| Official MCP Registry | [Current Registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.nanoodlecom%2Fnanoodle-mcp/versions/latest) |
+| npm | [Current npm release](https://www.npmjs.com/package/nanoodle-mcp) and [SDK](https://www.npmjs.com/package/nanoodle) |
 | Smithery / PulseMCP / Glama | Inherit the official registry entry — refreshed automatically by a registry publish |
 | A2A directories / ERC-8004 explorers (8004scan, 8004.org) | Not yet — needs the card served at the well-known URL, then (for 8004) an on-chain registration |
 
@@ -82,11 +82,11 @@ Version skew is the failure mode this procedure exists to prevent. The
 registry **refuses** a version npm has never seen (it reads `mcpName` off the
 npm tarball), so the order is fixed:
 
-1. **Bump** `package.json` + `server.json` together (`tests/manifest-versions.test.mjs`
-   guards the agreement), `npm install`, `npm test`.
-2. **Regenerate identity:** `npm run build:identity`; commit the derived files.
-3. **Publish to npm** — normally the Trusted Publishing workflow on merge
-   (see PUBLISHING.md). Verify: `node scripts/assert-npm-version.mjs`.
+1. Prepare the release with `node scripts/prepare-release.mjs patch` or the
+   appropriate version. This regenerates the identity files from `server.json`.
+2. Review the five changed files, run `npm ci` and `npm test`, and commit them.
+3. Follow Trusted Publishing on merge as described in [PUBLISHING.md](../PUBLISHING.md).
+   Verify the exact npm version with `node scripts/assert-npm-version.mjs`.
 4. **Publish to the registry** — normally `.github/workflows/publish-mcp-registry.yml`;
    manually, the one command is:
 
@@ -98,8 +98,8 @@ npm tarball), so the order is fixed:
    and the exact `mcp-publisher login github` + `mcp-publisher publish` steps
    it would run. Ownership of the `io.github.*` namespace is proven by that
    GitHub OAuth login.)
-5. **Verify** the new entry is `isLatest`:
-   `https://registry.modelcontextprotocol.io/v0/servers?search=nanoodle`
+5. Run `node scripts/check-release-sync.mjs` on main to compare the Registry,
+   npm, the SDK and the hosted servers.
 6. **Serve the identity files** from the hosted server at their well-known
    URLs (deployment step, tracked separately from this repo change).
 

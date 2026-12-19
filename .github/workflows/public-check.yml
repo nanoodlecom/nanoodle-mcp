@@ -8,6 +8,8 @@ on:
     paths:
       - .github/workflows/public-check.yml
       - scripts/public-mcp-check.mjs
+      - scripts/check-release-sync.mjs
+      - tests/release-sync.test.mjs
       - scripts/market-check.mjs
       - scripts/atomic-json.mjs
       - src/probe-http.mjs
@@ -46,3 +48,19 @@ jobs:
           CHECK_STATE_DIR: ${{ runner.temp }}/nanoodle-market-public
         shell: bash
         run: node scripts/market-check.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Check public npm and MCP versions
+    if: github.repository == 'nanoodlecom/nanoodle-mcp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.22.3'
+      - name: Compare main, npm tags, SDK archive, MCP Registry and hosted versions
+        shell: bash
+        run: node scripts/check-release-sync.mjs | tee -a "$GITHUB_STEP_SUMMARY"

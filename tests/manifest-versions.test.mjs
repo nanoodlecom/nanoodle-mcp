@@ -1,21 +1,8 @@
 /**
- * Release-manifest guards — INTERNAL CONSISTENCY ONLY, fully offline.
- *
- * A release restates this server's version in several files, and they drift.
- * package.json said 0.6.0 while server.json still said 0.5.0 in both of its
- * version fields. These tests make that particular drift impossible to commit.
- *
- * Know the limit. Every assertion below compares repo files to each other.
- * Nothing here talks to npm, so all of it passes the moment server.json matches
- * package.json — including when that version was never published. On
- * 2026-07-28 this repo says 0.6.0, npm's latest is 0.4.0, npm has never held a
- * 0.5.0 or a 0.6.0, and the registry's entry is 0.3.0. Every test in this file
- * passes on that state.
- *
- * The check that catches THAT is scripts/assert-npm-version.mjs. It needs the
- * network, so it runs in .github/workflows/publish-mcp-registry.yml before
- * `mcp-publisher publish`, not in `npm test`. Both guards are required; neither
- * one is sufficient.
+ * Offline guards for the MCP package, lockfile and registration manifests.
+ * The publish preflight checks the exact version on npm. The public availability
+ * check also compares npm defaults, SDK integrity, hosted versions and the
+ * Registry entry between releases. See scripts/check-release-sync.mjs.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -93,4 +80,13 @@ test("plugin.json and marketplace.json agree on the plugin version", () => {
   const listed = market.plugins.find((p) => p.name === plugin.name);
   assert.ok(listed, `marketplace.json has no plugin named "${plugin.name}"`);
   assert.equal(listed.version, plugin.version);
+});
+
+test("MCP installs an exact published SDK from npm with a locked archive", () => {
+  const sdk = pkg.dependencies.nanoodle;
+  assert.match(sdk, /^\d+\.\d+\.\d+$/, "Use npm install --save-exact nanoodle@<version>");
+  const entry = lock.packages["node_modules/nanoodle"];
+  assert.equal(entry.version, sdk);
+  assert.equal(entry.resolved, "https://registry.npmjs.org/nanoodle/-/nanoodle-" + sdk + ".tgz");
+  assert.match(entry.integrity ?? "", /^sha512-[a-zA-Z0-9+/]{86}==$/);
 });
