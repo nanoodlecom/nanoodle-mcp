@@ -79,24 +79,61 @@ const CATALOG_FAIL_TTL_MS = 60 * 1000;
  */
 const CATALOG_TIMEOUT_MS = 8000;
 
-async function readCatalog(base, kind, fetch, timeoutMs) {
+function retryableCatalogError(error) {
+  return error.name === "TimeoutError" || error instanceof TypeError || error.status === 408 || error.status >= 500;
+}
+
+// The detailed chat response can take more than half the budget to download.
+// Start the alternate at halfway without discarding the primary's progress.
+// Both public reads share the original deadline, including their response bodies.
+async function readFreshChatCatalog(read, timeoutMs) {
+  const stop = new AbortController();
+  const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), stop.signal]);
+  const attempt = async (origin) => {
+    const data = await read(origin, signal);
+    if (!Array.isArray(data) || !data.length) throw new Error("empty chat catalog");
+    return data;
+  };
+  let timer;
+  try {
+    const primary = attempt(NANOGPT_API_ORIGIN);
+    const halfway = new Promise((resolve) => { timer = setTimeout(resolve, Math.floor(timeoutMs / 2)); });
+    try {
+      const data = await Promise.race([primary, halfway]);
+      if (data) return data;
+    } catch (error) {
+      if (!retryableCatalogError(error)) throw error;
+    }
+    signal.throwIfAborted();
+    try {
+      return await Promise.any([primary, attempt(NANOGPT_ALTERNATE_ORIGIN)]);
+    } catch (error) {
+      throw signal.reason ?? error.errors[1];
+    }
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
+  }
+}
+
+async function readCatalog(base, kind, fetch, timeoutMs, requireFresh) {
   const fallback = base === NANOGPT_API_ORIGIN && timeoutMs >= 2;
   const started = performance.now();
-  const read = async (origin, limit) => {
+  const read = async (origin, signal) => {
     const response = await fetch(origin + CATALOG_PATH[kind], {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(limit),
+      signal,
     });
     if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
     return (await response.json()).data;
   };
+  if (fallback && requireFresh && kind === "chat") return readFreshChatCatalog(read, timeoutMs);
   try {
-    return await read(base, fallback ? Math.floor(timeoutMs / 2) : timeoutMs);
+    return await read(base, AbortSignal.timeout(fallback ? Math.floor(timeoutMs / 2) : timeoutMs));
   } catch (error) {
     const remaining = Math.floor(timeoutMs - (performance.now() - started));
-    if (!fallback || remaining < 1
-        || !(error.name === "TimeoutError" || error instanceof TypeError || error.status === 408 || error.status >= 500)) throw error;
-    return read(NANOGPT_ALTERNATE_ORIGIN, remaining);
+    if (!fallback || remaining < 1 || !retryableCatalogError(error)) throw error;
+    return read(NANOGPT_ALTERNATE_ORIGIN, AbortSignal.timeout(remaining));
   }
 }
 
@@ -142,7 +179,7 @@ export async function fetchCatalogs(kinds, { baseUrl = NANOGPT_API_ORIGIN, fetch
       return; // already logged when the failure was recorded
     }
     try {
-      const data = await readCatalog(base, kind, fetch, timeoutMs);
+      const data = await readCatalog(base, kind, fetch, timeoutMs, requireFresh);
       if (Array.isArray(data) && data.length) {
         catalogs[kind] = data;
         catalogCache.set(key, { at: Date.now(), data });
