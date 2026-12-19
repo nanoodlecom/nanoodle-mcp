@@ -31,7 +31,7 @@ test("the allowlist matches the documented table", () => {
 });
 
 // vision sends no output limit; vedit/remix/transcribe/cleanvoice bill by input media length.
-const REFUSED = ["upload", "aupload", "vupload", "mupload", "inpaint", "lipsync", "resize", "vframes", "combine",
+const REFUSED = ["upload", "aupload", "vupload", "mupload", "inpaint", "lipsync", "resize", "vframes", "combine", "composite", "depthshift",
   "soundtrack", "trim", "extractaudio", "slice-3d", "sprite-stack-render", "endpoint", "vision", "vedit", "remix", "transcribe", "cleanvoice"];
 if (Object.hasOwn(NODE_TYPES, "render3d")) REFUSED.push("render3d");
 

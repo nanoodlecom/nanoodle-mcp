@@ -137,7 +137,7 @@ test("free servers still follow short links, and check the size of the fragment 
 });
 
 test("a short link that redirects to a non-http(s) url gets the same size and repair checks on a free server (intake-4, intake-5)", async () => {
-  // The engine decodes the text from the first "#" of every redirect target, whatever its scheme.
+  // Only the share fragment of an app redirect may be decoded. Never fetch the app URL.
   const text = '"nodes":['.repeat(22_000);
   const redirectTo = (location) => async () => new Response(null, { status: 302, headers: { location } });
   const start = peakRss();
@@ -158,10 +158,20 @@ test("a short link that redirects to a non-http(s) url gets the same size and re
     assert.ok(Date.now() - t0 < 1000, `${name}: refused in ${Date.now() - t0} ms`);
   }
   assert.ok(peakRss() - start < 100 * 1024 * 1024, `nothing near 200 MB was inflated (peak grew ${Math.round((peakRss() - start) / 1048576)} MB)`);
-  // An intact graph behind such a redirect still decodes, as the engine reads it.
+  // An intact graph behind such a redirect still decodes.
   const g = graph([{ id: "t", type: "text", fields: { text: "hi" } }]);
-  const ok = await readGraphArgs({ url: "https://da.gd/ok" }, { fetch: redirectTo(`data:,x#g=${b64(gzipSync(JSON.stringify(g)))}`), limits: DEFAULT_LIMITS });
-  assert.deepEqual(ok.graph, g);
+  const url = "https://da.gd/ok";
+  for (const limits of [DEFAULT_LIMITS, null]) {
+    const calls = [];
+    let location = `data:,x#g=${b64(gzipSync(JSON.stringify(g)))}`;
+    const fetch = async target => { calls.push(target); return redirectTo(location)(); };
+    const ok = await readGraphArgs({ url }, { fetch, limits });
+    assert.deepEqual(ok.graph, g);
+    assert.deepEqual(calls, [url]);
+    location = "nanoodle:open";
+    await assert.rejects(readGraphArgs({ url }, { fetch, limits }), /must carry a share fragment/);
+    assert.deepEqual(calls, [url, url]);
+  }
 });
 
 test("a damaged share link is refused on a paid server instead of repaired, and the repair's square-law cost never runs (intake-5)", async () => {
@@ -361,8 +371,18 @@ test("a generated image feeds only the decided media ports", () => {
   assert.deepEqual(codes(imgToMesh), ["UNSAFE_WIRING"]);
 });
 
+test("a hosted 3D quote permits a single image and refuses additional views", () => {
+  const nodes = [...SOURCES, target("model3d")];
+  const first = link("first", "src", "image", "d", "image");
+  const second = link("second", "src", "image", "d", "image2");
+  assert.deepEqual(codes(checkGraphSafety(graph(nodes, [first]))), []);
+  const r = checkGraphSafety(graph(nodes, [first, second]));
+  assert.deepEqual(codes(r), ["UNSAFE_WIRING"]);
+  assert.match(r.refusals[0].message, /one input view.*image2/);
+});
+
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {
-  // nanoodle 0.15.2. A difference means the engine changed: decide whether a wire may feed the new
+  // nanoodle 0.16.0. A difference means the engine changed: decide whether a wire may feed the new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
   const KNOWN = {
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "sep", "timeoutMs"], comment: [],
@@ -374,7 +394,7 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     ivideo: ["aspect", "duration", "endframe", "image", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "prompt", "resolution", "timeoutMs"],
     music: ["duration", "extraJson", "instrumental", "lyrics", "model", "negative_prompt", "prompt", "response_format", "seed", "text", "timeoutMs"],
     tts: ["extraJson", "instructions", "model", "prompt", "response_format", "speed", "text", "timeoutMs", "voice"],
-    model3d: ["image", "model", "modelOpts", "prompt", "timeoutMs"],
+    model3d: ["image", "image<n>", "model", "modelOpts", "prompt", "timeoutMs"],
   };
   assert.deepEqual(ALLOWED.slice().sort(), Object.keys(KNOWN).sort());
   for (const type of ALLOWED) assert.deepEqual([...new Set(engineWireablePorts(type).map(family))].sort(), KNOWN[type], type);

@@ -60,6 +60,15 @@ test("server.json names the npm package this repo publishes", () => {
   assert.equal(pkg.mcpName, server.name);
 });
 
+test("the Registry lets a stdio client start before saving graphs or configuring a key", () => {
+  const entry = server.packages.find((p) => p.registryType === "npm");
+  assert.equal(entry.transport.type, "stdio");
+  assert.equal(entry.packageArguments.find((arg) => arg.name === "--graphs").isRequired, false);
+  const key = entry.environmentVariables.find((variable) => variable.name === "NANOGPT_API_KEY");
+  assert.equal(key.isRequired, false);
+  assert.equal(key.isSecret, true);
+});
+
 test("package-lock.json records this package's own version", () => {
   // A lockfile left at the previous version means `npm ci` builds the old tree.
   assert.equal(lock.version, pkg.version);

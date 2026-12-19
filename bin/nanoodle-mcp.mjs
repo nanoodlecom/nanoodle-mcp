@@ -2,7 +2,7 @@
 /**
  * nanoodle-mcp — MCP server that exposes saved nanoodle workflow graphs as tools.
  *
- *   nanoodle-mcp --graphs <dir> [--graphs <dir> …] [--out dir] [--out-ttl h] [--key K] [--env-file path] [--nano-rpc url] [--max-usd n]
+ *   nanoodle-mcp [--graphs <dir> …] [--out dir] [--out-ttl h] [--key K] [--env-file path] [--nano-rpc url] [--max-usd n]
  *   nanoodle-mcp --graphs <dir> --serve [host:]port [--charge-usd n] [--public-url u] [--nano-ws url]
  *   nanoodle-mcp --graphs <dir> --serve [host:]port --near-merchant <account> [--near-network testnet|mainnet]
  *                [--near-rpc url] [--near-key-file path] [--near-usd n] [--near-max-deposit-usd n]
@@ -77,7 +77,7 @@ const loadNearMods = () => Promise.all([import("../src/near/index.mjs"), import(
 
 function usage(code = 1) {
   console.error(`usage:
-  nanoodle-mcp --graphs <dir> [--graphs <dir> …] [--out dir] [--out-ttl h] [--key K] [--env-file path] [--nano-rpc url] [--max-usd n]
+  nanoodle-mcp [--graphs <dir> …] [--out dir] [--out-ttl h] [--key K] [--env-file path] [--nano-rpc url] [--max-usd n]
   nanoodle-mcp --graphs <dir> --serve [host:]port [--charge-usd n] [--public-url u] [--nano-ws url]
   nanoodle-mcp --graphs <dir> --serve [host:]port --near-merchant acct [--near-network n] [--near-rpc u]
                [--near-key-file p] [--near-usd n] [--near-max-deposit-usd n] [--public-url u]

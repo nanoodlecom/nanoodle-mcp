@@ -44,7 +44,7 @@
 //                   does not count); with none it is refunded in full
 
 import {
-  Workflow, NODE_TYPES, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, planBranches,
+  Workflow, NODE_TYPES, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, shareFragmentOf, planBranches,
 } from "nanoodle";
 import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
@@ -101,6 +101,7 @@ export const NODE_POLICY = Object.freeze({
   inpaint: deny(WHY.inpaint),
   lipsync: deny(WHY.lipsync),
   resize: deny(WHY.local), vframes: deny(WHY.local), combine: deny(WHY.local),
+  composite: deny(WHY.local), depthshift: deny(WHY.local),
   "slice-3d": deny(WHY.local), "sprite-stack-render": deny(WHY.local),
   ...(Object.hasOwn(NODE_TYPES, "render3d") ? { render3d: deny(WHY.render3d) } : {}),
   soundtrack: deny(WHY.local), trim: deny(WHY.local), extractaudio: deny(WHY.local),
@@ -157,23 +158,9 @@ export class GraphRefusedError extends Error {
 const isPlainObject = (v) => v != null && typeof v === "object" && !Array.isArray(v) &&
   (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-/**
- * The engine's share-link rule (nanoodle share.mjs decodeShareUrl): an http(s)
- * url is decoded offline only when the text from its FIRST "#" is a share
- * fragment; any other http(s) url is followed over the network as a short
- * link. Any other string is decoded as a fragment itself, never fetched.
- */
-const SHARE_FRAGMENT_RE = /^#?(ga|[gja])=/;
 const HTTP_URL_RE = /^https?:\/\//i;
 /** An app link's payload wraps the graph in a few more fields. */
 const SHARE_PAYLOAD_SLACK = 4096;
-
-/** The fragment the engine decodes offline for `ref`, or null when it would resolve `ref` over the network as a short link. */
-function shareFragmentOf(ref) {
-  if (!HTTP_URL_RE.test(ref)) return ref;
-  const i = ref.indexOf("#");
-  return i !== -1 && SHARE_FRAGMENT_RE.test(ref.slice(i)) ? ref.slice(i) : null;
-}
 
 /**
  * The fetch handed to the engine's share-link decoder on a server that does
@@ -350,7 +337,7 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
   const url = args.url.trim();
   // Decide with the engine's own rule which links it would fetch: "#g=" found
   // anywhere in the url is not enough, only the first "#" counts.
-  const frag = shareFragmentOf(url);
+  const frag = HTTP_URL_RE.test(url) ? shareFragmentOf(url) : url;
   if (!allowShortLinks && frag === null) {
     const why = url.includes("#") ? "; this url's first # fragment is not one" : "";
     throw new GraphRefusedError([{
@@ -366,23 +353,29 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
   // A short link (free servers only) is size-checked at each redirect target
   // before the engine decodes the fragment it finds there.
   let redirectRefusal = null;
-  const decodeFetch = !allowShortLinks ? refuseShortLinkFetch : cap == null ? fetch : async (target, init) => {
+  const decodeFetch = !allowShortLinks ? refuseShortLinkFetch : async (target, init) => {
     const res = await fetch(target, init);
     const loc = res && res.status >= 300 && res.status < 400 && res.headers ? res.headers.get("location") : null;
     let next = null;
-    try { next = loc ? new URL(loc, target).href : null; } catch { /* the engine reports the bad redirect */ }
+    try { next = loc ? new URL(loc, target) : null; } catch { /* the engine reports the bad redirect */ }
+    if (!next) return res;
     try {
-      if (next && next.length > cap * 2) throw tooLarge("share link", cap);
-      // The engine decodes the text from the first "#" of every redirect
-      // target, whatever its scheme (data:, ftp: or one made up), so check that.
-      const i = next ? next.indexOf("#") : -1;
-      const hop = i !== -1 && SHARE_FRAGMENT_RE.test(next.slice(i)) ? next.slice(i) : null;
-      if (hop) checkShareFragment(hop, cap, false);
+      if (cap != null && next.href.length > cap * 2) throw tooLarge("share link", cap);
+      const hop = shareFragmentOf(next.hash);
+      if (hop && cap != null) checkShareFragment(hop, cap, false);
+      if (!HTTP_URL_RE.test(next.href)) {
+        // Preserve fragment-only decoding for app redirects. SDK 0.16 follows
+        // only HTTP(S) share URLs, so never pass it a different scheme to fetch.
+        if (!hop) throw badShareLink("a non-HTTP redirect must carry a share fragment");
+        return new Response(null, { status: 302, headers: { location: hop } });
+      }
     } catch (e) { redirectRefusal = e; throw e; }
     return res;
   };
   let decoded;
-  try { decoded = await decodeShareUrl(url, { fetch: decodeFetch }); } catch (e) {
+  try {
+    decoded = await decodeShareUrl(url, { fetch: decodeFetch, followShortLinks: allowShortLinks, salvage: allowShortLinks });
+  } catch (e) {
     if (redirectRefusal) throw redirectRefusal;
     throw new GraphRefusedError([{ code: "BAD_GRAPH", message: `could not read the share link: ${(e && e.message) || e}` }]);
   }
@@ -441,6 +434,7 @@ const MEDIA_WIRE_PORTS = {
   edit: [[/^image\d*$/, "image"]],
   tvideo: [[/^ref\d+$/, "image"]],
   ivideo: [[/^(?:image|endframe)$/, "image"]],
+  // The paid quote covers a single input view. Keep numbered multi-view ports local.
   model3d: [[/^image$/, "image"], [/^model$/, "model3d"]],
 };
 const mediaPortKind = (type, port) => ((MEDIA_WIRE_PORTS[type] || []).find(([re]) => re.test(port)) || [])[1] || null;
@@ -803,6 +797,10 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     }
     if (D.type === "llm" && port === "audio") {
       refusals.push({ ...base, message: `${label(D)}: audio wired into an llm node is billed by its length, which cannot be priced up front; remove the wire from ${label(S)}` });
+      continue;
+    }
+    if (D.type === "model3d" && /^image\d+$/.test(port)) {
+      refusals.push({ ...base, message: `${label(D)}: this server prices one input view. Wire one image to "image" and remove "${port}", or run the multi-view graph locally.` });
       continue;
     }
     if (MEDIA_PORT_RE.test(port)) {
