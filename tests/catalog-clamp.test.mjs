@@ -35,6 +35,92 @@ test("paid catalog lookup fails over between the official public origins", async
   assert.deepEqual(catalogs.chat, [{ id: "fixture" }]);
 });
 
+// Reproduce slow detailed pricing without making a network call. The two
+// reads share one budget, including the time to read the JSON body.
+function delayedCatalog(t, options = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(AbortSignal, "timeout", ms => {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(new DOMException("timeout", "TimeoutError")), ms);
+    return abort.signal;
+  });
+  const requests = [];
+  const outcome = fetchCatalogs(["chat"], { requireFresh: true, maxAgeMs: 0, ...options,
+    fetch: (url, { signal, headers }) => new Promise((resolve, reject) => {
+      assert.deepEqual(headers, { Accept: "application/json" });
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      requests.push({ url, signal, reply: (id, status = 200) =>
+        resolve(Response.json({ data: id ? [{ id }] : [] }, { status })) });
+    }),
+  });
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  return { outcome, requests, tick };
+}
+
+test("a fast catalog read makes just one request and clears the halfway timer", async t => {
+  const { outcome, requests, tick } = delayedCatalog(t);
+  requests[0].reply("ready");
+  assert.deepEqual((await outcome).chat, [{ id: "ready" }]);
+  await tick(8000);
+  assert.equal(requests.length, 1);
+});
+
+for (const win of [0, 1]) test(`a slow primary and its alternate share one catalog deadline (winner ${win})`, async t => {
+  const { outcome, requests, tick } = delayedCatalog(t);
+  await tick(3999);
+  assert.equal(requests.length, 1);
+  await tick(1);
+  assert.deepEqual(requests.map(r => r.url), [NANOGPT_API_ORIGIN, NANOGPT_ALTERNATE_ORIGIN]
+    .map(host => host + "/api/v1/models?detailed=true"));
+  await tick(1500);
+  assert.ok(requests.every(r => !r.signal.aborted));
+  requests[win].reply("priced");
+  assert.deepEqual((await outcome).chat, [{ id: "priced" }]);
+  assert.equal(requests[1 - win].signal.aborted, true);
+});
+
+for (const status of [200, 503]) test(`an empty alternate (HTTP ${status}) does not mask valid primary prices`, async t => {
+  const { outcome, requests, tick } = delayedCatalog(t);
+  await tick(4000);
+  requests[1].reply(null, status);
+  await tick(2900);
+  requests[0].reply("fresh");
+  assert.deepEqual((await outcome).chat, [{ id: "fresh" }]);
+});
+
+test("a stalled pair times out together and never prices against older data", async t => {
+  const { outcome, requests, tick } = delayedCatalog(t);
+  await tick(4000);
+  await tick(4000);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(r => r.signal.aborted));
+  assert.equal((await outcome).chat, undefined);
+});
+
+test("an explicit rate limit never starts the alternate lookup", async t => {
+  const { outcome, requests, tick } = delayedCatalog(t);
+  requests[0].reply(null, 429);
+  assert.equal((await outcome).chat, undefined);
+  await tick(8000);
+  assert.equal(requests.length, 1);
+});
+
+test("a late rate limit on the primary cancels the outstanding alternate", async t => {
+  const { outcome, requests, tick } = delayedCatalog(t);
+  await tick(4000);
+  requests[0].reply(null, 429);
+  assert.equal((await outcome).chat, undefined);
+  assert.equal(requests[1].signal.aborted, true);
+});
+
+test("a custom origin stays private even when it takes more than half the budget", async t => {
+  const { outcome, requests, tick } = delayedCatalog(t, { baseUrl: "https://catalog.example" });
+  await tick(7000);
+  assert.equal(requests.length, 1);
+  requests[0].reply("local");
+  assert.deepEqual((await outcome).chat, [{ id: "local" }]);
+});
+
 /** 1x1 transparent PNG. */
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";

@@ -80,23 +80,42 @@ const CATALOG_FAIL_TTL_MS = 60 * 1000;
 const CATALOG_TIMEOUT_MS = 8000;
 
 async function readCatalog(base, kind, fetch, timeoutMs) {
-  const fallback = base === NANOGPT_API_ORIGIN && timeoutMs >= 2;
-  const started = performance.now();
-  const read = async (origin, limit) => {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const done = new AbortController();
+  const signal = AbortSignal.any([deadline, done.signal]);
+  const read = async origin => {
     const response = await fetch(origin + CATALOG_PATH[kind], {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(limit),
+      signal,
     });
     if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
     return (await response.json()).data;
   };
+  if (base !== NANOGPT_API_ORIGIN || timeoutMs < 2) return read(base);
+
+  // Only public, unauthenticated catalog reads use the alternate. Two
+  // sequential half-timeouts lose a valid five-second response from either
+  // server. Keep the first read alive until the shared deadline instead.
+  const retryable = e => e.name === "TimeoutError" || e instanceof TypeError || e.status === 408 || e.status >= 500;
+  const attempt = origin => read(origin).then(data => ({ origin, data }), error => ({ origin, error }));
+  let timer;
   try {
-    return await read(base, fallback ? Math.floor(timeoutMs / 2) : timeoutMs);
-  } catch (error) {
-    const remaining = Math.floor(timeoutMs - (performance.now() - started));
-    if (!fallback || remaining < 1
-        || !(error.name === "TimeoutError" || error instanceof TypeError || error.status === 408 || error.status >= 500)) throw error;
-    return read(NANOGPT_ALTERNATE_ORIGIN, remaining);
+    const primary = attempt(base);
+    const halfway = new Promise(resolve => { timer = setTimeout(resolve, Math.floor(timeoutMs / 2)); });
+    const early = await Promise.race([primary, halfway]);
+    if (early && !early.error) return early.data;
+    if (early && !retryable(early.error)) throw early.error;
+    deadline.throwIfAborted();
+    const alternate = attempt(NANOGPT_ALTERNATE_ORIGIN);
+    const first = early || await Promise.race([primary, alternate]);
+    if (Array.isArray(first.data) && first.data.length) return first.data;
+    if (first.origin === base && first.error && !retryable(first.error)) throw first.error;
+    const other = await (first.origin === base ? alternate : primary);
+    if (other.error) throw other.error;
+    return other.data;
+  } finally {
+    clearTimeout(timer);
+    done.abort();
   }
 }
 
