@@ -394,6 +394,34 @@ test("a discovered exact transfer is accepted automatically; top-ups and older t
   assert.equal(result.structuredContent.receipt.refund.status, "sent");
 });
 
+test("one discovered transaction uses one final status across native, USDC and batch checks", async () => {
+  const usdcToken = USDC_CONTRACTS.testnet, other = "someone.testnet";
+  const w = await world({ usdcToken, rate: createNearRates({ nearUsd: "3.64" }) });
+  w.chain.addFt(usdcToken, { [PAYER]: 1_000_000n, [MERCHANT]: 0n, [other]: 0n });
+  const p = (await call(w, "idea-poster", { ...INPUTS, _pay_with: "usdc" })).structuredContent.payment;
+  const amount = BigInt(p.amountAtomic);
+  const noise = w.chain.ftTransfer(usdcToken, PAYER, other, amount);
+  const deposit = w.chain.ftTransfer(usdcToken, PAYER, MERCHANT, amount);
+  const lookups = () => w.chain.log.filter(c => c.method === "tx").map(c => c.params.tx_hash);
+  await w.gate.observeTransfer(noise, PAYER);
+  assert.equal(w.gate.quote(p.paymentId).status, "pending");
+  assert.equal(w.ledger.consumedBy(noise), null);
+  assert.deepEqual(lookups(), [noise]);
+  // No result survives an observation. A subsequent failure must be visible.
+  w.chain.hideTx = 1;
+  await assert.rejects(w.gate.observeTransfer(noise, PAYER), { code: "TX_NOT_FOUND" });
+  const unproven = w.chain.ftTransfer(usdcToken, PAYER, MERCHANT, amount);
+  for (const receipt of w.chain.txs.get(unproven).receipts_outcome) receipt.outcome.logs = [];
+  await w.gate.observeTransfer(unproven, PAYER);
+  assert.equal(w.gate.quote(p.paymentId).status, "pending");
+  assert.equal(w.ledger.consumedBy(unproven), null);
+  await w.gate.observeTransfer(deposit, PAYER);
+  assert.deepEqual(lookups(), [noise, noise, unproven, deposit]);
+  assert.equal(w.gate.quote(p.paymentId).txHash, deposit);
+  assert.equal(w.gate.quote(p.paymentId).status, "paid");
+  assert.equal(w.chain.sendTxCount, 0);
+});
+
 test("a discovered payment reads existing outcomes and waits for a finalized history peer", async t => {
   for (const [asset, code] of [["near", "UNKNOWN_TRANSACTION"], ["usdc", "TIMEOUT_ERROR"], ["usdc", "TX_NOT_FINAL"]]) {
     let clock = Date.now();
@@ -437,7 +465,7 @@ test("a discovered payment reads existing outcomes and waits for a finalized his
     assert.equal(watcher.status().listening, true);
     assert.equal(w.gate.quote(p.paymentId).status, "paid");
     assert.equal(w.gate.quote(p.paymentId).txHash, tx);
-    assert.equal(lookups.filter(({ host }) => host === "archive.test").length, usdcToken ? 2 : 1);
+    assert.equal(lookups.filter(({ host }) => host === "archive.test").length, 1);
     assert.ok(lookups.every(({ waitUntil }) => waitUntil === "NONE"));
     await watcher.tick();
     assert.equal(w.events.filter(event => event.event === "paid").length, 1);

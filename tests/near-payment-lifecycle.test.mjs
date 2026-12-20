@@ -655,6 +655,7 @@ test("the watcher returns a batch of transfers that adds up to an open quote", a
     actions: [{ Transfer: { deposit: half.toString() } }, { Transfer: { deposit: (BigInt(p.amountYocto) - half).toString() } }] });
   const before = w.chain.balance(PAYER);
   await w.gate.observeTransfer(batch, PAYER);
+  assert.equal(w.chain.log.filter(c => c.method === "tx" && c.params.tx_hash === batch).length, 1);
   assert.equal(w.chain.balance(PAYER) - before, BigInt(p.amountYocto));
   assert.equal(w.gate.quote(p.paymentId).status, "pending");
   // A plain top-up is still not a job and not refunded.
