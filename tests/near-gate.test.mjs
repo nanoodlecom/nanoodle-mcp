@@ -422,6 +422,43 @@ test("one discovered transaction uses one final status across native, USDC and b
   assert.equal(w.chain.sendTxCount, 0);
 });
 
+test("a receipt at the tip can finalize during the scan without pausing checkout or paying twice", async t => {
+  const usdcToken = USDC_CONTRACTS.testnet;
+  let clock = Date.now();
+  const w = await world({ now: () => clock, usdcToken, rate: createNearRates({ nearUsd: "3.64" }) });
+  const attempts = [], log = [];
+  const watcher = createNearWatcher({ rpc: w.rpc, ledger: w.ledger, merchantId: MERCHANT,
+    pendingQuotes: w.gate.pendingQuotes, tokenContracts: [usdcToken],
+    now: () => clock, pollMs: 1, schedule: () => null, log: line => log.push(line),
+    observeTransfer: async (hash, sender) => {
+      attempts.push([hash, sender]);
+      if (attempts.length === 2) {
+        assert.equal(w.ledger.consumedBy(hash), null);
+        assert.equal(w.gate.quote(p.paymentId).status, "pending");
+        assert.deepEqual(w.ledger.getMeta("paymentWatch"), before);
+        w.chain.txs.get(hash).final_execution_status = "FINAL";
+      }
+      return w.gate.observeTransfer(hash, sender);
+    },
+  });
+  t.after(() => watcher.stop());
+  await watcher.start();
+  const before = w.ledger.getMeta("paymentWatch");
+  const p = (await call(w, "idea-poster", { ...INPUTS, _pay_with: "usdc" })).structuredContent.payment;
+  clock += 1000;
+  const tx = w.chain.ftTransfer(usdcToken, PAYER, MERCHANT, BigInt(p.amountAtomic));
+  w.chain.txs.get(tx).final_execution_status = "EXECUTED";
+  await watcher.tick();
+  assert.deepEqual(attempts, [[tx, PAYER], [tx, PAYER]]);
+  assert.equal(watcher.status().listening, true);
+  assert.equal(log.some(line => line.includes("paused")), false);
+  assert.equal(w.gate.quote(p.paymentId).status, "paid");
+  assert.equal(w.ledger.consumedBy(tx), p.paymentId);
+  await watcher.tick();
+  assert.equal(w.events.filter(e => e.event === "paid").length, 1);
+  assert.equal(w.chain.sendTxCount, 0);
+});
+
 test("a discovered payment reads existing outcomes and waits for a finalized history peer", async t => {
   for (const [asset, code] of [["near", "UNKNOWN_TRANSACTION"], ["usdc", "TIMEOUT_ERROR"], ["usdc", "TX_NOT_FINAL"]]) {
     let clock = Date.now();
@@ -441,7 +478,7 @@ test("a discovered payment reads existing outcomes and waits for a finalized his
     }) });
     const watcher = createNearWatcher({ rpc: w.rpc, ledger: w.ledger, merchantId: MERCHANT,
       pendingQuotes: w.gate.pendingQuotes, observeTransfer: w.gate.observeTransfer,
-      tokenContracts: usdcToken ? [usdcToken] : [], now: () => clock, schedule: () => null });
+      tokenContracts: usdcToken ? [usdcToken] : [], now: () => clock, pollMs: 1, schedule: () => null });
     t.after(() => watcher.stop());
     await watcher.start();
     const quote = await call(w, "idea-poster", { ...INPUTS, _pay_with: asset });
@@ -457,7 +494,9 @@ test("a discovered payment reads existing outcomes and waits for a finalized his
     await watcher.tick();
     assert.equal(w.gate.quote(p.paymentId).status, "pending");
     assert.deepEqual(w.ledger.getMeta("paymentWatch"), before);
-    assert.deepEqual(lookups, [{ host: "live.test", waitUntil: "NONE" }, { host: "archive.test", waitUntil: "NONE" }]);
+    assert.equal(watcher.status().listening, false);
+    const peers = [{ host: "live.test", waitUntil: "NONE" }, { host: "archive.test", waitUntil: "NONE" }];
+    assert.deepEqual(lookups, code === "TX_NOT_FINAL" ? [...peers, ...peers] : peers);
     archiveReady = true;
     lookups.length = 0;
     const runs = mock.runs();

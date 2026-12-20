@@ -54,6 +54,41 @@ test("a failed receipt lookup or gate confirmation retries the same block, witho
   assert.equal(w.observed[0].hash, tx); watcher.stop();
 });
 
+test("only one transaction at the newest height gets an extra finality check", async t => {
+  for (const scenario of ["same block", "older block", "during recovery"]) {
+    const w = await world(), attempts = [];
+    const watcher = createNearWatcher({ ...w.opts, pollMs: 1, maxBlocksPerTick: 2,
+      observeTransfer: async hash => {
+        attempts.push(hash);
+        if (attempts.length !== 2) throw new NearError("TX_NOT_FINAL", "outcome pending");
+      },
+    });
+    t.after(() => watcher.stop());
+    await watcher.start();
+    const before = w.ledger.getMeta("paymentWatch");
+    w.quote();
+    const first = w.pay(), second = w.pay();
+    if (scenario === "same block") {
+      w.chain.txs.get(first).transaction_outcome.block_hash = w.chain.txs.get(second).transaction_outcome.block_hash;
+    }
+    const newest = scenario === "during recovery" ? w.pay() : second;
+    await watcher.tick();
+    assert.equal(watcher.status().error, "TX_NOT_FINAL");
+    if (scenario === "same block") {
+      assert.deepEqual(attempts, [first, first, second]);
+      assert.equal(watcher.status().height, before.height + 1);
+    } else if (scenario === "older block") {
+      assert.deepEqual(attempts, [first]);
+      assert.deepEqual(w.ledger.getMeta("paymentWatch"), before);
+    } else {
+      assert.deepEqual(attempts, [newest, newest, second]);
+      assert.equal(watcher.status().backfilling, true);
+      assert.equal(w.ledger.getMeta("paymentWatch").backfill.nextHash, w.chain.txs.get(second).transaction_outcome.block_hash);
+    }
+    assert.equal(w.ledger.getMeta("paymentWatch").coveredThroughMs, before.coveredThroughMs);
+  }
+});
+
 test("receipt discovery fails over before the watcher checkpoints the block", async t => {
   for (const scenario of ["wrong-block", "missing-receipt", "bad-lookup", "unavailable-lookup", "timeout"]) {
     const w = await world();
