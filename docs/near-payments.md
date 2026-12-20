@@ -198,8 +198,14 @@ Only one transaction in that block gets this retry. Older blocks and other
 errors follow the usual backoff. The watcher still verifies FINAL status, the
 transfer, and the matching quote before accepting payment. When no peer can
 complete the read, the cursor stays unchanged and the watcher retries with backoff.
-Restarts catch up, and an existing quote is backfilled when
-the watcher is first introduced. Re-reading a receipt cannot spend twice: the
+When recovering a large gap, the watcher saves the last fully checked block
+and the new finalized tip. It checks every intervening block that could
+contain a payment and verifies the join by height and hash. It checks the
+latest tip first if necessary, then shares the block budget between newer
+and older receipts. When the tip moves again, coverage can advance through
+the completed interval only after the original endpoint is verified. An
+initial scan or an older checkpoint without these endpoints still uses the
+full quote window. Re-reading a receipt cannot spend twice: the
 payment gate keeps the consumed transaction hashes. `GET /near/health` reports
 the watcher cursor and status without exposing workflow inputs.
 

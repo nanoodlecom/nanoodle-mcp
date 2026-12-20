@@ -19,6 +19,21 @@ function previousBlockHash(block) {
   return prev;
 }
 
+// Both endpoints come from finalized observations. A legacy recovery without
+// these endpoints still has to walk all the way to the original time cutoff.
+function validInterval(interval, state) {
+  if (interval === undefined) return true;
+  if (!interval || !Number.isSafeInteger(state.coveredThroughMs)) return false;
+  const { fromHeight, fromHash, toHeight, toHash, toMs } = interval;
+  return Number.isSafeInteger(fromHeight) && fromHeight >= 0
+    && Number.isSafeInteger(toHeight) && fromHeight < toHeight && toHeight <= state.height
+    && Number.isSafeInteger(toMs) && toMs >= state.coveredThroughMs
+    && typeof fromHash === "string" && fromHash.length > 0
+    && typeof toHash === "string" && toHash.length > 0 && fromHash !== toHash
+    && (state.height !== toHeight || state.hash === toHash)
+    && state.backfill.maxHeight >= fromHeight && state.backfill.maxHeight < toHeight;
+}
+
 export async function readNearPaymentReceipts(rpc, blockHash, accounts) {
   const result = await rpc.call("EXPERIMENTAL_changes", {
     changes_type: "account_changes", account_ids: accounts, block_id: blockHash,
@@ -50,6 +65,7 @@ export function createNearWatcher({
     || (state.coveredThroughMs === null && !savedBackfill)
     || (savedBackfill && (typeof savedBackfill.nextHash !== "string" || !savedBackfill.nextHash
       || !Number.isFinite(savedBackfill.cutoffMs)
+      || !validInterval(savedBackfill.interval, state)
       || (savedBackfill.maxHeight !== undefined && (!Number.isSafeInteger(savedBackfill.maxHeight)
         || savedBackfill.maxHeight < 0 || savedBackfill.maxHeight > state.height)))))) {
     throw new NearError("STATE_UNREADABLE", "The NEAR payment watcher cursor is malformed");
@@ -88,7 +104,9 @@ export function createNearWatcher({
     const headAt = assertFreshBlock(latest, { now: now(), maxHeadAgeMs, maxClockSkewMs });
     const height = Number(latest.header.height), hash = latest.header.hash;
     if (state && (height < state.height || (height === state.height && hash !== state.hash)
-      || (state.coveredThroughMs != null && headAt < state.coveredThroughMs))) {
+      || (state.coveredThroughMs != null && headAt < state.coveredThroughMs)
+      || (state.backfill?.interval && (headAt < state.backfill.interval.toMs
+        || (height === state.backfill.interval.toHeight && headAt !== state.backfill.interval.toMs))))) {
       throw new NearError("RPC_BAD_RESPONSE", "NEAR watcher RPC disagrees with its finalized cursor");
     }
     // Older cursors did not prove which quote windows were fully inspected.
@@ -97,8 +115,7 @@ export function createNearWatcher({
       save({ height, hash, coveredThroughMs: pending.length ? null : headAt, backfill: pending.length
         ? { nextHash: hash, maxHeight: height, cutoffMs: Math.min(...pending.map((q) => q.createdAt)) } : null });
     }
-    // Advance coverage only when the current finalized head and any older gap
-    // have both been inspected. Each checkpoint is persisted after inspection.
+    // Only attribute the current head's time to a fully inspected chain.
     const saveProgress = next => save(next.height === height && !next.backfill ? { ...next, coveredThroughMs: headAt } : next);
     let remaining = maxBlocksPerTick;
     // With no quotes there is nothing to buy. Top-ups are never interpreted as jobs.
@@ -107,9 +124,11 @@ export function createNearWatcher({
         save({ height, hash, backfill: null, coveredThroughMs: headAt });
       }
     } else {
-      // After a long outage, keep new payments live while recovering older
-      // quotes newest-first. Rewalking a range is safe: the gate durably
-      // consumes each payment hash before execution.
+      // Share the existing budget between the forward and historical scans.
+      // If the forward half cannot reach the tip, check it separately first.
+      const historyBudget = Math.max(1, Math.floor(maxBlocksPerTick / 2));
+      // Record the last complete block and this finalized tip. Even if newer
+      // blocks keep arriving, this interval has a fixed end on both sides.
       if (!state.backfill && height - state.height > maxBlocksPerTick) {
         const cutoffMs = Math.min(...pendingQuotes().map(q => q.createdAt));
         const nextHash = previousBlockHash(latest);
@@ -119,16 +138,15 @@ export function createNearWatcher({
           nextHash,
           maxHeight: height - 1,
           cutoffMs,
+          interval: { fromHeight: state.height, fromHash: state.hash, toHeight: height, toHash: hash, toMs: headAt },
         } });
-      } else if (state.backfill && height - state.height >= remaining && remaining > 1) {
+      } else if (state.backfill && height - state.height > remaining - historyBudget && remaining > 1) {
         // A second large advance must not replace the saved recovery cursor.
         // Check the latest block now, leaving its gap for the contiguous scan.
         await inspect(latest, { atHead: true });
         remaining--;
       }
-      // Head traffic cannot spend the last slot while older payments are
-      // still being recovered. Both paths keep the existing shared budget.
-      const reservedForBackfill = state.backfill ? 1 : 0;
+      const reservedForBackfill = state.backfill ? Math.max(1, Math.floor(remaining / 2)) : 0;
       let nextHeight = state.height + 1;
       while (nextHeight <= height && remaining > reservedForBackfill) {
         remaining--;
@@ -150,21 +168,35 @@ export function createNearWatcher({
       // Walk the existing historical gap newest-first.
       let budget = Math.max(0, remaining);
       while (state.backfill && budget-- > 0) {
-        const { nextHash, cutoffMs, maxHeight = state.height - Number(nextHash !== state.hash) } = state.backfill;
+        const { nextHash, cutoffMs, interval, maxHeight = state.height - Number(nextHash !== state.hash) } = state.backfill;
         const block = await rpc.block({ blockId: nextHash });
         const step = nearBlockIdentity(block);
         if (step.hash !== nextHash || step.height > maxHeight) throw new NearError("RPC_BAD_RESPONSE", "NEAR watcher backfill block mismatch");
         const blockAt = nearBlockTime(block);
-        if (blockAt < cutoffMs) {
-          // A first boot with pending quotes has no earlier coverage stamp.
-          // If the forward scan still trails the tip, retain only the proven
-          // lower bound until both scans finish.
-          saveProgress({ ...state, backfill: null, coveredThroughMs: state.coveredThroughMs ?? Math.min(blockAt, headAt) });
+        const joined = interval && step.height === interval.fromHeight && step.hash === interval.fromHash;
+        if (interval && (blockAt < state.coveredThroughMs || blockAt > interval.toMs
+          || (!joined && (step.height <= interval.fromHeight || step.hash === interval.fromHash)))) {
+          throw new NearError("RPC_BAD_RESPONSE", "NEAR watcher backfill does not join the verified chain");
+        }
+        if (joined || blockAt < cutoffMs) {
+          // Keep the conservative lower bound for a first boot or legacy scan.
+          let coveredThroughMs = state.coveredThroughMs ?? Math.min(blockAt, headAt);
+          if (interval && state.height !== height) {
+            // A later jump is still open. Recheck the original finalized tip
+            // by height and take credit only through that exact block.
+            const target = await rpc.block({ blockId: interval.toHeight });
+            const end = nearBlockIdentity(target), at = nearBlockTime(target);
+            if (end.height !== interval.toHeight || end.hash !== interval.toHash || at !== interval.toMs) {
+              throw new NearError("RPC_BAD_RESPONSE", "NEAR watcher recovery endpoint changed");
+            }
+            coveredThroughMs = at;
+          }
+          saveProgress({ ...state, backfill: null, coveredThroughMs });
           break;
         }
         const next = previousBlockHash(block);
         await inspect(block, { atHead: step.hash === hash });
-        save({ ...state, backfill: { nextHash: next, cutoffMs, maxHeight: step.height - 1 } });
+        save({ ...state, backfill: { ...state.backfill, nextHash: next, maxHeight: step.height - 1 } });
       }
     }
     lastScanAt = new Date(now()).toISOString();

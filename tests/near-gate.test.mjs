@@ -585,6 +585,48 @@ test("a restart beyond retention backfills on-time NEAR and USDC checkout deposi
   assert.equal(mock.runs(), runs);
 });
 
+test("a moving chain releases only fully covered quote amounts and recovers an on-time USDC deposit", async t => {
+  let clock = Date.now();
+  const now = () => clock, token = USDC_CONTRACTS.testnet;
+  const rate = createNearRates({ nearUsd: "3.64", now });
+  const w = await world({ now, rate, usdcToken: token, watchPaymentHistory: true });
+  const watcher = createNearWatcher({ rpc: w.rpc, ledger: w.ledger, merchantId: MERCHANT,
+    pendingQuotes: w.gate.pendingQuotes, observeTransfer: w.gate.observeTransfer,
+    tokenContracts: [token], maxBlocksPerTick: 3, now, schedule: () => null });
+  t.after(() => watcher.stop());
+  await watcher.start();
+  const quote = async asset => (await call(w, "idea-poster", { ...INPUTS, _pay_with: asset })).structuredContent.payment;
+  const advance = () => w.chain.transfer(PAYER, MERCHANT, 1n, { blockTimeMs: ++clock });
+  const held = p => w.gate.pendingQuotes().some(q => q.id === p.paymentId);
+  clock += 100;
+  const earlier = await quote("near"), deposit = await quote("usdc");
+  advance(); await watcher.tick();
+  clock++;
+  const tx = w.chain.ftTransfer(token, PAYER, MERCHANT, BigInt(deposit.amountAtomic));
+  advance(); advance();
+  clock = Date.parse(earlier.expiresAt) + RETAIN_NEAR_QUOTE_MS + 100;
+  advance(); advance();
+  const targetAt = clock, runs = mock.runs();
+  await watcher.tick();
+  assert.equal(held(earlier), true);
+  assert.equal(w.ledger.consumedBy(tx), null);
+  const later = await quote("near");
+  clock = Date.parse(later.expiresAt) + RETAIN_NEAR_QUOTE_MS + 100;
+  for (let tick = 0; tick < 3; tick++) {
+    assert.equal(held(earlier), true);
+    assert.equal(held(later), true);
+    for (let i = 0; i < 5; i++) advance();
+    await watcher.tick();
+  }
+  assert.equal(w.ledger.paymentWatchCoverage(), targetAt);
+  assert.equal(held(earlier), false);
+  assert.equal(held(later), true);
+  assert.equal(w.ledger.consumedBy(tx), deposit.paymentId);
+  assert.equal(w.gate.quote(deposit.paymentId).status, "paid");
+  assert.equal(w.events.filter(row => row.event === "paid").length, 1);
+  assert.equal(mock.runs(), runs);
+});
+
 test("payment and workflow streams keep following an expired quote while its original deposit is checked", { timeout: 10_000 }, async t => {
   let clock = Date.now() - 60 * 60_000;
   const w = await world({ now: () => clock, watchPaymentHistory: true });

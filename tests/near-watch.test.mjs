@@ -175,6 +175,142 @@ test("a long outage keeps new payments live while old payments backfill within o
   restarted.stop();
 });
 
+test("a restart scans the entire missing interval once and stops at the prior verified block", async t => {
+  const w = await world(), options = { ...w.opts, maxBlocksPerTick: 3 };
+  let watcher = createNearWatcher(options);
+  t.after(() => watcher.stop());
+  await watcher.start();
+  w.quote();
+  for (let i = 0; i < 16; i++) {
+    w.pay();
+    await watcher.tick();
+  }
+  const before = w.ledger.getMeta("paymentWatch");
+  w.observed.length = 0;
+  const gap = Array.from({ length: 8 }, () => w.pay());
+  await watcher.tick();
+  assert.equal(w.ledger.getMeta("paymentWatch").coveredThroughMs, before.coveredThroughMs);
+  await watcher.stop();
+  watcher = createNearWatcher(options);
+  await watcher.start();
+  await watcher.tick();
+  assert.equal(watcher.status().backfilling, false);
+  assert.deepEqual(w.observed.map(row => row.hash), gap.reverse());
+  assert.ok(w.ledger.getMeta("paymentWatch").coveredThroughMs > before.coveredThroughMs);
+});
+
+test("a moving head cannot bury a completed interval or claim coverage beyond it", async t => {
+  const w = await world(), options = { ...w.opts, maxBlocksPerTick: 3 };
+  let watcher = createNearWatcher(options);
+  t.after(() => watcher.stop());
+  await watcher.start();
+  w.quote();
+  const initial = w.pay();
+  await watcher.tick();
+  const before = w.ledger.getMeta("paymentWatch");
+  const interval = Array.from({ length: 5 }, () => w.pay());
+  const target = await w.rpc.block({ finality: "final" });
+  const targetAt = Number(BigInt(target.header.timestamp_nanosec) / 1_000_000n);
+  await watcher.tick();
+  const following = [];
+  for (let i = 0; i < 3; i++) {
+    assert.equal(w.ledger.getMeta("paymentWatch").coveredThroughMs, before.coveredThroughMs);
+    following.push(...Array.from({ length: 5 }, () => w.pay()));
+    if (i === 1) {
+      await watcher.stop();
+      watcher = createNearWatcher(options);
+      await watcher.start();
+    } else await watcher.tick();
+    assert.ok(w.observed.some(row => row.hash === following.at(-1)), "the live tip is checked every time");
+  }
+  assert.equal(w.ledger.getMeta("paymentWatch").coveredThroughMs, targetAt);
+  assert.equal(watcher.status().backfilling, false);
+  assert.ok(interval.every(tx => w.observed.some(row => row.hash === tx)));
+  for (let n = 0; n < 15 && (watcher.status().backfilling || w.ledger.getMeta("paymentWatch").coveredThroughMs === targetAt); n++) {
+    await watcher.tick();
+  }
+  assert.equal(watcher.status().backfilling, false);
+  assert.ok(w.ledger.getMeta("paymentWatch").coveredThroughMs > targetAt);
+  assert.deepEqual(new Set(w.observed.map(row => row.hash)), new Set([initial, ...interval, ...following]));
+  for (const tx of [initial, ...interval]) assert.equal(w.observed.filter(row => row.hash === tx).length, 1);
+});
+
+test("recovery checks both ends of its saved interval before advancing coverage", async t => {
+  for (const scenario of ["join", "target hash", "target time", "reversed heights", "missing target"]) {
+    const w = await world(), opts = { ...w.opts, maxBlocksPerTick: 3 };
+    let watcher = createNearWatcher(opts);
+    t.after(() => watcher.stop());
+    await watcher.start();
+    w.quote(); w.pay();
+    await watcher.tick();
+    const prior = w.ledger.getMeta("paymentWatch");
+    for (let i = 0; i < 4; i++) w.pay();
+    await watcher.tick();
+    for (let i = 0; i < 8; i++) w.pay();
+    await watcher.tick();
+    await watcher.stop();
+    const saved = w.ledger.getMeta("paymentWatch");
+    assert.equal(saved.backfill.nextHash, prior.hash);
+    const bounds = saved.backfill.interval;
+    if (scenario === "missing target" || scenario === "reversed heights") {
+      if (scenario === "missing target") delete bounds.toHash;
+      else bounds.toHeight = bounds.fromHeight;
+      w.ledger.setMeta("paymentWatch", saved);
+      assert.throws(() => createNearWatcher(opts), { code: "STATE_UNREADABLE" });
+      continue;
+    }
+    const rpc = { ...w.rpc, block: async ref => {
+      const block = await w.rpc.block(ref);
+      if (scenario === "join" && ref.blockId === prior.hash) block.header.height--;
+      if (ref.blockId === bounds.toHeight) {
+        if (scenario === "target hash") block.header.hash = prior.hash;
+        if (scenario === "target time") block.header.timestamp_nanosec = String(BigInt(bounds.toMs + 1) * 1_000_000n);
+      }
+      return block;
+    } };
+    watcher = createNearWatcher({ ...opts, rpc });
+    await watcher.start();
+    assert.equal(watcher.status().error, "RPC_BAD_RESPONSE", scenario);
+    const after = w.ledger.getMeta("paymentWatch");
+    assert.deepEqual(after.backfill, saved.backfill, scenario);
+    assert.equal(after.coveredThroughMs, prior.coveredThroughMs, scenario);
+    await watcher.stop();
+    watcher = createNearWatcher(opts);
+    await watcher.start();
+    assert.equal(watcher.status().listening, true);
+    assert.equal(w.ledger.getMeta("paymentWatch").coveredThroughMs, bounds.toMs);
+  }
+});
+
+test("a pre-upgrade gap checks every receipt down to the original cutoff under sustained load", async t => {
+  const w = await world(), opts = { ...w.opts, maxBlocksPerTick: 12 };
+  let watcher = createNearWatcher(opts);
+  t.after(() => watcher.stop());
+  await watcher.start();
+  w.quote();
+  const earlier = Array.from({ length: 6 }, () => w.pay());
+  await watcher.tick();
+  const gap = Array.from({ length: 18 }, () => w.pay());
+  await watcher.tick();
+  await watcher.stop();
+  const saved = w.ledger.getMeta("paymentWatch");
+  delete saved.backfill.interval;
+  w.ledger.setMeta("paymentWatch", saved);
+  w.observed.length = 0;
+  watcher = createNearWatcher(opts);
+  for (let tick = 0; tick < 3; tick++) {
+    const newest = Array.from({ length: 13 }, () => w.pay()).at(-1);
+    const before = w.observed.length;
+    if (!tick) await watcher.start();
+    else await watcher.tick();
+    assert.equal(w.observed[before].hash, newest);
+    assert.ok(w.observed.length - before <= 12);
+    assert.equal(w.ledger.getMeta("paymentWatch").coveredThroughMs, saved.coveredThroughMs);
+  }
+  assert.equal(watcher.status().backfilling, false);
+  for (const hash of [...earlier, ...gap.slice(0, 6)]) assert.ok(w.observed.some(row => row.hash === hash));
+});
+
 test("repeated finalized head jumps leave room for older NEAR payments across a restart", async t => {
   const w = await world(), budget = 3;
   let inspected = 0;
@@ -258,7 +394,10 @@ test("an invalid backfill predecessor cannot advance coverage, including after r
     await first.tick(); await first.stop();
     const previous = w.ledger.getMeta("paymentWatch");
     assert.equal(previous.backfill.maxHeight, previous.height - 1);
-    if (scenario === "legacy-cursor") delete previous.backfill.maxHeight;
+    if (scenario === "legacy-cursor") {
+      delete previous.backfill.interval;
+      delete previous.backfill.maxHeight;
+    }
     w.ledger.setMeta("paymentWatch", previous);
     let broken = scenario !== "legacy-cursor";
     const restarted = createNearWatcher({ ...options, rpc: { ...w.rpc, block: async ref => {
