@@ -885,6 +885,12 @@ test("extForMedia: mime wins; magic bytes rescue octet-stream media", async () =
   assert.equal(extForMedia(ftyp, "video/mp4"), "mp4");
   assert.equal(extForMedia(ftyp, "application/octet-stream"), "mp4"); // the live LTX video case
   assert.equal(extForMedia(ftyp, null), "mp4");
+  const glb = Buffer.from("676c5446020000000c000000", "hex");
+  assert.equal(extForMedia(glb, "model/gltf-binary"), "glb");
+  assert.equal(extForMedia(glb, "application/octet-stream"), "glb");
+  assert.equal(extForMedia(glb, null), "glb");
+  assert.equal(extForMedia(glb.subarray(0, 4), null), "bin");
+  assert.equal(extForMedia(Buffer.from('{"asset":{"version":"2.0"}}'), "model/gltf+json"), "bin");
   assert.equal(extForMedia(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), null), "png");
   assert.equal(extForMedia(new Uint8Array([0xff, 0xd8, 0xff]), ""), "jpg");
   assert.equal(extForMedia(new Uint8Array([1, 2, 3, 4]), null), "bin"); // truly unknown stays bin

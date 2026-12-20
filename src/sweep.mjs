@@ -1,7 +1,7 @@
 /**
  * Out-dir artifact sweeper — the privacy backstop for hosted servers.
  *
- * emitResult() writes every generated image/video/audio into the out dir and
+ * emitResult() writes generated images, video, audio and models into the out dir and
  * (in --serve mode) hands callers a /out/<file> URL to fetch it; nothing else
  * ever removes those files, so a paid public server accumulates every customer's
  * generations on disk forever. The product's promise is that the hosted server
@@ -29,7 +29,7 @@ import { join } from "node:path";
 export const MEDIA_EXTS = new Set([
   "png", "jpg", "gif", "webp",
   "mp3", "wav", "ogg", "aac", "flac", "m4a",
-  "mp4", "webm", "mov", "bin",
+  "mp4", "webm", "mov", "glb", "bin",
 ]);
 
 /** Lower-cased extension after the final dot, or "" for a dotless / dotfile name. */
@@ -45,6 +45,13 @@ function extOf(name) {
  * so there the sweep deletes only names of this shape (`generatedOnly`).
  */
 export const GENERATED_NAME = /-\d{10,}-\d+(?:-[0-9a-f]{12})?\.[a-z0-9]+$/i;
+
+/** Old generated media can have legacy names. GLB support is new, so never
+ * serve or expire unrelated models already present in an output folder. */
+export function isMediaArtifact(name) {
+  const ext = extOf(name);
+  return MEDIA_EXTS.has(ext) && (ext !== "glb" || GENERATED_NAME.test(name));
+}
 
 /**
  * Delete media artifacts in `dir` whose mtime is older than `ttlMs`. Returns the
@@ -69,7 +76,7 @@ export async function sweepOutDir({ dir, ttlMs, now = Date.now, log = () => {}, 
   for (const ent of entries) {
     // Only plain files, only known media extensions — bookkeeping (json/jsonl)
     // and in-flight *.tmp staging are excluded by both checks.
-    if (!ent.isFile() || !MEDIA_EXTS.has(extOf(ent.name))) continue;
+    if (!ent.isFile() || !isMediaArtifact(ent.name)) continue;
     if (generatedOnly && !GENERATED_NAME.test(ent.name)) continue;
     const path = join(dir, ent.name);
     try {

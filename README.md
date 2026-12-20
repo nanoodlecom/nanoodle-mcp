@@ -1560,6 +1560,10 @@ back automatically. On servers offering Nano for custom workflows, add
 `"_pay_with": "nano"` to both `price_noodle` and `run_noodle` to see the
 [Nano terms](docs/nano-custom-workflows.md). Review the live quote before paying.
 
+The 3D node returns the primary model as a `.glb` download. Keep the file
+locally if you want to use it after the hosted download expires. Meshy can
+generate other export formats, but this workflow returns a single model.
+
 Use `noodle_guide` with `node_type` set to `model3d` for supported settings.
 The server checks each option, fills in missing price selectors from the
 catalog, and verifies the full option set again before sending the request.

@@ -70,10 +70,11 @@ test("bookkeeping and .tmp staging survive regardless of age", async () => {
 test("every emitted media extension is swept when stale", async () => {
   const dir = await mkdtemp(join(tmpdir(), "sweep-exts-"));
   try {
-    for (const ext of MEDIA_EXTS) await writeAged(dir, `out-${ext}.${ext}`, 48 * HOUR);
+    for (const ext of MEDIA_EXTS) await writeAged(dir, `out-${ext}-1797544869812-3-a1b2c3d4e5f6.${ext}`, 48 * HOUR);
+    await writeAged(dir, "my-sculpture.glb", 48 * HOUR);
     const deleted = await sweepOutDir({ dir, ttlMs: 24 * HOUR });
     assert.equal(deleted, MEDIA_EXTS.size);
-    assert.deepEqual(await readdir(dir), []);
+    assert.deepEqual(await readdir(dir), ["my-sculpture.glb"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -135,6 +136,7 @@ test("generatedOnly (a local server's --out) deletes only the names this server 
     await writeAged(dir, "restyle-Edit-1797544704910-1.png", 48 * HOUR);
     await writeAged(dir, "copy-Image_input-1797544869812-12.png", 48 * HOUR);
     await writeAged(dir, "poster-image-1797544869812-3-a1b2c3d4e5f6.webp", 48 * HOUR);
+    await writeAged(dir, "run_noodle-model-1797544869812-5.glb", 48 * HOUR);
     // The user's own media in a folder they pointed --out at (~/Pictures).
     for (const name of ["holiday.png", "IMG_2041.jpg", "song.mp3", "clip-2024-05-01.mp4", "scan-1.png"]) {
       await writeAged(dir, name, 48 * HOUR);
@@ -142,7 +144,7 @@ test("generatedOnly (a local server's --out) deletes only the names this server 
     await writeAged(dir, "fresh-image-1797544869812-4.png", 1 * HOUR);
 
     const deleted = await sweepOutDir({ dir, ttlMs: 24 * HOUR, generatedOnly: true });
-    assert.equal(deleted, 3);
+    assert.equal(deleted, 4);
     assert.deepEqual((await readdir(dir)).sort(),
       ["IMG_2041.jpg", "clip-2024-05-01.mp4", "fresh-image-1797544869812-4.png", "holiday.png", "scan-1.png", "song.mp3"]);
   } finally {
