@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { serveHttp } from "../src/http.mjs";
 import { ARTICLES, GUIDES, HEADING, INTRO, PROFILE, orderedArticles, pageThumb } from "../src/receipts.mjs";
 
-async function withServer(charged, fn) {
-  const tools = [{ name: "poster", description: "poster workflow" }];
+async function withServer(charged, fn, custom = []) {
+  const tools = [{ name: "poster", description: "poster workflow" }, ...custom];
   const server = await serveHttp({
-    host: "127.0.0.1", port: 0, name: "receipts", version: "0",
-    publicBase: "https://mcp.nanoodle.com", log: () => {},
+    host: "127.0.0.1", port: 0, name: "nanoodle-mcp", version: "0",
+    publicBase: "https://nano.nanoodle.com", log: () => {},
     gate: charged ? {} : null,
     listTools: () => tools,
     callTool: async () => { throw new Error("no generation"); },
@@ -45,8 +45,8 @@ test("page thumbs stay on the media host", () => {
     else assert.match(article.thumb, /^https:\/\/(?!media\.nanoodle\.com\/)/);
   }
   const [newest] = orderedArticles();
-  assert.equal(newest.key, "tin-robot");
-  assert.equal(pageThumb(newest), "https://media.nanoodle.com/subnano/2026-10-21-song-to-music-video/poster.webp");
+  assert.equal(newest.key, "quad-beetle");
+  assert.equal(pageThumb(newest), "https://media.nanoodle.com/subnano/2026-12-20-concept-to-quad-3d/poster.webp");
 });
 
 test("landing receipts sit between the flow strip and the cost card", async () => {
@@ -66,7 +66,7 @@ test("landing receipts sit between the flow strip and the cost card", async () =
   const articles = orderedArticles();
   const hero = articles[0];
   assert.ok(block.includes(`href="${hero.url}"`));
-  assert.ok(block.includes("· newest · 2026-10-21"));
+  assert.ok(block.includes(`· featured · ${hero.date}`));
   for (const article of articles) {
     assert.ok(block.includes(article.title), article.key);
     assert.ok(block.includes(`href="${article.url}"`), article.key);
@@ -86,14 +86,37 @@ test("landing receipts sit between the flow strip and the cost card", async () =
   const img = [...block.matchAll(/<img\b[^>]*>/g)].map((match) => match[0]);
   assert.equal(img.length, 1);
   assert.match(img[0], /loading="lazy"/);
-  assert.match(img[0], /src="https:\/\/media\.nanoodle\.com\/subnano\/2026-10-21-song-to-music-video\/poster\.webp"/);
+  assert.ok(img[0].includes(`src="${pageThumb(hero)}"`));
   assert.doesNotMatch(block, /supabase\.co/);
+  assert.doesNotMatch(html, /data-choose|id="copy-estimate"|href="#estimate"/);
+});
+
+test("the free price request mirrors the featured graph and the available payment methods", async () => {
+  const tool = (name, rails = ["near", "usdc", "nano"]) => ({
+    name, inputSchema: { properties: { _pay_with: { enum: rails } } },
+  });
+  const read = async base => (await fetch(base + "/")).text();
+  const px = tool("price_noodle"), run = tool("run_noodle");
+  const html = await withServer(true, read, [px, run]);
+  assert.match(html, /href="#estimate"/);
+  assert.match(html, /id="copy-estimate"/);
+  assert.match(html, /Workflows \(1\)/);
+  assert.doesNotMatch(html, /data-choose/);
+  const request = html.match(/<p id="estimate-text">([^<]+)<\/p>/)[1];
+  assert.ok(request.includes("https://nanoodle.com/examples/field-notes/quad-beetle.json"));
+  assert.match(request, /as graph to price_noodle with &quot;_pay_with&quot;: &quot;nano&quot;/);
+  assert.match(request, /Stop before payment\./);
+  assert.doesNotMatch(request, /run_noodle/);
+  for (const limited of [[px], [run], [px, tool("run_noodle", ["near"])], [tool("price_noodle", ["near"]), run]]) {
+    assert.doesNotMatch(await withServer(true, read, limited), /id="copy-estimate"|href="#estimate"/);
+  }
 });
 
 test("free-mode landing still shows receipts and skips the payment story", async () => {
   const html = await withServer(false, async (base) => await (await fetch(`${base}/`)).text());
   assert.doesNotMatch(html, /What a call costs/);
   assert.doesNotMatch(html, /deposit/i);
+  assert.doesNotMatch(html, /data-choose|id="copy-estimate"/);
   const steps = html.indexOf('<div class="steps">');
   assert.match(html, /<b>Connect a client<\/b>/);
   const runs = html.indexOf(HEADING);

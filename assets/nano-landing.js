@@ -27,3 +27,28 @@ copy.addEventListener("click", async () => {
     help.textContent = "Copy unavailable. Select the text above and copy it manually.";
   }
 });
+
+const estimate = document.getElementById("copy-estimate");
+if (estimate) {
+  const request = document.getElementById("estimate-text");
+  const note = document.getElementById("estimate-help");
+  const hint = note.textContent;
+  let timer;
+  estimate.hidden = false;
+  estimate.addEventListener("click", async () => {
+    clearTimeout(timer);
+    try {
+      await navigator.clipboard.writeText(request.textContent);
+      estimate.textContent = "Copied";
+      note.textContent = "Paste the request into your connected agent to check the price.";
+      timer = setTimeout(() => {
+        estimate.textContent = "Copy request";
+        note.textContent = hint;
+      }, 3000);
+    } catch {
+      estimate.textContent = "Copy request";
+      note.textContent = "Copy unavailable. Select the request above and copy it manually.";
+      window.getSelection()?.selectAllChildren(request);
+    }
+  });
+}

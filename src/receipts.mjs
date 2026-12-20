@@ -17,6 +17,7 @@ const MEDIA_PREFIX = "https://media.nanoodle.com/";
 
 // Visual description of the hero still. The title sits beside the image.
 const ALT = {
+  "quad-beetle": "Teal clockwork beetle with brass legs and a glass lantern, seen from the side",
   "tin-robot": "Red tin robot with a heart emblem dancing on a rooftop among sunflowers at sunset",
 };
 
@@ -43,7 +44,24 @@ function ext(href, className, inner) {
   return `<a class="${className}" href="${esc(href)}" target="_blank" rel="noopener">${inner}</a>`;
 }
 
-export function receiptsHtml({ toolNames = null, compact = false } = {}) {
+// Never suggest a payment choice unless the endpoint can both price and
+// quote it. This is independent of the preset workflows shown in the grid.
+export function canEstimateFeatured(tools) {
+  return Boolean(orderedArticles()[0]?.graph) && ["price_noodle", "run_noodle"].every(name =>
+    tools.some(t => t.name === name && t.inputSchema?.properties?._pay_with?.enum?.includes("nano")));
+}
+
+function estimateHtml(graph) {
+  const request = `Read ${graph} and pass the JSON as graph to price_noodle with "_pay_with": "nano". Show the model cost, service fee and maximum charge. Stop before payment.`;
+  return `<section id="estimate" aria-labelledby="estimate-heading">` +
+    `<div class="estimate-top"><h3 id="estimate-heading">Check the price for free</h3>` +
+    `<button hidden type="button" id="copy-estimate" aria-describedby="estimate-help">Copy request</button></div>` +
+    `<p id="estimate-text">${esc(request)}</p>` +
+    `<p class="muted" id="estimate-help" role="status">Paste this into your connected agent. The estimate runs no models and costs nothing.</p>` +
+    `</section>`;
+}
+
+export function receiptsHtml({ toolNames = null, compact = false, nanoEstimate = false } = {}) {
   const articles = orderedArticles().filter(a => !toolNames || toolNames.includes(a.ability));
   if (!articles.length) return "";
   if (compact) {
@@ -75,11 +93,12 @@ export function receiptsHtml({ toolNames = null, compact = false } = {}) {
     ext(hero.url, "hero", shot +
       `<span class="copy">` +
         `<span class="meta"><span class="chip">${esc(hero.ability)}</span>` +
-        `<span class="muted">· newest · ${esc(hero.date)}</span></span>` +
+        `<span class="muted">· featured · ${esc(hero.date)}</span></span>` +
         `<h3>${esc(hero.title)}</h3>` +
         `<p>${esc(hero.blurb)}</p>` +
         `<span class="cta">Open in Subnano →</span>` +
       `</span>`) +
+    (nanoEstimate && hero.graph ? estimateHtml(hero.graph) : "") +
     `<div class="cols">` +
       `<div class="notes"><h3>More field notes <span class="muted">· Subnano</span></h3>${notes}</div>` +
       `<div class="guides"><h3>Guides <span class="muted">· nanoodle.com</span></h3>${guides}</div>` +
@@ -120,7 +139,13 @@ export const RECEIPTS_CSS = `
   .hero{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,.92fr);background:var(--card);border:1px solid var(--accent);border-radius:16px;overflow:hidden;box-shadow:0 0 28px rgba(124,140,255,.18)}
   .hero:hover .cta{filter:brightness(1.08)}
   .shot{position:relative;display:block;min-height:220px;background:#0b0d12}
-  .shot img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+  .shot img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+  #estimate{margin-top:1rem;padding:1.15rem 1.2rem;background:var(--card);border:1px solid var(--edge);border-radius:16px;scroll-margin-top:1rem}
+  .estimate-top{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:.6rem}
+  .estimate-top h3{margin:0;font-size:1.1rem}
+  #copy-estimate{min-height:44px;background:var(--accent);color:var(--nano-color-on-accent);font-weight:700}
+  #estimate-text{margin:.65rem 0;padding:.8rem 1rem;border-radius:.55rem;background:var(--card2);overflow-wrap:anywhere;user-select:all;font:.9rem/1.6 ui-monospace,monospace}
+  #estimate-help{margin:0;font-size:.92rem}
   .copy{padding:1.15rem 1.2rem 1.25rem;display:flex;flex-direction:column;align-items:flex-start;gap:.5rem;min-width:0}
   .meta{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;font-size:.84rem}
   .hero h3{margin:0;font-size:clamp(1.15rem,2vw,1.38rem);line-height:1.28;letter-spacing:-.02em;text-wrap:balance}
