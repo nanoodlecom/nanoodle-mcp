@@ -4,7 +4,21 @@
 // the USD figures come from here, so the same graph is priced the same in USD
 // whichever rail is asked.
 import { TERMS, capNanoOf, usdOfNano } from "./terms.mjs";
+import { knownUsd, parseUsdNano } from "../usd.mjs";
 import { ESTIMATE_PHRASE, failureWords, onFailureTerms } from "./words.mjs";
+
+/** Display only. Derive the checkout breakdown from the stored quote, never
+ * today's catalog or sale mode. No graph fields, inputs or wallet data. */
+export function checkoutPrice(record) {
+  if (!record || knownUsd(record.estimatedCostUsd) == null || knownUsd(record.depositUsd) == null) return null;
+  const { terms = TERMS.LEGACY } = record;
+  if (terms !== TERMS.LEGACY && terms !== TERMS.EXACT) return null;
+  const models = parseUsdNano(record.estimatedCostUsd), deposit = parseUsdNano(record.depositUsd);
+  const total = capNanoOf(models);
+  if (total > deposit || !deposit) return null;
+  return { exact: terms === TERMS.EXACT, models: usdOfNano(models), fee: usdOfNano(total - models),
+    total: usdOfNano(total), cap: usdOfNano(deposit), change: usdOfNano(deposit - total) };
+}
 
 /** What an exact-1 sale says about why its deposit is what it is (structured `pricing.deposit.why`). */
 export const EXACT_DEPOSIT_WHY = "the most you can be charged: the most these models can cost, plus 20%";

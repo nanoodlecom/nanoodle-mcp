@@ -930,7 +930,7 @@ async function main() {
           rateMaxAgeMin: nearRateMaxAgeMin, quotesPerClient: nearQuotesPerClient,
           modelPayment: apiKey ? "api_key" : backupKey ? "wallet_with_key_backup" : wallet ? "wallet" : null,
           nanoOps: wallet?.ops,
-          fundingSources, maintenance,
+          fundingSources, maintenance, nanoSellsCustom,
           requireExistingState: requiredState?.requireExisting === true, probeInvoiceRate, marketRates, saleTerms,
           assertWriter: () => writerLocks.assertHeld(),
           maxDepositUsd: nearMaxDeposit, outDir: resolvedOut, publicBase: nearPublicUrl?.replace(/\/+$/, "") || publicBase, dual: chargeUsd != null,
@@ -1016,7 +1016,7 @@ async function main() {
         "The amount paid is a DEPOSIT: the real price is the run's actual metered model cost + 20% (the markup goes to the " +
         "workflow's author when its graph names a payout address, and to the operator when it does not), and the difference " +
         "is sent back to the paying wallet as change after the run. " +
-        "Quotes expire after 15 minutes. If a run fails after payment, the whole payment is refunded automatically." +
+        "Quotes expire after 15 minutes. If a saved workflow fails after payment, the whole payment is refunded automatically." +
         // Custom graphs (NANOODLE_CUSTOM_RAILS=nano) are sold on exact-1 terms: their own failure terms.
         (nanoSellsCustom
           ? " Custom workflows are sold here too: run_noodle runs a graph you compose (design it with noodle_guide, price it free with " +
@@ -1280,7 +1280,7 @@ async function startNearMode({
   registry, merchant, network, rpcFlag, keyFile, envText, envFile, usdText, usdFlag, spreadText, spreadFlag, xnoUsdText,
   quoteTtlMin, paidRunMin = null, refreshS, modelPayment, nanoOps, fundingSources, maxDepositUsd, outDir, publicBase, dual, probeInvoiceRate, marketRates,
   rateMaxAgeMin = 30, quotesPerClient = 20,
-  requireExistingState = false, maintenance = null, saleTerms = "deposit-1",
+  requireExistingState = false, maintenance = null, saleTerms = "deposit-1", nanoSellsCustom = false,
   assertWriter = () => {},
 }) {
   // With both rails on one server a NEAR problem must never stop the Nano rail:
@@ -1475,7 +1475,11 @@ async function startNearMode({
       `The watcher detects it automatically and change/refunds return in USDC. Never replace USDC token units with yoctoNEAR. ` : "") + ratesLine;
   const paymentNote =
     (dual
-      ? `Calls can also be paid in native NEAR on ${network}: add "_pay_with": "near" to a saved tool's arguments (run_noodle is NEAR-paid). A call without payment returns a quote with an exact deposit; `
+      ? `Calls can also be paid in native NEAR on ${network}. Add "_pay_with": "near" to an eligible saved tool. ` +
+        (nanoSellsCustom
+          ? 'Custom workflows default to NEAR. For Nano, include "_pay_with": "nano" in both price_noodle and run_noodle. Failed Nano custom runs charge only billable steps with no fee. '
+          : "Custom workflows use NEAR. ") +
+        "A NEAR call without payment returns a quote with an exact deposit. To pay directly, "
       : `Every call is paid in native NEAR on ${network}. A call without payment returns a quote with an exact deposit; `) +
     `send one transfer of that amount to ${merchant} and call again with the transaction hash. You are charged the ` +
     "actual model cost plus a 20% service fee, and the rest of the deposit is refunded automatically. price_noodle " +

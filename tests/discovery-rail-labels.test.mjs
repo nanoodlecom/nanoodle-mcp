@@ -24,6 +24,16 @@ test("dual Nano + NEAR with USDC keeps its schema-derived label", () => {
   const tools = [tool("run_noodle", ["near", "usdc"]), tool("price_noodle"), tool("noodle_guide")];
   const text = endpointDiscovery({ name: "n", tools, publicBase: "http://127.0.0.1:1", charged: true, near: true, usdc: true });
   assert.match(lineFor(text, "run_noodle"), /quotes: NEAR, USDC on NEAR\.$/);
+  assert.doesNotMatch(text, /For Nano \(XNO\), include/);
+});
+
+test("custom Nano discovery distinguishes the default asset and partial-run terms", () => {
+  const tools = [tool("run_noodle", ["near", "usdc", "nano"]), tool("price_noodle"), tool("noodle_guide")];
+  const text = endpointDiscovery({ name: "n", tools, publicBase: "https://nano.nanoodle.com", charged: true, near: true, usdc: true });
+  assert.match(text, /Custom workflows default to NEAR.*"_pay_with": "nano".*price_noodle.*run_noodle/);
+  assert.match(text, /payment tag comes back.*billable steps/);
+  assert.match(lineFor(text, "run_noodle"), /quotes: NEAR, USDC on NEAR, Nano \(XNO\)\.$/);
+  assert.doesNotMatch(text, /failed workflows refund the deposit/);
 });
 
 test("dual Nano + NanoUSD: run_noodle is quoted in NanoUSD", () => {

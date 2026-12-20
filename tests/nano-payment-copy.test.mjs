@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { createRailRouter } from "../src/rail-router.mjs";
 import { createChargeGate } from "../src/gate.mjs";
 import { serveHttp } from "../src/http.mjs";
+import { checkoutPrice } from "../src/sale/price.mjs";
 import { qrDecode, svgToMatrix } from "./qr-decode.mjs";
 
 const address = "nano_1qs6dkbx5336j7szmhab3i6et8qcuybx84o1er73kp88k43ct7jg3pekjaet";
@@ -72,6 +73,31 @@ test("valid Nano and NEAR USDC calls keep their existing routing and advertised 
   const schema = r.value.listTools()[0].inputSchema.properties._pay_with;
   assert.match(schema.description, /Circle-issued USDC on NEAR/);
   assert.deepEqual(schema.enum, ["nano", "near", "usdc"]);
+});
+
+test("checkout shows model cost, fee and change using the terms stored with the quote", async t => {
+  const quote = { tool: "run_noodle", status: "pending", expiresAt: new Date(Date.now() + 60000).toISOString() };
+  const amountRaw = "1944000010000000000000000000000";
+  const uri = `nano:${address}?amount=${amountRaw}`;
+  const server = await serveHttp({ host: "127.0.0.1", port: 0, name: "copy-fixture", version: "0",
+    publicBase: "http://fixture.invalid", gate: { quote: (id, opts) => ({ ...quote, id, amountRaw, uri, address,
+      amountXno: "1.94400001", usd: 0.972000005,
+      checkout: opts?.checkout && checkoutPrice({ terms: "exact-1", estimatedCostUsd: "0.81", depositUsd: "0.972" }) }) },
+    nearGate: { quote: (id, opts) => ({ ...quote, id, network: "testnet", amountNear: "0.5",
+      checkout: opts?.checkout && checkoutPrice({ estimatedCostUsd: "0.81", depositUsd: "1.22" }) }) },
+    listTools: () => [], callTool: async () => { throw Error("no execution"); }, log: () => {},
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}/pay/`;
+  const nano = await (await fetch(base + originalId)).text();
+  assert.equal(qrDecode(svgToMatrix(nano.match(/<svg[\s\S]*?<\/svg>/)[0])), uri);
+  assert.match(nano, /Maximum charge \$0\.972/);
+  assert.match(nano, /billable steps, with no fee/);
+  const near = await (await fetch(base + "nq_synthetic")).text();
+  assert.match(near, /Estimated charge \$0\.972/);
+  assert.match(near, /deposit caps the charge at \$1\.22.*\$0\.248 back/);
+  for (const html of [nano, near]) assert.match(html, /Models \$0\.81 \+ 20% service fee \(\$0\.162\)/);
+  assert.equal(checkoutPrice({}), null);
 });
 
 test("Nano QR, waiting, expiry, paid, refund and polling copy stay on Nano while USDC names its own asset", async t => {

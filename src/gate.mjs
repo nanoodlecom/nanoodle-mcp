@@ -57,7 +57,7 @@ import { TERMS, exactQuoteMoney, usdOfNano, linesOfItems, saleEstimate, exactRef
 import { compactNodes } from "./sale/meter.mjs";
 import { exactQuoteLines, rateLockedWords, onFailureTerms, overrunWords, RUN_FAILED, INTERRUPTED, PARTIAL_PENDING,
   partialStepsWords, partialStepsOf, partialStepView, partialOverrunWords, everythingSentWords } from "./sale/words.mjs";
-import { exactPriceFigures, quotedSteps } from "./sale/price.mjs";
+import { checkoutPrice, exactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import { nearQuoteScopes, MAX_OPEN_NEAR_QUOTES, MAX_OPEN_NEAR_QUOTES_PER_CLIENT, MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT,
   NEAR_QUOTES_BUSY_SHARE, NEAR_QUOTES_ROOM_CLIENTS, NEAR_QUOTE_REQUESTS_BUSY } from "./near/quote-capacity.mjs";
 
@@ -2192,13 +2192,14 @@ export function createChargeGate({
     resume: recordRestoredState,
 
     /** Quote/pay state for the HTTP pay page + status/watch endpoints. */
-    quote(id) {
+    quote(id, { checkout = false } = {}) {
       prune();
       const q = quotes.get(String(id));
       if (!q || q.unpublished) return null;
       const status = statusOf(q);
       const out = {
         id: q.id, tool: q.tool, status, usd: amountUsdOf(q),
+        ...(checkout && q.sale && { checkout: checkoutPrice(q.sale) }),
         amountRaw: q.amountRaw, amountXno: rawToXno(q.amountRaw),
         address, uri: nanoUri(q), expiresAt: new Date(q.expiresAt).toISOString(),
         ...(q.depositPending && q.status === "paid" && { checkingPayment: true }),

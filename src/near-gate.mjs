@@ -70,7 +70,7 @@ import {
   TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals,
 } from "./sale/terms.mjs";
 import { compactNodes, BASIS } from "./sale/meter.mjs";
-import { exactPricingFields, exactPriceFigures as sharedExactPriceFigures, quotedSteps } from "./sale/price.mjs";
+import { checkoutPrice, exactPricingFields, exactPriceFigures as sharedExactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import {
   exactQuoteLines, rateLockedWords, overrunWords, partialStepsWords, partialStepsOf, partialStepView, serverStatusOf, stepLabel, PARTIAL_KEPT, PARTIAL_PENDING,
   onFailureTerms, partialOverrunWords, PARTIAL_PENDING_SINKS,
@@ -1485,7 +1485,7 @@ export function createNearGate({
   }
 
   /** Public payment state contains no workflow inputs or result text. */
-  function paymentView(id) {
+  function paymentView(id, { checkout = false } = {}) {
     ledger.assertDurable();
     const q = ledger.getQuote(id);
     if (!q || q.stray) return null;
@@ -1505,6 +1505,7 @@ export function createNearGate({
       paymentId: q.id, tool: q.resumeTool || q.tool, network, payTo: merchantId,
       ...(assetOf(q) === "usdc" ? amountFields(q, q.amountYocto) : { amountYocto: q.amountYocto, amountNear: formatYoctoAsNear(BigInt(q.amountYocto)) }),
       depositUsd: q.depositUsd, expiresAt: new Date(q.expiresAt).toISOString(), status,
+      ...(checkout && { checkout: checkoutPrice(q) }),
       ...(status === "paid" && { runBy: new Date(runDeadline(q)).toISOString() }),
       done: status !== "pending" && !checkingPayment,
       ...(checkingPayment && { checkingPayment: true }),

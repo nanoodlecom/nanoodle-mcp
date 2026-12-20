@@ -19,7 +19,7 @@ function paymentLabel(tool, { charged, near, usdc, nanusd }) {
   if (tool.name === GUIDE || tool.name === PRICE) return "free; no model execution or quote";
   const rails = tool.inputSchema?.properties?._pay_with?.enum;
   if (rails?.length) return "quotes: " + rails.map(r => ASSETS[r] || r).join(", ");
-  // run_noodle is sold only by the composition rail, never for Nano, even on a dual server.
+  // Without a selector, the composition rail supplies the custom quote on dual servers.
   if (tool.name === RUN && near) return usdc ? "quotes: NEAR, USDC on NEAR" : "quotes: NEAR";
   if (tool.name === RUN && nanusd) return "quotes: NanoUSD (NANUSD)";
   if (charged) return "quotes: Nano (XNO)";
@@ -33,11 +33,13 @@ export function endpointDiscovery({
   usdc = false, nanusd = false, network = "mainnet", creatorHosting = false, template = null,
 }) {
   const names = new Set(tools.map(tool => tool.name));
+  const customRails = tools.find(t => t.name === RUN)?.inputSchema?.properties?._pay_with?.enum;
+  const customNano = charged && names.has(RUN) && ((!near && !nanusd) || customRails?.includes("nano"));
   const infoByName = new Map(toolInfo.map(info => [info.name, info]));
   const official = OFFICIAL_HOSTS.has(new URL(publicBase).hostname);
   const endpoint = publicBase + "/mcp";
   const runMode = charged
-    ? "Nano (XNO) is the default." + (near ? " Eligible tools also support NEAR" + (usdc ? " and Circle-issued USDC on NEAR." : ".") : "")
+    ? "Nano (XNO) is the default for saved tools." + (near ? " Eligible tools also support NEAR" + (usdc ? " and Circle-issued USDC on NEAR." : ".") : "")
     : near
     ? "This endpoint takes " + (usdc ? "NEAR or Circle-issued USDC" : "native NEAR") + " on NEAR " + network + ", not Nano (XNO)."
     : nanusd
@@ -64,6 +66,10 @@ export function endpointDiscovery({
     lines.push(
       "- [Custom graph rules](" + SOURCE + "#what-a-paid-server-will-run): call free " + code(GUIDE) + " for supported node, port and model metadata (optional node_type, kind, search and limit filters; format_only skips model lookup); call free " + code(PRICE) + " with your graph and inputs to validate and estimate; then use " + code(RUN) + " to request a run. Hosted paid composition accepts a priced subset, not arbitrary endpoints, caller media, or local files.",
     );
+    if (customNano && (near || nanusd)) {
+      lines.push("- Custom workflows default to " + (near ? "NEAR" : "NanoUSD") + ". For Nano (XNO), include " +
+        code('"_pay_with": "nano"') + " in both " + code(PRICE) + " and " + code(RUN) + ". Keep the full share link including its fragment.");
+    }
   }
   if (template && names.has(RUN)) {
     lines.push("- [3D graph template](" + publicBase + "/examples/" + encodeURIComponent(template) + ".json): submit this graph to " + code(PRICE) + " and " + code(RUN) + "; it is not a separately callable tool on this endpoint.");
@@ -82,7 +88,8 @@ export function endpointDiscovery({
   lines.push("", "## Costs and data");
   if (charged || near || nanusd) {
     lines.push("- Paid tools do not require a Nanoodle login or a NanoGPT API key from the caller. A quote is not permission to spend. Use an authorized wallet or show the checkout link for approval. After confirmed payment, resume the same tool and arguments with the original " + code("_payment_id") + "; do not pay a replacement quote to retry. Keep status/watch URLs and payment IDs private.");
-    lines.push("- The deposit caps the charge. Successful calls settle at metered model cost plus a 20% markup up to that cap. Unused funds are returned to the payer; failed workflows refund the deposit. A graph can assign the available markup to its author, capped by what the deposit has left after cost; otherwise the operator keeps the markup.");
+    lines.push("- The quote caps the charge. Successful calls settle at metered model cost plus a 20% markup up to that cap. Unused funds return to the payer. A graph can assign the available markup to its author, capped by what the deposit has left after cost. The graph does this by naming a payout address, and otherwise the operator keeps the markup. Review the failure terms on the quote.");
+    if (customNano) lines.push("- For a custom workflow paid in Nano, send the exact quoted amount. The payment tag comes back. If a run fails, only billable steps cost anything and there is no service fee. If nothing was billed, everything comes back.");
     if (charged) lines.push("- [Nano payment guide](" + SOURCE + "#charging-per-call---charge-usd): Nano quotes, monitoring and resuming an existing result.");
     if (near) lines.push("- [NEAR payment guide](" + SOURCE + "/blob/main/docs/near-payments.md): asset-specific transfers, receipts, same-asset refunds and recovery.");
     if (nanusd) lines.push("- [NanoUSD payment guide](" + SOURCE + "/blob/main/docs/nanusd-payments.md): asset transfers, receipts, same-asset refunds and recovery.");

@@ -614,6 +614,16 @@ function landingHtml({ name, version, listTools, publicBase, charged, canonicalU
   `, NANO_LANDING_STYLES, ogHead);
 }
 
+function checkoutBreakdown(p) {
+  if (!p) return "";
+  const total = p.exact ? "Maximum charge" : "Estimated charge";
+  const change = p.exact
+    ? "The small extra amount identifies your payment and comes back automatically. If the run fails, you pay only for billable steps, with no fee."
+    : `The deposit caps the charge at $${esc(p.cap)}. Expect about $${esc(p.change)} back automatically. If the run fails, the full deposit comes back.`;
+  return `<p><strong>${total} $${esc(p.total)}</strong><br>Models $${esc(p.models)} + 20% service fee ($${esc(p.fee)})</p>
+    <p class="muted">${change}</p>`;
+}
+
 function nearPayPageHtml(q) {
   const asset = q.asset === "USDC" ? "USDC" : "NEAR";
   const amount = q.amount ?? q.amountNear;
@@ -625,8 +635,8 @@ function nearPayPageHtml(q) {
       <h1 id="near-title">${title}</h1><p class="muted">${esc(q.tool)} · ${esc(q.network)}</p>
       <p id="near-status" role="status" aria-live="polite">${q.checkingPayment ? esc(q.next) : "Checking payment…"}</p>
       <details class="card" id="near-deposit"${canPay ? " open" : ""}>
-        <summary>Maximum deposit <strong>${esc(amount)} ${asset}</strong></summary>
-        <p>You pay the model cost + 20%. Unused ${asset} returns to the wallet that pays. A failed run refunds the whole deposit.</p>
+        <summary>${q.checkout?.exact ? "Send exactly" : "Maximum deposit"} <strong>${esc(amount)} ${asset}</strong></summary>
+        ${checkoutBreakdown(q.checkout) || `<p>You pay the model cost + 20%. Unused ${asset} returns to the wallet that pays. Check the quote for failure terms.</p>`}
         <p class="muted">Send on <strong>${esc(q.network)}</strong> to:</p><code>${esc(q.payTo)}</code>
         ${asset === "USDC" ? `<p class="muted">Circle-issued USDC · six decimals. Use the NEAR network. Network gas is paid separately.</p>` : ""}
         <p><button id="near-pay" type="button"${canPay ? "" : " hidden disabled"}>Connect wallet &amp; pay</button></p>
@@ -656,6 +666,7 @@ function payPageHtml(q) {
       <div id="pay-instructions"${canPay ? "" : " hidden"}>
       <h1>Pay ${esc(q.amountXno)} XNO <span class="muted">(≈$${esc(q.usd.toFixed(q.usd < 0.01 ? 4 : 2))})</span></h1>
       <p class="muted">for one run of <code>${esc(q.tool)}</code> — scan with any Nano wallet</p>
+      ${checkoutBreakdown(q.checkout)}
       <a class="qr" href="${esc(q.uri)}" aria-label="Open this quote in your Nano wallet">${qrSvg(q.uri)}</a>
       <div class="pay-copy">
         <button type="button" id="copy-address" hidden>Copy address</button>
@@ -1231,7 +1242,7 @@ export async function serveHttp({
       const payMatch = url.pathname.match(/^\/pay\/([^/]+)$/);
       if (payMatch && (gate || nearGate)) {
         const id = decodeURIComponent(payMatch[1]);
-        const q = id.startsWith("nq_") ? nearGate?.quote(id) : gate?.quote(id);
+        const q = id.startsWith("nq_") ? nearGate?.quote(id, { checkout: true }) : gate?.quote(id, { checkout: true });
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("Referrer-Policy", "no-referrer");
         res.setHeader("X-Robots-Tag", "noindex, nofollow");

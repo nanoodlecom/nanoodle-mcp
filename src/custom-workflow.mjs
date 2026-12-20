@@ -50,6 +50,7 @@ import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { knownUsd } from "./usd.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
+import { T3, bindT3, t3Basis, t3Fields, t3Matches, t3Price, t3Problem } from "./meshy-t3.mjs";
 
 export const SERVICE_FEE_RATE = 0.2;
 export const DEFAULT_LIMITS = Object.freeze({
@@ -439,7 +440,7 @@ const MEDIA_WIRE_PORTS = {
 };
 const mediaPortKind = (type, port) => ((MEDIA_WIRE_PORTS[type] || []).find(([re]) => re.test(port)) || [])[1] || null;
 const UNSAFE_VALUE_RE = /^\s*(https?|data|file|blob):/i;
-/** Free-form provider knobs merged into the request body unpriced (video/3D modelOpts, audio extraJson). */
+/** Opaque unless a model has its own validator, price and send-time guard. */
 const OPAQUE_FIELDS = ["modelOpts", "extraJson"];
 const isEmptyOpaque = (v) => v == null || (typeof v === "string" && !v.trim())
   || (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0);
@@ -878,6 +879,12 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     const f = n.fields || {};
     for (const k of OPAQUE_FIELDS) {
       if (!isEmptyOpaque(f[k])) {
+        if (k === "modelOpts" && n.type === "model3d" && typeof f.model === "string" && f.model.trim() === T3) {
+          const problem = t3Problem(f[k], wiredInto(g, n.id, /^image$/));
+          if (problem) refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+            message: `${label(n)}: fields.modelOpts — ${problem}` });
+          continue;
+        }
         refusals.push({
           code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
           message: `${label(n)}: fields.${k} is sent to the provider as-is and can change the model or the length billed, so a paid server does not accept it; remove it`,
@@ -1212,6 +1219,9 @@ export function bindPaidGraph(workflowGraph, catalogs) {
     const kind = KIND_OF(n);
     const model = modelIdOf(f.model);
     const entry = catalogEntry(catalogs, kind, model);
+    if (n.type === "model3d" && model === T3 && entry && (isEmptyOpaque(f.modelOpts) || isPlainObject(f.modelOpts))) {
+      f.modelOpts = bindT3(isEmptyOpaque(f.modelOpts) ? {} : f.modelOpts, entry);
+    }
     const note = entry && entry.pricing && typeof entry.pricing.note === "string" ? entry.pricing.note : "";
     if (LIVE_QUOTE_RE.test(note)) {
       refusals.push({
@@ -1442,7 +1452,7 @@ export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {})
 // from catalog terms this server knows, at the tier the request will carry.
 // A term it does not know refuses the model as unpriced (deny by default).
 // Terms it ignores are listed with the reason a paid graph cannot reach them:
-// they need fields.modelOpts or extraJson (refused), or media the node cannot send.
+// they need unapproved modelOpts, extraJson, or media the node cannot send.
 
 /**
  * Thrown inside a pricer: the node is refused as unpriced, for this reason. `fix` names a
@@ -1880,7 +1890,7 @@ function audioPrice(n, entry) {
   return { usd, request, ...(perChar ? { basis: `up to ${chars} characters at catalog price` } : {}) };
 }
 
-/** 3D terms; the PBR, rigging and companion terms are informational or chosen only through fields.modelOpts (refused). */
+/** Generic 3D terms for models on which the caller cannot set provider options. */
 const MODEL3D_TERMS = new Set(["currency", "unit", "per_run", "per_run_by_variant", "default_variant", "per_generation", "per_request",
   "requests_per_generation", "pbr_included", "pbr_surcharge_usd", "animations_included_with_rig", "rigging_failure", "unsupported_clips",
   "companion_artifacts_included", "per_started_input_megapixel", "minimum_megapixels", "pixels_per_megapixel", "per_run_is_minimum",
@@ -1898,6 +1908,16 @@ const MODEL3D_REQUEST = Object.freeze({ endpoint: "video", measure: null, limit:
  */
 function model3dPrice(n, entry, g, estimate) {
   const p = entry.pricing || {};
+  if (entry.id === T3) {
+    // No arbitrary surcharges and no fallback to the default or highest row.
+    assertKnownTerms(p, k => ["currency", "per_run", "per_run_by_variant", "default_variant"].includes(k));
+    const opts = n.fields.modelOpts;
+    const problem = t3Problem(opts, wiredInto(g, n.id, /^image$/));
+    if (problem) throw new Unpriced("these Meshy T3 settings cannot be quoted", problem);
+    if (!estimate.exact || estimate.items[0]?.basis !== "catalog" || t3Price(p, opts) !== estimate.usd)
+      throw new Unpriced("the catalog has no verified USD price for these Meshy T3 settings");
+    return { usd: estimate.usd, basis: t3Basis(opts), request: { ...MODEL3D_REQUEST, t3Options: opts } };
+  }
   assertKnownTerms(p, (k) => MODEL3D_TERMS.has(k));
   const by = p.per_run_by_variant && typeof p.per_run_by_variant === "object" ? p.per_run_by_variant : {};
   if (p.per_run_is_minimum === true || p.per_started_input_megapixel != null) {
@@ -2139,14 +2159,16 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
   const open = limits.map((l) => ({ ...l }));
   const awaitingReplay = new Map(); // request body → limits held by its 402 answers, in order
   const take = (endpoint, model, body) => {
-    let best = null, over = null;
+    let best = null, over = null, t3Mismatch = false;
     for (const l of open) {
       if (l.endpoint !== endpoint || l.model !== model) continue;
+      if (l.t3Options && !t3Matches(body, l.t3Options)) { t3Mismatch = true; continue; }
       const size = requestSize(l.measure, body), limit = l.measure ? l.limit : 0;
       if (size <= limit) { if (!best || limit < best.limit) best = l; }
       else if (!over || limit > over.limit) over = { ...l, size };
     }
     if (best) { open.splice(open.indexOf(best), 1); return best; }
+    if (t3Mismatch) throw overQuote("the Meshy T3 settings differ from the quoted settings");
     if (over) throw overQuote(`this request to "${model}" carries ${over.size} ${MEASURE_UNIT[over.measure]}, more than the ${over.limit} this run was priced for`);
     const again = limits.some((l) => l && l.endpoint === endpoint && l.model === model);
     throw overQuote(`this run was not priced for ${again ? "another" : "a"} ${endpoint} request to "${model}"`);
@@ -2653,7 +2675,7 @@ const KEY_FIELDS = {
   image: ["model", "prompt", "size", "variations"], edit: ["model", "prompt", "size"],
   tvideo: ["model", "prompt", "duration", "resolution", "aspect"], ivideo: ["model", "prompt", "duration", "resolution", "aspect"],
   music: ["model", "prompt", "duration"], tts: ["model", "prompt", "voice"],
-  model3d: ["model", "prompt"], text: ["text"], choice: ["options", "selected"], join: ["sep"], comment: ["text"],
+  model3d: ["model", "prompt", "modelOpts"], text: ["text"], choice: ["options", "selected"], join: ["sep"], comment: ["text"],
 };
 
 /**
@@ -2673,7 +2695,7 @@ const GUIDE_PORTS = {
   ivideo: { text: ["prompt"], media: "image (first frame), endframe (last frame)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
   music: { text: ["prompt", "lyrics", "negative_prompt"], fields: "model (an audio model), duration (seconds)" },
   tts: { text: ["prompt"], fields: "model (an audio model), voice" },
-  model3d: { text: ["prompt"], media: "image", fields: "model (a model3d model; default tripo3d/v2.5)" },
+  model3d: { text: ["prompt"], media: "image", fields: `model (default tripo3d/v2.5). Only ${T3} accepts modelOpts: ${t3Fields}. Use boolean switches. target_formats must include glb. For example: {"topology":"quad","target_polycount":7500,"texture_resolution":"4k","enable_pbr":true}.` },
 };
 
 const SPRITE_NODE_HELP = {
@@ -2736,7 +2758,7 @@ const WIRING_RULES = [
   "Set every other option as a literal field, not an edge: a wire into model, size, variations, duration, resolution, maxTokens, mode, extraJson, voice, instructions, timeoutMs or any other setting is refused, because it would change the call after it was priced. Leave media fields empty and wire to a declared media input from an upstream generated output.",
   "A node that cannot run as wired is refused before a quote: an edit or ivideo with no image wired, a decide in pick mode (the default) with fewer than two images or with nothing to judge, a choice with no options.",
   "No node field may hold a value starting with http:, https:, data:, file: or blob:. The exception is a LoRA URL on tvideo or ivideo, which must be https:.",
-  `fields.modelOpts and fields.extraJson are refused. maxTokens must be a whole number (an llm without one is limited to ${DEFAULT_CHAT_OUTPUT_TOKENS} output tokens, the most it is priced for). duration must be a number of seconds.`,
+  `Only the listed meshy/t3-preview settings on a model3d node may use fields.modelOpts. Other modelOpts and fields.extraJson are refused. maxTokens must be a whole number (an llm without one is limited to ${DEFAULT_CHAT_OUTPUT_TOKENS} output tokens, the most it is priced for). duration must be a number of seconds.`,
   "Every paid node must use a model the NanoGPT catalog can price at the size, resolution and duration the run sends; models whose catalog price is set by a live quote at run time, is $0 (a router), or has terms this server does not price are refused. Each refusal names the node and the model.",
   "Chat steps are priced at their maxTokens and at the longest text that can reach them (inputs, joins, relays, upstream LLM output at its maxTokens), one input token per UTF-8 byte, so a lower maxTokens lowers the deposit.",
   "A url argument must be a full share link whose first # fragment is #g=, #j= or #a=; short links, and links damaged in transit, are refused.",
@@ -2783,6 +2805,12 @@ function modelSummary(kind, m) {
     let best = null;
     for (const [size, v] of Object.entries(per)) { const x = num(v); if (x != null && (best == null || x < best.x)) best = { size, x }; }
     if (best) return { sort: best.x, unitPrice: `$${best.x} per image (size ${best.size})` };
+  }
+  if (kind === "model3d" && m.id === T3) {
+    const tiers = [["geometry", {}], ["2K/4K", { should_texture: true }], ["8K", { should_texture: true, texture_resolution: "8k" }]]
+      .map(([name, opts]) => [name, t3Price(p, opts)]).filter(([, price]) => price > 0);
+    if (tiers.length) return { sort: Math.min(...tiers.map(([, price]) => price)),
+      unitPrice: "Static mesh, " + tiers.map(([name, price]) => name + " $" + price.toFixed(2)).join(", ") + ". Use price_noodle for rigging or animation." };
   }
   let json = JSON.stringify(p);
   if (json.length > 120) json = json.slice(0, 117) + "...";
