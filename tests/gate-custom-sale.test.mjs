@@ -238,10 +238,12 @@ test("the shared Muse → Meshy workflow quotes, runs and settles the selected s
     await sent(w, 1);
     assert.equal(w.chain.transfers[0].amountRaw, receipt.changeRaw);
     assert.equal(stub.requests[0].prompt, "A teal beetle");
+    assert.match(text(res), /\/out\/[^/\s]+\.glb\b/);
+    assert.ok(!res.content.some(block => block.type === "image"), "do not inline the GLB as a picture");
     const { imageDataUrl, ...rest } = stub.requests[1];
     assert.match(imageDataUrl, /^data:image\/png;base64,/);
     assert.deepEqual(rest, { model: "meshy/t3-preview", ...QUAD_4K, enable_rigging: false, enable_animation: false });
-    await run(w, paid);
+    assert.match(text(await run(w, paid)), /\/out\/[^/\s]+\.glb\b/);
     assert.equal(stub.requests.length, 2);
   } finally { await w.gate.stop(); await rm(w.out, { recursive: true, force: true }); }
 });

@@ -245,6 +245,7 @@ const MIME_EXT = {
   "audio/mpeg": "mp3", "audio/wav": "wav", "audio/ogg": "ogg", "audio/aac": "aac",
   "audio/flac": "flac", "audio/mp4": "m4a",
   "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
+  "model/gltf-binary": "glb",
 };
 function extForMime(mime) {
   return MIME_EXT[String(mime || "").split(";")[0].trim().toLowerCase()] || "bin";
@@ -256,6 +257,7 @@ export function extForMedia(bytes, mime) {
   if (byMime !== "bin") return byMime;
   const b = bytes || [];
   const ascii = (o, n) => String.fromCharCode(...Array.from(b.slice(o, o + n)));
+  if (b.length >= 12 && ascii(0, 4) === "glTF") return "glb";
   if (b.length > 12 && ascii(4, 4) === "ftyp") return "mp4";
   if (ascii(0, 4) === "RIFF") return ascii(8, 4) === "WAVE" ? "wav" : ascii(8, 4) === "WEBP" ? "webp" : "bin";
   if (b[0] === 0x89 && ascii(1, 3) === "PNG") return "png";

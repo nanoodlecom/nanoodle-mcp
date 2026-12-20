@@ -197,6 +197,9 @@ test("Nano QR, waiting, expiry, paid, refund and polling copy stay on Nano while
     const rendered = [...p.elements.values()].map(x => x.innerHTML + x.textContent).join(" ");
     assert.doesNotMatch(rendered, /USDC|\bNEAR\b/);
     assert.match(rendered, status === "refunded" ? /returned to your wallet/ : ["paid", "consumed"].includes(status) ? /Paid/ : /expired/);
+    if (status === "paid" || status === "consumed") {
+      assert.match(rendered, /Return to your agent for the result.*continue with this payment/);
+    }
   }
   const recording = page();
   assert.equal(recording.context.apply("pending", true), false);

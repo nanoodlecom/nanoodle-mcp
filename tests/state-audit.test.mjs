@@ -44,16 +44,26 @@ async function savedGate(t, quote, extra = {}) {
 test('artifact delivery withholds bookkeeping, staging files, directories and symlinks', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'mcp-artifact-audit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const privateFiles = ['gate-state.json', 'usage.jsonl', 'costs.json', 'gate-state.json.tmp', 'funding-health.json', 'funding-health.json.tmp', 'future-private.txt'];
+  const privateFiles = ['gate-state.json', 'usage.jsonl', 'costs.json', 'gate-state.json.tmp', 'funding-health.json', 'funding-health.json.tmp', 'future-private.txt', 'my-sculpture.glb'];
   for (const file of privateFiles) await writeFile(join(dir, file), 'PRIVATE-BOOKKEEPING');
   await writeFile(join(dir, 'result.png'), 'GENERATED-IMAGE');
   await writeFile(join(dir, 'result.bin'), 'GENERATED-BINARY');
+  const model = 'run_noodle-model-1797544869812-3-a1b2c3d4e5f6.glb';
+  await writeFile(join(dir, model), 'glTFfixture');
   await symlink(join(dir, 'gate-state.json'), join(dir, 'linked.png'));
   await mkdir(join(dir, 'directory.png'));
   const server = await serveHttp({ host: '127.0.0.1', port: 0, name: 'audit', version: '0',
     listTools: () => [], callTool: async () => ({}), outDir: dir, publicBase: 'http://pay.test', log: () => {} });
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
+  for (const method of ['GET', 'HEAD']) {
+    const r = await fetch(`${base}/out/${model}`, { method });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'model/gltf-binary');
+    assert.equal(r.headers.get('content-disposition'), 'attachment');
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await r.text(), method === 'HEAD' ? '' : 'glTFfixture');
+  }
   for (const file of [...privateFiles, 'linked.png', 'directory.png']) {
     for (const method of ['GET', 'HEAD']) {
       const r = await fetch(`${base}/out/${file}`, { method });

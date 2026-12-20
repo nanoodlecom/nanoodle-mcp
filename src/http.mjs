@@ -60,7 +60,7 @@ import { constants, createReadStream, existsSync, readFileSync, statSync } from 
 import { runViewHtml, RUN_VIEW_CSS } from "./run-view.mjs";
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
-import { basename, extname, join } from "node:path";
+import { basename, join } from "node:path";
 import { pipeline } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { qrModules } from "nanoodle";
@@ -68,7 +68,7 @@ import { createDispatcher, gitShortSha, progressTokenOf } from "./server.mjs";
 import { renderCost } from "./tools.mjs";
 import { receiptsHtml, RECEIPTS_CSS } from "./receipts.mjs";
 import { workflowExample } from "./workflow-examples.mjs";
-import { MEDIA_EXTS } from "./sweep.mjs";
+import { isMediaArtifact } from "./sweep.mjs";
 
 const MAX_BODY = 32 * 1024 * 1024; // media inputs may ride inline as data: URLs
 const DISCOVERY_BYTES = 8192, DISCOVERY_SLOTS = 32;
@@ -117,6 +117,7 @@ const OUT_MIME = {
   png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp",
   mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", aac: "audio/aac", flac: "audio/flac", m4a: "audio/mp4",
   mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime",
+  glb: "model/gltf-binary",
 };
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -727,7 +728,7 @@ function payPageHtml(q) {
         if(status === "paid" || status === "consumed"){
           done = true;
           document.getElementById("paybox").innerHTML =
-            '<h1 class="ok">✓ Paid</h1><p>All set — go back to your terminal, the result is on its way.</p>';
+            '<h1 class="ok">✓ Paid</h1><p>Return to your agent for the result. If it paused, ask it to continue with this payment.</p>';
           return true;
         }
         if(status === "expired" || status === "unknown"){
@@ -1364,7 +1365,7 @@ export async function serveHttp({
         const file = decodeURIComponent(outMatch[1]);
         // This directory also contains the gate state, ledger and staging files.
         // Only generated media may cross the public artifact boundary.
-        if (file !== basename(file) || !MEDIA_EXTS.has(extname(file).slice(1).toLowerCase())) {
+        if (file !== basename(file) || !isMediaArtifact(file)) {
           return send(404, JSON.stringify({ error: "not found" }));
         }
         const path = join(outDir, file);
@@ -1385,6 +1386,7 @@ export async function serveHttp({
         const ext = file.split(".").pop().toLowerCase();
         res.writeHead(200, {
           "Content-Type": OUT_MIME[ext] || "application/octet-stream",
+          ...(ext === "glb" && { "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff" }),
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "private, max-age=86400",
         });
