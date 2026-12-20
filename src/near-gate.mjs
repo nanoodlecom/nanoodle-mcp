@@ -1582,7 +1582,29 @@ export function createNearGate({
     await returnUnusedTransfer(contestedBy ? { id: contestedBy } : paid, t, contestedBy ? "unmatched_payment" : "duplicate_payment");
   }
 
-  /** Discovered receipts are only hints: verify FINAL, then match an exact quote. */
+  // A change to the shared USDC contract can belong to an unrelated wallet.
+  // Inspect one FINAL outcome as a native transfer, token transfer or batch.
+  // Keep all proof checks in the existing readers. Discard the response when
+  // this observation ends, including on errors and retries.
+  function receiptRead(txHash, senderId) {
+    let final;
+    const evidence = {
+      block: args => rpc.block(args),
+      async txStatus(args) {
+        if (args.txHash !== txHash || args.senderId !== senderId || !args.receiptDiscovered || args.waitUntil !== "NONE")
+          return rpc.txStatus(args);
+        if (final) return final;
+        const result = await rpc.txStatus(args);
+        if (result?.final_execution_status === "FINAL" && result.transaction?.hash === txHash
+          && result.transaction.signer_id === senderId) final = result;
+        return result;
+      },
+    };
+    return { rpc: evidence, txHash, senderId, merchantId, receiptDiscovered: true,
+      ...(txTimeoutMs ? { txTimeoutMs } : {}) };
+  }
+
+  /** Discovered receipts are only hints. Verify FINAL, then match an exact quote. */
   async function observeTransfer(txHash, senderId) {
     // The merchant's own transactions (refunds, payouts, sweeps) are never a
     // customer's payment (readMerchantDeposit refuses them), and each one the
@@ -1594,16 +1616,15 @@ export function createNearGate({
       if (ledger.hasUnattachedPayment(claimed)) await confirmDiscoveredPayment(claimed, txHash, senderId);
       return;
     }
+    const read = receiptRead(txHash, senderId);
     let transfer;
     try {
-      transfer = await readPaymentTransfer({ rpc, txHash, senderId, merchantId, receiptDiscovered: true,
-        ...(txTimeoutMs ? { txTimeoutMs } : {}) });
+      transfer = await readPaymentTransfer(read);
     } catch (e) {
       if (["NOT_A_SINGLE_TRANSFER", "WRONG_RECEIVER"].includes(e.code)) {
         if (usdcToken && pendingQuotes().some((q) => q.asset === "usdc")) {
           try {
-            transfer = await readPaymentTransfer({ rpc, txHash, senderId, merchantId, tokenContract: usdcToken,
-              receiptDiscovered: true, ...(txTimeoutMs ? { txTimeoutMs } : {}) });
+            transfer = await readPaymentTransfer({ ...read, tokenContract: usdcToken });
           }
           catch (ftError) {
             if (ftError.code === "TX_FAILED") return;
@@ -1613,7 +1634,7 @@ export function createNearGate({
       } else if (e.code === "TX_FAILED") return;
       else throw e;
     }
-    if (!transfer) return observeBatch(txHash, senderId);
+    if (!transfer) return observeBatch(read);
     const asset = transfer.asset || "near";
     const matches = pendingQuotes().filter((q) => assetOf(q) === asset && q.amountYocto === transfer.amountYocto.toString()
       && transfer.blockTimeMs >= q.createdAt && transfer.blockTimeMs <= watchedUntil(q));
@@ -1635,11 +1656,10 @@ export function createNearGate({
   }
 
   /** Several native transfers that add up to a quote's exact amount were meant for it: return them. */
-  async function observeBatch(txHash, senderId) {
+  async function observeBatch(read) {
     let t;
     try {
-      t = await readMerchantDeposit({ rpc, txHash, senderId, merchantId, usdcToken, receiptDiscovered: true,
-        ...(txTimeoutMs ? { txTimeoutMs } : {}) });
+      t = await readMerchantDeposit({ ...read, usdcToken });
     } catch (e) {
       if (["NOT_A_SINGLE_TRANSFER", "WRONG_RECEIVER", "TX_FAILED"].includes(e.code)) return;
       throw e;

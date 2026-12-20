@@ -164,10 +164,13 @@ float pays model invoices.
 
 ### Automatic transfer detection
 
-One shared watcher polls finalized NEAR blocks every two seconds. While quotes
+One shared watcher checks finalized NEAR blocks. It normally waits two
+seconds between scans and backs off after errors. While quotes
 are outstanding it checks the merchant's account changes and includes the
 USDC contract when a quote uses it. It resolves receipt IDs with
 `EXPERIMENTAL_receipt_to_tx` and runs the same FINAL payment verifier.
+The native, USDC and batch checks for a single observation share a finalized
+transaction response. A retry reads the transaction again.
 An exact amount matching a quote is accepted automatically; the caller does not
 need to paste a transaction hash. A payment must be in a block created after
 its quote for automatic matching. A late exact payment for a retained quote is
