@@ -48,7 +48,7 @@ test("landing page images are same-origin or on media.nanoodle.com", async () =>
   const { html, srcs, local, mediaSources } = await landingImgSrcs();
   assert.equal(srcs.length, 10, `expected brand images and image/video posters, got ${JSON.stringify(srcs)}`);
   assert.deepEqual(mediaSources.sort(), ["/examples/idea-to-3d-model.mp4", "/examples/neon-shrine-duel.mp4", "/examples/sing.mp3"]);
-  assert.ok(srcs.includes("https://media.nanoodle.com/subnano/2026-10-21-song-to-music-video/poster.webp"));
+  assert.ok(srcs.includes("https://media.nanoodle.com/subnano/2026-12-20-concept-to-quad-3d/poster.webp"));
   for (const src of srcs) {
     const origin = new URL(src, PUBLIC_BASE + "/").origin;
     assert.ok(origin === PUBLIC_BASE || origin === MEDIA_ORIGIN, `${src} is neither same-origin nor on ${MEDIA_ORIGIN}`);

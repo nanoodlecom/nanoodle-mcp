@@ -66,7 +66,7 @@ import { fileURLToPath } from "node:url";
 import { qrModules } from "nanoodle";
 import { createDispatcher, gitShortSha, progressTokenOf } from "./server.mjs";
 import { renderCost } from "./tools.mjs";
-import { receiptsHtml, RECEIPTS_CSS } from "./receipts.mjs";
+import { canEstimateFeatured, receiptsHtml, RECEIPTS_CSS } from "./receipts.mjs";
 import { workflowExample } from "./workflow-examples.mjs";
 import { isMediaArtifact } from "./sweep.mjs";
 
@@ -326,6 +326,7 @@ const NANO_LANDING_CSS = `
   .hero-links a:first-child,.connect button{background:var(--accent);color:var(--nano-color-on-accent);font-weight:750}
   .hero-links a:first-child:hover{filter:brightness(1.1)}
   .tools{grid-template-columns:repeat(auto-fill,minmax(min(19rem,100%),1fr))}
+  .tool p{overflow-wrap:anywhere}
   .tool .links{white-space:normal}
   .tool .sample summary{display:list-item;min-height:var(--nano-control-height);align-content:center}
   @media(max-width:440px){.top nav{width:100%;gap:.85rem}.connect{gap:.55rem;padding:.7rem}.connect pre{font-size:.76rem}.connect button{padding-inline:.65rem}}
@@ -431,9 +432,9 @@ function workflowSampleHtml(name, sample, graph) {
     `<pre>${esc(JSON.stringify(sampleCall(name, graph), null, 2))}</pre></details>`;
 }
 
-function landingHtml({ name, version, listTools, publicBase, charged, canonicalUrl, toolInfo = [], costs = {}, paymentNote = null, near = false, usdc = null, merchant = null, network = null, hosting = false }) {
+function landingHtml({ name, version, tools: visible, nanoEstimate, publicBase, charged, canonicalUrl, toolInfo = [], costs = {}, paymentNote = null, near = false, usdc = null, merchant = null, network = null, hosting = false }) {
   if (charged) { near = false; paymentNote = null; }
-  const tools = listTools().filter((t) => t.name !== "run_noodle" || near);
+  const tools = visible.filter((t) => t.name !== "run_noodle" || near);
   const showcase = near && !charged ? nearShowcase(tools, toolInfo) : null;
   const infoByName = new Map((showcase?.info || toolInfo).map((t) => [t.name, t]));
   const authored = authorCount(toolInfo);
@@ -474,7 +475,6 @@ function landingHtml({ name, version, listTools, publicBase, charged, canonicalU
       (stages.length ? `<div class="chain">${chips}</div>` : "") +
       `<div class="tfoot"><span class="cost">${esc(cost)}</span>${links}</div>${choose}${workflowSampleHtml(t.name, card.sample, info.graph)}${workflowExampleHtml(t.name, copy?.sampleDescription)}${author}</li>`;
   };
-  const cards = tools.map(cardHtml).join("");
   if (near && !charged) {
     const templates = showcase.tools;
     const page = nearSitePage({ version, publicBase, merchant, network, tools: templates, usdc, hosting, scriptUrl: scriptUrls["near-site.js"],
@@ -537,23 +537,26 @@ function landingHtml({ name, version, listTools, publicBase, charged, canonicalU
     <div class="steps">
       <div class="step"><span class="n">01</span><b>Connect a client</b>
         <p>Run the command in your terminal or paste the URL into your client’s MCP settings.</p></div>
-      <div class="step"><span class="n">02</span><b>Ask for a result</b>
-        <p>Try “Make a poster for a summer concert.” Your agent picks a workflow.</p></div>
+      ${nanoEstimate ? `<div class="step"><span class="n">02</span><b>Check the price</b>
+        <p><a href="#estimate">Try a free estimate</a> or give your agent a full Nanoodle share link. Ask for <code>price_noodle</code> with <code>"_pay_with": "nano"</code>.</p></div>`
+      : `<div class="step"><span class="n">02</span><b>Ask for a result</b>
+        <p>Try “Make a poster for a summer concert.” Your agent picks a workflow.</p></div>`}
       ${charged || near ? `<div class="step"><span class="n">03</span><b>Pay for the run</b>
-        <p>Review the quote and pay in Nano. Unused funds return to the paying wallet.</p></div>`
+        <p>${nanoEstimate ? "Ask for a run_noodle quote with the same payment choice. Review the charge, including the 20% service fee, before paying." : "Review the quote and pay in Nano. Unused funds return to the paying wallet."}</p></div>`
       : `<div class="step"><span class="n">03</span><b>Open the result</b>
         <p>Your agent gets a link to the finished file.</p></div>`}
     </div>
     ${near && !charged ? `<div class="flow"><span>agent calls tool</span><span class="arr">→</span><span>deposit quote</span><span class="arr">→</span><span>pay in your NEAR wallet</span><span class="arr">→</span><span>result + automatic NEAR change</span></div>` : ""}
     ${charged ? `<div class="flow"><span>agent calls tool</span><span class="arr">→</span><span>402 payment quote</span>
       <span class="arr">→</span><span>wallet pays XNO</span><span class="arr">→</span><span>result streams back</span></div>` : ""}
-    ${receiptsHtml()}
+    ${receiptsHtml({ nanoEstimate })}
     ${paymentNote ? `<div class="card"><h2>${charged ? "Or pay in NEAR" : "What a call costs"}</h2><p class="muted">${esc(paymentNote)}</p></div>` : ""}
     ${charged ? `<div class="card"><h2>What a call costs</h2>
-      <p class="muted">When a tool needs payment, your agent shows you a link with a QR code — scan it with
-      any Nano wallet and the result streams back seconds later. What you pay up front is a
-      <strong>deposit</strong>: each run settles at the model's metered cost + 20%, and the difference is
-      returned to your wallet on-chain. That 20% is the <strong>workflow author's</strong> cut: a graph that
+      <p class="muted">Your agent shows the maximum charge and a payment link. Scan the QR code with a Nano wallet,
+      then return to your agent for the result. A 3D model can take a few minutes.</p>
+      <p class="muted">The amount you send is a <strong>deposit</strong>. For a successful run, you pay the metered model
+      cost plus a 20% service fee, up to the quoted cap. Unused funds return to the paying wallet.</p>
+      <p class="muted">That 20% is the <strong>workflow author's</strong> cut. A graph that
       names a Nano address in its own JSON is paid the markup on-chain, run by run, capped by whatever the
       deposit has left after the model's cost. ${authored === 0
         ? `None of the workflows here name one yet, so for now the markup stays with this server.`
@@ -565,7 +568,7 @@ function landingHtml({ name, version, listTools, publicBase, charged, canonicalU
     <p class="muted">Every workflow is a plain <code>noodle-graph.json</code> — open it in the
       <a href="https://nanoodle.com">nanoodle editor</a> to see exactly how it works, remix it, or run it
       on your own key.${charged ? " Costs shown are from the last observed run. Each call takes a small deposit, settles at the model's actual cost + 20%, and returns the change." : ""}</p>
-    <ul class="tools">${cards}</ul>
+    <ul class="tools">${tools.map(t => cardHtml(t)).join("")}</ul>
     <div class="card"><h2>Private by design</h2>
       <p class="muted">Every line here is checkable in the source — nothing to take on faith.</p>
       <ul>
@@ -834,9 +837,9 @@ export async function serveHttp({
   const sha = commit === undefined ? gitShortSha() : (commit || null);
   // The marketing page emphasizes its default payment rail. Discovery below
   // uses the actual endpoint registry, exactly as tools/list does.
-  const publicTools = () => gate ? listTools().filter(t => !["run_noodle", "price_noodle", "noodle_guide"].includes(t.name)).map(t => ({
+  const publicTools = (tools = listTools()) => gate ? tools.filter(t => !["run_noodle", "price_noodle", "noodle_guide"].includes(t.name)).map(t => ({
     ...t, description: toolInfo.find(info => info.name === t.name)?.description || t.description?.split(" It can also be paid in NEAR:")[0],
-  })) : listTools();
+  })) : tools;
   const publicOrigin = new URL(publicBase || `http://${host}:${port}`).origin;
   const officialNano = name === "nanoodle-mcp" && Boolean(gate);
   const sharedNanoOrigin = officialNano && publicOrigin === MCP_ORIGIN;
@@ -1149,7 +1152,11 @@ export async function serveHttp({
           // their own verified pass against the wallet/studio flows.
           res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
         }
-        return send(200, landingHtml({ name, version, listTools: publicTools, publicBase, charged: !!gate, canonicalUrl: nanoLanding ? NANO_LANDING_URL : null, toolInfo, costs, paymentNote, near: !!nearGate, usdc, merchant: nearHealth?.merchant, network: nearHealth?.network, hosting: !!creators }), "text/html; charset=utf-8");
+        const tools = listTools();
+        return send(200, landingHtml({ name, version, tools: publicTools(tools),
+          nanoEstimate: nanoLanding && canEstimateFeatured(tools), publicBase, charged: !!gate,
+          canonicalUrl: nanoLanding ? NANO_LANDING_URL : null, toolInfo, costs, paymentNote,
+          near: !!nearGate, usdc, merchant: nearHealth?.merchant, network: nearHealth?.network, hosting: !!creators }), "text/html; charset=utf-8");
       }
 
       if (url.pathname === "/llms.txt") {
