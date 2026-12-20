@@ -5,6 +5,7 @@
  * A durable cursor makes outages and restarts replay safely (the gate consumes
  * transaction hashes durably). Existing quotes get a bounded, resumable backfill.
  */
+import { setTimeout as delay } from "node:timers/promises";
 import { NearError } from "./errors.mjs";
 import { assertFreshBlock, MAX_HEAD_AGE_MS, MAX_CLOCK_SKEW_MS, nearBlockIdentity, nearBlockTime } from "./freshness.mjs";
 import { PAYMENT_WATCH_META } from "./quote-capacity.mjs";
@@ -56,17 +57,29 @@ export function createNearWatcher({
   let timer = null, stopped = true, inflight = null, failures = 0, lastError = null, lastScanAt = null, lastHeadAt = null;
   function save(next) { ledger.setMeta(PAYMENT_WATCH_META, next); state = next; }
 
-  async function inspect(block) {
+  async function inspect(block, { atHead = false } = {}) {
     const pending = pendingQuotes();
     if (!pending.length) return;
     const accounts = [merchantId, ...tokenContracts.filter((token) => pending.some((q) => q.asset === "usdc" && q.tokenContract === token))];
     const receipts = await readNearPaymentReceipts(rpc, block.header.hash, accounts);
     const transactions = new Set();
+    let retried = false;
     for (const receiptId of receipts) {
       const tx = await readNearReceiptTransaction(rpc, receiptId, Number(block.header.height));
       if (transactions.has(tx.transaction_hash)) continue;
       transactions.add(tx.transaction_hash);
-      await observeTransfer(tx.transaction_hash, tx.sender_account_id);
+      try {
+        await observeTransfer(tx.transaction_hash, tx.sender_account_id);
+      } catch (error) {
+        // The latest block can be final before a transaction's other receipts.
+        // Give only one such transaction a second read, using the same verifier.
+        // No cursor advances on a partial outcome or a failed retry.
+        if (!atHead || retried || error?.code !== "TX_NOT_FINAL" || stopped) throw error;
+        retried = true;
+        await delay(Math.min(pollMs, 2_000));
+        if (stopped) throw error;
+        await observeTransfer(tx.transaction_hash, tx.sender_account_id);
+      }
     }
   }
 
@@ -100,7 +113,7 @@ export function createNearWatcher({
       if (!state.backfill && height - state.height > maxBlocksPerTick) {
         const cutoffMs = Math.min(...pendingQuotes().map(q => q.createdAt));
         const nextHash = previousBlockHash(latest);
-        await inspect(latest);
+        await inspect(latest, { atHead: true });
         remaining--;
         save({ ...state, height, hash, backfill: {
           nextHash,
@@ -110,7 +123,7 @@ export function createNearWatcher({
       } else if (state.backfill && height - state.height >= remaining && remaining > 1) {
         // A second large advance must not replace the saved recovery cursor.
         // Check the latest block now, leaving its gap for the contiguous scan.
-        await inspect(latest);
+        await inspect(latest, { atHead: true });
         remaining--;
       }
       // Head traffic cannot spend the last slot while older payments are
@@ -130,7 +143,7 @@ export function createNearWatcher({
         if (step.height !== nextHeight || step.hash === state.hash || block.header.prev_hash !== state.hash) {
           throw new NearError("RPC_BAD_RESPONSE", "NEAR watcher received a discontinuous finalized chain");
         }
-        await inspect(block);
+        await inspect(block, { atHead: nextHeight === height });
         saveProgress({ ...state, height: nextHeight, hash: block.header.hash });
         nextHeight++;
       }
@@ -150,7 +163,7 @@ export function createNearWatcher({
           break;
         }
         const next = previousBlockHash(block);
-        await inspect(block);
+        await inspect(block, { atHead: step.hash === hash });
         save({ ...state, backfill: { nextHash: next, cutoffMs, maxHeight: step.height - 1 } });
       }
     }

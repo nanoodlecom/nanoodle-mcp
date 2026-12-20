@@ -191,7 +191,11 @@ The processed block cursor is durable. If an RPC returns malformed discovery
 data or lacks the requested receipt or historical block hash, the watcher
 tries another configured RPC. It also tries another peer when a transaction
 found through a finalized receipt is unknown to the first peer or its
-transaction lookup times out. The watcher still verifies FINAL status, the
+transaction lookup times out. A receipt in the newest finalized block can
+arrive before the transaction's other receipts finish. On `TX_NOT_FINAL` the
+watcher waits up to two seconds and checks the same transaction once more.
+Only one transaction in that block gets this retry. Older blocks and other
+errors follow the usual backoff. The watcher still verifies FINAL status, the
 transfer, and the matching quote before accepting payment. When no peer can
 complete the read, the cursor stays unchanged and the watcher retries with backoff.
 Restarts catch up, and an existing quote is backfilled when
