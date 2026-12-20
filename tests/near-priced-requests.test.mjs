@@ -22,6 +22,7 @@ import { createNearGate } from "../src/near-gate.mjs";
 import { createNearRpc, openNearLedger, createNearRates, createRefunder, parseNearSecretKey, parseNearToYocto } from "../src/near/index.mjs";
 import { createRunFunding } from "../src/run-funding.mjs";
 import { createFakeChain, throwawayNearKey } from "./fixtures/near-fake-chain.mjs";
+import { beetle, beetleProvider } from "./fixtures/meshy-t3.mjs";
 
 const MERCHANT = "merchant.testnet", PAYER = "payer.testnet";
 const CHAT = { id: "openai/gpt-4o-mini", context_length: 128000, max_output_tokens: 16384,
@@ -122,11 +123,12 @@ async function world({ wallet = false, remote = false } = {}) {
     const before = nano.sent.length;
     const res = await callTool({ name: "run_noodle", arguments: { graph, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER } });
     const sent = nano.sent.slice(before);
-    return { pricing, res, sent, receipt: res.structuredContent?.receipt, text: res.content.map((c) => c.text || "").join("\n") };
+    return { pricing, pay, res, sent, receipt: res.structuredContent?.receipt, text: res.content.map((c) => c.text || "").join("\n") };
   };
   /** Ask for a quote only (no payment), for graphs the paid server must refuse. */
   run.quote = (graph) => callTool({ name: "run_noodle", arguments: { graph } });
   run.ledger = ledger;
+  run.checkout = id => gate.quote(id, { checkout: true }).checkout;
   return run;
 }
 
@@ -142,6 +144,23 @@ const textRelayed = (model) => ({ v: 1, nodes: [writer, { id: "r", type: "text",
   links: [L("1", "a", "text", "r", "text"), L("2", "r", "text", "s", "prompt")] });
 const pricedChars = (pricing) => Number(/^up to (\d+) characters/.exec(pricing.estimatedCost.items.find((i) => i.nodeId === "s").basis)[1]);
 const spent = (sent) => sent.reduce((a, s) => a + s.costUsd, 0);
+
+test("Muse → Meshy on NEAR requires the fixed-price deposit and returns the unused balance", async (t) => {
+  const stub = beetleProvider();
+  t.mock.method(globalThis, "fetch", stub.fetch);
+  t.mock.method(nano, "fetch", stub.fetch);
+  const run = await world();
+  const r = await run(beetle());
+  assert.equal(r.receipt?.outcome, "succeeded", r.text);
+  assert.equal(Number(r.pricing.estimatedCost.usd), 0.81);
+  assert.equal(r.pay.depositUsd, "1.22");
+  assert.deepEqual(run.checkout(r.pay.paymentId),
+    { exact: false, models: "0.81", fee: "0.162", total: "0.972", cap: "1.22", change: "0.248" });
+  assert.equal(stub.requests.length, 2);
+  assert.equal(stub.requests[1].texture_resolution, "4k");
+  assert.equal(stub.requests[1].enable_animation, false);
+  assert.match(r.text, /0\.972/);
+});
 
 for (const wallet of [false, true]) {
   const mode = wallet ? "Nano wallet" : "API key";

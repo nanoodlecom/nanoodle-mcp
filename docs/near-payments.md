@@ -1111,9 +1111,11 @@ and to fit images wired into `decide`.
   more images than are wired, a `decide` in pick mode (the
   default) with fewer than two images, one in choose or score mode without enough labels
   or levels, or one with nothing to judge, and a `choice` with no options.
-- `fields.modelOpts` (video, 3D) and `fields.extraJson` (audio) are refused when not empty:
-  the engine merges them into the provider request as-is, where they could replace the
-  priced model or length.
+- Arbitrary `fields.modelOpts` and `fields.extraJson` are refused because the engine
+  merges them directly into the provider request. Only `model3d` with
+  `meshy/t3-preview` accepts [specific typed settings](../README.md#what-a-paid-server-will-run).
+  Use literal booleans for switches. An explicit export list must include GLB.
+  External texture references and overrides of the model or input are refused.
 - `fields.maxTokens` on an `llm` must be a whole number of at least 1, or absent.
   `fields.duration` on `tvideo`, `ivideo` and `music` must be a number of seconds, or absent.
 - No node field may hold a value starting with `http:`, `https:`, `data:`, `file:` or `blob:`.
@@ -1177,7 +1179,7 @@ before the provider does. An image wired into an `llm` is likewise counted at an
   price it, and the server then prices it from the catalog terms it knows, at the size,
   resolution, duration and count the request carries. A catalog term it does not know (a
   fee, a multiplier, a tier) refuses the model rather than being skipped. Terms that a paid
-  graph cannot reach are read as such: tiers chosen only through `modelOpts`, rates for
+  graph cannot reach are read as such: tiers requiring unsupported options, rates for
   source or reference videos a node never sends, and cache-read prices.
 - **Chat** input is counted at one token per UTF-8 byte, plus 200. Every tokenizer in use
   spends at least one byte per token, so this holds for digits, code, CJK and emoji, where
@@ -1211,9 +1213,13 @@ before the provider does. An image wired into an `llm` is likewise counted at an
   speech it produces is refused. A model billed per character is priced for the prompt and
   the other text its request carries (a `tts` node's `instructions`, a `music` node's
   `lyrics` and `negative_prompt`).
-- **3D** models are priced at their default variant for the input the run sends (an image
-  when one is wired and the model takes images, else text), and a model billed per input
-  megapixel at its largest input.
+- **Meshy T3 Preview** uses the exact catalog row for geometry only, 2K/4K textures
+  or 8K textures, combined with a static, rigged or animated mesh. Missing switches
+  are bound to the catalog defaults and sent explicitly. A missing price, a new
+  charge or a change to the quoted settings stops the request before it is sent.
+- **Other 3D models** use their default variant for the input the run sends (an image
+  when one is wired and the model takes images, else text). A model billed per input
+  megapixel is priced at its largest input.
 - A model whose catalog price is $0 is refused: a router bills the price of the model it
   picks, which is not known up front.
 - Inputs are applied to the graph first, with the same key resolution the run uses.
@@ -1582,7 +1588,7 @@ and the amount counts toward `charged`.
 | **Rate movement** | The quote locks NEAR/USD, XNO/USD and the swap rate for its whole lifetime (30 minutes by default, `--near-quote-ttl-min`). Settlement uses them even if NEAR or XNO moves, so the operator carries NEAR/XNO price movement for up to the quote lifetime plus the paid run window (60 minutes in all by default), and on a wallet-funded server until the received NEAR is swapped by hand. The swap margin (`--near-swap-spread-bps`) is the operator's cushion for it. |
 | **Stale rate** | Checkout uses the last verified NEAR/USD and XNO/USD observations until fresh rates arrive. A new quote locks NEAR/USD, and XNO/USD where the server pays its provider in XNO, for at most `--near-rate-max-age-min` minutes (30); then new quotes stop until a fresh price arrives. On an API-key server XNO/USD stays informational, and a creator payout uses its last verified value, as the Market's do. Quotes already issued settle at their locked rate. `GET /rates` identifies the fallback and preserves the observation time. |
 | **Swap exposure** | The swap rate is derived from two USD prices, not quoted by a venue, and the server never swaps. The NEAR the operator receives and the XNO it spends are recorded separately in the ledger; a real swap can cost more than the derived rate (fees, slippage, delay). Size the swap margin for that. |
-| **Malicious graph** | Allowlisted nodes only, typed wiring into allowlisted ports only, no URL or data fields, no `modelOpts`/`extraJson`, fragment-only share links decoded offline (damaged ones refused), no node that cannot run as wired, and caps on size (checked before a share link is inflated), nodes and links (checked before the graph is loaded), inputs and deposit. The run is bound to the priced graph: the quote stores the SHA-256 of its arguments and of the bound graph it priced, and a paid call that binds to a different graph is refunded in full without running, whoever pays the provider. A catalog price change alone is honoured at the quoted terms (never charged above the deposit). Everything is checked before a quote exists, so nobody pays for a call that could not run. |
+| **Malicious graph** | Allowlisted nodes only, typed wiring into allowlisted ports only, no URL or data fields, no arbitrary provider settings, fragment-only share links decoded offline (damaged ones refused), no node that cannot run as wired, and caps on size (checked before a share link is inflated), nodes and links (checked before the graph is loaded), inputs and deposit. The run is bound to the priced graph: the quote stores the SHA-256 of its arguments and of the bound graph it priced, and a paid call that binds to a different graph is refunded in full without running, whoever pays the provider. A catalog price change alone is honoured at the quoted terms (never charged above the deposit). Everything is checked before a quote exists, so nobody pays for a call that could not run. |
 | **Quote spam** | Quotes are free. At most 1,000 unpaid quotes are open at once; unpaid quotes are pruned an hour after expiry; a stored quote is a few hundred bytes, up to about 5 kB for a graph at the node cap whose binding filled in a setting on every node. Once a quarter of the open quotes or of the deposit amounts is in use, a client that already holds `--near-quotes-per-client` (20) unpaid quotes is refused (a quote counts while its amount stays reserved, up to an hour past expiry), and that share shrinks as the server fills, down to one quote each, so the last quotes go to many clients. Once 8 quote requests are in progress a client may run only 4, and requests reach the refund-funding check (which turns a request away once 16 wait) through a fair line: 4 at a time, up to 64 waiting, one client at a time in turn, the client with the most waiting giving way to a newcomer when the line is full. So one address cannot fill the server-wide cap, every deposit amount at one price, or the quote admission queue, and filling them takes many addresses at once (with the defaults, about 96 to fill the open quotes, and more than 64 sending at once to keep a newcomer out of the line). A quiet server limits nobody, so callers who share an address (a NAT, a hosted MCP client's egress) are not turned away while there is room. The client is the TCP peer, or, behind a reverse proxy on the same host or a private network, the last `X-Forwarded-For` hop (the address the proxy saw, with or without a port; a non-address such as `unknown` is one client); IPv6 counts per /64, and the /64s of one /48 together hold at most 4 clients' share. Behind a proxy that sends no `X-Forwarded-For`, callers cannot be told apart: only the server-wide cap applies, and they share one place in the fair line. Behind a proxy or CDN that connects from a public address, every caller counts as that address; set `--near-quotes-per-client 0` there, which turns every per-client limit off. A flood from many addresses can still make the server answer "busy" for a while (denial of service), but it cannot grow the state file without bound or block payments already quoted. Put a rate limit in front of the server if that matters. |
 | **Lying RPC** | Out of scope. The configured RPC is trusted to report finality honestly. Use a provider you trust, or your own node. |
 

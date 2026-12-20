@@ -438,7 +438,7 @@ link's graph is size-checked before it is inflated. `run_noodle` holds a
 caller's graph to the same node, wiring and field checks as a NEAR-paid
 server ([What a paid server will run](#what-a-paid-server-will-run)), on a
 free listener exactly as on a paid one: no endpoint, upload, `vision` or
-local-media nodes and no `modelOpts` / `extraJson`, so this machine never
+local-media nodes and no arbitrary provider settings. This machine never
 POSTs to an address a caller picked, fetches a URL written into a caller's
 graph, or reads its own disk for them. The graph-size limit applies
 everywhere; the node-count and input-length limits, which bound a deposit,
@@ -1527,14 +1527,42 @@ the NanoGPT model nodes `llm`, `decide`, `image`, `edit`, `tvideo`, `ivideo`,
 processing (resize, trim, combine…), `lipsync`, `inpaint`, custom `endpoint` nodes,
 `vision` (it sends no output limit; use `llm` with an image on `img1`), and nodes
 billed by the length of an input clip (`vedit`, `remix`, `transcribe`,
-`cleanvoice`). Also refused: fields that hold URLs or inline data, `modelOpts` and
-`extraJson` (they are sent to the provider unpriced), a non-numeric `maxTokens` or
+`cleanvoice`). The server also refuses fields that hold URLs or inline data, unapproved
+`modelOpts`, `extraJson`, a non-numeric `maxTokens` or
 `duration`, wires into any setting (a wire may feed only a prompt-like text port
 or a media input), media or image lists wired into text fields, nodes that cannot
 run as wired (such as an `edit` or `ivideo` with no image wired in), more than 400
 links, short links, and share links damaged in transit. No caller-chosen file, URL or local-media node runs;
 `ffmpeg` may still run on images NanoGPT generated (to shrink one that is too
 large to send to the next model, or to fit an image into a `decide` request).
+
+**Meshy T3 Preview** accepts a limited set of `modelOpts` on a `model3d` node.
+The [clockwork beetle](https://nanoodle.com/examples/field-notes/quad-beetle.json)
+uses Muse Image 2 for the image, then sends that image to the following 3D node.
+
+```json
+{
+  "model": "meshy/t3-preview",
+  "modelOpts": {
+    "topology": "quad", "target_polycount": 7500,
+    "should_texture": true, "texture_model": "meshy-7",
+    "texture_resolution": "4k", "enable_pbr": true,
+    "target_formats": ["glb", "obj", "fbx"]
+  }
+}
+```
+
+Pass the workflow JSON as `graph` or the complete editor share link as `url`.
+Try `price_noodle` first. A $0.01 image and a $0.80 static 4K mesh cost $0.81
+at the provider. With the 20% service fee the expected charge is $0.972.
+The standard NEAR deposit is $1.22 at those prices. Any unused balance comes
+back automatically. On servers offering Nano for custom workflows, add
+`"_pay_with": "nano"` to both `price_noodle` and `run_noodle` to see the
+[Nano terms](docs/nano-custom-workflows.md). Review the live quote before paying.
+
+Use `noodle_guide` with `node_type` set to `model3d` for supported settings.
+The server checks each option, fills in missing price selectors from the
+catalog, and verifies the full option set again before sending the request.
 
 The graph that runs is the graph that was priced: an `llm` without `maxTokens` is
 sent `max_tokens` = 2,000 (or the model's lower maximum), a video without a

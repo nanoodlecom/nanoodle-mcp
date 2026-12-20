@@ -32,6 +32,7 @@ import { chargeOf, capNanoOf, saleEstimate, usdOfNano, customRailsSetting, TERMS
 import { recentPaidWorkflowFailures, recentNanoExactSaleSignals } from "../src/operational-state.mjs";
 import { nanoRollbackCheck } from "../scripts/rollback-check.mjs";
 import { WORKED_CATALOGS, throwawayNearKey } from "./fixtures/near-fake-chain.mjs";
+import { BEETLE_URL, QUAD_4K, beetleProvider } from "./fixtures/meshy-t3.mjs";
 
 const GATE = "nano_1qs6dkbx5336j7szmhab3i6et8qcuybx84o1er73kp88k43ct7jg3pekjaet";
 const PAYER = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
@@ -209,6 +210,59 @@ async function sent(w, n, ms = 5000) {
   assert.equal(w.chain.transfers.length, n, "transfers sent");
 }
 const saved = async (w, id) => (await w.state()).quotes.find((q) => q.id === id);
+
+test("the shared Muse → Meshy workflow quotes, runs and settles the selected static 4K tier once", async (t) => {
+  const stub = beetleProvider();
+  t.mock.method(globalThis, "fetch", stub.fetch);
+  const w = await world();
+  try {
+    const args = { url: BEETLE_URL, inputs: { "Concept prompt": "A teal beetle" } };
+    const price = await w.callTool({ name: "price_noodle", arguments: args });
+    assert.ok(!price.isError, text(price));
+    assert.equal(price.structuredContent.price.maxUsd, "0.972");
+    const q = await quote(w, args);
+    assert.equal(q.structuredContent.price.maxUsd, "0.972");
+    const id = q.structuredContent.x402.paymentId;
+    assert.equal(w.gate.quote(id).checkout, undefined);
+    assert.deepEqual(w.gate.quote(id, { checkout: true }).checkout,
+      { exact: true, models: "0.81", fee: "0.162", total: "0.972", cap: "0.972", change: "0" });
+    assert.deepEqual(stub.requests, []);
+    const x = await pay(w, q);
+    const paid = { ...args, _payment_id: x.paymentId };
+    const res = await run(w, paid);
+    assert.ok(!res.isError, text(res));
+    const { receipt } = res.structuredContent;
+    assert.equal(receipt.chargedRaw, String(rawOfUsd(0.972)));
+    assert.equal(receipt.costRaw, String(rawOfUsd(0.81)));
+    assert.equal(BigInt(receipt.changeRaw) + BigInt(receipt.chargedRaw), BigInt(x.amountRaw));
+    await sent(w, 1);
+    assert.equal(w.chain.transfers[0].amountRaw, receipt.changeRaw);
+    assert.equal(stub.requests[0].prompt, "A teal beetle");
+    const { imageDataUrl, ...rest } = stub.requests[1];
+    assert.match(imageDataUrl, /^data:image\/png;base64,/);
+    assert.deepEqual(rest, { model: "meshy/t3-preview", ...QUAD_4K, enable_rigging: false, enable_animation: false });
+    await run(w, paid);
+    assert.equal(stub.requests.length, 2);
+  } finally { await w.gate.stop(); await rm(w.out, { recursive: true, force: true }); }
+});
+
+test("a Meshy rejection returns the Muse result and charges just the generated image, with no fee", async (t) => {
+  const stub = beetleProvider({ failMesh: true });
+  t.mock.method(globalThis, "fetch", stub.fetch);
+  const w = await world();
+  try {
+    const args = { url: BEETLE_URL };
+    const x = await pay(w, await quote(w, args));
+    const res = await run(w, { ...args, _payment_id: x.paymentId });
+    const receipt = res.structuredContent?.receipt;
+    assert.equal(receipt?.kind, "failed_partial", text(res));
+    assert.match(text(res), /partial: Image: .*\.png/);
+    assert.equal(receipt.chargedRaw, String(rawOfUsd(0.01)));
+    assert.equal(receipt.feeRaw, "0");
+    await sent(w, 1);
+    assert.equal(BigInt(w.chain.transfers[0].amountRaw) + rawOfUsd(0.01), BigInt(x.amountRaw));
+  } finally { await w.gate.stop(); await rm(w.out, { recursive: true, force: true }); }
+});
 
 /** text → an llm. `maxTokens` 2000 bounds FLASH above the $0.00041 it reports. */
 function oneStep({ model = FLASH, maxTokens = 2000, system = "Write one line." } = {}) {
