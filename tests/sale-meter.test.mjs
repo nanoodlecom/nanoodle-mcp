@@ -27,7 +27,7 @@ const CATALOGS = {
     { id: "flux-kontext", pricing: { per_image: { "1024x1024": 0.04 }, currency: "USD" } },
   ],
 };
-let realFetch, out, registry, keepAlive, sent, invoices = 0;
+let refuseVideo = null, realFetch, out, registry, keepAlive, sent, invoices = 0;
 
 before(async () => {
   realFetch = globalThis.fetch;
@@ -62,6 +62,7 @@ before(async () => {
       if (/BOOM/.test(prompt)) return json(502, { error: { message: "stub: upstream failed" } });
       return json(200, { choices: [{ message: { content: "ok" } }], x_nanogpt_pricing: { costUsd: 0.4 } });
     }
+    if (method === "POST" && u === "/api/generate-video" && refuseVideo) return refuseVideo();
     if (method === "POST" && u === "/api/generate-video") return json(200, { runId: "vid1", cost: 0.25 });
     if (method === "GET" && u.startsWith("/api/video/status")) return json(200, { data: { status: "FAILED", error: "content policy" } });
     return json(404, { error: `stub: no route ${method} ${u}` });
@@ -113,6 +114,28 @@ test("an HTTP 400 costs nothing; a video job the provider failed costs nothing e
   const mv = meterRun({ runResult: video.runResult, quoted: [{ nodeId: "v", usdNano: 250_000_000n }], graph });
   assert.deepEqual(byId(mv), { v: [BASIS.provider_refunded, 0n] });
   assert.equal(mv.meteredNano, 0n);
+});
+
+test("a refused or failed request costs the caller nothing, also when the answer names a price or a job, or is a redirect", async () => {
+  const graph = { v: 1, nodes: [image("i", "x"), { id: "v", type: "tvideo", fields: { model: "kling-v26-std", prompt: "x", duration: "5" } }], links: [] };
+  const answers = {
+    "400 with an id": () => json(400, { error: "bad", id: "req_1" }),
+    "400 with a job": () => json(400, { error: "bad", runId: "r1" }),
+    "402 with a cost": () => json(402, { error: "Insufficient balance", cost: 0.25 }),
+    "500 with a price header": () => new Response("down", { status: 500, headers: { "x-cost": "0.25" } }),
+    "301": () => new Response(null, { status: 301, headers: { location: "/moved" } }),
+    "307 to another host": () => new Response(null, { status: 307, headers: { location: "https://other.example/x" } }),
+  };
+  try {
+    for (const [name, answer] of Object.entries(answers)) {
+      refuseVideo = answer;
+      const ctx = { requestsSent: { count: 0 }, pricedRequests: [{ nodeId: "i", endpoint: "image", model: KLEIN }, { nodeId: "v", endpoint: "video", model: "kling-v26-std" }] };
+      const e = await failedRun(graph, { ctx });
+      const m = byId(meterRun({ runResult: e.runResult, quoted: [{ nodeId: "i", usdNano: LINE }, { nodeId: "v", usdNano: 250_000_000n }], requestsSent: ctx.requestsSent.count, graph }));
+      assert.deepEqual(m.i, [BASIS.reported, 9_000_000n], name);
+      assert.equal(m.v[1], 0n, `${name}: ${m.v[0]}`);
+    }
+  } finally { refuseVideo = null; }
 });
 
 test("a provider server error (5xx) still costs the caller nothing, and keeps its status for the receipt", async () => {

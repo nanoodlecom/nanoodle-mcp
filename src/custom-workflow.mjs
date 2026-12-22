@@ -2169,6 +2169,23 @@ function requestSize(measure, body) {
   return 0;
 }
 
+const PRICE_HEADERS = ["x-cost", "x-nano-cost", "x-nanogpt-pricing"];
+/**
+ * An error answer to a billed request, without a price or a job id. From 0.17 on nanoodle reads both
+ * from it, and the meter would charge the caller for a step the provider refused or failed. Under
+ * this server's terms such a step costs the caller nothing (src/sale/meter.mjs provider_refused).
+ */
+async function withoutPrice(response) {
+  const text = await response.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* not JSON: its headers may still name a price */ }
+  const named = isPlainObject(body) ? ["cost", "x_nanogpt_pricing", "metadata", "id", "runId"].filter((k) => Object.hasOwn(body, k)) : [];
+  for (const k of named) delete body[k];
+  const headers = new Headers(response.headers);
+  for (const k of [...PRICE_HEADERS, "content-encoding", "content-length"]) headers.delete(k);
+  return new Response(named.length ? JSON.stringify(body) : text, { status: response.status, statusText: response.statusText, headers });
+}
+
 const overQuote = (message) => Object.assign(new Error(`${message}; it was not sent, so nothing was billed for it`), { code: "REQUEST_EXCEEDS_QUOTE" });
 
 /**
@@ -2181,6 +2198,8 @@ const overQuote = (message) => Object.assign(new Error(`${message}; it was not s
  * the settled payment id), which is the same billed request. So is one answered with a
  * redirect that keeps the method (307, 308): the engine asks for `redirect: "manual"` and
  * sends the same body to the new address itself, so its limit and its count are given back.
+ *
+ * An error answer is passed on without a price or a job id (withoutPrice).
  *
  * `sent` (optional, { count }) counts the billed requests that left: an exact-1 sale's
  * meter (src/sale/meter.mjs) reads it as evidence of which steps reached the provider.
@@ -2233,7 +2252,7 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
       if (held) held.unshift(limit); else open.push(limit);
       if (sent) sent.count--;
     }
-    return response;
+    return response?.status >= 400 ? withoutPrice(response) : response;
   };
 }
 

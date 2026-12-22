@@ -64,8 +64,8 @@ export const BASIS = Object.freeze({
   not_billed: "w", not_sent: "s", not_delivered: "d",
 });
 
-/** Engine error codes for a provider that answered with an HTTP error, a refused payment, or a block. */
-const PROVIDER_REFUSED = new Set(["http", "auth", "funds", "blocked", "x402"]);
+/** Engine error codes for a provider that answered with an HTTP error, a redirect that was not followed, a refused payment, or a block. */
+const PROVIDER_REFUSED = new Set(["http", "auth", "funds", "blocked", "x402", "redirect"]);
 /** The same codes, for the sentences that say a step failed at the provider (src/sale/words.mjs). */
 export const PROVIDER_ERROR_CODES = PROVIDER_REFUSED;
 
