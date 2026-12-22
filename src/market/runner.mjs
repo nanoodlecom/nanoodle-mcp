@@ -20,7 +20,7 @@ import { NANOGPT_API_ORIGIN } from "../nanogpt-origin.mjs";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaRef } from "nanoodle";
-import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, otherPictures, extForMedia, ParamsError } from "../tools.mjs";
+import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, otherFiles, extForMedia, ParamsError } from "../tools.mjs";
 import { guardCostReports } from "../provider-costs.mjs";
 import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd, guardPricedRequests, withPricedPromptCaps } from "../custom-workflow.mjs";
 import { runFundingBudget } from "../run-funding.mjs";
@@ -189,13 +189,13 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
             if (value === undefined) continue;
             if (value instanceof MediaRef) {
               await saveFile(o.key, value);
-              // An output that lost one of its pictures is delivered with every picture that did arrive.
-              for (const picture of otherPictures(result, { nodeId: o.nodeId, value })) {
+              // An output whose step lost a file is delivered with every other file of that step that did arrive.
+              for (const { url, what } of otherFiles(result, { nodeId: o.nodeId, value })) {
                 try {
-                  await saveFile(`${o.key} (another picture)`, new MediaRef(picture, { fetch: wf.client.fetch }));
+                  await saveFile(`${o.key} (${what})`, new MediaRef(url, { fetch: wf.client.fetch }));
                 } catch {
                   hostedRunOptions(); // past the run's deadline this throws
-                  unsaved.push(`note: "${o.key}": another picture could not be saved and is left out`);
+                  unsaved.push(`note: "${o.key}": ${what} could not be saved and is left out`);
                 }
               }
             } else {

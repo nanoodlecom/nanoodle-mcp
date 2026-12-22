@@ -41,6 +41,7 @@ const NANO_GATE = "nano_1qs6dkbx5336j7szmhab3i6et8qcuybx84o1er73kp88k43ct7jg3pek
 const NANO_PAYER = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3";
 const AUTHOR = "nano_3i1aq1cchnmbn9x5rsbap8b15akfh7wj7pwskuzi7ahz8oq6cobd99d4r3b7";
 const IMAGE = "blackforestlabs/flux-3/klein/text-to-image";
+const MESH = "mesh/one";
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const SECRET = "SIGNED-LINK-SECRET";
 const M = 27_000_000n; // three pictures at $0.009, in nano-USD
@@ -79,7 +80,13 @@ async function provider(url, init = {}) {
   if (method === "GET") {
     if (u.pathname === "/api/v1/models") return json(200, { data: WORKED_CATALOGS.chat });
     if (u.pathname === "/api/v1/image-models") return json(200, { data: CATALOG });
-    if (/^\/api\/v1\/(video|decision|audio|3d)-models$/.test(u.pathname)) return json(200, { data: [] });
+    if (u.pathname === "/api/v1/3d-models") return json(200, { data: [{ id: MESH, pricing: { per_run: 0.027, currency: "USD" },
+      architecture: { input_modalities: ["text", "image"], output_modalities: ["3d"] } }] });
+    // A finished 3D job: the model on a public host, and three files beside it on the content route.
+    if (u.pathname === "/api/video/status") return json(200, { data: { status: "COMPLETED", output: { kind: "3d", format: "glb", model_url: "https://cdn.mock.invalid/mesh.glb",
+      model3d_assets: [["depth", "image/png"], ["normals", "image/png"], ["points", "model/ply"]].map(([label, contentType], i) => ({ label, contentType, url: `/api/images/content?id=pic-${i + 1}&sig=${SECRET}` })) } } });
+    if (u.hostname === "cdn.mock.invalid") return new Response(Buffer.from("glTFfixture"), { status: 200, headers: { "content-type": "model/gltf-binary" } });
+    if (/^\/api\/v1\/(video|decision|audio)-models$/.test(u.pathname)) return json(200, { data: [] });
     if (u.pathname === "/api/images/content") {
       const n = Number(u.searchParams.get("id").split("-")[1]);
       return up.lose.includes(n) ? json(404, { error: "gone" }) : new Response(Buffer.concat([PNG, Buffer.from([n])]), { status: 200, headers: { "content-type": "image/png" } });
@@ -94,6 +101,7 @@ async function provider(url, init = {}) {
     const id = u.pathname.split("/").at(-1);
     return up.paid.has(id) ? pictures(up.invoices.get(id)) : json(402, { error: "not settled" });
   }
+  if (method === "POST" && u.pathname === "/api/generate-video") { up.runs++; return json(200, { runId: "job-1", cost: 0.027 }); }
   if (method === "POST" && u.pathname === "/v1/images/generations") {
     const body = JSON.parse(init.body);
     if (new Headers(init.headers).get("x-x402") !== "true") return pictures(body);
@@ -453,6 +461,24 @@ test("nanusd: a run_noodle with any other warning still pays the 20%", async (t)
   const res = await door.wrapped.callTool(p.paid);
   assert.match(text(res), /dropped 1 image\(s\)[\s\S]*plus the 20% service fee/);
   assert.equal(res.structuredContent.receipt.chargedUsd, "0.0324");
+});
+
+/* ---------------- a file beside a 3D model ---------------- */
+
+test("near: a 3D model that lost one of the files beside it is delivered with the others, for the model cost only", async (t) => {
+  for (const terms of [TERMS.EXACT, TERMS.LEGACY]) {
+    reset({ lose: [1] });
+    const mesh = { v: 1, nodes: [{ id: "m", type: "model3d", name: "Mesh", fields: { model: MESH, prompt: "a lighthouse" } }], links: [] };
+    const w = await nearWorld(t, { terms }), p = await nearPay(w, "near", { graph: { ...mesh, x402: { author: AUTHOR } } });
+    const res = await w.callTool(p.paid), { costAtomic } = chargeOf(M, NEAR_PAIR);
+    assert.ok(!res.isError, text(res));
+    assert.equal(w.balance("near") - p.before, p.amount - costAtomic);
+    assert.match(text(res), WHY);
+    assert.match(text(res), /note: "Mesh": the depth file could not be collected and is left out/);
+    assert.match(text(res), /^Mesh: \S+\/out\/\S+\.glb$/m);
+    for (const what of ["normals", "points"]) assert.match(text(res), new RegExp(`^Mesh \\(${what}\\): \\S+/out/`, "m"));
+    noLink(text(res), w.file());
+  }
 });
 
 /* ---------------- NEAR Agent Market ---------------- */

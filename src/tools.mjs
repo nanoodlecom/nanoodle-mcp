@@ -1178,11 +1178,23 @@ function* resultPorts(wf, result) {
   }
 }
 
-/** The pictures a sink's step returned beside the one in its output, when that step lost another of them; else none. */
-export function otherPictures(result, { nodeId, value }) {
-  const pictures = result.nodes?.[nodeId]?.out?.images;
-  if (!Array.isArray(pictures) || !result.warnings?.some((w) => w?.code === "download" && w.nodeId === nodeId)) return [];
-  return [...new Set(pictures)].filter((p) => typeof p === "string" && p && p !== value.url);
+/**
+ * The other files a sink's step returned beside the one in its output, when that step lost any of its
+ * files (another picture of several, or a depth map or point cloud beside a 3D model); else none.
+ * Each is { url, what }. The engine's `assets` list is text, not a file, and is never read.
+ */
+export function otherFiles(result, { nodeId, value }) {
+  const out = result.nodes?.[nodeId]?.out;
+  if (!out || !result.warnings?.some((w) => w?.code === "download" && w.nodeId === nodeId)) return [];
+  const files = new Map();
+  for (const [port, v] of Object.entries(out)) {
+    const pictures = port === "images" && Array.isArray(v);
+    for (const url of pictures ? v : [v]) {
+      if (typeof url !== "string" || !/^(?:https?|data|blob):/i.test(url) || url === value.url || files.has(url)) continue;
+      files.set(url, pictures || port === "image" ? "another picture" : port);
+    }
+  }
+  return [...files].map(([url, what]) => ({ url, what }));
 }
 
 /**
@@ -1272,14 +1284,14 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
         failedReads?.add(o.nodeId);
         throw e;
       }
-      // An output that lost one of its pictures is handed over with every picture that did arrive.
-      for (const picture of otherPictures(result, o)) {
-        const key = `${o.key} (another picture)`;
+      // An output whose step lost a file is handed over with every other file of that step that did arrive.
+      for (const { url, what } of otherFiles(result, o)) {
+        const key = `${o.key} (${what})`;
         try {
-          content.push(...await saveArtifact(new MediaRef(picture, { fetch: wf.client?.fetch }), key, prefix, outDir, artifacts, publicBase));
+          content.push(...await saveArtifact(new MediaRef(url, { fetch: wf.client?.fetch }), key, prefix, outDir, artifacts, publicBase));
         } catch {
           hostedRunOptions(); // past the run's deadline this throws, as every other write does
-          content.push({ type: "text", text: `note: "${o.key}": another picture could not be saved and is left out` });
+          content.push({ type: "text", text: `note: "${o.key}": ${what} could not be saved and is left out` });
         }
       }
     } else {

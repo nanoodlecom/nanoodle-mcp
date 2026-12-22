@@ -547,7 +547,7 @@ cost alone exceeds it.
 **A lost file.** A run can finish although a file it paid for could not be collected from
 the provider (one of several pictures, or a file beside a 3D model). The customer then pays
 the model cost only: `fee = 0`, `charged = min(cost, cap)`, and no creator payout. They
-receive everything that did arrive, including the other pictures of that step. The outcome
+receive everything that did arrive, including the other files of that step. The outcome
 stays `succeeded`; the settlement and the receipt carry `feeWaived: "paid_file_lost"`, and
 the receipt says why there is no service fee. This holds on both sets of
 [sale terms](#sale-terms-nanoodle_sale_terms) and for NEAR and USDC. Any other note from a
