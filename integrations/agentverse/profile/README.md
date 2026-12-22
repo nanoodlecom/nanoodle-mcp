@@ -24,7 +24,8 @@ Some workflows are marked **free previews**: they run on the operator's
 funded endpoint at no cost to you. Full runs go through Nanoodle's own
 pay-per-call endpoint: the agent sends you a payment link, the price is
 the run's actual metered model cost + 20%, any deposit above the real
-cost is refunded automatically, and a failed run is refunded too.
+cost is refunded automatically, and a failed run costs at most the
+model cost of the steps that ran, with no service fee.
 
 Agentverse itself has **no native per-call settlement for external
 agents** — payment always happens on Nanoodle's existing rails (Nano /

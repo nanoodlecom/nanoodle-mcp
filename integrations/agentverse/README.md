@@ -64,7 +64,8 @@ This facade invents none:
 - **Full runs.** Anything the endpoint quotes comes back as a payment
   deep link to Nanoodle's existing rails (Nano / NEAR / x402, via the
   endpoint's own quote). The price model is the endpoint's: metered
-  model cost + 20%, deposit overage refunded, failed runs refunded.
+  model cost + 20%, deposit overage refunded, failed runs charged
+  at most the model cost of the steps that ran.
   This agent holds no wallet and cannot pay on anyone's behalf.
 
 ### What users can send
