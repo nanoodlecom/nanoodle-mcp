@@ -69,11 +69,12 @@ import { createWorkflowSale, RUN_NOODLE, pastRunDeadline, refusedResult } from "
 import {
   TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals,
 } from "./sale/terms.mjs";
-import { compactNodes, BASIS } from "./sale/meter.mjs";
+import { compactNodes, BASIS, INVOICED } from "./sale/meter.mjs";
+import { FAIL_TERMS } from "./sale/failure-terms.mjs";
 import { checkoutPrice, exactPricingFields, exactPriceFigures as sharedExactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import {
   exactQuoteLines, rateLockedWords, overrunWords, partialStepsWords, partialStepsOf, partialStepView, serverStatusOf, stepLabel, PARTIAL_KEPT, PARTIAL_PENDING,
-  onFailureTerms, ON_LOST_FILE, partialOverrunWords, PARTIAL_PENDING_SINKS,
+  onFailureTerms, ON_LOST_FILE, partialOverrunWords, PARTIAL_PENDING_SINKS, noFeeBecause,
 } from "./sale/words.mjs";
 
 // Moved to the sale core with prepare(); still exported here for the callers that import them from the gate.
@@ -94,7 +95,8 @@ export const SALE_TERMS_SEEN = "saleTermsSeen";
  * A sale whose recipe is not the caller's: a creator-hosted workflow (run_workflow, kept as
  * resumeTool) or an operator's saved tool (any tool but run_noodle). Its graph stays private, so
  * an exact-1 run of it that fails returns only its finished outputs, never its other steps'
- * (an intermediate step can reveal a hidden prompt), and is charged only when it returns one.
+ * (an intermediate step can reveal a hidden prompt). It is charged its steps' model cost also when
+ * none finished, on a quote that said so (`failTerms`); one from before 0.11 only when it returns one.
  * A caller's own run_noodle graph returns what every finished step produced. Works on a quote
  * record ({ tool, resumeTool }) and on a call about to be quoted.
  */
@@ -186,8 +188,8 @@ export function createNearGate({
   runTimeoutMs = undefined,
   refundFunding = null,
   // The terms new quotes are sold on (src/sale/terms.mjs): the server's
-  // NANOODLE_SALE_TERMS (bin/nanoodle-mcp.mjs), deposit-1 unless the operator
-  // sets exact-1. A record keeps its own terms whatever this says. The first
+  // NANOODLE_SALE_TERMS (bin/nanoodle-mcp.mjs), exact-1 unless the operator
+  // sets deposit-1 (this factory's own default). A record keeps its own terms whatever this says. The first
   // exact-1 quote marks the ledger (meta saleTermsSeen), which
   // scripts/rollback-check.mjs reads.
   saleTerms = TERMS.LEGACY,
@@ -265,21 +267,25 @@ export function createNearGate({
    * terminal progress view named it (the record keeps no other caller text).
    * Empty for any other settlement.
    */
-  function meteredBound(q) {
+  const meteredBound = (q) => meteredSteps(q, (n) => n[2] === BASIS.bound)
+    .map(({ node, view }) => ({ ...view, ...(node[5] === INVOICED && { invoiced: true }), ...(node[3] && { failed: true }) }));
+  /** Exact-1: the steps the provider billed though they then failed (basis "r" with an error code). */
+  const billedFailed = (q) => meteredSteps(q, (n) => n[2] === BASIS.reported && Boolean(n[3]) && n[1] !== "0").map(({ view }) => view);
+  function meteredSteps(q, wanted) {
     const s = q.settlement;
     if (s?.terms !== TERMS.EXACT || !Array.isArray(s.nodes)) return [];
     const names = new Map((Array.isArray(q.workflow?.nodes) ? q.workflow.nodes : []).filter((n) => n && typeof n.name === "string")
       .map((n) => [n.id, n.name !== n.type && n.name !== n.id ? n.name : null]));
-    return s.nodes.filter((n) => Array.isArray(n) && n[2] === BASIS.bound && typeof n[0] === "string" && /^[0-9]{1,30}$/.test(n[1]))
-      .map(([nodeId, nano]) => ({ nodeId, ...(names.get(nodeId) && { name: names.get(nodeId) }), usd: usdOfNano(BigInt(nano)) }));
+    return s.nodes.filter((n) => Array.isArray(n) && wanted(n) && typeof n[0] === "string" && /^[0-9]{1,30}$/.test(n[1]))
+      .map((node) => ({ node, view: { nodeId: node[0], ...(names.get(node[0]) && { name: names.get(node[0]) }), usd: usdOfNano(BigInt(node[1])) } }));
   }
 
   /** A compact node's provider server error status (src/sale/meter.mjs compactNodes), or null. */
   const serverStatus = serverStatusOf;
 
   /**
-   * Exact-1: a step that failed at the provider with a server error (HTTP 5xx) costs
-   * the caller nothing (meter basis "h"), but a provider paid through an API key may
+   * Exact-1: a step that failed at the provider with a server error (HTTP 5xx) and
+   * no stated price costs the caller nothing (meter basis "h"), but a provider paid through an API key may
    * have done and billed the work before it failed. The operator absorbs that, and
    * what the provider reported is then less than what it was paid. In wallet mode
    * such a step's invoice never left the wallet, so nothing was paid for it.
@@ -342,7 +348,7 @@ export function createNearGate({
       model = { leg: "model payment", status: "none", usd: "0", xno: null, basis: "nothing ran", fundedBy };
     } else if (m.usd == null) {
       const noPrice = q.settlement?.billedAs === "estimate" ? "the provider reported no price; the charge used the estimated cost"
-        : q.settlement?.billedAs === "metered" ? "the provider reported no price; each step without one is charged at the most it can cost"
+        : q.settlement?.billedAs === "metered" ? "the provider reported no price; each step without one is charged at our own estimate, the most it can cost, or at its paid invoice"
           : "the provider reported no cost";
       // A failed_partial settlement is metered like a success: its charge has a basis too.
       const settledOn = q.outcome === "succeeded" || q.outcome === "failed_partial";
@@ -464,7 +470,7 @@ export function createNearGate({
     const margin = pair != null && assetOf(q) === "near" && rateYocto !== oneNear;
     const marketUsd = margin ? yoctoToUsd(chargedYocto, usdNano, oneNear) : null;
     // Exact-1: steps charged at their line make the model cost a bound, not what the provider reported.
-    const bound = meteredBound(q);
+    const bound = meteredBound(q), failed = billedFailed(q);
     const receipt = {
       rail: "near",
       network,
@@ -483,7 +489,9 @@ export function createNearGate({
         exact: costKnown ? s.exact !== false && !bound.length : false,
         billedAs: costKnown ? s.billedAs || "reported" : null,
         reportedUsd: s && s.reportedUsd != null ? exactUsd(s.reportedUsd) : null,
-        // Each step charged at the most it can cost, and their sum.
+        // Each step the provider billed though it failed.
+        ...(failed.length && { failed }),
+        // Each step charged at our own estimate (or its invoice), as it had no reported price, and their sum.
         ...(bound.length && { bound, boundUsd: usdOfNano(bound.reduce((sum, b) => sum + parseUsdNano(b.usd), 0n)) }),
       },
       serviceFee: { usd: usd(feeCollected) },
@@ -567,7 +575,7 @@ export function createNearGate({
     const exact = q.terms === TERMS.EXACT && q.settlement;
     const modelUsd = (q.settlement?.terms === TERMS.EXACT ? q.settlement.meteredUsd : null) ?? r.actualCost.usd ?? "0";
     const capWords = exact ? ", capped at the most this quote allows" : ", capped at the deposit";
-    let madeOf = `${costWord} $${modelUsd}${r.feeWaived ? ", no service fee because a paid file could not be collected" : " + 20% service fee"}${ch.capped ? capWords : ""}`;
+    let madeOf = `${costWord} $${modelUsd}${r.feeWaived ? `, ${noFeeBecause(r.feeWaived)}` : " + 20% service fee"}${ch.capped ? capWords : ""}`;
     // Exact-1: models that cost more than the quote's bound are our estimate's error, never the caller's.
     // (Said only when both figures can be read; an odd record still replays its receipt.)
     const above = (a, b) => { try { return parseUsdNano(a) > parseUsdNano(b); } catch { return false; } };
@@ -915,7 +923,9 @@ export function createNearGate({
       // these arguments, boundGraphHash to the exact call that was priced,
       // checked again before a paid run.
       const record = {
-        id, tool: name, ...(resumeTool ? { resumeTool } : {}), ...(exact && { terms: TERMS.EXACT }), argsHash: v.argsHash,
+        id, tool: name, ...(resumeTool ? { resumeTool } : {}), ...(exact && { terms: TERMS.EXACT }),
+        // Sold with words that say a private workflow's failed run costs its steps also when nothing came back.
+        ...(exact && sinksOnlySource({ tool: name, resumeTool }) && { failTerms: FAIL_TERMS }), argsHash: v.argsHash,
         boundGraphHash: v.boundGraphHash, ...(v.catalogDefaults.length ? { catalogDefaults: v.catalogDefaults } : {}),
         status: "pending", author: v.author,
         ...(v.savedWorkflowKey != null && { savedWorkflowKey: v.savedWorkflowKey }),
@@ -1775,6 +1785,7 @@ export function createNearGate({
       // A creator-hosted workflow (run_workflow, kept as resumeTool) or an operator's saved tool keeps
       // its recipe private: a failed run returns only its finished outputs, never its other steps'.
       deliver: sinksOnlySource(q) ? "sinks" : "all",
+      refundIfNoOutput: sinksOnlySource(q) && q.failTerms !== FAIL_TERMS,
       // A settlement with no kind is a success (every one recorded before failed_partial existed).
       settlement: q.settlement ? { refundAtomic: q.settlement.refundYocto, kind: q.settlement.kind === "failed_partial" ? "failed_partial" : "success" } : null,
       finishedAt: q.finishedAt, outcome: q.outcome, refundId: q.refundId, refundWaived: q.refundWaived, stray: q.stray,

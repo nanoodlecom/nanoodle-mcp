@@ -71,7 +71,7 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
       throw new FundingError("FUNDING_INVALID", "A run must reserve model or creator funds");
     }
     const scope = { id, maxUsd: creatorOnly ? 0n : usd(maxUsd), maxRaw: modelRaw, overheadRaw: creatorRaw,
-      drawnUsd: 0n, drawnRaw: 0n, overheadDrawnRaw: 0n, invoices: new Set(), overBudget: new Set(), rateMoved: new Set(),
+      drawnUsd: 0n, drawnRaw: 0n, overheadDrawnRaw: 0n, invoices: new Map(), overBudget: new Set(), rateMoved: new Set(),
       closed: false, startedAt: Date.now() };
     await serial(async () => {
       if (active.has(id)) throw new FundingError("FUNDING_DUPLICATE", "This run already has a funding reservation");
@@ -126,7 +126,7 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
     }
     // Debit before external side effects. A refused/ambiguous invoice never
     // restores spend authority or allows a second transfer of that invoice.
-    scope.invoices.add(invoice.paymentId);
+    scope.invoices.set(invoice.paymentId, invoiceUsd);
     scope.drawnUsd += invoiceUsd;
     scope.drawnRaw += amount;
   }
@@ -175,10 +175,11 @@ export function createRunFunding({ serial, balance, liabilitiesRaw = () => 0n, r
 
   // The provider invoices debited to the current run's budget so far: the evidence
   // that a step was billed through the wallet (src/sale/meter.mjs not_billed).
+  // Each with its amount in nano-USD, what this server paid in advance for that request.
   // A copy, read inside the run's scope; null outside one.
   const debited = () => {
     const scope = context.getStore();
-    return scope ? new Set(scope.invoices) : null;
+    return scope ? new Map(scope.invoices) : null;
   };
   // The provider invoices the current run's budget refused because they would
   // have passed it: the evidence that the run stopped at its quote's limit

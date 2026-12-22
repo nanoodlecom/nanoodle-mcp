@@ -13,11 +13,11 @@
 // deposit is the most the caller can be charged, and it is what comes back
 // when nothing ran.
 
-import { PROVIDER_ERROR_CODES, BASIS } from "./meter.mjs";
+import { PROVIDER_ERROR_CODES, BASIS, INVOICED } from "./meter.mjs";
 import { usdOfNano } from "./terms.mjs";
-import { FEE_WAIVED_WORDS, LOST_FILE_TERMS } from "../custom-workflow.mjs";
+import { FEE_WAIVED_WORDS, LOST_FILE_TERMS, feeWaivedWords, noFeeBecause, failedStepsWords, boundStepsWords, OUR_ESTIMATE, OUR_INVOICE } from "../custom-workflow.mjs";
 
-export { FEE_WAIVED_WORDS, LOST_FILE_TERMS };
+export { FEE_WAIVED_WORDS, LOST_FILE_TERMS, feeWaivedWords, noFeeBecause, failedStepsWords };
 
 /** The reply's first line when a paid run ends without a result, by what stopped it. */
 export const RUN_FAILED = Object.freeze({
@@ -36,8 +36,7 @@ export const RUN_FAILED = Object.freeze({
   PRICE_ROSE: "Prices rose since your quote, so nothing ran and everything you sent is being returned. Ask for a new quote.",
   // Exact-1 only: the run stopped part way, and no step that ran costs the caller anything (src/sale/meter.mjs).
   nothingBilled: "The run did not complete, and no step that ran costs you anything, so nothing is charged and everything you sent is being returned. You can try again with a new quote.",
-  // Exact-1 only, a workflow whose recipe is not the caller's (a creator-hosted workflow, an operator's
-  // saved tool): it returns only its finished outputs, and this run returned none, so it costs nothing.
+  // Exact-1 only, a quote from before 0.11 for a workflow whose recipe is not the caller's: sold on a full refund when nothing came back.
   noOutputs: "The run did not complete and returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. You can try again with a new quote.",
 });
 
@@ -50,9 +49,6 @@ export const RUN_FAILED = Object.freeze({
  * providerPaymentFailure in src/tools.mjs), which replace these. `exact`: an
  * exact-1 run that stopped part way and is refunded in full charges nothing
  * for any step that ran (one that did is settled failed_partial instead).
- * `noOutputs`: an exact-1 run of a workflow that returns only its finished
- * outputs stopped part way with none of them finished, so it is refunded in
- * full though some of its steps ran (the operator absorbs their cost).
  */
 export function runFailedWords({ prepError = null, error = null, started = false, creatorOnly = false, exact = false, noOutputs = false } = {}) {
   let words = prepError ? RUN_FAILED.notStarted : exact ? (noOutputs ? RUN_FAILED.noOutputs : RUN_FAILED.nothingBilled) : RUN_FAILED.incomplete;
@@ -168,7 +164,7 @@ const utcClock = (ms) => new Date(ms).toISOString().slice(11, 16) + " UTC";
  *   with no fee (failed_partial, as every exact-1 quote is sold); false says a failed run is refunded in full
  * @param {boolean} [o.sinksOnly]   a workflow whose recipe is not the caller's (a creator-hosted
  *   workflow, an operator's saved tool): a failed run returns only its finished outputs, and is
- *   charged only when it returns at least one (failureWords)
+ *   charged its steps' model cost also when none finished (failureWords)
  * @param {string|null} o.rateLine  "Rate locked at $3.64 per NEAR until 12:30 UTC." or null
  * @param {string} o.smallestUnit   the asset's smallest unit, for the rounding sentence ("yoctoNEAR", "0.000001 USDC")
  */
@@ -196,23 +192,23 @@ export function exactQuoteLines(o) {
  * some steps ran (failed_partial). A caller's own graph returns what every
  * finished step produced. A workflow whose recipe is not the caller's (a
  * creator-hosted workflow, an operator's saved tool) keeps its steps private:
- * it returns only its finished outputs, and its model cost is charged only
- * when it returns at least one; with none, everything comes back. An output
- * no finished model step fed is never returned on its own (the sale refunds
- * that run in full), so "returns" holds as the caller sees it.
+ * it returns only its finished outputs. Its model cost is charged also when
+ * none finished: the provider billed us for it, and the quote says so.
  */
 export const failureWords = ({ sinksOnly = false } = {}) => (sinksOnly
-  ? "If the run fails after some steps ran and returns at least one of this workflow's finished outputs, you pay only the model cost of the steps that ran, with no service fee, and you receive those outputs; its other steps stay private. If it returns none of them, everything you sent comes back."
-  : "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. If nothing ran, everything comes back.");
+  ? `If the run fails after some steps ran, you pay only the model cost of the steps that ran, with no service fee, and you receive this workflow's finished outputs, if any; its other steps stay private. You pay that model cost also when no finished output comes back. ${FAILED_STEP_TERMS}`
+  : `If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. ${FAILED_STEP_TERMS}`);
+
+/** What a failed step itself costs: what the provider billed us for it. */
+const FAILED_STEP_TERMS = "A failed step costs you what the provider billed us for it; if it was paid for or accepted but no price was stated, our own estimate; otherwise nothing. If no step cost anything, everything comes back.";
 
 /**
  * Structured `price.onFailure` of an exact-1 quote (design 3.8), by the same
- * rule as failureWords: for a workflow that returns only its finished outputs,
- * the model cost is charged only when the failed run returns at least one.
+ * rule as failureWords.
  */
 export const onFailureTerms = ({ sinksOnly = false } = {}) => (sinksOnly
-  ? "model cost of the steps that ran, no fee, only when at least one finished output is returned; otherwise a full refund"
-  : "model cost of finished steps, no fee");
+  ? "model cost of the steps that ran, no fee, also when no finished output is returned"
+  : "model cost of the steps that ran, no fee");
 
 /** Structured `price.onLostFile` beside it (LOST_FILE_TERMS): what `minUsd` and the payment's least charge do not cover. */
 export const ON_LOST_FILE = "model cost, no fee";
@@ -283,12 +279,10 @@ export function stepLabel({ nodeId, name = null, type = null }) {
  */
 export function partialFailedWords({ step = null, timedOut = false, delivered = 0, sinksOnly = false, outputs = [], capped = false }) {
   const where = failedWhere({ step, timedOut });
-  // Such a run is settled failed_partial only when it returned at least one output (with none it is
-  // refunded in full: RUN_FAILED.noOutputs), so the line names what it returned.
   const named = outputs.length ? `: you receive ${listWords(outputs)}, below` : ", below";
   const what = sinksOnly
     ? (delivered > 0 ? ` This workflow returns only its finished outputs, and its other steps stay private${named}.`
-      : " None of this workflow's outputs finished; its other steps stay private.")
+      : " No finished output of this workflow came back; its steps stay private, and what each one cost is listed below.")
     : delivered > 0 ? " What the finished steps produced is below." : " No finished step had an output we could return.";
   const pay = capped ? " You pay the model cost of the steps that ran, with no service fee, capped at the most this quote allows,"
     : " You pay only the model cost of the steps that ran, with no service fee,";
@@ -321,6 +315,19 @@ export const unpaidFailedWords = ({ timedOut = false, sinksOnly = false } = {}) 
   (sinksOnly ? "some of this workflow's outputs finished: they are below." : "some of its steps finished: what they produced is below.") +
   " The error comes last.";
 
+/**
+ * On the receipt of a run that finished: the steps the provider billed though they failed, and those
+ * charged at our own estimate or invoice because it reported no price. "" when there are none.
+ * @param {Array} steps  partialStepsOf the settlement's nodes
+ */
+export function finishedStepsWords(steps) {
+  const view = (st) => ({ nodeId: st.nodeId, usd: st.usd, ...(st.name && st.name !== st.type && { name: st.name }),
+    ...(st.invoiced && { invoiced: true }), ...(st.code && { failed: true }) });
+  const charged = steps.filter((st) => st.usd !== "0"), bound = charged.filter((st) => st.basis === "b").map(view);
+  return failedStepsWords({ failed: charged.filter((st) => st.basis === "r" && st.code).map(view) })
+    + (bound.length ? boundStepsWords({ billedAs: "metered", exact: false, bound }) : "");
+}
+
 /** At most this many names in one list; the rest are counted. */
 const LISTED = 10;
 
@@ -351,7 +358,8 @@ export function limitWords({ step = null, stepName = null, limitUsd, paidUsd, mo
   const why = limitWhy({ before: step ?? (stepName ? `"${stepName}"` : "its next step"), limitUsd, refused, rateMoved });
   // A workflow whose recipe is not the caller's returns only its finished outputs (partialFailedWords).
   const receive = outputs == null ? "what they produced"
-    : `this workflow's finished outputs${outputs.length ? `, ${listWords(outputs)}` : ""}; its other steps stay private`;
+    : !outputs.length ? "no finished output, because none was made; this workflow's steps stay private"
+    : `this workflow's finished outputs, ${listWords(outputs)}; its other steps stay private`;
   return `${why} ${rateMoved ? RATE_MOVED_OURS : ESTIMATE_LOW_OURS} ` + (modelUsd != null
     ? `You pay $${paidUsd}, the most this quote allows (the steps that ran cost $${modelUsd} in models), with no service fee, and you receive ${receive}. A new quote prices the rest.`
     : `You pay only the model cost of the steps that finished, $${paidUsd}, with no service fee, and you receive ${receive}. A new quote prices the rest.`);
@@ -382,15 +390,12 @@ const RATE_MOVED_OURS = "That is on us, not on what you were quoted.";
 /**
  * The reply's first line when the quote's limit stopped a run that is then
  * refunded in full (not settled failed_partial): no step that ran costs the
- * caller anything, or (`noOutputs`) a workflow whose recipe is not the
- * caller's returned none of its finished outputs, so the operator absorbs its
- * steps' model cost. Said as the limit, never as a provider payment that did
+ * caller anything. Said as the limit, never as a provider payment that did
  * not complete: the run's own budget refused it.
  * @param {{ step?: string|null, limitUsd: string, refused?: boolean, noOutputs?: boolean, rateMoved?: boolean }} o  as limitWords takes them
  */
 export function limitRefundWords({ step = null, limitUsd, refused = false, noOutputs = false, rateMoved = false }) {
-  const back = noOutputs
-    ? "It returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private."
+  const back = noOutputs ? "It returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private."
     : "No step that ran costs you anything, so nothing is charged and everything you sent is being returned.";
   return `${limitWhy({ before: step ?? "its next step", limitUsd, refused, rateMoved })} ${rateMoved ? RATE_MOVED_OURS : ESTIMATE_LOW_OURS} ${back} You can try again with a new quote.`;
 }
@@ -410,10 +415,10 @@ export function partialStepsOf(nodes, { names = new Map(), limitNodeId = null, l
   if (!Array.isArray(nodes)) return [];
   return nodes.filter((n) => Array.isArray(n) && typeof n[0] === "string" && typeof n[1] === "string" && /^[0-9]{1,30}$/.test(n[1]) && typeof n[2] === "string")
     .map((n) => {
-      const [nodeId, nano, basis, code] = n;
+      const [nodeId, nano, basis, code] = n; // code "": none (meter.mjs compactNodes INVOICED)
       const step = { nodeId, name: names.get(nodeId)?.name ?? null, type: names.get(nodeId)?.type ?? null };
-      return { ...step, label: stepLabel(step), usd: usdOfNano(BigInt(nano)), basis, code: typeof code === "string" ? code : null,
-        status: typeof code === "string" ? serverStatusOf(n) : null, limit: nodeId === limitNodeId,
+      return { ...step, label: stepLabel(step), usd: usdOfNano(BigInt(nano)), basis, code: typeof code === "string" && code ? code : null,
+        status: typeof code === "string" ? serverStatusOf(n) : null, limit: nodeId === limitNodeId, ...(n[5] === INVOICED && { invoiced: true }),
         ...(nodeId === limitNodeId && limitRate === true && { rateMoved: true }) };
     });
 }
@@ -424,7 +429,7 @@ const BASIS_NAME = Object.fromEntries(Object.entries(BASIS).map(([name, code]) =
 /** One step of partialStepsOf as a structured receipt lists it. */
 export const partialStepView = (st) => ({ nodeId: st.nodeId, ...(st.name && st.name !== st.type && { name: st.name }), usd: st.usd,
   basis: BASIS_NAME[st.basis] ?? st.basis, ...(st.code && { code: st.code }), ...(st.status && { httpStatus: st.status }),
-  ...(st.limit && { limitHit: true }) });
+  ...(st.invoiced && { chargedAt: "provider_invoice" }), ...(st.limit && { limitHit: true }) });
 
 /**
  * What each step of a failed_partial run costs the caller, in one sentence
@@ -447,18 +452,25 @@ export function partialStepsWords(steps, { capped = null } = {}) {
   let notRun = 0;
   for (const st of steps) {
     switch (st.basis) {
-      case "r": paid.push(`${st.label} $${st.usd}`); break;
+      case "r": {
+        if (!st.code) paid.push(`${st.label} $${st.usd}`);
+        else if (st.usd === "0") free.push(`${st.label} failed and the provider billed nothing for it, so it costs you nothing`);
+        else paid.push(`${st.label} $${st.usd}, which the provider billed ${st.code === "download" ? "though its file could not be collected"
+          : PROVIDER_ERROR_CODES.has(st.code) ? `though it failed there${st.status ? ` (HTTP ${st.status})` : ""}` : "though the step did not finish"}`);
+        break;
+      }
       // Charged its line: the provider was paid for the request, or had accepted it, before it failed
       // (wallet mode: its invoice had left the wallet), or the run stopped after the request was sent.
-      case "b": paid.push(!st.code
-        ? `${st.label} reported no price, so it is charged at the most it can cost, $${st.usd}`
-        : PROVIDER_ERROR_CODES.has(st.code)
-          ? `${st.label} failed at the provider after the request was paid for or accepted, so it is charged at the most it can cost, $${st.usd}`
-          : `${st.label} stopped after the provider accepted it, so it is charged at the most it can cost, $${st.usd}`); break;
+      // The provider stated no price, so the figure is ours, and says so.
+      case "b": if (st.usd === "0") { free.push(`the provider reported no price for ${st.label}, so it costs you nothing`); break; }
+        paid.push((!st.code ? `the provider reported no price for ${st.label}`
+        : PROVIDER_ERROR_CODES.has(st.code) ? `${st.label} failed at the provider after the request was paid for or accepted, without stating its full price`
+          : `${st.label} stopped after the provider accepted it, before its full price was stated`) +
+        `, so it is charged at ${st.invoiced ? OUR_INVOICE : OUR_ESTIMATE}, $${st.usd}`); break;
       case "p": free.push(`${st.label} failed at the provider, which refunds failed jobs, so it costs you nothing`); break;
       case "h": free.push(st.limit && st.rateMoved ? `${st.label} was not run, because the XNO this server pays its models with fell in price after your quote, so it costs you nothing`
         : st.limit ? `${st.label} was stopped at this quote's limit before it was paid for, so it costs you nothing`
-        : st.status ? `${st.label} failed at the provider (HTTP ${st.status}), so it costs you nothing`
+        : st.status ? `${st.label} failed at the provider (HTTP ${st.status}), which stated no charge for it, so it costs you nothing`
           : `${st.label} was refused by the provider, so it costs you nothing`); break;
       // Wallet mode, with the engine's payment code: the step's own payment failed here, before the
       // wallet's send went out (src/sale/meter.mjs), which is this server's doing, not the provider's.
@@ -505,4 +517,4 @@ export const PARTIAL_KEPT = "Repeat this call with the same _payment_id within 2
 /** While a failed_partial settlement waits for its last steps (the refund, the final status). */
 export const PARTIAL_PENDING = "Your run failed after some steps ran, and their charge is recorded. The return of the rest of your payment is being finalized: call again with the same arguments and _payment_id to receive what those steps produced and the receipt. Do not pay again.";
 /** PARTIAL_PENDING for a workflow whose recipe is not the caller's: it returns only its finished outputs. */
-export const PARTIAL_PENDING_SINKS = "Your run failed after some steps ran, and their charge is recorded. The return of the rest of your payment is being finalized: call again with the same arguments and _payment_id to receive this workflow's finished outputs and the receipt. Do not pay again.";
+export const PARTIAL_PENDING_SINKS = "Your run failed after some steps ran, and their charge is recorded. The return of the rest of your payment is being finalized: call again with the same arguments and _payment_id to receive this workflow's finished outputs, if any, and the receipt. Do not pay again.";

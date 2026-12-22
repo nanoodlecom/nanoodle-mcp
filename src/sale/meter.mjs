@@ -1,11 +1,15 @@
 // The meter: what each step of a run costs the caller under exact-1 terms
 // (src/sale/terms.mjs), from the evidence the engine's run record holds.
 //
-// A step is charged what the provider reported for it. Where nothing was
+// A step is charged what the provider reported for it, also when the step then
+// failed: we were billed, so the caller is (a failed answer that states its price
+// keeps it: custom-workflow.mjs guardPricedRequests). Where nothing was
 // reported, the evidence decides: a step that never started, or that the
 // provider refused or failed and refunds, or whose call never left this
 // server, costs nothing; a call the provider accepted and that may have been
-// billed (it finished, or was stopped after it was sent) is charged its line,
+// billed (it finished, or was stopped after it was sent) is charged our own
+// estimate, never presented as the provider's price: in wallet mode what the
+// step's own invoices took from the wallet, when that is known, else its line,
 // the most it can cost. A line is the lower of what the quote priced it at and
 // what it would be priced at now, so a price that fell since the quote is
 // passed on. Pure: no clock, no store, no network.
@@ -37,11 +41,14 @@
 //
 // Basis codes, as records keep them:
 //   n not_run             never started; a local step; a note; skipped by a gate or branch
-//   r reported            the provider reported its cost
+//   r reported            the provider reported its cost (0 costs nothing). With an error code the step
+//                         failed all the same: we were billed for it, so the caller is
 //   b bound               billed with no reported cost, or with one that may cover only some
-//                         of its calls: charged its line
+//                         of its calls: charged what its invoices took from the wallet (`invoice`
+//                         on the step), or its line
 //   p provider_refunded   the provider failed the job, and refunds failed jobs
-//   h provider_refused    the provider answered the step's request with an HTTP error: nothing
+//   h provider_refused    the provider answered the step's request with an HTTP error and stated no
+//                         price for it (or stated one for a request the wallet never paid): nothing
 //                         was generated (not when it had already accepted the job and given it
 //                         an id: an error on a later status poll leaves the job billable). A
 //                         server error (HTTP 5xx) keeps its status with the step: the caller
@@ -92,7 +99,8 @@ export const NOT_SENT_CODES = new Set(["REQUEST_EXCEEDS_QUOTE", "SPEND_LIMIT_REA
  * @param {object} o.runResult   the engine's run record ({ nodes, errors, payments })
  * @param {Array<{nodeId, usdNano: bigint}>} o.quoted  the record's lines
  * @param {Array<{nodeId, usdNano: bigint}>|null} [o.fresh]  the same graph priced now
- * @param {Set<string>|null} [o.debited]  wallet mode: provider invoice ids debited to the run's budget
+ * @param {Set<string>|Map<string, bigint>|null} [o.debited]  wallet mode: provider invoice ids debited to the run's
+ *   budget, each with its amount in nano-USD when given as a Map
  *   (run-funding.mjs debited(): authorized, so they may have left the wallet; one whose payment
  *   callback then failed did not); null when the provider is paid otherwise (or this is not
  *   known), which turns the not_billed rule off
@@ -104,7 +112,8 @@ export const NOT_SENT_CODES = new Set(["REQUEST_EXCEEDS_QUOTE", "SPEND_LIMIT_REA
  * @param {object} [o.graph]  the run's graph, for node types ({ nodes: [{ id, type }] })
  * @param {Set<string>|null} [o.overBudget]  wallet mode: provider invoice ids the run's budget refused because
  *   they would have passed it (run-funding.mjs overBudget()); the run stopped at its quote's limit
- * @returns {{ meteredNano: bigint, nodes: Array<{ nodeId, usdNano: bigint, basis: string, code?: string, status?: number }>, limitHit: { nodeId } | null }}
+ * @returns {{ meteredNano: bigint, nodes: Array<{ nodeId, usdNano: bigint, basis: string, code?: string, status?: number, invoice?: true }>, limitHit: { nodeId } | null }}
+ *   invoice: a "bound" step charged the amount of its own paid invoices, not its line
  *   status: the HTTP status of a provider server error (5xx) the step failed with
  *   limitHit: the step the run was stopped before because its model costs reached the quote's limit (the
  *   api_key spend meter's SPEND_LIMIT_REACHED, or a wallet invoice the budget refused). Its nodeId is null
@@ -127,10 +136,10 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
   const errorOf = (id) => errors.find((e) => e && e.nodeId != null && key(e.nodeId) === id && e.code) ?? null;
   const codeOf = (id) => errorOf(id)?.code ?? null;
   const paymentsOf = (id) => payments.filter((p) => p && p.nodeId != null && key(p.nodeId) === id);
-  const wallet = debited instanceof Set;
+  const wallet = debited instanceof Set || debited instanceof Map;
   // Every invoice the run drew is tied to a step, or "not billed" cannot be told from "billed by another way".
   const attributed = new Set(payments.map((p) => p?.paymentId));
-  const allAttributed = wallet && [...debited].every((id) => attributed.has(id));
+  const allAttributed = wallet && [...debited.keys()].every((id) => attributed.has(id));
   // Money left for this payment. Wallet mode: its send returned, or it is debited and still in flight
   // (it may yet go out); one whose send failed did not. With no wallet evidence, a callback that ran
   // at all may have sent it.
@@ -138,6 +147,12 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
   const walletUnbilled = (id) => allAttributed && !paymentsOf(id).some(left);
   // The step's own invoice was paid: money left for it.
   const invoicePaid = (id) => paymentsOf(id).some(left);
+  // What the step's own paid invoices took from the wallet, or null when any amount is not known.
+  const invoicedNano = (id) => {
+    const paid = debited instanceof Map ? paymentsOf(id).filter(left) : [];
+    return paid.length && paid.every((p) => debited.get(p.paymentId) > 0n)
+      ? [...new Set(paid.map((p) => p.paymentId))].reduce((sum, pid) => sum + debited.get(pid), 0n) : null;
+  };
   // Wallet mode: the run's budget authorized the step's own payment and the wallet's send then failed,
   // and none of its payments left. (A payment refused before the debit, at the quote's limit or for
   // want of funds, was never debited: those keep their own rules below.)
@@ -169,10 +184,16 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
     const status = rec ? serverErrorStatus(errorOf(nodeId)) : null;
     const refusedOverBudget = overBudget instanceof Set && paymentsOf(nodeId).some((p) => overBudget.has(p.paymentId));
     if ((code === "SPEND_LIMIT_REACHED" || refusedOverBudget) && !limitHit) limitHit = { nodeId };
-    const charge = (basis, usdNano = 0n) => {
-      nodes.push({ nodeId, usdNano, basis, ...(code ? { code } : {}), ...(status ? { status } : {}) });
+    const charge = (basis, usdNano = 0n, invoice = false) => {
+      nodes.push({ nodeId, usdNano, basis, ...(code ? { code } : {}), ...(status ? { status } : {}), ...(invoice ? { invoice } : {}) });
       meteredNano += usdNano;
     };
+    // Billed with no reported price: what the step's invoices took, when known, else its line.
+    const estimate = () => {
+      const invoiced = invoicedNano(nodeId);
+      return invoiced != null ? { usdNano: invoiced, invoice: true } : { usdNano: lineOf(nodeId), invoice: false };
+    };
+    const chargeEstimate = ({ usdNano, invoice } = estimate()) => charge(BASIS.bound, usdNano, invoice);
     // A local step or a note calls no provider: never billed, so not listed.
     if (spec?.local || spec?.note) continue;
     if (!rec || !rec.started || (rec.status === "skipped" && !rec.skippedOnError)) {
@@ -187,15 +208,16 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
       else if (reported != null) charge(BASIS.reported, reported);
       else if (walletUnbilled(nodeId)) charge(BASIS.not_billed);
       else if (sentNone(nodeId)) charge(BASIS.not_sent);
-      else charge(BASIS.bound, lineOf(nodeId));
+      else chargeEstimate();
       continue;
     }
     // Errored, or skipped on error.
     if (code === "job-failed") charge(BASIS.provider_refunded);
-    else if (reported != null) {
-      // Several calls, some perhaps still on their way when the step ended: at least its line.
-      const line = lineOf(nodeId);
-      if (unaccounted(nodeId, code) > 0 && line > reported) charge(BASIS.bound, line);
+    // Wallet mode: an error answer's price for a request no payment left for is not a bill.
+    else if (reported != null && !(walletUnbilled(nodeId) && PROVIDER_REFUSED.has(code))) {
+      // Several calls, some perhaps still on their way when the step ended: at least our estimate.
+      const most = estimate();
+      if (unaccounted(nodeId, code) > 0 && most.usdNano > reported) chargeEstimate(most);
       else charge(BASIS.reported, reported);
     }
     // Wallet mode: this server could not send the step's payment, so no money reached the provider for it.
@@ -209,7 +231,7 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
     // Stopped after the call was sent (a node or run abort, a deadline, our poll timeout), or a
     // payment that left and could not be redeemed: a dispatched call is billed even when we stop
     // waiting for it.
-    else charge(BASIS.bound, lineOf(nodeId));
+    else chargeEstimate();
   }
   // A refused invoice no step holds (the API-key backup pays inside the fetch): the run still stopped at its limit.
   if (!limitHit && overBudget instanceof Set && overBudget.size > 0) limitHit = { nodeId: null };
@@ -228,7 +250,10 @@ export function callsPerStep(requestLimits) {
 /**
  * A meter's nodes as a record keeps them: [[nodeId, usdNano as a decimal string, basis code]], then
  * the engine's error code when the step failed, then a provider server error's HTTP status (a number).
- * Readers take the elements they know by position, so an older binary reads these as before.
+ * A "b" step charged its paid invoices ends with INVOICED in sixth place ("" and 0 stand for no code and
+ * no status). Readers take the elements they know by position, so an older binary reads these as before.
  */
 export const compactNodes = (nodes) => nodes.map((n) => [n.nodeId, n.usdNano.toString(), n.basis,
-  ...(n.code ? [n.code] : []), ...(n.code && n.status ? [n.status] : [])]);
+  ...(n.invoice ? [n.code ?? "", n.status ?? 0, INVOICED] : [...(n.code ? [n.code] : []), ...(n.code && n.status ? [n.status] : [])])]);
+/** A compact node charged what its own invoices took from the wallet, not its line. */
+export const INVOICED = "invoice";

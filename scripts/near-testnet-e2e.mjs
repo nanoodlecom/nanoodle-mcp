@@ -85,13 +85,16 @@ const USAGE = `usage: node scripts/near-testnet-e2e.mjs [--dry-run] [--mock-mode
          [--merchant id --merchant-key-file path --payer id --payer-key-file path]
          [--rpc url] [--near-usd n] [--env-file path] [--model id] [--out dir]`;
 
-/** The small custom graph the run prices, pays for and runs: text -> llm, 48 output tokens at most. */
-export function e2eGraph(model) {
+/**
+ * The small custom graph the run prices, pays for and runs: text -> llm, 48 output tokens at most.
+ * The offline stand-in reports the price of a longer answer (MOCK_CHAT_COST_USD), so it is given room for one.
+ */
+export function e2eGraph(model, maxTokens = 48) {
   return {
     v: 1,
     nodes: [
       { id: "n1", type: "text", name: "Topic", fields: { text: "" } },
-      { id: "n2", type: "llm", name: "Writer", fields: { model, system: "Reply with exactly one short, friendly sentence about the topic.", maxTokens: 48 } },
+      { id: "n2", type: "llm", name: "Writer", fields: { model, system: "Reply with exactly one short, friendly sentence about the topic.", maxTokens } },
     ],
     links: [{ id: "l1", from: { node: "n1", port: "text" }, to: { node: "n2", port: "prompt" } }],
   };
@@ -282,7 +285,7 @@ export async function runTestnetE2E(argv, { print = console.log, rpcFetch, sleep
     const listed = (guide?.structuredContent?.models || []).map((m) => m.id || m.model);
     check("tools", !guide?.isError && listed.includes(model), "noodle_guide lists the model this run uses", `${model}: ${listed.includes(model) ? "listed and priced" : `not listed (got ${listed.join(", ") || "none"})`}`);
 
-    const graph = e2eGraph(model);
+    const graph = e2eGraph(model, mockModel ? 4000 : 48);
     const args1 = { graph, inputs: { Topic: "a lighthouse at dawn" } };
     step("Agent: price the custom graph (free)");
     const price = await mcp.call("price_noodle", args1);
@@ -293,7 +296,7 @@ export async function runTestnetE2E(argv, { print = console.log, rpcFetch, sleep
       safety?.ok ? `estimated cost $${pricing.estimatedCost.usd}, likely charge $${pricing.likelyCharge.usd}, deposit $${pricing.deposit.usd}` : JSON.stringify(safety?.refusals || price?.rpcError || null))) { aborted = true; return finish(); }
     if (!mockModel) {
       info(`this run makes ONE real NanoGPT call to ${model}: estimated model cost $${pricing.estimatedCost.usd} at most ` +
-        `(48 output tokens); the operator's NanoGPT key pays it, the payer is charged it + 20%. The wrong-amount and reuse steps run no model.`);
+        `(${mockModel ? 4000 : 48} output tokens); the operator's NanoGPT key pays it, the payer is charged it + 20%. The wrong-amount and reuse steps run no model.`);
     }
 
     step("Agent: ask to run it without paying → quote");

@@ -51,12 +51,14 @@ import { NANO_STANDBY_BUDGET_MS } from "./nano-read-pool.mjs";
 import { nanoReadFailureCode } from "./funding-report.mjs";
 import { readBoundedText } from "./bounded-response.mjs";
 import { withHostedRun, hostedRunTimeout } from "./hosted-run.mjs";
-import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, pricedLines, FEE_WAIVED_WORDS, LOST_FILE_TERMS } from "./custom-workflow.mjs";
+import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, pricedLines, feeWaivedWords, waivedReason, LOST_FILE_TERMS } from "./custom-workflow.mjs";
 import { createWorkflowSale, refusedResult, RUN_NOODLE } from "./sale/workflow-sale.mjs";
-import { TERMS, exactQuoteMoney, usdOfNano, linesOfItems, saleEstimate, exactRefusals, nanoOfAtomic, FEE_WAIVED } from "./sale/terms.mjs";
+import { TERMS, exactQuoteMoney, usdOfNano, linesOfItems, saleEstimate, exactRefusals, nanoOfAtomic } from "./sale/terms.mjs";
 import { compactNodes } from "./sale/meter.mjs";
 import { exactQuoteLines, rateLockedWords, onFailureTerms, ON_LOST_FILE, overrunWords, RUN_FAILED, INTERRUPTED, PARTIAL_PENDING,
-  partialStepsWords, partialStepsOf, partialStepView, partialOverrunWords, everythingSentWords } from "./sale/words.mjs";
+  partialStepsWords, partialStepsOf, partialStepView, partialOverrunWords, everythingSentWords, finishedStepsWords } from "./sale/words.mjs";
+import { failedToolCharge, failTermsFor, invoicedCost } from "./sale/tool-failure.mjs";
+import { FAIL_TERMS, TOOL_FAILURE_TERMS } from "./sale/failure-terms.mjs";
 import { checkoutPrice, exactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import { nearQuoteScopes, MAX_OPEN_NEAR_QUOTES, MAX_OPEN_NEAR_QUOTES_PER_CLIENT, MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT,
   NEAR_QUOTES_BUSY_SHARE, NEAR_QUOTES_ROOM_CLIENTS, NEAR_QUOTE_REQUESTS_BUSY } from "./near/quote-capacity.mjs";
@@ -314,6 +316,12 @@ function settlementReceipt(q, journaled = false) {
   const r = q.settleReceipt;
   if (!r) return `paid ${rawToXno(q.amountRaw)} XNO deposit; this payment was already settled`;
   const take = BigInt(r.take), change = BigInt(r.change);
+  if (r.kind === "failed_partial") {
+    const paid = BigInt(q.amountRaw);
+    return `Receipt: you sent ${rawToXno(paid)} XNO. Charged ${rawToXno(paid - change)} XNO: the model cost of the steps that ran, $${r.costUsd}, with no service fee` +
+      `${r.clamped ? ", capped at the deposit" : ""}. ` + (change === 0n ? "Nothing was left to return."
+        : q.source ? `${rawToXno(change)} XNO is being returned to ${q.source}.` : `${rawToXno(change)} XNO is held until the paying account is known; contact the operator.`);
+  }
   const plus = r.feeWaived ? " with no service fee" : " + 20%";
   const settledLine = !r.known
     ? journaled ? " — the model reported no cost, so the whole deposit is due back" : " — the model reported no cost, so the whole deposit is being returned to your wallet"
@@ -325,7 +333,7 @@ function settlementReceipt(q, journaled = false) {
   return `paid ${rawToXno(q.amountRaw)} XNO deposit` + (q.payHash ? ` (block ${q.payHash})` : "") + settledLine +
     (r.known ? (r.author && take > 0n ? " (markup goes to this noodle's author)" : "") +
       (change > 0n ? `; ${rawToXno(change, 30)} XNO change ${!q.source ? "reserved pending payer verification" : journaled && !q.transferReceipts?.change ? "due back to your wallet" : "returned to your wallet"}` : "") : "") +
-    (r.feeWaived ? `. ${FEE_WAIVED_WORDS}` : "");
+    (r.feeWaived ? `. ${feeWaivedWords(r.feeWaived)}` : "") + (r.steps ? `${r.feeWaived ? "" : "."} ${r.steps}` : "");
 }
 
 /**
@@ -806,6 +814,8 @@ export function createChargeGate({
             error,
             // A custom sale's terms (customWorkflows): money figures, hashes and step ids only.
             ...(q.sale && { sale: q.sale }),
+            // What a failed run of a saved workflow is charged (src/sale/tool-failure.mjs); older quotes have none.
+            ...(q.failTerms && { failTerms: q.failTerms }),
           };
         }),
         owed: owed.filter(o => !o.completing).map((o) => ({
@@ -1580,7 +1590,7 @@ export function createChargeGate({
     const text =
       (lead != null ? `${lead}\n\n` :
         `PAYMENT REQUIRED — this tool takes a ${exactUsd(q.usd)} deposit (exactly ${rawToXno(q.amountRaw)} XNO), paid in Nano. No account needed. ` +
-        `The actual price is the run's metered model cost + 20%; everything above that comes back to the paying wallet as change after the run. ${LOST_FILE_TERMS}\n\n`) +
+        `The actual price is the run's metered model cost + 20%; everything above that comes back to the paying wallet as change after the run. ${LOST_FILE_TERMS}${q.failTerms === FAIL_TERMS ? ` ${TOOL_FAILURE_TERMS}` : ""}\n\n`) +
       `This call is done — hang up. On this payment link, do BOTH of these now:\n` +
       `1. Show your user ONLY this payment link (QR to scan; green check when paid). Do not show them any other URL or the wallet address:\n` +
       `   ${pUrl}\n` +
@@ -1595,7 +1605,7 @@ export function createChargeGate({
       // by itself), and when a paid quote must be run by (watchRunDeadline).
       (lead != null ? ` ${STRAY_SEND_WORDS}` : "") + `\n` +
       `This quote expires in about ${expMin} minute${expMin === 1 ? "" : "s"} (${x402.expiresAt}).` +
-      (lead != null ? (q.sale?.runBy ? ` ${runByWords(q)}` : "") : ` If the run fails after payment, the payment is refunded automatically.`);
+      (lead != null ? (q.sale?.runBy ? ` ${runByWords(q)}` : "") : q.failTerms === FAIL_TERMS ? "" : ` If the run fails after payment, the payment is refunded automatically.`);
     return { content: [{ type: "text", text }], structuredContent: { x402 } };
   }
 
@@ -1838,19 +1848,18 @@ export function createChargeGate({
     return { terms: TERMS.EXACT, kind: r.kind, paidRaw: q.amountRaw, chargedRaw: r.chargedRaw, costRaw: r.costRaw,
       feeRaw: (charged > cost ? charged - cost : 0n).toString(), changeRaw: r.change, modelCostUsd: r.meteredUsd,
       ...(r.feeWaived && { feeWaived: r.feeWaived }),
-      ...(r.kind === "failed_partial" && { nodes: saleSteps(q).map(partialStepView), ...(r.limitHit && { limitHit: { nodeId: r.limitHit.nodeId ?? null } }) }),
+      ...((r.kind === "failed_partial" || finishedStepsWords(saleSteps(q))) && { nodes: saleSteps(q).map(partialStepView), ...(r.limitHit && { limitHit: { nodeId: r.limitHit.nodeId ?? null } }) }),
       ...(r.author && { authorPayout: { to: r.authorAddress, amountRaw: r.take } }) };
   }
 
   /**
-   * A failed_partial settlement's steps (src/sale/words.mjs partialStepsOf), named as the run's
+   * A settlement's steps (src/sale/words.mjs partialStepsOf), named as the run's
    * progress view named them while this process has it (q.saleStepNames: step names are the
    * caller's text, so they are never written to the state file), else by step id.
    */
   function saleSteps(q) {
     const r = q.settleReceipt;
-    if (r?.kind !== "failed_partial") return [];
-    return partialStepsOf(r.nodes, { names: q.saleStepNames ?? new Map(), limitNodeId: r.limitHit?.nodeId ?? null,
+    return partialStepsOf(r?.nodes, { names: q.saleStepNames ?? new Map(), limitNodeId: r.limitHit?.nodeId ?? null,
       limitRate: r.limitHit?.rateMoved === true });
   }
 
@@ -1883,7 +1892,8 @@ export function createChargeGate({
       charge = `Charged ${exactXno(charged)}: the model cost of the steps that ran, $${r.meteredUsd}, with no service fee${capped}.`;
     } else {
       charge = `Charged ${exactXno(charged)}: the model cost this run used, $${r.meteredUsd} (${exactXno(cost < charged ? cost : charged)}), ` +
-        (r.feeWaived ? `with no service fee${capped}. ${FEE_WAIVED_WORDS}` : `plus the 20% service fee (${exactXno(charged > cost ? charged - cost : 0n)})${capped}.`) +
+        (r.feeWaived ? `with no service fee${capped}. ${feeWaivedWords(r.feeWaived)}` : `plus the 20% service fee (${exactXno(charged > cost ? charged - cost : 0n)})${capped}.`) +
+        finishedStepsWords(saleSteps(q)) +
         (r.author && BigInt(r.take) > 0n ? " The service fee goes to this workflow's author." : "");
       if (r.overrun) {
         charge += " " + overrunWords({ modelUsd: r.meteredUsd, estimateUsd: q.sale?.estimatedCostUsd ?? "?",
@@ -2203,6 +2213,7 @@ export function createChargeGate({
       const out = {
         id: q.id, tool: q.tool, status, usd: amountUsdOf(q),
         ...(checkout && q.sale && { checkout: checkoutPrice(q.sale) }),
+        ...(checkout && q.failTerms === FAIL_TERMS && { failureTerms: TOOL_FAILURE_TERMS }),
         amountRaw: q.amountRaw, amountXno: rawToXno(q.amountRaw),
         address, uri: nanoUri(q), expiresAt: new Date(q.expiresAt).toISOString(),
         ...(q.depositPending && q.status === "paid" && { checkingPayment: true }),
@@ -2377,18 +2388,19 @@ export function createChargeGate({
        *              or kept by the wallet when the graph names no author
        *   change   = deposit − cost − take       → sent back to the payer
        *
-       * `fileLost` (a paid file could not be collected): no markup, so the
-       * author gets nothing and the payer gets the rest (FEE_WAIVED).
+       * `waived` (a paid file could not be collected, or a paid step failed:
+       * waivedReason): no markup, so the author gets nothing and the payer gets
+       * the rest.
        *
        * A run costing more than its deposit keeps the whole deposit and the
        * operator eats the rest; take and change are then zero.
        */
-      function settlement(q, name, costUsd, fileLost) {
+      function settlement(q, name, costUsd, waivedFor) {
         const deposit = BigInt(q.amountRaw);
         // "1e-7" and ".001" are that cost. Text knownUsd rejects stays unknown.
         const parsed = knownUsd(costUsd);
         const known = parsed != null;
-        const waived = known && fileLost;
+        const waived = known && waivedFor !== null;
         const author = waived ? undefined : authors.get(name);
         const costRaw0 = known ? usdToRaw(parsed, q.pair, "ceil") : 0n;
         const costRaw = costRaw0 > deposit ? deposit : costRaw0;
@@ -2400,7 +2412,7 @@ export function createChargeGate({
         if (costRaw0 > deposit) {
           log(`call ${q.id} (${name}) cost $${parsed} — more than its ${rawToXno(deposit)} XNO deposit; keeping the deposit, no payouts`);
         }
-        return { known, take, change, author, costUsd: known ? parsed : null, ...(waived && { feeWaived: FEE_WAIVED }) };
+        return { known, take, change, author, costUsd: known ? parsed : null, ...(waived && { feeWaived: waivedFor }) };
       }
 
       // Custom graphs (customWorkflows): run_noodle and its free helpers are offered too.
@@ -2412,7 +2424,7 @@ export function createChargeGate({
           "inputs as `inputs`, paid in Nano (XNO); no account needed. Design with noodle_guide and check the price with price_noodle " +
           "(free) first. You pay the model cost the run actually uses plus a 20% service fee, never more than the quote's most; the " +
           "rest comes back to the paying wallet right after the run. If the run fails after some steps ran, you pay only those " +
-          "steps' model cost, with no service fee, and you receive what they produced; if nothing ran, everything comes back. " +
+          "steps' model cost, with no service fee, and you receive what they produced; if no step cost anything, everything comes back. " +
           `${LOST_FILE_TERMS} ` +
           "This server follows no short link and runs only graphs that pass its safety checks (price_noodle lists what stops a run " +
           "here; allowed node types: see noodle_guide).";
@@ -2491,6 +2503,7 @@ export function createChargeGate({
           ...(isNanoHistoryHeight(confirmedHeight) && { historyAfter: confirmedHeight }),
           status: "pending", unpublished: true, waiters: [],
           etaMs,
+          ...(saleOf ? {} : failTermsFor(registry.tools.find((t) => t.name === name))),
         };
         if (saleOf) q.sale = saleOf(q);
         if (fundRun && canFundQuote) {
@@ -2658,6 +2671,10 @@ export function createChargeGate({
             return errResult(nextFor(q));
           }
           if (q.settled === true && !q.result && !q.error) {
+            if (q.settleReceipt?.kind === "failed_partial") {
+              return errResult("This run failed after some steps ran. What it returned was not retained across a server restart, and the run is not repeated.\n\n" +
+                `${q.settleReceipt.steps ?? ""}\n\n${settlementReceipt(q, !!stateFile)}`);
+            }
             return errResult("This workflow finished and its payment was already settled before the server restarted. " +
               "The result text was not retained. This payment will not run the workflow again. " +
               "Request a new quote if you want to generate another result.\n\n" + settlementReceipt(q, !!stateFile));
@@ -2712,12 +2729,20 @@ export function createChargeGate({
               return errResult("Payment received. The Nano checkout could not record the workflow start. Retry with the original payment ID.");
             }
             if (q.sale) return runSale(q, { registry, name, args, ctx, fund: saleFund(q) });
+            let debited = null, overBudget = null;
             try {
               note(`payment received — running ${name}` + (q.etaMs ? ` (typically ~${fmtDur(q.etaMs)})` : ""));
               const budget = fundRun && fundingTerms(q);
-              const execute = () => registry.callTool({ name, arguments: args }, {
-                ...ctx, xnoUsd: rateDisplay(q.pair), ...(budget && { fundedMaxUsd: budget.maxUsd }),
-              });
+              const execute = async () => {
+                try {
+                  return await registry.callTool({ name, arguments: args }, {
+                    ...ctx, xnoUsd: rateDisplay(q.pair), ...(budget && { fundedMaxUsd: budget.maxUsd, keepRunResult: true }),
+                  });
+                } finally {
+                  // What the wallet paid the provider, read inside the run's funding scope.
+                  if (budget) { debited = fundDebited?.() ?? null; overBudget = fundOverBudget?.() ?? null; }
+                }
+              };
               const output = await withHostedRun(() => budget
                 ? fundRun(budget, execute)
                 : execute(), executionLimit);
@@ -2726,14 +2751,15 @@ export function createChargeGate({
               // on q (not inside q.result) so in-process replay is unchanged but
               // persist() knows this result must not be written to disk.
               q.textOutput = !!textOutput;
-              const s = settlement(q, name, costUsd, output.fileLost === true);
+              const invoiced = invoicedCost(output, registry.tools.find((t) => t.name === name), debited);
+              const s = settlement(q, name, invoiced?.usd ?? costUsd, waivedReason({ fileLost: output.fileLost, stepLost: output.stepLost || invoiced?.stepLost }));
               const clamped = typeof providerUsd === "number" && typeof costUsd === "number" && providerUsd - costUsd > 1e-9;
-              q.settleReceipt = { known: s.known, costUsd: s.costUsd, exact: costExact !== false,
+              q.settleReceipt = { known: s.known, costUsd: s.costUsd, exact: invoiced != null || costExact !== false,
                 providerUsd: typeof providerUsd === "number" ? providerUsd : null,
                 providerExact: providerExact === true,
                 billedUsd: typeof billedUsd === "number" ? billedUsd : null,
                 clamped, take: s.take.toString(), change: s.change.toString(), author: !!s.author, authorAddress: s.author ?? null,
-                ...(s.feeWaived && { feeWaived: s.feeWaived }) };
+                ...(s.feeWaived && { feeWaived: s.feeWaived }), ...(invoiced && { steps: invoiced.words }) };
               const receipt = settlementReceipt(q, !!stateFile);
               q.result = { ...result, content: [...result.content, { type: "text", text: receipt }] };
               q.completedAt = now();
@@ -2748,6 +2774,25 @@ export function createChargeGate({
                 if (change) startOwed(change);
               }
             } catch (e) {
+              const charge = !q.settled && q.failTerms === FAIL_TERMS ? await failedToolCharge({
+                error: e, tool: registry.tools.find((t) => t.name === name), depositUsd: usdOfNano(nanoOfAtomic(q.amountRaw, { usdNano: q.pair.usdNano, atomic: q.pair.raw })),
+                debited, overBudget, note: (text) => log(`payment ${q.id}: ${text}`),
+              }).catch((err) => { log(`payment ${q.id}: its failed run could not be metered (${String(err?.message || err).slice(0, 160)}); refunded in full`); return null; }) : null;
+              if (charge) {
+                const deposit = BigInt(q.amountRaw), cost = usdToRaw(usdOfNano(charge.costNano), q.pair, "ceil");
+                const change = cost < deposit ? deposit - cost : 0n;
+                // Money figures and the operator's own step names only: what the run returned is never written (textOutput).
+                q.settleReceipt = { kind: "failed_partial", known: true, costUsd: usdOfNano(charge.costNano), exact: charge.exact, clamped: charge.capped,
+                  take: "0", change: change.toString(), author: false, authorAddress: null, steps: charge.stepsText };
+                q.textOutput = true;
+                q.result = { content: [{ type: "text", text: charge.head }, ...charge.content, { type: "text", text: charge.details },
+                  { type: "text", text: charge.stepsText }, { type: "text", text: settlementReceipt(q, !!stateFile) }], isError: true };
+                q.completedAt = now();
+                const back = checkAddress(q.source ?? "") && change > 0n ? queueOwed(q.source, change, "change", { paymentId: q.id, tool: name }) : null;
+                q.settled = true;
+                if (await recordOutcome(q) && back) startOwed(back);
+                return;
+              }
               const msg = String((e && e.message) || e);
               const failureCode = RETAINED_RUN_ERROR_CODES.has(e?.code) ? e.code : undefined;
               const detail = failureCode ? `Failure code: ${failureCode}` : undefined;

@@ -88,13 +88,122 @@ for (const status of [200, 503]) test(`an empty alternate (HTTP ${status}) does 
   assert.deepEqual((await outcome).chat, [{ id: "fresh" }]);
 });
 
-test("a stalled pair times out together and never prices against older data", async t => {
+test("a stalled pair refuses its caller at 15 s, ends together at 30 s, and never prices against older data", async t => {
   const { outcome, requests, tick } = delayedCatalog(t);
   await tick(4000);
-  await tick(4000);
   assert.equal(requests.length, 2);
-  assert.ok(requests.every(r => r.signal.aborted));
+  await tick(11_000);
   assert.equal((await outcome).chat, undefined);
+  assert.ok(requests.every(r => !r.signal.aborted), "the read goes on for the next caller");
+  await tick(15_000);
+  assert.ok(requests.every(r => r.signal.aborted));
+});
+
+test("a priced call waits out an 11 s answer instead of being refused", async t => {
+  const { outcome, requests, tick } = delayedCatalog(t);
+  await tick(4000);
+  await tick(7000);
+  requests[0].reply("slow");
+  assert.deepEqual((await outcome).chat, [{ id: "slow" }]);
+});
+
+/** One catalog host whose clock and answers the test drives; its own base URL, so its own cache. */
+let hosts = 0;
+function drivenCatalog(t) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.UTC(2026, 11, 22) });
+  t.mock.method(AbortSignal, "timeout", ms => {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(new DOMException("timeout", "TimeoutError")), ms);
+    return abort.signal;
+  });
+  const requests = [], logs = [], baseUrl = `https://slow-catalog-${++hosts}.example`;
+  const fetch = (url, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    requests.push({ signal, reply: (id, status = 200) => resolve(Response.json({ data: [{ id }] }, { status })) });
+  });
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+  return { requests, logs, tick: async ms => { t.mock.timers.tick(ms); await settle(); },
+    ask: (o = {}) => fetchCatalogs(["chat"], { baseUrl, fetch, log: l => logs.push(l), requireFresh: true, ...o }) };
+}
+
+test("a read slower than its caller fills the cache for the next one, and is not remembered as a failure", async t => {
+  const { ask, requests, tick, logs } = drivenCatalog(t);
+  const first = ask();
+  await tick(15_000);
+  assert.deepEqual(await first, {}, "no current price: refused, as before");
+  assert.match(logs[0], /no response in 15000ms/);
+  // The next caller joins the same read and gets its answer.
+  const second = ask();
+  await tick(2000);
+  requests[0].reply("late");
+  assert.deepEqual((await second).chat, [{ id: "late" }]);
+  assert.deepEqual((await ask()).chat, [{ id: "late" }]);
+  assert.equal(requests.length, 1);
+});
+
+test("a read that ends in an error after its caller left is remembered as one", async t => {
+  const { ask, requests, tick } = drivenCatalog(t);
+  const first = ask();
+  await tick(15_000);
+  await first;
+  await tick(15_000);
+  assert.equal(requests[0].signal.aborted, true);
+  assert.deepEqual(await ask(), {}, "answered at once");
+  assert.equal(requests.length, 1, "an outage still costs one read a minute");
+});
+
+test("a price in use is read again before five minutes, in the background, and an older one is never served", async t => {
+  const { ask, requests, tick } = drivenCatalog(t);
+  const first = ask();
+  await tick(3000);
+  requests[0].reply("a");
+  assert.deepEqual((await first).chat, [{ id: "a" }]);
+  await tick(27_000);
+  await tick(210_000); // four minutes from the start of the first read
+  assert.equal(requests.length, 2, "the background read has begun");
+  assert.deepEqual((await ask()).chat, [{ id: "a" }], "the copy is still current, so nobody waits");
+  await tick(11_000);
+  requests[1].reply("b");
+  await tick(50_000); // past the first copy's five minutes
+  assert.deepEqual((await ask()).chat, [{ id: "b" }], "a slow answer, and no caller waited or was refused");
+  assert.equal(requests.length, 2);
+  // Later the background read hangs: once the copy is five minutes old it is not used, and the caller is refused.
+  await tick(190_000);
+  assert.equal(requests.length, 3);
+  const stale = ask(); // b is 4 min 11 s old: still current
+  assert.deepEqual((await stale).chat, [{ id: "b" }]);
+  await tick(50_000);
+  const refused = ask();
+  await tick(15_000);
+  assert.deepEqual(await refused, {});
+});
+
+test("the background reads stop once no priced call has used the catalog for half an hour", async t => {
+  const { ask, requests, tick } = drivenCatalog(t);
+  const first = ask();
+  await tick(1000);
+  requests[0].reply("0");
+  await first;
+  let n = 1;
+  for (let min = 0; min < 90; min += 0.5) {
+    await tick(30_000);
+    while (n < requests.length) requests[n].reply(String(n++));
+    await tick(0);
+  }
+  assert.ok(n >= 6 && n <= 9, `${n} reads`);
+});
+
+test("prices asked for from now on never join an earlier read", async t => {
+  const { ask, requests, tick } = drivenCatalog(t);
+  const first = ask(), now = ask({ maxAgeMs: 0 });
+  await tick(1000);
+  assert.equal(requests.length, 2);
+  requests[1].reply("new");
+  assert.deepEqual((await now).chat, [{ id: "new" }]);
+  requests[0].reply("old");
+  await first;
+  await tick(1);
+  assert.deepEqual((await ask()).chat, [{ id: "new" }], "an older read never replaces a newer one");
 });
 
 test("an explicit rate limit never starts the alternate lookup", async t => {

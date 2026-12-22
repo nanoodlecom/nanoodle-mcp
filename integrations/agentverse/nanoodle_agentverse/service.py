@@ -352,7 +352,8 @@ class FacadeService:
                 f"pay-per-call endpoint. Pay here: {outcome.pay_url}\n"
                 "The price is the run's actual metered cost plus 20%; any "
                 "deposit above that is refunded automatically, and a failed "
-                "run is refunded too. If a file the run paid for cannot be "
+                "run costs at most the model cost of the steps that ran, with "
+                "no service fee. If a file the run paid for cannot be "
                 "collected, there is no 20% fee." + preview_note + id_hint
             ), False
         if outcome.is_error:

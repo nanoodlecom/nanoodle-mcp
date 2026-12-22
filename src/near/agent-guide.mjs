@@ -4,9 +4,9 @@ import { LOST_FILE_TERMS } from "../custom-workflow.mjs";
  * rather than this prose, is authoritative for asset, recipient and amount.
  */
 export function nearAgentGuide({ publicBase, usdc = false, network = "mainnet", exact = false }) {
-  // NANOODLE_SALE_TERMS=exact-1 (src/sale/terms.mjs): the cap and a failure after some steps ran read differently.
+  // exact-1, the default terms (src/sale/terms.mjs): the cap and a failure after some steps ran read differently.
   const receiptStep = exact
-    ? `7. Read structuredContent.receipt. Cost is model spend + 20%, never more than the most the quote allows. Change returns to the transaction signer in the SAME asset. Poll the same statusUrl if refund.status is "pending". A run that fails after some steps ran is charged only their model cost, with no service fee, and returns what they produced (outcome "failed_partial"); if nothing ran, everything comes back. ${LOST_FILE_TERMS} receipt.feeWaived then says so.`
+    ? `7. Read structuredContent.receipt. Cost is model spend + 20%, never more than the most the quote allows. Change returns to the transaction signer in the SAME asset. Poll the same statusUrl if refund.status is "pending". A run that fails after some steps ran is charged only their model cost, with no service fee, and returns what they produced (outcome "failed_partial"). A hosted or saved workflow returns only its finished outputs, and its model cost is charged also when there are none; the reply and receipt.settlement.nodes say which steps were paid for. If no step cost anything, everything comes back. ${LOST_FILE_TERMS} receipt.feeWaived then says so.`
     : `7. Read structuredContent.receipt. Cost is model spend + 20%, capped by the deposit. Change returns to the transaction signer in the SAME asset. Poll the same statusUrl if refund.status is "pending". A failed run refunds the full deposit. ${LOST_FILE_TERMS} receipt.feeWaived then says so.`;
   return [
     `## Agent quickstart: ${usdc ? "NEAR and USDC on NEAR" : "native NEAR"}`,

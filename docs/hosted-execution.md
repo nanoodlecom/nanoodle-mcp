@@ -52,25 +52,23 @@ calls it, a step whose output salvage cannot keep is logged on one short line
 that names the step (a caller's step id escaped and cut short) and the error's
 code, never the error's text, which can hold a caller's URL.
 
-Among sales, only exact-1 sales (`NANOODLE_SALE_TERMS=exact-1`, on NEAR and
-USDC, and custom graphs sold for Nano with `NANOODLE_CUSTOM_RAILS=nano`) call
+Among sales, exact-1 sales (the default on NEAR and USDC, and custom graphs sold for Nano with `NANOODLE_CUSTOM_RAILS=nano`) call
 salvage, when a paid run fails after billable steps ran
-(src/sale/workflow-sale.mjs). A caller's own `run_noodle` graph gets the output
+(src/sale/workflow-sale.mjs), and so does a saved tool paid in Nano or NanoUSD
+(src/sale/tool-failure.mjs). A caller's own `run_noodle` graph gets the output
 of every finished step. A workflow whose recipe is not the caller's, a
 creator-hosted workflow (`run_workflow`) or an operator's saved tool
 (`--graphs`), gets only its finished final outputs; its other steps stay
 private, and its failure details name only the step that failed and the
-provider's HTTP status (a provider's error text can quote the request). An
-output counts only when a finished model step's work went into it; a fixed text
-or the caller's own input passed through does not. If at least one output comes
-back, the caller pays the model cost of the steps that ran, with no service fee
-and no creator payout. If none does, the run is refunded in full and the
-operator absorbs the model cost, which the record keeps as `absorbed`. The
-quote says which before payment. Every other sale (deposit-1 terms, the Nano rail,
-the market) still refunds a failed run in full and answers it exactly as
-described below, with no partial output.
+provider's HTTP status (a provider's error text can quote the request). The caller pays the model cost of
+the steps that ran, with no service fee and no creator payout, also when no
+output came back; the reply says so and names what each step cost. If a run's
+finished outputs could not be saved here, it is refunded in full and the operator
+absorbs the model cost (`absorbed` on an exact-1 record). deposit-1 terms and
+the market still refund a failed run in full and answer it exactly as described
+below, with no partial output.
 
-The existing failure path refunds a direct customer's hosted deposit. Replaying
+A direct customer's failed hosted run is settled on its quote's terms. Replaying
 that failed payment returns the stored outcome without paying another provider
 invoice. Market failures follow the existing decline/refund process. No timeout
 automatically submits another model run. This deadline does not establish safe

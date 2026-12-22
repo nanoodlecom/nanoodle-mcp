@@ -61,6 +61,9 @@ export function withFreshHostedRun(execute, timeoutMs) {
   return context.exit(() => withHostedRun(execute, timeoutMs));
 }
 
+/** Run something shared, which must outlive the run that started it, outside that run's scope. */
+export const outsideHostedRun = (execute) => context.exit(execute);
+
 // A nested tool can hand back a prepared result before the enclosing scope
 // finishes. Its artifacts and terminal progress commit at that scope's deadline check.
 export function deferHostedResult(commit, rollback) {

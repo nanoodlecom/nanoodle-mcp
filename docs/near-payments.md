@@ -83,8 +83,10 @@ agent                              nanoodle-mcp (NEAR mode)                NEAR 
 5. **Replay.** Repeating the call with the same `_payment_id` returns the stored outcome. It
    never runs, charges or refunds again.
 
-A run that fails refunds the **whole deposit**. This matches the Nano (XNO) charge mode.
-Provider costs already incurred are the operator's loss, never the caller's. A paid call
+What a run that fails costs depends on the quote's [terms](#sale-terms-nanoodle_sale_terms). A new
+quote (`exact-1`) charges the model cost of the steps that ran, with no service fee, also when
+no finished output comes back, and returns the rest. A `deposit-1` quote refunds the **whole
+deposit**, and the provider costs already incurred are the operator's loss. A paid call
 that the server's checks refuse when it is paid (for example a quote issued before an
 upgrade tightened them) never starts, and its receipt says no model work was done.
 
@@ -550,9 +552,13 @@ the model cost only: `fee = 0`, `charged = min(cost, cap)`, and no creator payou
 receive everything that did arrive, including the other files of that step. The outcome
 stays `succeeded`; the settlement and the receipt carry `feeWaived: "paid_file_lost"`, and
 the receipt says why there is no service fee. This holds on both sets of
-[sale terms](#sale-terms-nanoodle_sale_terms) and for NEAR and USDC. Any other note from a
-run, such as an input the model does not take, does not change the charge. A run that lost
-every file of a step fails, and is settled as a failed run.
+[sale terms](#sale-terms-nanoodle_sale_terms) and for NEAR and USDC. The same holds for a
+saved tool's step that is set to be skipped when it fails (`onError: "skip"`): when it lost
+its only file the reason is `paid_file_lost`, and when the provider billed it and it then
+failed, `paid_step_failed`. A note names the step and what the provider billed for it. A
+skipped step that was not billed changes nothing. Any other note from a run, such as an
+input the model does not take, does not change the charge. A run that lost every file of a
+step that is not skipped fails, and is settled as a failed run.
 
 ## Worked example
 
@@ -816,7 +822,7 @@ saved tool's finished outputs only, named; see [Sale terms](#sale-terms-nanoodle
 `receipt.settlement` lists each step's cost and basis, with `httpStatus` on a step the
 provider failed with a server error, and `partial: { count, expiresAt }`; the step sentences
 before the receipt explain every step, so the receipt text does not repeat why a step was
-charged the most it can cost; when the steps' model cost is more than the quote allows, the
+charged at our own estimate or at what we paid in advance; when the steps' model cost is more than the quote allows, the
 charge is capped there, and the first line and the step sentences say what is paid of it;
 a model cost above the most the quote said the graph's models can cost is called the
 estimate's error, as a success's answer calls it),
@@ -850,7 +856,7 @@ either rail per call (see [One server, both rails](#one-server-both-rails)).
 | `--near-max-deposit-usd <n>` | | `2` | Refuse any call whose deposit would exceed this. |
 | | `NEAR_USDC` | off | Set `1` to accept verified Circle USDC, with token refunds. |
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origin aliases for the NEAR listener. |
-| | `NANOODLE_SALE_TERMS` (also read from `--env-file`, which wins) | `deposit-1` | The terms new NEAR and USDC quotes are sold on: `deposit-1` or `exact-1` (see [Sale terms](#sale-terms-nanoodle_sale_terms)). Read at startup; a restart applies a change. Unset or empty is `deposit-1`; an empty `NANOODLE_SALE_TERMS=` entry in the file counts as no entry, so a later entry, or else the environment's value, applies; the line after it is never read as its value, whether the file ends its lines with LF, CRLF or CR, or with a vertical tab, form feed, NEL or Unicode line or paragraph separator. Any other value stops the server at startup, before any RPC, also when the Nano rail runs beside NEAR; the message repeats the value only when it is a plain word, as an env file also holds keys. |
+| | `NANOODLE_SALE_TERMS` (also read from `--env-file`, which wins) | `exact-1` | The terms new NEAR and USDC quotes are sold on: `deposit-1` or `exact-1` (see [Sale terms](#sale-terms-nanoodle_sale_terms)). Read at startup; a restart applies a change. Unset or empty is `exact-1`; an empty `NANOODLE_SALE_TERMS=` entry in the file counts as no entry, so a later entry, or else the environment's value, applies; the line after it is never read as its value, whether the file ends its lines with LF, CRLF or CR, or with a vertical tab, form feed, NEL or Unicode line or paragraph separator. Any other value stops the server at startup, before any RPC, also when the Nano rail runs beside NEAR; the message repeats the value only when it is a plain word, as an env file also holds keys. |
 
 ### Sale terms (`NANOODLE_SALE_TERMS`)
 
@@ -858,19 +864,20 @@ Every quote is settled on the terms it was sold on, which its record keeps; the
 setting only decides the terms of new quotes, so changing it never changes a quote
 already issued.
 
-- **`deposit-1`** (the default, and every quote written before this setting existed):
+- **`deposit-1`** (the default before 0.11, and every quote written before this setting existed):
   the deposit is the estimate plus headroom, a run is charged its actual model cost
   plus 20% (never more than the deposit), and **a run that fails is refunded in full**,
-  with nothing delivered. This document describes these terms unless it says otherwise.
-- **`exact-1`**: the request is the most the graph's models can cost plus 20%, and a
+  with nothing delivered: the operator absorbs what the provider billed. This document
+  describes these terms unless it says otherwise.
+- **`exact-1`** (the default): the request is the most the graph's models can cost plus 20%, and a
   success is charged the model cost each step actually used plus 20%. **A run that fails
   after some steps ran** is settled `failed_partial`: the caller pays only the model cost
   of the steps that ran, **with no service fee and no creator payout**, receives what
   those steps produced, and the rest comes back (refund reason `run_failed`). The answer
   says which step failed and why, what each step cost, and what was charged and
   returned; repeating the call with the same `_payment_id` within 24 hours shows it
-  again. A step the provider refused or failed (from a Nano wallet, only one whose
-  payment had not yet left; see below), a step whose request never left, a step this
+  again. A failed step costs what the provider says it billed for it (below). A step the
+  provider refused or failed without stating a price, a step whose request never left, a step this
   server could not pay the provider for, a step that never started and a finished step
   whose output could not be saved cost nothing. A run whose steps cost nothing, a restart
   mid-run, and a result this server could not save are still refunded in full. A run stopped at the quote's limit (an
@@ -885,21 +892,16 @@ already issued.
   creator-hosted workflow (`run_workflow`) or an operator's saved tool (any tool but
   `run_noodle`). Such a failed run returns only the workflow's finished final outputs,
   named in the answer and the receipt (`receipt.settlement.deliver: "sinks"`, and
-  `partial.outputs` lists them), and never what its other steps produced. It is settled
-  `failed_partial` as above only when at least one finished output comes back that a
-  finished model step's work went into: a final output no such step feeds (a fixed text, or
-  a join of a label and the caller's own input) finishes in every run and does not count.
-  When none does, it is refunded in full (`run_failed`), and the operator absorbs the model
-  cost of the steps that ran, about the meter's figure (a step stopped mid-call counts at
-  the most it can cost, so the provider may have billed less), which the record keeps as
-  `absorbed` (with `limitHit` when the quote's limit stopped the run). That includes a run
-  the quote's limit stopped before any output finished, after a step cost more than its
-  price line: the operator pays the whole model cost, and the `near-exact-estimator` check
-  (`near-exact-estimate-exceeded`, see [NEAR monitoring](near-monitoring.md)) counts it as a limit stop. The
-  first line says that none of the workflow's outputs came back and nothing is charged. Its quote says this before payment, in its own sentence and in
-  `price.onFailure` ("model cost of the steps that ran, no fee, only when at least one
-  finished output is returned; otherwise a full refund"); a `run_noodle` quote says "model
-  cost of finished steps, no fee", and `price_workflow` says what its `run_workflow` will.
+  `partial.outputs` lists them), and never what its other steps produced. **Its model cost is
+  charged also when none of its outputs finished**, as the operator paid it: the first line
+  then says that no finished output came back, the step sentences name each step and what it
+  cost, and `partial.count` is 0. The quote says so before payment, in its own sentence and in
+  `price.onFailure` ("model cost of the steps that ran, no fee, also when no finished output
+  is returned"); a `run_noodle` quote says "model cost of the steps that ran, no fee", and
+  `price_workflow` says what its `run_workflow` will. Such a quote keeps
+  `failTerms: "model-cost"`. One issued before 0.11 has none and was sold on a full refund when
+  no finished output comes back, so it still gets one, and its record's `absorbed` keeps what the
+  operator paid. So does a run whose finished outputs this server could not save.
   On these terms a failure's `Details:` line shows a URL only as its host ("https://host/…"),
   so a provider's media address is never handed to the caller; the operator's log keeps it.
   For a hosted workflow or saved tool it shows only the step that failed and the provider's
@@ -910,23 +912,37 @@ already issued.
   limit" for a step the quote's limit kept from being sent. On `deposit-1` the `Details:` line is unchanged: it still carries the
   provider's error text, for these workflows too.
 
-  What a provider failure costs depends on how this server pays NanoGPT. Through an API
-  key, a step the provider answers with an HTTP error costs the caller nothing, even when
-  the provider billed the work and then failed with a server error (5xx): the operator
-  absorbs that bill, as it absorbs every failed run's cost on `deposit-1`. The answer says
-  the step "failed at the provider (HTTP 5xx)", and the receipt's Leg 2 says "at least",
-  as the provider's own figure leaves that bill out. From a Nano wallet, NanoGPT is paid
-  per request before it answers, so a step whose payment had already left the wallet when
-  the provider failed it is charged the most it can cost, and the answer says the provider
-  failed it after the request was paid for. A step the provider refused before its payment
-  left costs nothing in both modes. So does a step whose payment this server's own wallet
+  **What a failed step costs follows what the provider billed.** An error answer that states
+  a price, in its body or a cost header, is a bill: the caller pays that price, and the answer
+  says "$0.009, which the provider billed though it failed there (HTTP 500)". So does a step
+  that failed after the provider had reported its cost, such as one whose file could not be
+  collected. An error answer without a price costs nothing, a server error (5xx) included: a
+  job id alone is no evidence of a bill, and the answer says the step "failed at the provider
+  (HTTP 5xx), which stated no charge for it". If the provider did bill it, the operator absorbs
+  that, and the receipt's Leg 2 says "at least". A zero or refunded cost, the price in a 402
+  answer, and a job the provider reports as failed (it refunds those) are free too.
+
+  **A step the provider accepted but reported no price for** (basis `b`) is charged at our own
+  estimate, the most it can cost, and is never called the provider's price: the answer says
+  "the provider reported no price for "Writer", so it is charged at our own estimate". From a
+  Nano wallet, NanoGPT is paid per request before it answers, so such a step, finished or
+  failed, is charged what its own invoice took instead, when that is known (the node carries
+  `invoice`, and the receipt `chargedAt: "provider_invoice"`). A step the provider refused before
+  its payment left costs nothing. So does a step whose payment this server's own wallet
   could not send (a Nano RPC or work-server outage, or a send that failed part way): a
   payment is charged unless the wallet's send reported a failure, and if a send that
   reported a failure had in fact gone out, the operator absorbs it. The answer says the step "could
   not be paid for by this server".
 
-The first `exact-1` quote marks the ledger (`meta.saleTermsSeen: "exact-1"`). Before running
-an older release over this `--out` directory, set `NANOODLE_SALE_TERMS=deposit-1`, restart,
+The first `exact-1` quote marks the ledger (`meta.saleTermsSeen: "exact-1"`). To go back to
+the old terms, set `NANOODLE_SALE_TERMS=deposit-1` and restart: quotes already issued keep
+theirs. Going back to 0.10.6 needs no wait: it settles and replays `exact-1` and
+`failed_partial` records, sending each recorded amount once, and with the setting unset it
+sells `deposit-1` again. Only words differ in its replays: a step charged at its invoice reads
+"the most it can cost", a run with no output still says that finished outputs were received,
+and on the Nano rail a saved tool's failed run reads as finished "at actual cost + 20%". A
+paid Nano or NanoUSD saved-tool quote it runs itself is refunded in full when it fails. Before running a release from
+before `exact-1` over this `--out` directory, set `NANOODLE_SALE_TERMS=deposit-1`, restart,
 and run `node scripts/rollback-check.mjs --out <out> --target <target>` until it exits 0.
 It only reads the ledger. For `pre-fixes`, every new quote this release issues is one the
 older release cannot serve, so stop new quotes too ([Maintenance admission and
@@ -968,7 +984,7 @@ Why each target needs this:
   never twice, but it marks a failed run that stopped after its settlement was recorded
   and before its refund as succeeded, replays a `failed_partial` run without its outputs,
   and on USDC words that replay as "Nothing was charged" although the steps that ran were.
-- **A release that does not know `feeWaived`** needs no wait: it sends the settlement's recorded
+- **A release that does not know `feeWaived`** (or `paid_step_failed`) needs no wait: it sends the settlement's recorded
   refund, never more and never twice. Only its words are wrong: it replays such a run's receipt
   as "+ 20% service fee" beside a service fee of $0.
 
@@ -1202,6 +1218,12 @@ before the provider does. An image wired into an `llm` is likewise counted at an
   `/api/v1/3d-models`). They are cached for an hour; a quote, and the check before a paid
   run, refresh any copy older than five minutes. A graph with a paid node is refused when
   its catalog cannot load.
+- A price is never used once its copy is five minutes old, counted from when its read began.
+  While priced calls use a catalog, it is read again in the background at four minutes, so a
+  slow answer costs nobody a refusal. A call with no current copy waits up to 15 seconds for
+  one; if it is refused for want of an answer, the read goes on for up to 30 seconds and
+  fills the cache, so asking again works. Only a read that ended in an error is remembered,
+  for a minute.
 - Each node is priced alone. The engine's estimator (`estimateGraphCost`) must be able to
   price it, and the server then prices it from the catalog terms it knows, at the size,
   resolution, duration and count the request carries. A catalog term it does not know (a
@@ -1371,9 +1393,9 @@ Quote record:
 | `outcome` | string \| null | `succeeded`, `run_failed`, `failed_partial` (exact-1 only: status `failed`, the model cost of the steps that ran charged with no fee, the rest refunded), `wrong_amount`, `late_payment`, `interrupted` or `abandoned`. |
 | `terms` | string (optional) | `exact-1` on a quote sold on those terms (with `capYocto`, `floorYocto` and the priced `items`); absent on a `deposit-1` quote. See [Sale terms](#sale-terms-nanoodle_sale_terms). |
 | `partial` | object (optional) | A `failed_partial` quote: `{ count, resultRef }`, how many steps' outputs were delivered and the result file holding their text (as for a success, 24 hours); for a hosted workflow or saved tool also `outputs`, the ids of the finished outputs it returned. |
-| `absorbed` | object (optional) | An `exact-1` hosted workflow or saved tool that failed with none of its finished outputs, refunded in full (`run_failed`): `{ meteredUsd, reportedUsd?, limitHit? }`, the model cost of the steps that ran by the meter (about what the operator pays: a step stopped mid-call counts at the most it can cost), the provider's reported total when known, and the step the quote's limit stopped (`{ nodeId }`). Read only by the operator's checks; older releases ignore it. |
+| `absorbed` | object (optional) | An `exact-1` hosted workflow or saved tool refunded in full (`run_failed`) because this server could save none of its finished outputs (before 0.11, also when none finished): `{ meteredUsd, reportedUsd?, limitHit? }`, the model cost of the steps that ran by the meter (about what the operator pays: a step stopped mid-call counts at the most it can cost), the provider's reported total when known, and the step the quote's limit stopped (`{ nodeId }`). Read only by the operator's checks; older releases ignore it. |
 | `finishedAt` | number \| null | When the quote reached a final status. |
-| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `feeWaived: "paid_file_lost"` is present only when the run finished without a file it paid for, and explains a `feeYocto` of 0. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. An `exact-1` settlement adds `terms`, `meteredUsd` (the metered model cost), `capped` and `nodes`, one `[nodeId, nano-USD charged, basis, error code, HTTP status]` per priced step (the basis is a one-letter code from `src/sale/meter.mjs`; the error code only when the step failed, the status only for a provider server error), and a `failed_partial` one adds `kind: "failed_partial"`, plus `limitHit: { nodeId }` when the quote's limit stopped the run. |
+| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `feeWaived` is present only when the run finished without a file (`"paid_file_lost"`) or a step (`"paid_step_failed"`) it paid for, and explains a `feeYocto` of 0. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. An `exact-1` settlement adds `terms`, `meteredUsd` (the metered model cost), `capped` and `nodes`, one `[nodeId, nano-USD charged, basis, error code, HTTP status]` per priced step (the basis is a one-letter code from `src/sale/meter.mjs`; the error code only when the step failed, the status only for a provider server error; a sixth value `"invoice"` marks a `b` step charged what its paid invoice took), and a `failed_partial` one adds `kind: "failed_partial"`, plus `limitHit: { nodeId }` when the quote's limit stopped the run. |
 | `notStarted` | `true` (optional) | Set on a `run_failed` quote whose paid call was refused while it was being prepared, before any model ran. |
 | `refundId` | string \| null | Links to the refund record. |
 | `workflow` | object (optional) | Completed execution graph for the payment page. Includes steps, links and status. Workflow input values and provider output stay out of the graph. |

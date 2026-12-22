@@ -15,7 +15,7 @@ import { PRODUCT_HEAD, productBar, NANO_SURFACE_CSS, previewTags } from "./brand
  * exact-1 run_noodle quote, and a failed run charged for the steps that ran.
  */
 const PAY_PER_RUN_OFF = "<p><strong>Model cost + 20%.</strong> The quote includes the service fee. Your deposit is the most you can be charged. Unused funds return to the paying wallet in NanoUSD. A failed run refunds the whole deposit, in NanoUSD.</p>";
-const PAY_PER_RUN_ON = "<p><strong>Model cost + 20%.</strong> The quote includes the service fee and states the most you can be charged. Unused funds return to the paying wallet in NanoUSD. A workflow run with <code>run_noodle</code> that fails after some of its steps ran charges only those steps' model cost, with no fee, and gives you what they produced; any other failed run returns everything you sent, in NanoUSD. If a paid file cannot be collected, there is no service fee.</p>";
+const PAY_PER_RUN_ON = "<p><strong>Model cost + 20%.</strong> The quote includes the service fee and states the most you can be charged. Unused funds return to the paying wallet in NanoUSD. A workflow run with <code>run_noodle</code> that fails after some of its steps ran charges only those steps' model cost, with no fee, and gives you what they produced. A saved workflow that fails charges the model cost the provider billed for its steps, with no fee, also when no finished output comes back. If nothing was billed, everything you sent returns in NanoUSD. If a paid file cannot be collected, there is no service fee.</p>";
 
 export function nanusdSitePage({ publicBase = "https://nanusd.nanoodle.com", active = false } = {}) {
   const origin = String(publicBase).replace(/\/+$/, "");

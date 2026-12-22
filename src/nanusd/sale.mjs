@@ -35,7 +35,7 @@ import {
 } from "../sale/terms.mjs";
 import { compactNodes } from "../sale/meter.mjs";
 import {
-  exactQuoteLines, onFailureTerms, ON_LOST_FILE, FEE_WAIVED_WORDS, partialStepsOf, partialStepView, partialStepsWords, partialOverrunWords,
+  exactQuoteLines, onFailureTerms, ON_LOST_FILE, feeWaivedWords, finishedStepsWords, partialStepsOf, partialStepView, partialStepsWords, partialOverrunWords,
   PARTIAL_PENDING, everythingSentWords, overrunWords,
 } from "../sale/words.mjs";
 import { quotedSteps, exactPriceFigures } from "../sale/price.mjs";
@@ -219,11 +219,11 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
       },
       ...(st?.feeWaived && { feeWaived: st.feeWaived }),
       markup: st?.feeWaived ? "model cost, no fee" : success ? "model cost + 20%" : st ? "model cost of the steps that ran, no fee" : "nothing charged",
-      ...(st?.kind === "failed_partial" && { nodes: steps(q).map(partialStepView), ...(st.limitHit && { limitHit: { nodeId: st.limitHit.nodeId ?? null } }) }),
+      ...((st?.kind === "failed_partial" || finishedStepsWords(steps(q))) && { nodes: steps(q).map(partialStepView), ...(st.limitHit && { limitHit: { nodeId: st.limitHit.nodeId ?? null } }) }),
     };
   }
 
-  const steps = (q) => (q.settlement?.kind === "failed_partial"
+  const steps = (q) => (q.settlement
     ? partialStepsOf(q.settlement.nodes, { names: stepNames.get(q.id) ?? new Map(), limitNodeId: q.settlement.limitHit?.nodeId ?? null })
     : []);
 
@@ -255,7 +255,8 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
       charge = `Charged ${nanusd(charged)}: the model cost of the steps that ran, $${st.meteredUsd}, with no service fee${cappedWords}.`;
     } else {
       charge = `Charged ${nanusd(charged)}: the model cost this run used, $${st.meteredUsd} (${nanusd(cost < charged ? cost : charged)}), ` +
-        (st.feeWaived ? `with no service fee${cappedWords}. ${FEE_WAIVED_WORDS}` : `plus the 20% service fee (${nanusd(charged > cost ? charged - cost : 0n)})${cappedWords}.`);
+        (st.feeWaived ? `with no service fee${cappedWords}. ${feeWaivedWords(st.feeWaived)}` : `plus the 20% service fee (${nanusd(charged > cost ? charged - cost : 0n)})${cappedWords}.`) +
+        finishedStepsWords(steps(q));
       if (st.overrun) {
         charge += " " + overrunWords({ modelUsd: st.meteredUsd, estimateUsd: q.sale?.estimatedCostUsd ?? "?", chargedUsd: rawToUsdExact(charged), capped: st.capped === true });
       }

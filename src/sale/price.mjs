@@ -89,8 +89,7 @@ export function exactPriceFigures(result, { computed, estimate, lines, note = nu
   const text = [
     summary,
     "A quote states the exact amount to send, with a small tag on top that identifies your payment and always comes back. Everything you are not charged returns right after the run. " +
-      (sinksOnly ? failureWords({ sinksOnly })
-        : "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced; if nothing ran, everything you sent comes back.") + ` ${LOST_FILE_TERMS}`,
+      failureWords({ sinksOnly }) + ` ${LOST_FILE_TERMS}`,
     ...(note ? ["", note] : []),
     "",
     ...(computed.safety?.ok === false

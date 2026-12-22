@@ -49,16 +49,23 @@ without the Nano rail (stdio, a free `--serve` listener, NEAR alone) ignores
   collected from the provider) is charged the model cost only: no fee and no
   author payout. The caller gets everything that did arrive, and the receipt
   says why. `settleReceipt.feeWaived` and `receipt.feeWaived` are
-  `"paid_file_lost"`. Saved tools paid in Nano follow the same rule.
+  `"paid_file_lost"`. Saved tools paid in Nano follow the same rule, and one whose
+  step is skipped when it fails also waives the fee when the provider billed that
+  step (`"paid_step_failed"`).
 - **A failure after billable steps ran** (`failed_partial`) is charged only the
   model cost of those steps, with no fee and no author payout. The caller gets
   what the finished steps produced, which step failed, and, in NEAR's words,
-  what each step costs and why (reported by the provider, charged at the most it
-  can cost because it reported no price, refused by the provider, never sent, and
-  so on), with our estimate's error said when the steps outran it; the receipt
+  what each step costs and why (reported by the provider, billed though it failed,
+  charged at our own estimate or at the invoice we paid because no price was
+  reported, refused by the provider, never sent, and so on), with our estimate's error said when the steps outran it; the receipt
   lists the steps too (`receipt.nodes`). After a restart the steps are named by
   their ids: step names are the caller's text and are never written to disk.
-  The rest comes back as change.
+  The rest comes back as change. A **saved tool** paid in Nano follows the same
+  rule from 0.11 on: its quote keeps `failTerms: "model-cost"` and says that the
+  model cost is charged also when no finished output comes back; its private
+  steps' outputs are never shown. It has no priced lines, so a step with no
+  reported price, in a failed or a finished run, costs its paid invoice, or nothing. A quote without `failTerms`
+  (issued before) is still refunded in full.
 - **A stop at the quote's limit.** In wallet mode the operator's wallet pays the
   model provider in XNO, from a budget priced at the quote's locked rate. If XNO
   falls far enough before a step is paid for, that step's invoice can fit the

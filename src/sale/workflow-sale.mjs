@@ -30,10 +30,10 @@
 //                           `deliver` "sinks" keeps a failed run's other steps'
 //                           outputs private (a workflow whose recipe is not the
 //                           caller's: creator-hosted, or an operator's saved
-//                           tool), else "all". An exact-1 "sinks" run that
-//                           failed is charged only when it returns at least one
-//                           finished output that a finished model step fed;
-//                           with none it is refunded in full
+//                           tool), else "all". A failed exact-1 run is charged
+//                           its steps' model cost either way, also when it
+//                           returned nothing (`refundIfNoOutput`: a "sinks"
+//                           quote from before 0.11, sold on a full refund then)
 //   persist(patch)          durable before it returns; returns the UPDATED
 //                           record. run() reads the record it returns (the
 //                           failure words depend on whether "running" was
@@ -392,8 +392,9 @@ function exactReadable(view) {
  * run is then charged its reported total when that is exact, and otherwise
  * the whole estimate, both still capped, and the operator is told. A run that
  * finished is always settled, so it never waits for a restart to be refunded.
- * `res.fileLost` (tools.mjs emitResult): a paid file could not be collected, so
- * no fee is charged (terms.mjs FEE_WAIVED).
+ * `res.fileLost` (tools.mjs emitResult): a paid file could not be collected; or
+ * a step the run went on without was charged though it failed: no fee is
+ * charged (terms.mjs FEE_WAIVED, FEE_WAIVED_STEP).
  */
 function settleMetered(view, prepared, res, { debited = null, requestsSent = null, note = null } = {}) {
   const rr = res.runResult;
@@ -416,7 +417,7 @@ function settleMetered(view, prepared, res, { debited = null, requestsSent = nul
     exact = reported != null;
   } else exact = !meter.nodes.some((n) => n.basis === BASIS.bound);
   const s = settleExact({
-    kind: "success", fileLost: res.fileLost === true, paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: meter.meteredNano,
+    kind: "success", fileLost: res.fileLost === true, stepLost: res.stepLost === true || meter.nodes.some((n) => n.code && n.usdNano > 0n), paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: meter.meteredNano,
     pair: view.pair, minRefundAtomic: view.minRefundAtomic, author: view.author, xnoUsd: view.xnoUsd,
   });
   return { ...s, nodes: meter.nodes, estimateNano: view.estimateNano, overrun: meter.meteredNano > view.estimateNano, exact,
@@ -424,7 +425,7 @@ function settleMetered(view, prepared, res, { debited = null, requestsSent = nul
 }
 
 /** A step of the run's graph as these sentences name it: the name the run's progress view gives it (workflow-progress.mjs). */
-function stepOf(graph, nodeId) {
+export function stepOf(graph, nodeId) {
   const id = String(nodeId);
   const n = (Array.isArray(graph?.nodes) ? graph.nodes : []).find((x) => x && String(x.id) === id);
   return { nodeId: id, type: n?.type ?? null, name: n ? n.name || n.fields?.name || null : null };
@@ -437,7 +438,7 @@ function rootErrorOf(runResult) {
 }
 
 /** The step a run failed at (rootErrorOf). */
-function failedStepOf(runResult) {
+export function failedStepOf(runResult) {
   const root = rootErrorOf(runResult);
   return root && root.nodeId != null ? String(root.nodeId) : null;
 }
@@ -462,7 +463,7 @@ function httpStatusOf(err) {
  * the meter's limitHit when it ran, else a root error the spend meter or the run's budget refused).
  */
 const LIMIT_STOP_CODES = new Set(["SPEND_LIMIT_REACHED", "FUNDING_OVER_BUDGET"]);
-function privateDetails(runResult, graph, { timedOut = false, limitStep = null } = {}) {
+export function privateDetails(runResult, graph, { timedOut = false, limitStep = null } = {}) {
   const root = rootErrorOf(runResult);
   const step = root?.nodeId != null ? stepLabel(stepOf(graph, root.nodeId)) : null;
   const status = httpStatusOf(root);
@@ -474,37 +475,19 @@ function privateDetails(runResult, graph, { timedOut = false, limitStep = null }
 }
 
 /**
- * Whether a finished output of a failed run holds work the caller paid for: the output is a model
- * step (an engine network node) that finished, or one fed, through any path, by a model step that
- * finished. A sink no such step feeds (a fixed text, a join of a label and the caller's own input)
- * finishes in every run, so it never counts as something the run returned (settlePartial).
+ * Whether a finished output holds a model step's work: it is a model step that finished, or one fed,
+ * through any path, by one. Only for a quote from before 0.11 (view.refundIfNoOutput): a fixed text or
+ * the caller's own input passed through never counted there as something the run returned.
  */
-function fedByModel(graph, runResult) {
-  const nodes = new Map((Array.isArray(graph?.nodes) ? graph.nodes : []).filter(Boolean).map((n) => [String(n.id), n]));
-  const into = new Map();
-  for (const l of Array.isArray(graph?.links) ? graph.links : []) {
-    if (l?.from?.node == null || l?.to?.node == null) continue;
-    const to = String(l.to.node);
-    if (!into.has(to)) into.set(to, []);
-    into.get(to).push(String(l.from.node));
+function fedByModel(graph, runResult, sinkId) {
+  const types = new Map((graph?.nodes ?? []).filter(Boolean).map((n) => [String(n.id), n.type]));
+  const done = (id) => NODE_TYPES[types.get(id)]?.network && ["done", "gated"].includes(runResult.nodes?.[id]?.status);
+  const seen = new Set([String(sinkId)]);
+  for (const id of seen) { // a Set also visits what is added while it is walked
+    if (done(id)) return true;
+    for (const l of graph?.links ?? []) if (String(l?.to?.node) === id && l.from?.node != null) seen.add(String(l.from.node));
   }
-  const records = runResult && typeof runResult.nodes === "object" && runResult.nodes ? runResult.nodes : {};
-  const modelFinished = (id) => {
-    const rec = records[id];
-    return Boolean(NODE_TYPES[nodes.get(id)?.type]?.network) && rec != null && (rec.status === "done" || rec.status === "gated");
-  };
-  return (sinkId) => {
-    const seen = new Set(), stack = [String(sinkId)];
-    // Each node is visited once, so a graph with a cycle still ends (the engine refuses one anyway).
-    while (stack.length) {
-      const id = stack.pop();
-      if (seen.has(id)) continue;
-      seen.add(id);
-      if (modelFinished(id)) return true;
-      stack.push(...(into.get(id) ?? []));
-    }
-    return false;
-  };
+  return false;
 }
 
 /**
@@ -763,7 +746,8 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       try {
         let e = e0;
         // Exact-1 (design D3): a run that failed after billable steps ran is settled for
-        // those steps' model cost, with no fee, and the caller gets what they produced.
+        // those steps' model cost, with no fee, and the caller gets what they produced,
+        // also when that is nothing: we were billed for them.
         // A result this server could not save is its own fault: refunded in full.
         let refunded = {};
         if (exact && !prepError && port.read(record).status === "running" && e?.code !== "RESULT_WRITE_FAILED") {
@@ -773,7 +757,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
           if (partial.answer) return partial.answer;
           // Its outputs could not be stored: refunded in full, in the words of a result that could not be saved.
           if (partial.unsaved) e = new SaleError("RESULT_WRITE_FAILED", CHECK_REFUSED.RESULT_WRITE_FAILED);
-          else refunded = partial;
+          refunded = partial;
         }
         return await refundAll(record, port, e, {
           prepError, budget, exact, noOutputs: refunded.noOutputs === true, limit: refunded.limit ?? null, absorbed: refunded.absorbed ?? null,
@@ -833,10 +817,8 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * before the run refused it, its funding was refused, a deposit-1 run failed
    * (always: deposit-1 never keeps a failed run's outputs), or an exact-1 run
    * failed with nothing billable, with outputs this server could not store, or
-   * with a result it could not save. `noOutputs`: an exact-1 run of a workflow
-   * that returns only its finished outputs failed with none of them finished;
-   * its steps' model cost is the operator's (settlePartial), kept on the
-   * record as `absorbed` for the operator's checks. `limit`: an exact-1 run the
+   * with a result it could not save. `noOutputs`: a private workflow's quote from
+   * before 0.11 whose run returned nothing (settlePartial). `limit`: an exact-1 run the
    * quote's limit stopped ({ step, limitUsd, refused }), said as the limit.
    * `graph`: the graph that ran, to name a step in a private workflow's details.
    */
@@ -861,7 +843,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       error = limitRefundWords({ ...limit, noOutputs });
     } else if (providerPayment) {
       // Deposit-1 keeps its words. Exact-1 first says what comes back in its own words (nothing is
-      // charged; for a workflow that returns only its finished outputs, that none came back), then
+      // charged), then
       // what happened at the provider, then that a new quote can try again (withCause).
       error = exact && started ? withCause(error, providerPayment.why) : providerPayment.error;
     }
@@ -890,7 +872,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
   /**
    * Exact-1, after the run threw (design D3, section 4.4). Returns { answer }
    * when the run is settled failed_partial, else { unsaved } (true when its
-   * outputs could not be stored) or { noOutputs, limit, absorbed } and the
+   * outputs could not be stored) or { limit } and the
    * caller refunds everything paid (refundAll).
    *
    *   1. Meter the steps that ran (src/sale/meter.mjs). A run whose steps cost
@@ -901,9 +883,10 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    *      closed, and may have timed out. A finished step whose output could
    *      not be saved is charged nothing (not_delivered); then meter again.
    *      A workflow whose recipe is not the caller's (view.deliver "sinks")
-   *      returns only its finished outputs; one that returns none holding
-   *      work the caller paid for (fedByModel) is refunded in full
-   *      ({ noOutputs }), its steps' cost the operator's.
+   *      returns only its finished outputs, and is charged its steps' cost
+   *      also when none finished; the answer says so and names the steps.
+   *      A quote from before 0.11 was sold on a full refund then, and gets it
+   *      ({ noOutputs }).
    *   3. Settle: the model cost M of the steps that ran, at the locked rate,
    *      no fee, never more than the cap; no creator payout.
    *   4. Store the outputs' text (port.storeText). If that fails, nothing has
@@ -964,36 +947,22 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     }
     if (m.meteredNano === 0n) return { limit: limitOf(m) };
     const count = salvaged ? salvaged.delivered.size : 0;
-    // Such a workflow is charged for a failed run only when it gives the caller at least one of its
-    // finished outputs (its quote says so before payment), one that holds work the caller paid for:
-    // a sink no finished model step feeds (a fixed text, the caller's own input passed through)
-    // finishes in every run and does not count. With none, the caller has received nothing:
-    // everything comes back, and the operator absorbs the steps' model cost.
-    const holdsPaidWork = sinksOnly ? fedByModel(graph, rr) : null;
-    if (sinksOnly && !(salvaged && [...salvaged.delivered].some((id) => holdsPaidWork(id)))) {
-      // The meter's M: what the caller would have been charged. It is not a floor on what the provider
-      // billed: a step stopped mid-call (a deadline, a hang) counts at the most it can cost, which can
-      // be more than was billed; and a step the provider billed and then failed (a 5xx through an API
-      // key) costs the operator but not the caller. So it is the operator's cost "about".
-      const reported = reportedNano(rr.costUsd);
-      port.note(`its failed run returned none of this workflow's finished outputs (its other steps stay private); refunded in full, the operator absorbs about $${usdOfNano(m.meteredNano)} of model cost (the meter's figure; a step stopped mid-call counts at the most it can cost)` +
-        (reported != null && reported > m.meteredNano ? ` ($${usdOfNano(reported)} as the provider reported it)` : ""));
-      const limit = limitOf(m);
-      // Kept on the run_failed record (older binaries ignore it): the operator's checks count these
-      // runs' model cost and limit stops (operational-state.mjs recentExactSaleSignals). meteredUsd is
-      // the meter's figure, about what the operator pays (see the note above), not a lower bound.
-      const absorbed = { meteredUsd: usdOfNano(m.meteredNano), ...(reported != null && { reportedUsd: usdOfNano(reported) }),
-        ...(m.limitHit && { limitHit: limitRecord(m) }) };
-      return { noOutputs: true, limit, absorbed };
+    // Such a workflow finished outputs and this server saved none of them: our fault, so everything
+    // comes back. The model cost it absorbs is kept for the operator's checks (operational-state.mjs).
+    if (sinksOnly && count === 0 && undelivered.size > 0) {
+      return { unsaved: true, absorbed: { meteredUsd: usdOfNano(m.meteredNano), ...(m.limitHit && { limitHit: limitRecord(m) }) } };
     }
-
+    if (view.refundIfNoOutput && ![...(salvaged?.delivered ?? [])].some((id) => fedByModel(graph, rr, id))) {
+      port.note(`its failed run returned none of this workflow's finished outputs, and its quote is from before 0.11; refunded in full, the operator absorbs about $${usdOfNano(m.meteredNano)} of model cost`);
+      return { noOutputs: true, limit: limitOf(m), absorbed: { meteredUsd: usdOfNano(m.meteredNano), ...(m.limitHit && { limitHit: limitRecord(m) }) } };
+    }
     const s = settleExact({
       kind: "failed_partial", paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: m.meteredNano,
       pair: view.pair, minRefundAtomic: view.minRefundAtomic,
     });
     const content = salvaged && Array.isArray(salvaged.content) ? salvaged.content : [];
     // The outputs delivered, by step id, sinks first: named in the reply and the receipt.
-    const outputs = sinksOnly ? [...salvaged.delivered].map(String) : null;
+    const outputs = sinksOnly ? [...(salvaged?.delivered ?? [])].map(String) : null;
     let resultRef = null;
     const texts = content.filter((part) => part?.type === "text");
     if (texts.length) {

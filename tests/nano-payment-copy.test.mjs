@@ -92,7 +92,7 @@ test("checkout shows model cost, fee and change using the terms stored with the 
   const nano = await (await fetch(base + originalId)).text();
   assert.equal(qrDecode(svgToMatrix(nano.match(/<svg[\s\S]*?<\/svg>/)[0])), uri);
   assert.match(nano, /Maximum charge \$0\.972/);
-  assert.match(nano, /billable steps, with no fee/);
+  assert.match(nano, /only the model cost of the steps that ran, with no fee, also when no finished output comes back/);
   const near = await (await fetch(base + "nq_synthetic")).text();
   assert.match(near, /Estimated charge \$0\.972/);
   assert.match(near, /deposit caps the charge at \$1\.22.*\$0\.248 back/);

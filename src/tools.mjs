@@ -25,14 +25,14 @@ import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { guardCostReports } from "./provider-costs.mjs";
 import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
-import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "./hosted-run.mjs";
+import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
 import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSidecar, workflowCostKey } from "./cost-sidecar.mjs";
 import { createWorkflowProgress } from "./workflow-progress.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
-import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, withPricedPromptCaps } from "./custom-workflow.mjs";
+import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, guardBilledErrors, withPricedPromptCaps } from "./custom-workflow.mjs";
 import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES } from "./custom-workflow.mjs";
 import { estUsd, exactUsd } from "./custom-workflow.mjs";
 import { gunzipSync } from "node:zlib";
@@ -79,9 +79,29 @@ const CATALOG_FAIL_TTL_MS = 60 * 1000;
  * hang startup and every run behind it.
  */
 const CATALOG_TIMEOUT_MS = 8000;
+/** A priced call waits longer: without a current price it is refused, and NanoGPT's detailed chat catalog can take over 10 s. */
+const PAID_CATALOG_TIMEOUT_MS = 15_000;
+/**
+ * A read is not dropped at its caller's deadline: it goes on this long, and what it brings
+ * fills the cache for the next call (startRead).
+ */
+const CATALOG_READ_LIMIT_MS = 30_000;
+const catalogReadLimit = (timeoutMs) => Math.max(timeoutMs, Math.min(4 * timeoutMs, CATALOG_READ_LIMIT_MS));
+/** Reads under way by the same key: { fetch, at, late, result }. `late`: it has outlasted a caller's deadline. */
+const catalogReads = new Map();
+let catalogReadCount = 0;
+/**
+ * Prices are never used older than PAID_CATALOG_TTL_MS. A catalog priced calls use is read again
+ * in the background at this age, so a slow answer arrives before the old copy runs out; that stops
+ * once no priced call has used it for PAID_CATALOG_IDLE_MS.
+ */
+const PAID_CATALOG_REFRESH_MS = 4 * 60 * 1000;
+const PAID_CATALOG_IDLE_MS = 30 * 60 * 1000;
+const PAID_CATALOG_RETRY_MS = 30 * 1000;
+const warmCatalogs = new Map();
 
 async function readCatalog(base, kind, fetch, timeoutMs) {
-  const deadline = AbortSignal.timeout(timeoutMs);
+  const deadline = AbortSignal.timeout(catalogReadLimit(timeoutMs));
   const done = new AbortController();
   const signal = AbortSignal.any([deadline, done.signal]);
   const read = async origin => {
@@ -96,13 +116,13 @@ async function readCatalog(base, kind, fetch, timeoutMs) {
 
   // Only public, unauthenticated catalog reads use the alternate. Two
   // sequential half-timeouts lose a valid five-second response from either
-  // server. Keep the first read alive until the shared deadline instead.
+  // server. Keep the first read alive until the shared limit instead.
   const retryable = e => e.name === "TimeoutError" || e instanceof TypeError || e.status === 408 || e.status >= 500;
   const attempt = origin => read(origin).then(data => ({ origin, data }), error => ({ origin, error }));
   let timer;
   try {
     const primary = attempt(base);
-    const halfway = new Promise(resolve => { timer = setTimeout(resolve, Math.floor(timeoutMs / 2)); });
+    const halfway = new Promise(resolve => { timer = setTimeout(resolve, Math.floor(Math.min(timeoutMs, CATALOG_TIMEOUT_MS) / 2)); });
     const early = await Promise.race([primary, halfway]);
     if (early && !early.error) return early.data;
     if (early && !retryable(early.error)) throw early.error;
@@ -121,6 +141,45 @@ async function readCatalog(base, kind, fetch, timeoutMs) {
 }
 
 /**
+ * Start a read of one catalog, or join the one under way (`join`; only of the same fetch). It
+ * settles as { data } or { error }, never throws, and fills the cache whenever it ends, also after
+ * every caller has stopped waiting. The cached copy counts its age from the start of its read. It
+ * runs outside the caller's hosted run, whose end would otherwise cut it off.
+ */
+function startRead(key, base, kind, fetch, timeoutMs, { join = true } = {}) {
+  const current = catalogReads.get(key);
+  if (join && current && current.fetch === fetch) return current;
+  const read = { fetch, at: Date.now(), order: ++catalogReadCount, late: false };
+  read.result = outsideHostedRun(() => readCatalog(base, kind, fetch, timeoutMs)).then((data) => {
+    if (!Array.isArray(data) || !data.length) return { empty: true };
+    // A read that began earlier never replaces a later one's copy.
+    if (!(catalogCache.get(key)?.order > read.order)) catalogCache.set(key, { at: read.at, order: read.order, data });
+    catalogFailures.delete(key);
+    return { data };
+  }, (error) => ({ error })).finally(() => { if (catalogReads.get(key) === read) catalogReads.delete(key); });
+  catalogReads.set(key, read);
+  return read;
+}
+
+/** A priced call used this catalog: keep it younger than PAID_CATALOG_TTL_MS while such calls go on. */
+function keepCatalogWarm(key, base, kind, fetch) {
+  const warm = warmCatalogs.get(key);
+  if (warm) { warm.usedAt = Date.now(); warm.fetch = fetch; return; }
+  const entry = { usedAt: Date.now(), fetch };
+  const schedule = (ms) => { setTimeout(refresh, Math.max(ms, 1000)).unref?.(); };
+  const next = () => { const hit = catalogCache.get(key); return hit ? hit.at + PAID_CATALOG_REFRESH_MS - Date.now() : PAID_CATALOG_RETRY_MS; };
+  const refresh = async () => {
+    if (Date.now() - entry.usedAt >= PAID_CATALOG_IDLE_MS) { warmCatalogs.delete(key); return; }
+    if (catalogCache.has(key) && next() > 0) return schedule(next()); // a call read it meanwhile
+    // A failure is not remembered here: the cached copy may still be good, and a call after it tries for itself.
+    const { data } = await startRead(key, base, kind, entry.fetch, PAID_CATALOG_TIMEOUT_MS).result;
+    schedule(data ? next() : PAID_CATALOG_RETRY_MS);
+  };
+  warmCatalogs.set(key, entry);
+  schedule(next());
+}
+
+/**
  * Fetch the raw public catalog array for each pricing `kind`, keyed for the
  * library's opt-in `catalog` option AND for estimateGraphCost — same shape,
  * one fetch serves both.
@@ -128,19 +187,20 @@ async function readCatalog(base, kind, fetch, timeoutMs) {
  * Best-effort by design: a kind that won't load is simply absent from the
  * result, and both the estimator and every library catalog gate are permissive
  * about a missing/absent model, so the run behaves exactly as it does today.
- * Bounded, too: each fetch is abandoned after `timeoutMs`, and a failure is
+ * Bounded, too: a caller stops waiting after `timeoutMs`, and a failure is
  * remembered for CATALOG_FAIL_TTL_MS so an outage costs one round trip a minute
- * rather than one per call.
+ * rather than one per call. A read that is only slow is not a failure: it goes on
+ * for the next caller (startRead), who joins it.
  * `maxAgeMs: 0` forces a refetch (the hourly estimate refresh) and bypasses the
  * failure marker; anything else serves a cached array younger than that, so a
  * per-call path (run_noodle) doesn't pay a round trip on every run.
  * `requireFresh` uses a five-minute cache and omits a catalog if its refresh
- * fails. Hosted price checks need to see that models are currently priceable.
+ * fails. With `keepWarm` it is also refreshed in the background from then on. Hosted price checks need to see that models are currently priceable.
  * `consequence` is appended to the failure log line, so each caller can name
  * what its own users lose.
  */
 export async function fetchCatalogs(kinds, { baseUrl = NANOGPT_API_ORIGIN, fetch = globalThis.fetch, log = () => {},
-  requireFresh = false, maxAgeMs = requireFresh ? PAID_CATALOG_TTL_MS : CATALOG_TTL_MS, timeoutMs = CATALOG_TIMEOUT_MS, consequence = "" } = {}) {
+  requireFresh = false, maxAgeMs = requireFresh ? PAID_CATALOG_TTL_MS : CATALOG_TTL_MS, timeoutMs = requireFresh ? PAID_CATALOG_TIMEOUT_MS : CATALOG_TIMEOUT_MS, keepWarm = requireFresh, consequence = "" } = {}) {
   const base = String(baseUrl).replace(/\/+$/, "");
   const catalogs = {};
   // A stale copy still beats nothing: the payload gates and the forecast are both
@@ -155,30 +215,40 @@ export async function fetchCatalogs(kinds, { baseUrl = NANOGPT_API_ORIGIN, fetch
     if (!CATALOG_PATH[kind]) return;
     const key = `${base}|${kind}`;
     const hit = catalogCache.get(key);
+    if (keepWarm && maxAgeMs > 0) keepCatalogWarm(key, base, kind, fetch);
     if (hit && Date.now() - hit.at < maxAgeMs) { catalogs[kind] = hit.data; return; }
     const failed = catalogFailures.get(key);
     if (failed && Date.now() - failed.at < Math.min(CATALOG_FAIL_TTL_MS, maxAgeMs)) {
       if (hit && !requireFresh) serveStale(kind, hit, failed.why);
       return; // already logged when the failure was recorded
     }
-    try {
-      const data = await readCatalog(base, kind, fetch, timeoutMs);
-      if (Array.isArray(data) && data.length) {
-        catalogs[kind] = data;
-        catalogCache.set(key, { at: Date.now(), data });
-        catalogFailures.delete(key);
-      } else {
-        catalogFailures.set(key, { at: Date.now(), why: "empty" });
-        const impact = requireFresh ? "" : " — those graphs run without the model's declared limits";
-        log(`${kind} catalog came back empty${impact}${consequence}`);
-      }
-    } catch (e) {
-      const why = e && e.name === "TimeoutError" ? `no response in ${timeoutMs}ms` : e.message;
-      catalogFailures.set(key, { at: Date.now(), why });
-      if (hit && !requireFresh) { serveStale(kind, hit, why); return; }
-      if (requireFresh) { log(`could not refresh ${kind} catalog (${why})${consequence}`); return; }
-      log(`could not load ${kind} catalog (${why}) — those graphs run without the model's declared limits${consequence}`);
+    // maxAgeMs 0 asks for prices read from now on, so it never joins an earlier read.
+    const read = startRead(key, base, kind, fetch, timeoutMs, { join: maxAgeMs > 0 });
+    // A run that can go without the catalog does not wait again for one already known to be slow.
+    if (read.late && !requireFresh) { if (hit) serveStale(kind, hit, "still waiting for it"); return; }
+    let timer;
+    const waited = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs, { waited: true }); });
+    const { data, empty, error } = await Promise.race([read.result, waited]).finally(() => clearTimeout(timer));
+    if (data) { catalogs[kind] = data; return; }
+    if (empty) {
+      catalogFailures.set(key, { at: Date.now(), why: "empty" });
+      const impact = requireFresh ? "" : " — those graphs run without the model's declared limits";
+      log(`${kind} catalog came back empty${impact}${consequence}`);
+      return;
     }
+    let why;
+    if (error) {
+      why = error.name === "TimeoutError" ? `no response in ${catalogReadLimit(timeoutMs)}ms` : error.message;
+      catalogFailures.set(key, { at: Date.now(), why });
+    } else {
+      why = `no response in ${timeoutMs}ms`;
+      // Still under way: only its end decides whether this is an outage.
+      if (!read.late) read.result.then((r) => { if (r.error) catalogFailures.set(key, { at: Date.now(), why: r.error.message }); });
+      read.late = true;
+    }
+    if (hit && !requireFresh) { serveStale(kind, hit, why); return; }
+    if (requireFresh) { log(`could not refresh ${kind} catalog (${why})${consequence}`); return; }
+    log(`could not load ${kind} catalog (${why}) — those graphs run without the model's declared limits${consequence}`);
   }));
   return catalogs;
 }
@@ -1141,22 +1211,48 @@ export function gateNotices(wf, result) {
  * result; before, the step failed). A warning's `url` can be a signed link and is never shown; the
  * reason in brackets behind a lost file names the provider's address and job, so it is cut too.
  */
-export function leftOutNotices(wf, result) {
+export function leftOutNotices(wf, result, { failed = true } = {}) {
   const warnings = result && Array.isArray(result.warnings) ? result.warnings : [];
   const byId = new Map((((wf && wf.graph) || {}).nodes || []).map((n) => [n.id, n]));
-  return warnings.map((w) => {
-    const node = byId.get(w.nodeId);
-    const what = w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message);
-    return `note: "${node ? displayName(node) : w.nodeId}": ${what}`;
-  });
+  const label = (id) => { const node = byId.get(id); return `"${node ? displayName(node) : id}"`; };
+  return [
+    ...warnings.map((w) => `note: ${label(w.nodeId)}: ${w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message)}`),
+    // A step set to skip when it fails: that it gave nothing, and what the provider billed for it
+    // (`failed: false` for a run that failed itself: its settlement accounts for every step).
+    ...(failed ? failedSteps(result) : []).map(({ nodeId, code, costUsd }) => `note: ${label(nodeId)}: ` +
+      (code === "download" ? "its file could not be collected, so the run went on without it" : "this step failed, so the run went on without it") +
+      (costUsd > 0 ? `; the provider billed $${exactUsd(costUsd)} for it, which is part of the model cost` : "")),
+  ];
+}
+
+/** The steps a finished run went on without because they failed (engine `skippedOnError`): [{ nodeId, code, costUsd }]. */
+function failedSteps(result) {
+  const errors = Array.isArray(result?.errors) ? result.errors : [];
+  return errors.filter((e) => e && result.nodes?.[e.nodeId]?.skippedOnError === true)
+    // The provider refunds a job it fails (src/sale/meter.mjs provider_refunded).
+    .map((e) => ({ nodeId: e.nodeId, code: e.code, costUsd: e.code === "job-failed" ? 0 : knownUsd(result.nodes[e.nodeId].costUsd) ?? 0 }));
 }
 
 /**
- * True when a run that finished lost a file it had paid for: the engine's "download" warning. Such a
- * run is charged its model cost with no service fee (src/sale/terms.mjs FEE_WAIVED). Any other
- * warning (an input the model does not take) changes nothing.
+ * True when a run that finished lost a file it had paid for: the engine's "download" warning, or its
+ * "download" error on a step set to skip when it fails, which lost its only file. Such a run is
+ * charged its model cost with no service fee (src/sale/terms.mjs FEE_WAIVED). Any other warning (an
+ * input the model does not take) changes nothing.
  */
-export const lostPaidFile = (result) => Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download");
+export const lostPaidFile = (result) => (Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download"))
+  || failedSteps(result).some((s) => s.code === "download");
+/** True when a run that finished went on without a step the provider had billed, and which then failed (FEE_WAIVED_STEP). */
+export const lostPaidStep = (result) => failedSteps(result).some((s) => s.costUsd > 0);
+
+/**
+ * What a finished run cost: the provider's total, less what it had reported for the jobs it then failed
+ * and refunds (a step set to skip when it fails). Null when the run has no total.
+ */
+function runCostUsd(result) {
+  if (typeof result.costUsd !== "number" || !Number.isFinite(result.costUsd)) return null;
+  const refunded = failedSteps(result).filter((s) => s.code === "job-failed").reduce((sum, s) => sum + (knownUsd(result.nodes[s.nodeId].costUsd) ?? 0), 0);
+  return refunded > 0 ? Math.max(0, Number((result.costUsd - refunded).toFixed(12))) : result.costUsd;
+}
 
 /** Small enough to ride inline as an MCP image block alongside its download URL. */
 const INLINE_IMAGE_MAX = 1_500_000;
@@ -1299,11 +1395,12 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
       textOutput = true;
     }
   }
-  if (typeof result.costUsd === "number" && Number.isFinite(result.costUsd)) {
+  const ranUsd = runCostUsd(result);
+  if (ranUsd !== null) {
     // An exact-1 sale's receipt states the model cost to the nano-dollar ($0.001605): this line says
     // it the same way there (ctx.exactCost), so the two never read as different figures. Elsewhere
     // it keeps four decimal places (formatCostUsd).
-    const usd = exactCost ? exactUsd(knownUsd(result.costUsd) ?? 0) : formatCostUsd(result.costUsd);
+    const usd = exactCost ? exactUsd(knownUsd(ranUsd) ?? 0) : formatCostUsd(ranUsd);
     content.push({ type: "text", text: `cost: $${usd}${result.costExact === false ? " (a lower bound — some calls did not report a price, so the actual cost may be higher)" : ""}` });
   } else if (result.costUsd === null && result.costExact === false) {
     content.push({ type: "text", text: "cost: unavailable (some provider calls did not report a price)" });
@@ -1313,9 +1410,10 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   // distinguishes generated text from result notices and media pointers.
   // Every serving layer strips BOTH before replying to an MCP client.
   // costExact rides along so the gate can label a lower-bound total as one instead of as the actual cost
-  const output = { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
+  const output = { content, costUsd: ranUsd, costExact: result.costExact !== false, textOutput };
   // Every paid rail charges no service fee for such a run. Not enumerable: it never reaches a reply.
   if (lostPaidFile(result)) Object.defineProperty(output, "fileLost", { value: true });
+  if (lostPaidStep(result)) Object.defineProperty(output, "stepLost", { value: true });
   return output;
 }
 
@@ -1965,7 +2063,7 @@ export async function noodleGuide(args, { baseUrl, fetch = globalThis.fetch, log
     log,
     ...(catalogTimeoutMs ? { timeoutMs: catalogTimeoutMs } : {}),
     consequence: ", so noodle_guide lists no models of that kind",
-    requireFresh: true,
+    requireFresh: true, keepWarm: false,
   }) : {};
   const g = authoringGuide({ catalogs, kind: kind || null, nodeType: a.node_type ?? null,
     formatOnly: a.format_only, search: a.search || null, limit: a.limit || 20 });
@@ -2043,6 +2141,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
   // callerMediaOptions is for tests, which inject its DNS lookup and request).
   const scopedFetch = hostedRunFetch(remote ? callerMediaFetch(globalThis.fetch, callerMediaOptions) : undefined);
   const runtimeFetch = backupKey ? nanoGptBackupFetch({ baseUrl, key: backupKey, authorize: authorizeBackup, fetch: scopedFetch }) : scopedFetch;
+  // A saved tool's run may be paid for: a failed step costs what the provider says it billed.
+  const savedFetch = guardBilledErrors(runtimeFetch);
   // Wallet mode (payment callback, no key) changes only where money comes from.
   const spendSource = apiKey || !payment ? "your API key's balance" : "your x402 Nano wallet";
   // Observed costs inform quotes and descriptions. A missing sidecar must not block startup.
@@ -2078,7 +2178,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       let wf, x402 = null, text;
       try {
         text = await readFile(path, "utf8");
-        wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: runtimeFetch });
+        wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: savedFetch });
         // The library normalizes graphs and drops unknown keys — the hand-added
         // "x402" block (per-graph price / author payout address) rides the raw file.
         const parsed = JSON.parse(text);
@@ -2380,7 +2480,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (!Object.isExtensible(error) || Object.hasOwn(error, "salvage") || Object.hasOwn(error, "runResult")) return;
           Object.defineProperties(error, {
             runResult: { value: runResult, enumerable: false, writable: true, configurable: true },
-            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || []), ...leftOutNotices(ran.sinks, runResult)]), enumerable: false, writable: true, configurable: true },
+            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || []), ...leftOutNotices(ran.sinks, runResult, { failed: false })]), enumerable: false, writable: true, configurable: true },
           });
         } catch { /* an error object that refuses new properties is thrown as it is */ }
       };
@@ -2478,7 +2578,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             || parseUsdNano(forecast.usd, { roundUp: true }) > parseUsdNano(ctx.fundedMaxUsd)) {
             throw new FundingError("QUOTE_BUDGET_EXCEEDED", "The current model estimate exceeds this quote's budget. No model work started.");
           }
-          runWf = new Workflow(graph, { apiKey: apiKey ?? null, payment, baseUrl, quiet: true, catalog, fetch: runtimeFetch });
+          runWf = new Workflow(graph, { apiKey: apiKey ?? null, payment, baseUrl, quiet: true, catalog, fetch: savedFetch });
         }
         if (tool.humanize) {
           const args = params.arguments || {};
@@ -2551,7 +2651,10 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (result.costExact === false && result.costUsd === 0) result.costUsd = null;
         }
         await recordCost(tool, result, Date.now() - t0); // run_noodle never reaches here — its costs aren't tracked
-        return emitResult(tool.wf, result, tool.name, outDir, { artifacts, publicBase, notices, failedReads });
+        const output = await emitResult(tool.wf, result, tool.name, outDir, { artifacts, publicBase, notices, failedReads });
+        // A deposit sale paid from the operator's wallet reads the run's invoices with it (src/sale/tool-failure.mjs invoicedCost).
+        if (ctx?.keepRunResult) Object.defineProperty(output, "runResult", { value: result, enumerable: false });
+        return output;
       };
       try {
         // Over HTTP, the media URLs this call's caller passes are collected here (resolveInputs).

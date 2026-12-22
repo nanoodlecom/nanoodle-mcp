@@ -60,8 +60,8 @@
 import { randomUUID, createHash } from "node:crypto";
 import { parseUsdNano, usdNanoToAtomic, atomicToUsdNano, formatUsdNano } from "./money.mjs";
 import { memoryStore, JsonStoreError } from "../sale/json-store.mjs";
-import { FEE_WAIVED } from "../sale/terms.mjs";
-import { FEE_WAIVED_WORDS, LOST_FILE_TERMS } from "../custom-workflow.mjs";
+import { FAIL_TERMS, TOOL_FAILURE_TERMS } from "../sale/failure-terms.mjs";
+import { feeWaivedWords, waivedReason, LOST_FILE_TERMS } from "../custom-workflow.mjs";
 import {
   nearQuoteScopes, MAX_OPEN_NEAR_QUOTES, MAX_OPEN_NEAR_QUOTES_PER_CLIENT, MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT,
   NEAR_QUOTES_BUSY_SHARE, NEAR_QUOTES_ROOM_CLIENTS, NEAR_QUOTE_REQUESTS_BUSY,
@@ -182,8 +182,12 @@ function checkRouteRecords(store) {
   }
 }
 
-/** What a deposit-terms result says when its run was charged no service fee (FEE_WAIVED). */
-const feeWaivedLine = (receipt) => `Charged $${receipt.chargedUsd}. ${FEE_WAIVED_WORDS}`;
+/** What a deposit-terms result says of its charge when that is not simply the reported cost + 20%. */
+const chargeLines = (receipt) => [
+  ...(receipt?.feeWaived ? [`Charged $${receipt.chargedUsd}. ${feeWaivedWords(receipt.feeWaived)}`] : []),
+  ...(receipt?.billedAs === "estimate" ? [`The provider reported no price for this run, so the model cost you are charged on, $${receipt.legs.modelPayment.amountUsd}, is our own estimate, not the provider's price.`] : []),
+  ...(receipt?.steps && receipt.kind !== "failed_partial" ? [receipt.steps] : []),
+].map((text) => ({ type: "text", text }));
 
 /**
  * @param {object} o
@@ -515,11 +519,14 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
   /**
    * Settle a paid quote after its run. Shared formula (both production
    * gates): charged = min(actual + 20%, deposit) at the locked pair, or
-   * min(actual, deposit) when `fileLost` (a paid file could not be collected, FEE_WAIVED);
-   * a failed run refunds the whole deposit. The outcome and its send are
+   * min(actual, deposit) when `feeWaived` names why (a paid file could not be collected or a paid
+   * step failed). A failed run refunds the whole deposit, or, with `failed` (the charge of
+   * src/sale/tool-failure.mjs failedToolCharge), all but the model cost of the steps that ran.
+   * `estimated`: actualUsd is our estimate, as the provider reported no price. `priceNote`: which steps are in it at
+   * their paid invoice (tool-failure.mjs invoicedCost). The outcome and its send are
    * written together, before the send goes out. Idempotent.
    */
-  async function settle(id, { actualUsd, runOk, fileLost = false }) {
+  async function settle(id, { actualUsd, runOk, feeWaived = null, estimated = false, priceNote = null, failed = null }) {
     let q = record(id);
     if (!q) throw new Error(`unknown quote ${id}`);
     if (q.receipt) {
@@ -530,14 +537,14 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
 
     const pair = { usdNano: BigInt(q.pair.usdNano), atomic: BigInt(q.pair.atomic) };
     const depositAtomic = BigInt(q.depositAtomic);
-    const waived = runOk && fileLost === true;
+    const waived = runOk && feeWaived !== null, partial = !runOk && failed !== null;
     let chargedAtomic = 0n, chargedNano = 0n;
-    if (runOk) {
-      chargedNano = parseUsdNano(actualUsd);
-      if (!waived) chargedNano = (chargedNano * MARKUP_NUM) / MARKUP_DEN;
+    if (runOk || partial) {
+      chargedNano = partial ? failed.costNano : parseUsdNano(actualUsd);
+      if (runOk && !waived) chargedNano = (chargedNano * MARKUP_NUM) / MARKUP_DEN;
       const depositNano = atomicToUsdNano(depositAtomic, pair);
       if (chargedNano > depositNano) chargedNano = depositNano;
-      chargedAtomic = usdNanoToAtomic(chargedNano, pair);
+      chargedAtomic = usdNanoToAtomic(chargedNano, pair, ...(partial ? ["ceil"] : []));
       if (chargedAtomic > depositAtomic) chargedAtomic = depositAtomic;
     }
     const changeAtomic = depositAtomic - chargedAtomic;
@@ -546,17 +553,18 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
       quoteId: id, rail: q.rail, asset: q.asset, network: q.network,
       legs: {
         callerPayment: { ref: q.payment.ref, from: q.payment.payer, to: q.merchant, amountAtomic: q.depositAtomic, amountDisplay: adapter.formatAtomic(depositAtomic), amountUsd: q.depositUsd },
-        modelPayment: { derived: true, rateSource: q.pair.source, pair: q.pair, amountUsd: runOk ? String(actualUsd) : "0" },
+        modelPayment: { derived: true, rateSource: q.pair.source, pair: q.pair, amountUsd: runOk ? String(actualUsd) : partial ? formatUsdNano(failed.costNano) : "0" },
         refund: changeAtomic > 0n ? { ref: null, to: q.payment.payer, amountAtomic: changeAtomic.toString(), amountDisplay: adapter.formatAtomic(changeAtomic), amountUsd: formatUsdNano(atomicToUsdNano(changeAtomic, pair)), kind: runOk ? "change" : "refund" } : null,
       },
       chargedUsd: formatUsdNano(chargedNano),
-      ...(waived && { feeWaived: FEE_WAIVED }),
-      markup: waived ? "model cost, no fee" : "model cost + 20%",
+      ...(waived && { feeWaived }), ...(runOk && estimated && { billedAs: "estimate" }), ...(runOk && priceNote && { steps: priceNote }),
+      ...(partial && { kind: "failed_partial", nodes: failed.nodes, steps: failed.stepsText }),
+      markup: waived ? "model cost, no fee" : partial ? "model cost of the steps that ran, no fee" : "model cost + 20%",
     };
     if (changeAtomic > 0n) adapter.validateAddress(q.payment.payer);
     // The outcome and the debt in one write: a restart finds both or neither (then the run is interrupted, refunded whole).
     db.transact((tx) => {
-      tx.update("quotes", id, { status: runOk ? "settled" : "failed", outcome: runOk ? "succeeded" : "run_failed", receipt, finishedAt: now(),
+      tx.update("quotes", id, { status: runOk ? "settled" : "failed", outcome: runOk ? "succeeded" : partial ? "failed_partial" : "run_failed", receipt, finishedAt: now(),
         ...(changeAtomic > 0n ? { refundId: `${id}:refund` } : { refundWaived: true }) });
       if (changeAtomic > 0n) tx.put("sends", id, journalEntry(id, { reason, to: q.payment.payer, amountAtomic: changeAtomic }));
     });
@@ -764,6 +772,9 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
    * under its own, tighter limits first. Resuming with _payment_id detects (or,
    * for claim-mode adapters, verifies) the payment, runs the tool
    * exactly once, settles, and replays the stored result thereafter.
+   * `failTerms(name)`: the fields a quote sold on "a failed run pays its model cost" keeps
+   * (src/sale/tool-failure.mjs), and `failedCharge(record, error)` what such a run is charged, or null
+   * for a full refund.
    * `sale` ({ sells(name), quote(name, args, ctx, { callKey: () => key }), pay(record,
    * call) }): the tools it sells are quoted and run by the sale core
    * instead (src/nanusd/sale.mjs); this route finds their payment and holds
@@ -782,6 +793,8 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
     paidLine = null,
     sale = null,
     closed = null,
+    failTerms = () => ({}),
+    failedCharge = async () => null,
   } = {}) {
     if (typeof estimate !== "function") throw new TypeError("wrapRegistry needs an estimate(name, args) pricing hook");
     const free = new Set(freeTools);
@@ -792,7 +805,7 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
     const quoteResult = (q) => ({
       content: [{ type: "text", text:
         `PAYMENT REQUIRED — send exactly ${adapter.formatAtomic(BigInt(q.depositAtomic))} (about $${q.depositUsd}) to ${q.merchant} on the ${q.network} network, then call the same tool again with the same arguments plus "_payment_id": "${q.id}". ` +
-        `The deposit caps the charge: you pay the actual model cost + 20%, and the rest returns to the paying account in ${q.asset}. ${LOST_FILE_TERMS}` +
+        `The deposit caps the charge: you pay the actual model cost + 20%, and the rest returns to the paying account in ${q.asset}. ${LOST_FILE_TERMS}${q.failTerms === FAIL_TERMS ? ` ${TOOL_FAILURE_TERMS}` : " If the run fails, the whole deposit is refunded."}` +
         `${adapter.straySendWords ? ` ${adapter.straySendWords}` : ""} Quote expires ${q.expiresAt}.` }],
       structuredContent: { payment: paymentBlock(q, publicBase) },
     });
@@ -844,7 +857,7 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
           const estimated = await estimate(name, args);
           const prepared = estimated && typeof estimated === "object";
           const q = await issueQuote({ tool: name, usdEstimate: prepared ? estimated.usd : estimated, callKey: callKeyFor(name, args),
-            fields: prepared && estimated.prepared != null ? { prepared: estimated.prepared } : null });
+            fields: { ...failTerms(name), ...(prepared && estimated.prepared != null && { prepared: estimated.prepared }) } });
           return quoteResult(q);
         });
       }
@@ -888,20 +901,36 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
         q = update(paymentId, { status: "running", startedAt: now() });
         let result, runError = null;
         try { result = await execute(name, args, ctx, { prepared: q.prepared ?? null, record: q }); } catch (e) { runError = e; }
+        const charge = runError && q.failTerms === FAIL_TERMS ? await failedCharge(q, runError) : null;
+        if (charge) {
+          const receipt = await settle(paymentId, { runOk: false, failed: charge });
+          return remember(paymentId, { content: [{ type: "text", text: charge.head }, ...charge.content,
+            ...[charge.details, charge.stepsText, partialReceipt(record(paymentId))].map((text) => ({ type: "text", text }))],
+            structuredContent: { receipt }, isError: true });
+        }
         if (runError) {
           const receipt = await settle(paymentId, { actualUsd: "0", runOk: false });
           return remember(paymentId, { content: [{ type: "text", text: `The run failed (${String(runError.message || runError)}). Your deposit of ${adapter.formatAtomic(BigInt(q.depositAtomic))} was refunded in full to ${q.payment.payer} in ${q.asset}.` }],
             structuredContent: { receipt }, isError: true });
         }
-        const actualUsd = result?.costUsd ?? result?.structuredContent?.costUsd ?? q.estimateUsd;
-        const receipt = await settle(paymentId, { actualUsd: String(actualUsd), runOk: true, fileLost: result?.fileLost === true });
-        const answer = result && typeof result === "object" ? result : { content: [{ type: "text", text: String(result ?? "") }] };
+        const { fileLost, stepLost, priceNote = null, ...said } = result && typeof result === "object" ? result : {};
+        const reportedUsd = result?.costUsd ?? result?.structuredContent?.costUsd ?? null;
+        const actualUsd = reportedUsd ?? q.estimateUsd;
+        const receipt = await settle(paymentId, { actualUsd: String(actualUsd), runOk: true, feeWaived: waivedReason(result), estimated: reportedUsd === null, priceNote });
+        const answer = result && typeof result === "object" ? said : { content: [{ type: "text", text: String(result ?? "") }] };
         return remember(paymentId, {
           ...answer,
-          ...(receipt.feeWaived && { content: [...(answer.content || []), { type: "text", text: feeWaivedLine(receipt) }] }),
+          ...(chargeLines(receipt).length && { content: [...(answer.content || []), ...chargeLines(receipt)] }),
           structuredContent: { ...(result?.structuredContent || {}), receipt },
         });
       });
+    }
+
+    /** The receipt line of a failed run that was charged its model cost. */
+    function partialReceipt(q) {
+      const r = receiptOf(q), back = r.legs.refund, charged = BigInt(q.depositAtomic) - BigInt(back?.amountAtomic ?? 0);
+      return `Receipt: you sent ${r.legs.callerPayment.amountDisplay}. Charged ${adapter.formatAtomic(charged)}: the model cost of the steps that ran, $${r.chargedUsd}, with no service fee. ` +
+        (back ? `${back.amountDisplay} ${back.ref ? "was" : "is being"} returned to ${back.to}${back.ref ? ` (block ${back.ref})` : ""}.` : "Nothing was left to return.");
     }
 
     /** A deposit-terms record's outcome, from the store (after a restart, or a recovery's refund). */
@@ -909,8 +938,12 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
       const paidText = q.payment ? adapter.formatAtomic(BigInt(q.payment.amountAtomic)) : null;
       if (q.status === "settled") {
         return { content: [{ type: "text", text: "This call finished and its payment was settled. Its result was not retained across a server restart, and this payment will not run it again. Request a new quote to run it again." },
-          ...(q.receipt?.feeWaived ? [{ type: "text", text: feeWaivedLine(q.receipt) }] : [])],
+          ...chargeLines(q.receipt)],
           structuredContent: { receipt: receiptOf(q) } };
+      }
+      if (q.receipt?.kind === "failed_partial") {
+        return { content: [{ type: "text", text: `This run failed after some steps ran. What it returned was not retained across a server restart, and the run is not repeated.\n\n${q.receipt.steps}\n\n${partialReceipt(q)}` }],
+          structuredContent: { receipt: receiptOf(q) }, isError: true };
       }
       const sent = db.get("sends", q.id);
       const back = !paidText ? "Nothing was paid." : sent
