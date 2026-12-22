@@ -44,7 +44,7 @@
 //                   does not count); with none it is refunded in full
 
 import {
-  Workflow, NODE_TYPES, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, shareFragmentOf, planBranches,
+  Workflow, NODE_TYPES, INPUT_SPECS, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, shareFragmentOf, planBranches,
 } from "nanoodle";
 import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
@@ -479,6 +479,16 @@ export const MODEL_ID_FIELDS = Object.freeze(Object.fromEntries(Object.entries(S
   .filter(([, fields]) => fields.length)));
 
 /**
+ * The fields that must hold text, per node type (nanoodle values.mjs). The engine refuses a run
+ * with a list or an object in one, so it is refused here, before anyone pays for that run.
+ */
+const TEXT_KINDS = new Set(["textarea", "text", "model", "choice"]);
+const TEXT_FIELDS = new Map(Object.keys(NODE_TYPES).map((type) => [type, [...new Set([
+  ...[...(INPUT_SPECS[type] || []), ...(SETTING_SPECS[type] || [])].filter((s) => TEXT_KINDS.has(s.kind)).map((s) => s.f),
+  ...(type === "choice" ? ["options", "selected"] : []),
+])]]));
+
+/**
  * A model id as the engine sends it: trimmed text (nanoodle nodes.mjs mdl()).
  * The engine looks the same field up in the catalog as written, so an id with
  * spaces around it was priced and guarded under one id and run under another:
@@ -845,6 +855,11 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       code: "CANNOT_RUN", nodeId: n.id, type: n.type,
       message: `${label(n)} ${why}; as written the run would fail at this node, after the nodes before it were billed`,
     });
+    for (const k of TEXT_FIELDS.get(n.type) || []) {
+      if (f[k] == null || typeof f[k] !== "object" || wired.has(k)) continue;
+      refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type,
+        message: `${label(n)}: fields.${k} must be text, not ${Array.isArray(f[k]) ? "a list" : "an object"}` });
+    }
     if (n.type === "edit") {
       const model = modelIdOf(f.model);
       // An own-property lookup: the engine's table is a plain object, so a model named "constructor" would find a function.
@@ -1185,6 +1200,12 @@ const textBytes = (v) => (v == null ? 0 : LEN_ONLY.has(v) ? v.length : Buffer.by
 /** Bytes in the longest line of a choice's options (what a choice, or a decide in choose mode, outputs). */
 const longestLineBytes = (v) => Math.max(0, ...(v == null ? "" : asText(v)).split("\n").map((s) => Buffer.byteLength(s.trim(), "utf8")));
 
+/** Does the catalog say that this 3D model works from text alone? (nanoodle catalog.mjs model3dInputMods) */
+function textOnly3d(entry) {
+  const takes = [entry?.modalities, entry?.architecture?.input_modalities].find((m) => Array.isArray(m)) || [];
+  return takes.includes("text") && !takes.includes("image") && !takes.includes("3d");
+}
+
 /**
  * The graph a paid server will actually run, with every quantity the price
  * depends on written into it, so the provider is asked for exactly what was
@@ -1201,7 +1222,8 @@ const longestLineBytes = (v) => Math.max(0, ...(v == null ? "" : asText(v)).spli
  *   - music: duration set (30 s, clamped to the model's range) when the model takes one,
  *     and a duration outside that range clamped into it (the run would send it as given).
  * Models whose catalog price comes from a live quote are refused, and so is a maxTokens
- * too large to send as a whole number (the run would then send no limit at all).
+ * too large to send as a whole number (the run would then send no limit at all), and a picture
+ * wired to a model that the catalog says takes none (the engine refuses that run).
  * Pure; returns a new graph.
  */
 export function bindPaidGraph(workflowGraph, catalogs) {
@@ -1227,6 +1249,15 @@ export function bindPaidGraph(workflowGraph, catalogs) {
       refusals.push({
         code: "LIVE_PRICED_MODEL", nodeId: n.id, type: n.type, model: clipName(model),
         message: `${label(n)} uses model "${clipName(model)}", whose exact price is only set by a live provider quote at run time, so this server cannot hold a deposit that covers it; pick another ${kind} model listed by noodle_guide`,
+      });
+    }
+    // The engine refuses to run a picture wired to a model that takes none. Said here, before anyone pays.
+    const noPictures = n.type === "llm" ? wiredInto(g, n.id, /^img\d+$/) > 0 && entry?.capabilities && !entry.capabilities.vision
+      : n.type === "model3d" && wiredInto(g, n.id, /^image\d*$/) > 0 && textOnly3d(entry);
+    if (noPictures) {
+      refusals.push({
+        code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
+        message: `${label(n)} uses model "${clipName(model)}", which takes no pictures; remove the image wire, or pick a ${kind} model that takes them`,
       });
     }
     if (n.type === "llm" && (f.maxTokens == null || String(f.maxTokens).trim() === "")) {

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Workflow, estimateGraphCost } from "nanoodle";
-import { priceGraph, refusalsForQuote, depositUsdFor, bindPaidGraph, forecastGraphCost, guardPricedRequests, withPricedPromptCaps } from "../src/custom-workflow.mjs";
+import { checkGraphSafety, priceGraph, refusalsForQuote, depositUsdFor, bindPaidGraph, forecastGraphCost, guardPricedRequests, withPricedPromptCaps } from "../src/custom-workflow.mjs";
 
 const REAL = JSON.parse(readFileSync(new URL("./fixtures/pricing/real-catalog-shapes.json", import.meta.url), "utf8"));
 const link = (id, from, fromPort, to, toPort) => ({ id, from: { node: from, port: fromPort }, to: { node: to, port: toPort } });
@@ -768,4 +768,37 @@ test("pricing-2: the run's catalog limits a per-character model's prompt to what
   assert.equal(out.chat, cats.chat);
   assert.equal(cats.audio[0].supported_parameters.max_chars, undefined, "the shared catalog is not changed");
   assert.equal(withPricedPromptCaps(cats, []), cats);
+});
+
+test("what the engine refuses before a run is refused at quote time: a list as text, and a picture for a model that takes none", async () => {
+  const picture = { id: "i", type: "image", fields: { model: "img", prompt: "x" } };
+  const catalogs = {
+    chat: [["blind", false], ["sees", true]].map(([id, vision]) => ({ id, context_length: 100000, pricing: { prompt: 1, completion: 1 }, capabilities: { vision } })),
+    image: [{ id: "img", pricing: { per_image: { "1024x1024": 0.01 } }, supported_parameters: {} }],
+    model3d: [["words", ["text"]], ["both", ["text", "image"]]].map(([id, input_modalities]) => ({ id, pricing: { per_run: 0.1 }, architecture: { input_modalities } })),
+  };
+  const ran = async (graph) => new Workflow(graph, { apiKey: "k", quiet: true, catalog: catalogs, fetch: async () => { throw new Error("reached"); } })
+    .run({}).then(() => null, (e) => (e.result ? "started" : "refused"));
+
+  const text = (type, fields, k) => {
+    const graph = { v: 1, ...one(type, fields) };
+    const bad = checkGraphSafety(graph, { paid: true }).refusals.filter((r) => r.code === "BAD_FIELD");
+    assert.equal(bad.length, k ? 1 : 0, JSON.stringify(bad));
+    if (k) assert.match(bad[0].message, new RegExp(`fields\\.${k} must be text`));
+    return graph;
+  };
+  for (const [type, fields, k] of [["llm", { model: "sees", prompt: ["a"] }, "prompt"], ["llm", { model: "sees", prompt: "a", system: { a: 1 } }, "system"],
+    ["text", { text: ["a"] }, "text"], ["choice", { options: ["a", "b"], selected: "a" }, "options"]]) {
+    assert.equal(await ran(text(type, fields, k)), "refused", k);
+  }
+  text("text", { text: 5 }, null);
+
+  const wired = (type, port, fields) => ({ nodes: [picture, { id: "n", type, fields }], links: [link("1", "i", "image", "n", port)] });
+  for (const [type, port, no, yes] of [["llm", "img1", "blind", "sees"], ["model3d", "image", "words", "both"]]) {
+    const refused = wired(type, port, { model: no, prompt: "x" }), fine = wired(type, port, { model: yes, prompt: "x" });
+    assert.match(refusalsForQuote(price(refused, catalogs)).map((r) => r.message).join(), /takes no pictures/);
+    assert.equal(await ran(refused), "refused");
+    assert.deepEqual(refusalsForQuote(price(fine, catalogs)), []);
+    assert.equal(await ran(fine), "started");
+  }
 });
