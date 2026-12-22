@@ -1215,6 +1215,12 @@ before the provider does. An image wired into an `llm` is likewise counted at an
   `/api/v1/3d-models`). They are cached for an hour; a quote, and the check before a paid
   run, refresh any copy older than five minutes. A graph with a paid node is refused when
   its catalog cannot load.
+- A price is never used once its copy is five minutes old, counted from when its read began.
+  While priced calls use a catalog, it is read again in the background at four minutes, so a
+  slow answer costs nobody a refusal. A call with no current copy waits up to 15 seconds for
+  one; if it is refused for want of an answer, the read goes on for up to 30 seconds and
+  fills the cache, so asking again works. Only a read that ended in an error is remembered,
+  for a minute.
 - Each node is priced alone. The engine's estimator (`estimateGraphCost`) must be able to
   price it, and the server then prices it from the catalog terms it knows, at the size,
   resolution, duration and count the request carries. A catalog term it does not know (a

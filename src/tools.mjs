@@ -25,7 +25,7 @@ import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { guardCostReports } from "./provider-costs.mjs";
 import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
-import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "./hosted-run.mjs";
+import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
 import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSidecar, workflowCostKey } from "./cost-sidecar.mjs";
 import { createWorkflowProgress } from "./workflow-progress.mjs";
@@ -79,9 +79,29 @@ const CATALOG_FAIL_TTL_MS = 60 * 1000;
  * hang startup and every run behind it.
  */
 const CATALOG_TIMEOUT_MS = 8000;
+/** A priced call waits longer: without a current price it is refused, and NanoGPT's detailed chat catalog can take over 10 s. */
+const PAID_CATALOG_TIMEOUT_MS = 15_000;
+/**
+ * A read is not dropped at its caller's deadline: it goes on this long, and what it brings
+ * fills the cache for the next call (startRead).
+ */
+const CATALOG_READ_LIMIT_MS = 30_000;
+const catalogReadLimit = (timeoutMs) => Math.max(timeoutMs, Math.min(4 * timeoutMs, CATALOG_READ_LIMIT_MS));
+/** Reads under way by the same key: { fetch, at, late, result }. `late`: it has outlasted a caller's deadline. */
+const catalogReads = new Map();
+let catalogReadCount = 0;
+/**
+ * Prices are never used older than PAID_CATALOG_TTL_MS. A catalog priced calls use is read again
+ * in the background at this age, so a slow answer arrives before the old copy runs out; that stops
+ * once no priced call has used it for PAID_CATALOG_IDLE_MS.
+ */
+const PAID_CATALOG_REFRESH_MS = 4 * 60 * 1000;
+const PAID_CATALOG_IDLE_MS = 30 * 60 * 1000;
+const PAID_CATALOG_RETRY_MS = 30 * 1000;
+const warmCatalogs = new Map();
 
 async function readCatalog(base, kind, fetch, timeoutMs) {
-  const deadline = AbortSignal.timeout(timeoutMs);
+  const deadline = AbortSignal.timeout(catalogReadLimit(timeoutMs));
   const done = new AbortController();
   const signal = AbortSignal.any([deadline, done.signal]);
   const read = async origin => {
@@ -96,13 +116,13 @@ async function readCatalog(base, kind, fetch, timeoutMs) {
 
   // Only public, unauthenticated catalog reads use the alternate. Two
   // sequential half-timeouts lose a valid five-second response from either
-  // server. Keep the first read alive until the shared deadline instead.
+  // server. Keep the first read alive until the shared limit instead.
   const retryable = e => e.name === "TimeoutError" || e instanceof TypeError || e.status === 408 || e.status >= 500;
   const attempt = origin => read(origin).then(data => ({ origin, data }), error => ({ origin, error }));
   let timer;
   try {
     const primary = attempt(base);
-    const halfway = new Promise(resolve => { timer = setTimeout(resolve, Math.floor(timeoutMs / 2)); });
+    const halfway = new Promise(resolve => { timer = setTimeout(resolve, Math.floor(Math.min(timeoutMs, CATALOG_TIMEOUT_MS) / 2)); });
     const early = await Promise.race([primary, halfway]);
     if (early && !early.error) return early.data;
     if (early && !retryable(early.error)) throw early.error;
@@ -121,6 +141,45 @@ async function readCatalog(base, kind, fetch, timeoutMs) {
 }
 
 /**
+ * Start a read of one catalog, or join the one under way (`join`; only of the same fetch). It
+ * settles as { data } or { error }, never throws, and fills the cache whenever it ends, also after
+ * every caller has stopped waiting. The cached copy counts its age from the start of its read. It
+ * runs outside the caller's hosted run, whose end would otherwise cut it off.
+ */
+function startRead(key, base, kind, fetch, timeoutMs, { join = true } = {}) {
+  const current = catalogReads.get(key);
+  if (join && current && current.fetch === fetch) return current;
+  const read = { fetch, at: Date.now(), order: ++catalogReadCount, late: false };
+  read.result = outsideHostedRun(() => readCatalog(base, kind, fetch, timeoutMs)).then((data) => {
+    if (!Array.isArray(data) || !data.length) return { empty: true };
+    // A read that began earlier never replaces a later one's copy.
+    if (!(catalogCache.get(key)?.order > read.order)) catalogCache.set(key, { at: read.at, order: read.order, data });
+    catalogFailures.delete(key);
+    return { data };
+  }, (error) => ({ error })).finally(() => { if (catalogReads.get(key) === read) catalogReads.delete(key); });
+  catalogReads.set(key, read);
+  return read;
+}
+
+/** A priced call used this catalog: keep it younger than PAID_CATALOG_TTL_MS while such calls go on. */
+function keepCatalogWarm(key, base, kind, fetch) {
+  const warm = warmCatalogs.get(key);
+  if (warm) { warm.usedAt = Date.now(); warm.fetch = fetch; return; }
+  const entry = { usedAt: Date.now(), fetch };
+  const schedule = (ms) => { setTimeout(refresh, Math.max(ms, 1000)).unref?.(); };
+  const next = () => { const hit = catalogCache.get(key); return hit ? hit.at + PAID_CATALOG_REFRESH_MS - Date.now() : PAID_CATALOG_RETRY_MS; };
+  const refresh = async () => {
+    if (Date.now() - entry.usedAt >= PAID_CATALOG_IDLE_MS) { warmCatalogs.delete(key); return; }
+    if (catalogCache.has(key) && next() > 0) return schedule(next()); // a call read it meanwhile
+    // A failure is not remembered here: the cached copy may still be good, and a call after it tries for itself.
+    const { data } = await startRead(key, base, kind, entry.fetch, PAID_CATALOG_TIMEOUT_MS).result;
+    schedule(data ? next() : PAID_CATALOG_RETRY_MS);
+  };
+  warmCatalogs.set(key, entry);
+  schedule(next());
+}
+
+/**
  * Fetch the raw public catalog array for each pricing `kind`, keyed for the
  * library's opt-in `catalog` option AND for estimateGraphCost — same shape,
  * one fetch serves both.
@@ -128,19 +187,20 @@ async function readCatalog(base, kind, fetch, timeoutMs) {
  * Best-effort by design: a kind that won't load is simply absent from the
  * result, and both the estimator and every library catalog gate are permissive
  * about a missing/absent model, so the run behaves exactly as it does today.
- * Bounded, too: each fetch is abandoned after `timeoutMs`, and a failure is
+ * Bounded, too: a caller stops waiting after `timeoutMs`, and a failure is
  * remembered for CATALOG_FAIL_TTL_MS so an outage costs one round trip a minute
- * rather than one per call.
+ * rather than one per call. A read that is only slow is not a failure: it goes on
+ * for the next caller (startRead), who joins it.
  * `maxAgeMs: 0` forces a refetch (the hourly estimate refresh) and bypasses the
  * failure marker; anything else serves a cached array younger than that, so a
  * per-call path (run_noodle) doesn't pay a round trip on every run.
  * `requireFresh` uses a five-minute cache and omits a catalog if its refresh
- * fails. Hosted price checks need to see that models are currently priceable.
+ * fails. With `keepWarm` it is also refreshed in the background from then on. Hosted price checks need to see that models are currently priceable.
  * `consequence` is appended to the failure log line, so each caller can name
  * what its own users lose.
  */
 export async function fetchCatalogs(kinds, { baseUrl = NANOGPT_API_ORIGIN, fetch = globalThis.fetch, log = () => {},
-  requireFresh = false, maxAgeMs = requireFresh ? PAID_CATALOG_TTL_MS : CATALOG_TTL_MS, timeoutMs = CATALOG_TIMEOUT_MS, consequence = "" } = {}) {
+  requireFresh = false, maxAgeMs = requireFresh ? PAID_CATALOG_TTL_MS : CATALOG_TTL_MS, timeoutMs = requireFresh ? PAID_CATALOG_TIMEOUT_MS : CATALOG_TIMEOUT_MS, keepWarm = requireFresh, consequence = "" } = {}) {
   const base = String(baseUrl).replace(/\/+$/, "");
   const catalogs = {};
   // A stale copy still beats nothing: the payload gates and the forecast are both
@@ -155,30 +215,40 @@ export async function fetchCatalogs(kinds, { baseUrl = NANOGPT_API_ORIGIN, fetch
     if (!CATALOG_PATH[kind]) return;
     const key = `${base}|${kind}`;
     const hit = catalogCache.get(key);
+    if (keepWarm && maxAgeMs > 0) keepCatalogWarm(key, base, kind, fetch);
     if (hit && Date.now() - hit.at < maxAgeMs) { catalogs[kind] = hit.data; return; }
     const failed = catalogFailures.get(key);
     if (failed && Date.now() - failed.at < Math.min(CATALOG_FAIL_TTL_MS, maxAgeMs)) {
       if (hit && !requireFresh) serveStale(kind, hit, failed.why);
       return; // already logged when the failure was recorded
     }
-    try {
-      const data = await readCatalog(base, kind, fetch, timeoutMs);
-      if (Array.isArray(data) && data.length) {
-        catalogs[kind] = data;
-        catalogCache.set(key, { at: Date.now(), data });
-        catalogFailures.delete(key);
-      } else {
-        catalogFailures.set(key, { at: Date.now(), why: "empty" });
-        const impact = requireFresh ? "" : " — those graphs run without the model's declared limits";
-        log(`${kind} catalog came back empty${impact}${consequence}`);
-      }
-    } catch (e) {
-      const why = e && e.name === "TimeoutError" ? `no response in ${timeoutMs}ms` : e.message;
-      catalogFailures.set(key, { at: Date.now(), why });
-      if (hit && !requireFresh) { serveStale(kind, hit, why); return; }
-      if (requireFresh) { log(`could not refresh ${kind} catalog (${why})${consequence}`); return; }
-      log(`could not load ${kind} catalog (${why}) — those graphs run without the model's declared limits${consequence}`);
+    // maxAgeMs 0 asks for prices read from now on, so it never joins an earlier read.
+    const read = startRead(key, base, kind, fetch, timeoutMs, { join: maxAgeMs > 0 });
+    // A run that can go without the catalog does not wait again for one already known to be slow.
+    if (read.late && !requireFresh) { if (hit) serveStale(kind, hit, "still waiting for it"); return; }
+    let timer;
+    const waited = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs, { waited: true }); });
+    const { data, empty, error } = await Promise.race([read.result, waited]).finally(() => clearTimeout(timer));
+    if (data) { catalogs[kind] = data; return; }
+    if (empty) {
+      catalogFailures.set(key, { at: Date.now(), why: "empty" });
+      const impact = requireFresh ? "" : " — those graphs run without the model's declared limits";
+      log(`${kind} catalog came back empty${impact}${consequence}`);
+      return;
     }
+    let why;
+    if (error) {
+      why = error.name === "TimeoutError" ? `no response in ${catalogReadLimit(timeoutMs)}ms` : error.message;
+      catalogFailures.set(key, { at: Date.now(), why });
+    } else {
+      why = `no response in ${timeoutMs}ms`;
+      // Still under way: only its end decides whether this is an outage.
+      if (!read.late) read.result.then((r) => { if (r.error) catalogFailures.set(key, { at: Date.now(), why: r.error.message }); });
+      read.late = true;
+    }
+    if (hit && !requireFresh) { serveStale(kind, hit, why); return; }
+    if (requireFresh) { log(`could not refresh ${kind} catalog (${why})${consequence}`); return; }
+    log(`could not load ${kind} catalog (${why}) — those graphs run without the model's declared limits${consequence}`);
   }));
   return catalogs;
 }
@@ -1982,7 +2052,7 @@ export async function noodleGuide(args, { baseUrl, fetch = globalThis.fetch, log
     log,
     ...(catalogTimeoutMs ? { timeoutMs: catalogTimeoutMs } : {}),
     consequence: ", so noodle_guide lists no models of that kind",
-    requireFresh: true,
+    requireFresh: true, keepWarm: false,
   }) : {};
   const g = authoringGuide({ catalogs, kind: kind || null, nodeType: a.node_type ?? null,
     formatOnly: a.format_only, search: a.search || null, limit: a.limit || 20 });
