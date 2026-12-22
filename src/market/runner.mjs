@@ -20,7 +20,7 @@ import { NANOGPT_API_ORIGIN } from "../nanogpt-origin.mjs";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaRef } from "nanoodle";
-import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, extForMedia, ParamsError } from "../tools.mjs";
+import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, extForMedia, ParamsError } from "../tools.mjs";
 import { guardCostReports } from "../provider-costs.mjs";
 import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd, guardPricedRequests, withPricedPromptCaps } from "../custom-workflow.mjs";
 import { runFundingBudget } from "../run-funding.mjs";
@@ -191,7 +191,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
             }
           }
           const costUsd = typeof result.costUsd === "number" && Number.isFinite(result.costUsd) ? result.costUsd : null;
-          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices], outputs };
+          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices, ...leftOutNotices(wf, result)], outputs };
           if (onRunComplete) await onRunComplete(run);
           return run;
         };

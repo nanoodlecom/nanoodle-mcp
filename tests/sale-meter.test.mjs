@@ -45,6 +45,10 @@ before(async () => {
     }
     if (method === "POST" && u === "/v1/images/generations") {
       // The image prompt sets the reported price: "COST108" reports $0.0108, else the $0.009 tier.
+      // LOSTPIC answers two pictures, the second behind a signed provider link that finds nothing.
+      if (/LOSTPIC/.test(JSON.parse(init.body).prompt)) {
+        return json(200, { data: [{ b64_json: PNG }, { url: "/api/images/content?id=job-77&X-Amz-Signature=SUPERSECRET" }], cost: 0.018 });
+      }
       return json(200, { data: [{ b64_json: PNG }], cost: /COST108/.test(JSON.parse(init.body).prompt) ? 0.0108 : 0.009 });
     }
     if (method === "POST" && u === "/api/v1/chat/completions") {
@@ -257,10 +261,40 @@ test("the spend meter never stops what a billed step started: an image whose pri
   assert.deepEqual(m2.limitHit, { nodeId: "e" });
 });
 
+test("a paid picture that could not be collected is named to the caller, without its link, on a finished and on a failed run", async () => {
+  const pic = { ...image("i", "LOSTPIC"), name: "Pic" };
+  pic.fields.variations = 2;
+  const note = /note: \\"Pic\\": picture 2 of 2 could not be collected and is left out/;
+  const ok = await registry.callTool({ name: "run_noodle", arguments: { graph: { v: 1, nodes: [pic], links: [] }, inputs: {} } }, { keepRunResult: true });
+  assert.equal(ok.isError, undefined);
+  assert.equal(ok.runResult.nodes.i.costUsd, 0.018);
+  const failed = await failedRun({ v: 1, nodes: [pic, llm("a", "BAD")], links: [] });
+  for (const reply of [JSON.stringify(ok), JSON.stringify(await failed.salvage())]) {
+    assert.match(reply, note);
+    assert.doesNotMatch(reply, /SUPERSECRET|job-77/);
+  }
+});
+
+test("a graph the engine refuses before the run starts sends nothing and leaves no record to charge", async () => {
+  const edit = (prompt) => ({ id: "e", type: "edit", fields: { model: "flux-kontext", prompt } });
+  const alone = { v: 1, nodes: [edit("make it blue")], links: [] };
+  const after = { v: 1, nodes: [image("i", "a lighthouse"), edit("")], links: [{ from: { node: "i", port: "image" }, to: { node: "e", port: "image" } }] };
+  for (const [graph, why] of [[alone, /no image input/], [after, /no edit instruction/]]) {
+    const ctx = pricedCtx(graph), before = sent.length;
+    const e = await failedRun(graph, { ctx });
+    assert.match(e.message, why);
+    assert.equal(sent.length, before, "nothing was sent");
+    assert.equal(ctx.requestsSent.count, 0);
+    assert.equal(e.runResult, undefined);
+    assert.equal(e.salvage, undefined);
+  }
+});
+
 test("api_key: a step that fails in its runner before sending anything costs nothing; one that sent and reported nothing is charged its line", async () => {
   const quoted = (...ids) => ids.map((nodeId) => ({ nodeId, usdNano: nodeId === "e" ? 40_000_000n : 9_000_000n }));
   // An edit with no image input: no request left at all.
-  const alone = { v: 1, nodes: [{ id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "make it blue" } }], links: [] };
+  // (onError: a step that may be skipped is not refused before the run starts.)
+  const alone = { v: 1, nodes: [{ id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "make it blue", onError: "skip" } }], links: [] };
   const c1 = pricedCtx(alone);
   const before = sent.length;
   const e1 = await failedRun(alone, { ctx: c1 });
@@ -272,7 +306,7 @@ test("api_key: a step that fails in its runner before sending anything costs not
   // Without the count there is no evidence it was not sent: its line, as before.
   assert.deepEqual(byId(meterRun({ runResult: e1.runResult, quoted: quoted("e"), graph: alone })), { e: [BASIS.bound, 40_000_000n] });
   // A billed image, then an edit whose instruction is empty: the one request that left is the image's.
-  const after = { v: 1, nodes: [image("i", "a lighthouse"), { id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "" } }],
+  const after = { v: 1, nodes: [image("i", "a lighthouse"), { id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "", onError: "skip" } }],
     links: [{ from: { node: "i", port: "image" }, to: { node: "e", port: "image" } }] };
   const c2 = pricedCtx(after);
   const e2 = await failedRun(after, { ctx: c2 });

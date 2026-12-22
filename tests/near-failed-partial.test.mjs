@@ -108,7 +108,9 @@ function provider() {
         const paymentId = `inv-${++s.seq}`;
         s.invoices.set(paymentId, { paymentId, usd, body });
         return json(402, { accepts: [{ scheme: "nano", paymentId, payTo: "nano_1qs6dkbx5336j7szmhab3i6et8qcuybx84o1er73kp88k43ct7jg3pekjaet",
-          maxAmountRequired: rawOfUsd(usd).toString(), maxAmountRequiredUSD: String(usd) }] });
+          maxAmountRequired: rawOfUsd(usd).toString(), maxAmountRequiredUSD: String(usd),
+          // After payment the engine asks again on a 5xx until the invoice ends, so this one ends soon.
+          ...(/BILL_THEN_500/.test(prompt) && { expiresAt: new Date(Date.now() + 2000).toISOString() }) }] });
       }
       return chat(body);
     }

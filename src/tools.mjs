@@ -23,6 +23,7 @@ import { HUMANIZE_TOOL, HUMANIZE_FALLBACKS, HUMANIZE_INPUT_CAPS, ONE_THREAD_PREF
 import { humanizeCeilingDepositUsd, humanizeDeciderReserveUsd, humanizeDepositUsd, humanizePriceTable } from "./humanize-deposit.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { guardCostReports } from "./provider-costs.mjs";
+import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
 import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "./hosted-run.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
@@ -1134,6 +1135,22 @@ export function gateNotices(wf, result) {
   });
 }
 
+/**
+ * What a finished run left out, as lines the caller must see: a wired picture the model does not
+ * take, or a paid file that could not be collected (nanoodle >= 0.17.1 keeps the rest of the step's
+ * result; before, the step failed). A warning's `url` can be a signed link and is never shown; the
+ * reason in brackets behind a lost file names the provider's address and job, so it is cut too.
+ */
+export function leftOutNotices(wf, result) {
+  const warnings = result && Array.isArray(result.warnings) ? result.warnings : [];
+  const byId = new Map((((wf && wf.graph) || {}).nodes || []).map((n) => [n.id, n]));
+  return warnings.map((w) => {
+    const node = byId.get(w.nodeId);
+    const what = w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message);
+    return `note: "${node ? displayName(node) : w.nodeId}": ${what}`;
+  });
+}
+
 /** Small enough to ride inline as an MCP image block alongside its download URL. */
 const INLINE_IMAGE_MAX = 1_500_000;
 const EXT_MIME = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
@@ -1212,7 +1229,7 @@ async function saveArtifact(value, key, prefix, outDir, list, publicBase) {
  */
 async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, notices, exactCost = false, failedReads = null }) {
   const content = notices.map((text) => ({ type: "text", text }));
-  for (const text of gateNotices(wf, result)) content.push({ type: "text", text });
+  for (const text of [...gateNotices(wf, result), ...leftOutNotices(wf, result)]) content.push({ type: "text", text });
   const gateName = (id) => {
     const g = (result.gated || []).find((x) => x.nodeId === id);
     return g ? g.name : id;
@@ -2324,7 +2341,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (!Object.isExtensible(error) || Object.hasOwn(error, "salvage") || Object.hasOwn(error, "runResult")) return;
           Object.defineProperties(error, {
             runResult: { value: runResult, enumerable: false, writable: true, configurable: true },
-            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || [])]), enumerable: false, writable: true, configurable: true },
+            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || []), ...leftOutNotices(ran.sinks, runResult)]), enumerable: false, writable: true, configurable: true },
           });
         } catch { /* an error object that refuses new properties is thrown as it is */ }
       };

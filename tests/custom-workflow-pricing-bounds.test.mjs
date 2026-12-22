@@ -434,9 +434,9 @@ test("a text field given as an array is priced at the text the runner sends, not
   };
   for (const [label, g] of Object.entries(cases)) {
     const p = price(g);
-    const sentBytes = chatBytes(await sent(p.boundGraph));
-    assert.ok(sentBytes >= 17999, `${label}: the run sent ${sentBytes} bytes`);
-    assert.ok(inTokens(item(p).basis) >= sentBytes, `${label}: ${item(p).basis} for ${sentBytes} bytes sent`);
+    // nanoodle 0.17.1 refuses a list in a text field before the run starts, so nothing is sent or billed.
+    assert.deepEqual(await sent(p.boundGraph), [], `${label}: nothing was sent`);
+    assert.ok(inTokens(item(p).basis) >= 17999, `${label}: ${item(p).basis} for 17,999 bytes or more`);
   }
   // A system prompt given as an array: priced at its text (the runner may refuse it, but never bills it for less).
   const sys = price(one("llm", { model: MODEL, maxTokens: 16, prompt: "hi", system: [big] }));
@@ -652,6 +652,30 @@ test("pricing-2: a request carrying more than was priced is refused before it re
   await f("https://cdn.example.invalid/a.mp3", { method: "GET" });
   await f("https://nano-gpt.com/api/x402/complete/abc", { method: "POST", body: "{}" });
   assert.equal(calls.length, before + 6);
+});
+
+test("pricing-2: a request answered with a 307 or 308 may be sent again to the new address, once, and counts once", async () => {
+  const seen = [];
+  const graph = one("llm", { model: "x/m", prompt: "hi", maxTokens: 16 });
+  const limits = [{ nodeId: "n", model: "x/m", endpoint: "chat", measure: "tokens", limit: 16 }];
+  const run = async (answer) => {
+    seen.length = 0;
+    const count = { count: 0 };
+    const fetch = guardPricedRequests(async (url, init) => { seen.push(new URL(url).pathname); return answer(seen.length, init); }, limits, { sent: count });
+    const wf = new Workflow(graph, { apiKey: "k", quiet: true, catalog: REAL, fetch });
+    const result = await wf.run({}).catch((e) => e.result);
+    return { result, count: count.count, fetch };
+  };
+  const ok = () => new Response(JSON.stringify({ choices: [{ message: { content: "hello" } }] }), { status: 200, headers: { "content-type": "application/json" } });
+  for (const status of [307, 308]) {
+    const r = await run((n) => (n === 1 ? new Response(null, { status, headers: { location: "/moved/api/v1/chat/completions" } }) : ok()));
+    assert.equal(r.result.nodes.n.status, "done", JSON.stringify(r.result.errors));
+    assert.deepEqual(seen, ["/api/v1/chat/completions", "/moved/api/v1/chat/completions"]);
+    assert.equal(r.count, 1, "one billed request");
+    // The limit is used up by the request that was answered.
+    await assert.rejects(r.fetch("https://nano-gpt.com/api/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "x/m", max_tokens: 16, messages: [] }) }),
+      (e) => e.code === "REQUEST_EXCEEDS_QUOTE");
+  }
 });
 
 test("pricing-2: two nodes on one model each get their own limit, and the smallest that fits is used", async () => {

@@ -365,7 +365,7 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
       const hop = shareFragmentOf(next.hash);
       if (hop && cap != null) checkShareFragment(hop, cap, false);
       if (!HTTP_URL_RE.test(next.href)) {
-        // Preserve fragment-only decoding for app redirects. SDK 0.16 follows
+        // Preserve fragment-only decoding for app redirects. SDK 0.17 follows
         // only HTTP(S) share URLs, so never pass it a different scheme to fetch.
         if (!hop) throw badShareLink("a non-HTTP redirect must carry a share fragment");
         return new Response(null, { status: 302, headers: { location: hop } });
@@ -2147,7 +2147,9 @@ const overQuote = (message) => Object.assign(new Error(`${message}; it was not s
  * priced. The smallest limit that fits is used up; a request that fits none is refused
  * before it is sent (an Error with code REQUEST_EXCEEDS_QUOTE, which fails the node). A
  * request answered 402 keeps its limit for its x402 replay (the same body, stamped with
- * the settled payment id), which is the same billed request.
+ * the settled payment id), which is the same billed request. So is one answered with a
+ * redirect that keeps the method (307, 308): the engine asks for `redirect: "manual"` and
+ * sends the same body to the new address itself, so its limit and its count are given back.
  *
  * `sent` (optional, { count }) counts the billed requests that left: an exact-1 sale's
  * meter (src/sale/meter.mjs) reads it as evidence of which steps reached the provider.
@@ -2196,6 +2198,9 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
     if (!replay && response && response.status === 402) {
       if (!awaitingReplay.has(init.body)) awaitingReplay.set(init.body, []);
       awaitingReplay.get(init.body).push(limit);
+    } else if (response && (response.status === 307 || response.status === 308)) {
+      if (held) held.unshift(limit); else open.push(limit);
+      if (sent) sent.count--;
     }
     return response;
   };

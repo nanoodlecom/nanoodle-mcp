@@ -382,7 +382,7 @@ test("a hosted 3D quote permits a single image and refuses additional views", ()
 });
 
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {
-  // nanoodle 0.16.0. A difference means the engine changed: decide whether a wire may feed the new
+  // nanoodle 0.17.1. A difference means the engine changed: decide whether a wire may feed the new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
   const KNOWN = {
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "sep", "timeoutMs"], comment: [],
