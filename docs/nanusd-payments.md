@@ -156,7 +156,7 @@ gates, its own route throughout:
    as on the Nano and NEAR rails, so a wrong price line costs the operator
    nothing. A paid `run_noodle` that cannot read a rate does not start (the
    payer is told to call again; past its run deadline everything paid comes
-   back); a saved tool's call fails and is refunded in full.
+   back); a saved tool's call fails before any model step and is refunded in full.
 5. Settlement, `run_noodle`: charged = the model cost the run used + 20%
    (the meter's figure, never more than E + 20%), and everything else
    sent comes back **in NANUSD**, the tag included. A run that fails
@@ -172,7 +172,8 @@ gates, its own route throughout:
    output comes back, and everything returns when nothing was billed (a
    quote issued before 0.11, without `failTerms`, returns the whole
    deposit). When the provider reported no price for a finished run, the
-   charge follows our own estimate and the receipt says that it is ours
+   charge follows the invoice this server paid from its wallet, when it is
+   known, and the receipt says so; otherwise it follows our own estimate and the receipt says that it is ours
    (`billedAs: "estimate"`). On either terms, a run that finishes but could not collect a
    file it paid for is charged the model cost with no fee, delivers what
    did arrive, and says so (`feeWaived` on the receipt). No exchange-rate oracle exists on this rail — 1 NANUSD =

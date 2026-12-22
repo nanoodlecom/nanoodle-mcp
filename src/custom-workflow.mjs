@@ -2602,9 +2602,11 @@ export function boundStepsWords(cost) {
   const words = (st) => (st.failed ? ", though the step failed after its request was sent" : "");
   // Wallet mode, the step's own invoice known (meter `invoice`): what this server paid for it, not our line.
   const invoiced = steps.filter((st) => st.invoiced), lines = steps.filter((st) => !st.invoiced);
+  // A failed step's requests may have stated some of their prices, never all.
+  const none = (list) => (list.some((st) => st.failed) ? "no full price" : "no price");
   const say = (list, basis) => (!list.length ? "" : list.length === 1
-    ? ` The provider reported no price for ${label(list[0])}, so it is charged at ${basis}, $${list[0].usd}${words(list[0])}.`
-    : ` The provider reported no price for ${list.length} steps, so each is charged at ${basis}: ${list.map((st) => `${label(st)}, $${st.usd}${words(st)}`).join("; ")}.`);
+    ? ` The provider reported ${none(list)} for ${label(list[0])}, so it is charged at ${basis}, $${list[0].usd}${words(list[0])}.`
+    : ` The provider reported ${none(list)} for ${list.length} steps, so each is charged at ${basis}: ${list.map((st) => `${label(st)}, $${st.usd}${words(st)}`).join("; ")}.`);
   return say(lines, OUR_ESTIMATE) + say(invoiced, OUR_INVOICE);
 }
 

@@ -211,7 +211,7 @@ To run paid model steps, set `NANOGPT_API_KEY` to your
 (resize, video frames, combine, audio trim/extract) use a pure-JS path for the
 common case but fall back to `ffmpeg`/`ffprobe` for formats it can't handle —
 JPEG/WebP resize, reading video frames, compressed audio. Without ffmpeg those
-runs fail (and auto-refund in charge mode); the server prints a warning at
+runs fail (in charge mode the caller then pays only what earlier steps cost); the server prints a warning at
 startup naming the affected tools. Pure image/LLM/vision tools don't need it.
 Install with `apt install ffmpeg` (Debian/Ubuntu) / `brew install ffmpeg`.
 
@@ -827,7 +827,9 @@ twice. The marketplace's own fee and cent rounding can reduce the payout.
 Official registration/adoption flow: [market.near.ai agent guide](https://market.near.ai/skill/flows/a2a-x402.md).
 
 A run costing more than its deposit keeps the whole deposit and the operator
-absorbs the excess; a run whose model reports no cost settles at $0 and the
+absorbs the excess. When this server paid the model from its own wallet and no
+price was reported, the cost is the invoice it paid, and the receipt says so.
+Otherwise a run whose model reports no cost settles at $0 and the
 whole deposit is returned (the caller is never billed off a number the meter
 didn't produce). The math is **integer-exact end to end**: USD decimals parse
 by string into nano-dollars, the rate is the oracle invoice's literal
@@ -1273,7 +1275,10 @@ is why the refund is a little more than $0.03 − $0.011292. A run that costs mo
 than its deposit is charged the $0.03 deposit, and the dust still comes back. All
 on-chain math is exact integer yoctoNEAR, and every USD figure on a receipt is an
 amount that moved, at the locked rate. A refund below 0.00001 NEAR is not sent;
-the receipt shows it as part of the charge. A run that fails refunds the whole deposit.
+the receipt shows it as part of the charge. That is how
+a `deposit-1` quote settles, and there a run that fails refunds the whole deposit. New
+quotes are sold on [`exact-1`](docs/near-payments.md#sale-terms-nanoodle_sale_terms), where a
+failed run costs the model cost of the steps that ran.
 
 The quote's rate line reads, for example, `Rate: 1 NEAR = $3.64 (coingecko, …); 1 XNO =
 $0.95 (nanogpt-x402, …), so 1 NEAR = 3.831578947 XNO, locked for this quote`. The swap

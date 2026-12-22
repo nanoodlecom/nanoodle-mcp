@@ -186,6 +186,7 @@ function checkRouteRecords(store) {
 const chargeLines = (receipt) => [
   ...(receipt?.feeWaived ? [`Charged $${receipt.chargedUsd}. ${feeWaivedWords(receipt.feeWaived)}`] : []),
   ...(receipt?.billedAs === "estimate" ? [`The provider reported no price for this run, so the model cost you are charged on, $${receipt.legs.modelPayment.amountUsd}, is our own estimate, not the provider's price.`] : []),
+  ...(receipt?.steps && receipt.kind !== "failed_partial" ? [receipt.steps] : []),
 ].map((text) => ({ type: "text", text }));
 
 /**
@@ -521,10 +522,11 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
    * min(actual, deposit) when `feeWaived` names why (a paid file could not be collected or a paid
    * step failed). A failed run refunds the whole deposit, or, with `failed` (the charge of
    * src/sale/tool-failure.mjs failedToolCharge), all but the model cost of the steps that ran.
-   * `estimated`: actualUsd is our estimate, as the provider reported no price. The outcome and its send are
+   * `estimated`: actualUsd is our estimate, as the provider reported no price. `priceNote`: which steps are in it at
+   * their paid invoice (tool-failure.mjs invoicedCost). The outcome and its send are
    * written together, before the send goes out. Idempotent.
    */
-  async function settle(id, { actualUsd, runOk, feeWaived = null, estimated = false, failed = null }) {
+  async function settle(id, { actualUsd, runOk, feeWaived = null, estimated = false, priceNote = null, failed = null }) {
     let q = record(id);
     if (!q) throw new Error(`unknown quote ${id}`);
     if (q.receipt) {
@@ -555,7 +557,7 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
         refund: changeAtomic > 0n ? { ref: null, to: q.payment.payer, amountAtomic: changeAtomic.toString(), amountDisplay: adapter.formatAtomic(changeAtomic), amountUsd: formatUsdNano(atomicToUsdNano(changeAtomic, pair)), kind: runOk ? "change" : "refund" } : null,
       },
       chargedUsd: formatUsdNano(chargedNano),
-      ...(waived && { feeWaived }), ...(runOk && estimated && { billedAs: "estimate" }),
+      ...(waived && { feeWaived }), ...(runOk && estimated && { billedAs: "estimate" }), ...(runOk && priceNote && { steps: priceNote }),
       ...(partial && { kind: "failed_partial", nodes: failed.nodes, steps: failed.stepsText }),
       markup: waived ? "model cost, no fee" : partial ? "model cost of the steps that ran, no fee" : "model cost + 20%",
     };
@@ -911,10 +913,11 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
           return remember(paymentId, { content: [{ type: "text", text: `The run failed (${String(runError.message || runError)}). Your deposit of ${adapter.formatAtomic(BigInt(q.depositAtomic))} was refunded in full to ${q.payment.payer} in ${q.asset}.` }],
             structuredContent: { receipt }, isError: true });
         }
+        const { fileLost, stepLost, priceNote = null, ...said } = result && typeof result === "object" ? result : {};
         const reportedUsd = result?.costUsd ?? result?.structuredContent?.costUsd ?? null;
         const actualUsd = reportedUsd ?? q.estimateUsd;
-        const receipt = await settle(paymentId, { actualUsd: String(actualUsd), runOk: true, feeWaived: waivedReason(result), estimated: reportedUsd === null });
-        const answer = result && typeof result === "object" ? result : { content: [{ type: "text", text: String(result ?? "") }] };
+        const receipt = await settle(paymentId, { actualUsd: String(actualUsd), runOk: true, feeWaived: waivedReason(result), estimated: reportedUsd === null, priceNote });
+        const answer = result && typeof result === "object" ? said : { content: [{ type: "text", text: String(result ?? "") }] };
         return remember(paymentId, {
           ...answer,
           ...(chargeLines(receipt).length && { content: [...(answer.content || []), ...chargeLines(receipt)] }),

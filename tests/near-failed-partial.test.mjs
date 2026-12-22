@@ -357,7 +357,7 @@ test("hosted time limit (s6): the finished llm is charged its model cost, the im
   assert.equal(BigInt(rec.settlement.refundYocto), amount - charged);
   assert.match(text(result), /^The run stopped at this server's time limit while "Poster" was running\./);
   assert.ok(text(result).includes(`partial: Prompt writer: ${REPLY}`), text(result));
-  assert.ok(text(result).includes('"Poster" stopped after the provider accepted it, with no price reported, so it is charged at our own estimate, the most it can cost, $0.009'), text(result));
+  assert.ok(text(result).includes('"Poster" stopped after the provider accepted it, before its full price was stated, so it is charged at our own estimate, the most it can cost, $0.009'), text(result));
   // Said once: the receipt that follows the step sentences does not explain "Poster" again.
   assert.equal(explained(text(result)), 1, text(result));
   assert.doesNotMatch(text(result), /The provider reported no price for "Poster"/);
@@ -420,7 +420,7 @@ test("wallet mode: a provider that took the payment and then failed the request 
   assert.ok(BigInt(rec.items[0][1]) > 100_000n, "the line is more than was paid");
   assert.doesNotMatch(text(result), /inv-\d|x402\/status/, "the operator's provider payment ids stay in the operator's log");
   // The payer reads why a step that produced nothing is charged: the provider was paid before it failed.
-  assert.ok(text(result).includes(`"Writer" failed at the provider after the request was paid for or accepted, with no price reported, so it is charged at what this server paid the provider for its request in advance, $0.0001.`), text(result));
+  assert.ok(text(result).includes(`"Writer" failed at the provider after the request was paid for or accepted, without stating its full price, so it is charged at what this server paid the provider for its request in advance, $0.0001.`), text(result));
   assert.equal(explained(text(result)), 1, text(result));
 });
 
@@ -458,7 +458,7 @@ test("a provider that bills a step and then answers HTTP 500: api_key charges th
       // Wallet (S3 R8): the step's own invoice had left the wallet before the provider failed it: charged that amount.
       assert.deepEqual(rec.settlement.nodes.map((n) => [...n.slice(0, 3), n[5]]), [["a", "410000", "r", undefined], ["b", "410000", "b", "invoice"]]);
       assert.equal(kept, C(820_000n, NEAR_PAIR));
-      assert.ok(body.includes(`"Critic" failed at the provider after the request was paid for or accepted, with no price reported, so it is charged at what this server paid the provider for its request in advance, $0.00041`), body);
+      assert.ok(body.includes(`"Critic" failed at the provider after the request was paid for or accepted, without stating its full price, so it is charged at what this server paid the provider for its request in advance, $0.00041`), body);
       assert.equal(receipt.legs[1].lowerBoundWhy, undefined, "no unbilled step: the lower bound is the unpriced one, as before");
       // By hand: the caller pays the $0.00041 invoice for "Critic"; the operator loses nothing.
       assert.ok(keptNano >= spentNano, `operator net ${keptNano - spentNano} nano-USD`);
@@ -1254,7 +1254,7 @@ test("a hosted workflow this server's time limit stopped with none of its output
     assert.equal(result.structuredContent.receipt.outcome, "failed_partial", `${label}: ${body.slice(0, 1500)}`);
     // The writer's $0.00041, and with an API key the image that had been sent; the wallet had not paid for the image yet.
     assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount - C(wallet ? 410_000n : 9_410_000n, NEAR_PAIR), label);
-    assert.ok(body.includes(wallet ? `"Slow" was never paid for, so it costs you nothing.` : `"Slow" stopped after the provider accepted it, with no price reported, so it is charged at our own estimate, the most it can cost, $0.009`), `${label}: ${body.slice(0, 1500)}`);
+    assert.ok(body.includes(wallet ? `"Slow" was never paid for, so it costs you nothing.` : `"Slow" stopped after the provider accepted it, before its full price was stated, so it is charged at our own estimate, the most it can cost, $0.009`), `${label}: ${body.slice(0, 1500)}`);
     assert.ok(body.includes(`Details: stopped at this server's time limit while "Slow" was running. This workflow's steps stay private, so the error's own text is not shown.`), `${label}: ${body.slice(0, 1500)}`);
     assert.doesNotMatch(body, /run failed at "Slow"/, label);
   }

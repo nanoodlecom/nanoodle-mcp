@@ -57,7 +57,7 @@ import { TERMS, exactQuoteMoney, usdOfNano, linesOfItems, saleEstimate, exactRef
 import { compactNodes } from "./sale/meter.mjs";
 import { exactQuoteLines, rateLockedWords, onFailureTerms, ON_LOST_FILE, overrunWords, RUN_FAILED, INTERRUPTED, PARTIAL_PENDING,
   partialStepsWords, partialStepsOf, partialStepView, partialOverrunWords, everythingSentWords, finishedStepsWords } from "./sale/words.mjs";
-import { failedToolCharge, failTermsFor } from "./sale/tool-failure.mjs";
+import { failedToolCharge, failTermsFor, invoicedCost } from "./sale/tool-failure.mjs";
 import { FAIL_TERMS, TOOL_FAILURE_TERMS } from "./sale/failure-terms.mjs";
 import { checkoutPrice, exactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import { nearQuoteScopes, MAX_OPEN_NEAR_QUOTES, MAX_OPEN_NEAR_QUOTES_PER_CLIENT, MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT,
@@ -333,7 +333,7 @@ function settlementReceipt(q, journaled = false) {
   return `paid ${rawToXno(q.amountRaw)} XNO deposit` + (q.payHash ? ` (block ${q.payHash})` : "") + settledLine +
     (r.known ? (r.author && take > 0n ? " (markup goes to this noodle's author)" : "") +
       (change > 0n ? `; ${rawToXno(change, 30)} XNO change ${!q.source ? "reserved pending payer verification" : journaled && !q.transferReceipts?.change ? "due back to your wallet" : "returned to your wallet"}` : "") : "") +
-    (r.feeWaived ? `. ${feeWaivedWords(r.feeWaived)}` : "");
+    (r.feeWaived ? `. ${feeWaivedWords(r.feeWaived)}` : "") + (r.steps ? `${r.feeWaived ? "" : "."} ${r.steps}` : "");
 }
 
 /**
@@ -2736,7 +2736,7 @@ export function createChargeGate({
               const execute = async () => {
                 try {
                   return await registry.callTool({ name, arguments: args }, {
-                    ...ctx, xnoUsd: rateDisplay(q.pair), ...(budget && { fundedMaxUsd: budget.maxUsd }),
+                    ...ctx, xnoUsd: rateDisplay(q.pair), ...(budget && { fundedMaxUsd: budget.maxUsd, keepRunResult: true }),
                   });
                 } finally {
                   // What the wallet paid the provider, read inside the run's funding scope.
@@ -2751,14 +2751,15 @@ export function createChargeGate({
               // on q (not inside q.result) so in-process replay is unchanged but
               // persist() knows this result must not be written to disk.
               q.textOutput = !!textOutput;
-              const s = settlement(q, name, costUsd, waivedReason(output));
+              const invoiced = invoicedCost(output, registry.tools.find((t) => t.name === name), debited);
+              const s = settlement(q, name, invoiced?.usd ?? costUsd, waivedReason({ fileLost: output.fileLost, stepLost: output.stepLost || invoiced?.stepLost }));
               const clamped = typeof providerUsd === "number" && typeof costUsd === "number" && providerUsd - costUsd > 1e-9;
-              q.settleReceipt = { known: s.known, costUsd: s.costUsd, exact: costExact !== false,
+              q.settleReceipt = { known: s.known, costUsd: s.costUsd, exact: invoiced != null || costExact !== false,
                 providerUsd: typeof providerUsd === "number" ? providerUsd : null,
                 providerExact: providerExact === true,
                 billedUsd: typeof billedUsd === "number" ? billedUsd : null,
                 clamped, take: s.take.toString(), change: s.change.toString(), author: !!s.author, authorAddress: s.author ?? null,
-                ...(s.feeWaived && { feeWaived: s.feeWaived }) };
+                ...(s.feeWaived && { feeWaived: s.feeWaived }), ...(invoiced && { steps: invoiced.words }) };
               const receipt = settlementReceipt(q, !!stateFile);
               q.result = { ...result, content: [...result.content, { type: "text", text: receipt }] };
               q.completedAt = now();

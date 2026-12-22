@@ -18,15 +18,32 @@
 // a restart interrupted.
 
 import { parseUsdNano } from "../usd.mjs";
-import { meterRun } from "./meter.mjs";
+import { meterRun, compactNodes } from "./meter.mjs";
 import { usdOfNano } from "./terms.mjs";
 import { salvageOutputs, timedOut, release } from "./salvage.mjs";
-import { partialFailedWords, partialStepsOf, partialStepsWords, partialStepView, stepLabel } from "./words.mjs";
+import { partialFailedWords, partialStepsOf, partialStepsWords, partialStepView, stepLabel, finishedStepsWords } from "./words.mjs";
 import { FAIL_TERMS } from "./failure-terms.mjs";
 import { privateDetails, failedStepOf, stepOf } from "./workflow-sale.mjs";
 
 /** The quote fields for a tool's call: only a saved workflow. humanize-comment and the built-in tools keep their own rules. */
 export const failTermsFor = (tool) => (tool?.wf && !tool.builtin && !tool.humanize && !tool.pricedPerRequest ? { failTerms: FAIL_TERMS } : {});
+
+/**
+ * A saved tool's finished run paid from this server's wallet, some step of which reported no price: its
+ * model cost with each such step at what its own invoices took, and the sentence that says so. Null when
+ * every price was reported or no such invoice is known: the sale then settles as it always has.
+ * @param {object} output  the registry's callTool answer, asked for with keepRunResult
+ * @returns {{ usd: string, words: string, stepLost: boolean } | null}  stepLost: a step in it failed, so no service fee
+ */
+export function invoicedCost(output, tool, debited) {
+  if (!output?.runResult || output.costExact !== false || !(debited instanceof Map) || !failTermsFor(tool).failTerms) return null;
+  const graph = tool.wf.graph;
+  let m;
+  try { m = meterRun({ runResult: output.runResult, quoted: [], debited, graph }); } catch { return null; } // the run finished: never failed over its price
+  if (!m.nodes.some((n) => n.invoice)) return null;
+  const names = new Map((graph?.nodes ?? []).filter(Boolean).map((n) => [String(n.id), stepOf(graph, n.id)]));
+  return { usd: usdOfNano(m.meteredNano), stepLost: m.nodes.some((n) => n.code && n.usdNano > 0n), words: finishedStepsWords(partialStepsOf(compactNodes(m.nodes), { names })).trim() };
+}
 
 /**
  * What a failed run is charged, or null when it is refunded in full.
@@ -57,7 +74,7 @@ export async function failedToolCharge({ error, tool, depositUsd, debited = null
     const cap = parseUsdNano(depositUsd), capped = m.meteredNano > cap;
     const label = (id) => stepLabel(stepOf(graph, id));
     const names = new Map((graph?.nodes ?? []).filter(Boolean).map((n) => [String(n.id), stepOf(graph, n.id)]));
-    const steps = partialStepsOf(m.nodes.map((n) => [n.nodeId, n.usdNano.toString(), n.basis, n.code ?? "", n.status ?? 0, n.invoice ? "invoice" : ""]),
+    const steps = partialStepsOf(compactNodes(m.nodes),
       { names, limitNodeId: m.limitHit?.nodeId ?? null });
     const failedAt = failedStepOf(rr);
     note(`failure details, shown to the caller as the failed step and its status only: ${String(error.message || error).slice(0, 500)}`);

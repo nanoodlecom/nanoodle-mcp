@@ -83,8 +83,10 @@ agent                              nanoodle-mcp (NEAR mode)                NEAR 
 5. **Replay.** Repeating the call with the same `_payment_id` returns the stored outcome. It
    never runs, charges or refunds again.
 
-A run that fails refunds the **whole deposit**. This matches the Nano (XNO) charge mode.
-Provider costs already incurred are the operator's loss, never the caller's. A paid call
+What a run that fails costs depends on the quote's [terms](#sale-terms-nanoodle_sale_terms). A new
+quote (`exact-1`) charges the model cost of the steps that ran, with no service fee, also when
+no finished output comes back, and returns the rest. A `deposit-1` quote refunds the **whole
+deposit**, and the provider costs already incurred are the operator's loss. A paid call
 that the server's checks refuse when it is paid (for example a quote issued before an
 upgrade tightened them) never starts, and its receipt says no model work was done.
 
@@ -896,9 +898,10 @@ already issued.
   cost, and `partial.count` is 0. The quote says so before payment, in its own sentence and in
   `price.onFailure` ("model cost of the steps that ran, no fee, also when no finished output
   is returned"); a `run_noodle` quote says "model cost of the steps that ran, no fee", and
-  `price_workflow` says what its `run_workflow` will. (Before 0.11 such a run was refunded in
-  full, and its record's `absorbed` kept what the operator paid. Now only a run whose finished
-  outputs this server could not save is.)
+  `price_workflow` says what its `run_workflow` will. Such a quote keeps
+  `failTerms: "model-cost"`. One issued before 0.11 has none and was sold on a full refund when
+  no finished output comes back, so it still gets one, and its record's `absorbed` keeps what the
+  operator paid. So does a run whose finished outputs this server could not save.
   On these terms a failure's `Details:` line shows a URL only as its host ("https://host/…"),
   so a provider's media address is never handed to the caller; the operator's log keeps it.
   For a hosted workflow or saved tool it shows only the step that failed and the provider's

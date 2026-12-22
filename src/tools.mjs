@@ -1244,6 +1244,16 @@ export const lostPaidFile = (result) => (Array.isArray(result?.warnings) && resu
 /** True when a run that finished went on without a step the provider had billed, and which then failed (FEE_WAIVED_STEP). */
 export const lostPaidStep = (result) => failedSteps(result).some((s) => s.costUsd > 0);
 
+/**
+ * What a finished run cost: the provider's total, less what it had reported for the jobs it then failed
+ * and refunds (a step set to skip when it fails). Null when the run has no total.
+ */
+function runCostUsd(result) {
+  if (typeof result.costUsd !== "number" || !Number.isFinite(result.costUsd)) return null;
+  const refunded = failedSteps(result).filter((s) => s.code === "job-failed").reduce((sum, s) => sum + (knownUsd(result.nodes[s.nodeId].costUsd) ?? 0), 0);
+  return refunded > 0 ? Math.max(0, Number((result.costUsd - refunded).toFixed(12))) : result.costUsd;
+}
+
 /** Small enough to ride inline as an MCP image block alongside its download URL. */
 const INLINE_IMAGE_MAX = 1_500_000;
 const EXT_MIME = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
@@ -1385,11 +1395,12 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
       textOutput = true;
     }
   }
-  if (typeof result.costUsd === "number" && Number.isFinite(result.costUsd)) {
+  const ranUsd = runCostUsd(result);
+  if (ranUsd !== null) {
     // An exact-1 sale's receipt states the model cost to the nano-dollar ($0.001605): this line says
     // it the same way there (ctx.exactCost), so the two never read as different figures. Elsewhere
     // it keeps four decimal places (formatCostUsd).
-    const usd = exactCost ? exactUsd(knownUsd(result.costUsd) ?? 0) : formatCostUsd(result.costUsd);
+    const usd = exactCost ? exactUsd(knownUsd(ranUsd) ?? 0) : formatCostUsd(ranUsd);
     content.push({ type: "text", text: `cost: $${usd}${result.costExact === false ? " (a lower bound — some calls did not report a price, so the actual cost may be higher)" : ""}` });
   } else if (result.costUsd === null && result.costExact === false) {
     content.push({ type: "text", text: "cost: unavailable (some provider calls did not report a price)" });
@@ -1399,7 +1410,7 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   // distinguishes generated text from result notices and media pointers.
   // Every serving layer strips BOTH before replying to an MCP client.
   // costExact rides along so the gate can label a lower-bound total as one instead of as the actual cost
-  const output = { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
+  const output = { content, costUsd: ranUsd, costExact: result.costExact !== false, textOutput };
   // Every paid rail charges no service fee for such a run. Not enumerable: it never reaches a reply.
   if (lostPaidFile(result)) Object.defineProperty(output, "fileLost", { value: true });
   if (lostPaidStep(result)) Object.defineProperty(output, "stepLost", { value: true });
@@ -2640,7 +2651,10 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (result.costExact === false && result.costUsd === 0) result.costUsd = null;
         }
         await recordCost(tool, result, Date.now() - t0); // run_noodle never reaches here — its costs aren't tracked
-        return emitResult(tool.wf, result, tool.name, outDir, { artifacts, publicBase, notices, failedReads });
+        const output = await emitResult(tool.wf, result, tool.name, outDir, { artifacts, publicBase, notices, failedReads });
+        // A deposit sale paid from the operator's wallet reads the run's invoices with it (src/sale/tool-failure.mjs invoicedCost).
+        if (ctx?.keepRunResult) Object.defineProperty(output, "runResult", { value: result, enumerable: false });
+        return output;
       };
       try {
         // Over HTTP, the media URLs this call's caller passes are collected here (resolveInputs).

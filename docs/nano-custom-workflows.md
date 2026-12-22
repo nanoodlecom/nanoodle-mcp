@@ -64,7 +64,7 @@ without the Nano rail (stdio, a free `--serve` listener, NEAR alone) ignores
   rule from 0.11 on: its quote keeps `failTerms: "model-cost"` and says that the
   model cost is charged also when no finished output comes back; its private
   steps' outputs are never shown. It has no priced lines, so a step with no
-  reported price costs its paid invoice, or nothing. A quote without `failTerms`
+  reported price, in a failed or a finished run, costs its paid invoice, or nothing. A quote without `failTerms`
   (issued before) is still refunded in full.
 - **A stop at the quote's limit.** In wallet mode the operator's wallet pays the
   model provider in XNO, from a budget priced at the quote's locked rate. If XNO

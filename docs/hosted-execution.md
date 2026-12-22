@@ -68,7 +68,7 @@ absorbs the model cost (`absorbed` on an exact-1 record). deposit-1 terms and
 the market still refund a failed run in full and answer it exactly as described
 below, with no partial output.
 
-The existing failure path refunds a direct customer's hosted deposit. Replaying
+A direct customer's failed hosted run is settled on its quote's terms. Replaying
 that failed payment returns the stored outcome without paying another provider
 invoice. Market failures follow the existing decline/refund process. No timeout
 automatically submits another model run. This deadline does not establish safe

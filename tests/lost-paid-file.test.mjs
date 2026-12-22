@@ -96,8 +96,15 @@ const BAD = {
   lost: () => json(200, { data: [{ url: `/api/images/content?id=pic-9&sig=${SECRET}` }], cost: 0.009 }),
 };
 
-const up = { lose: [], cost: null, bad: "priced", runs: 0, seq: 0, invoices: new Map(), paid: new Set() };
-const reset = (o = {}) => Object.assign(up, { lose: [], cost: null, bad: "priced", runs: 0 }, o);
+/** "Poster", and "Extra", a 3D job skipped when it fails: up.job is the status the provider's job ends with. */
+const withJob = (extra = {}) => ({ v: 1, nodes: [
+  { id: "t", type: "text", name: "Topic", fields: { text: "a lighthouse" } },
+  { id: "p", type: "image", name: "Poster", fields: { model: IMAGE, size: "1024x1024" } },
+  { id: "x", type: "model3d", name: "Extra", fields: { model: MESH, prompt: "a lighthouse", onError: "skip" } },
+], links: [{ id: "tp", from: { node: "t", port: "text" }, to: { node: "p", port: "prompt" } }], ...extra });
+
+const up = { lose: [], cost: null, unpriced: false, job: "COMPLETED", bad: "priced", runs: 0, seq: 0, invoices: new Map(), paid: new Set() };
+const reset = (o = {}) => Object.assign(up, { lose: [], cost: null, unpriced: false, job: "COMPLETED", bad: "priced", runs: 0 }, o);
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const CATALOG = [...WORKED_CATALOGS.image, { id: "one/ref", pricing: { per_image: { "1024x1024": 0.009 }, currency: "USD" },
   supported_parameters: { max_output_images: 1, max_input_images: 1 }, architecture: { input_modalities: ["text", "image"], output_modalities: ["image"] } }];
@@ -112,6 +119,7 @@ async function provider(url, init = {}) {
     if (u.pathname === "/api/v1/3d-models") return json(200, { data: [{ id: MESH, pricing: { per_run: 0.027, currency: "USD" },
       architecture: { input_modalities: ["text", "image"], output_modalities: ["3d"] } }] });
     // A finished 3D job: the model on a public host, and three files beside it on the content route.
+    if (u.pathname === "/api/video/status" && up.job !== "COMPLETED") return json(200, { data: { status: up.job, error: "mesh failed" } });
     if (u.pathname === "/api/video/status") return json(200, { data: { status: "COMPLETED", output: { kind: "3d", format: "glb", model_url: "https://cdn.mock.invalid/mesh.glb",
       model3d_assets: [["depth", "image/png"], ["normals", "image/png"], ["points", "model/ply"]].map(([label, contentType], i) => ({ label, contentType, url: `/api/images/content?id=pic-${i + 1}&sig=${SECRET}` })) } } });
     if (u.hostname === "cdn.mock.invalid") return new Response(Buffer.from("glTFfixture"), { status: 200, headers: { "content-type": "model/gltf-binary" } });
@@ -125,7 +133,7 @@ async function provider(url, init = {}) {
     up.runs++;
     if (body.model === "one/bad") return BAD[up.bad](status);
     const n = Number(body.n) || 1;
-    return json(200, { data: Array.from({ length: n }, (_, i) => ({ url: `/api/images/content?id=pic-${i}&sig=${SECRET}` })), cost: up.cost ?? Number((n * 0.009).toFixed(3)) });
+    return json(200, { data: Array.from({ length: n }, (_, i) => ({ url: `/api/images/content?id=pic-${i}&sig=${SECRET}` })), ...(!up.unpriced && { cost: up.cost ?? Number((n * 0.009).toFixed(3)) }) });
   };
   if (method === "POST" && u.pathname.startsWith("/api/x402/complete/")) {
     const id = u.pathname.split("/").at(-1);
@@ -169,7 +177,7 @@ async function server(dir, { wallet = false, author = null, saved = graph } = {}
   const registry = await loadTools({ dirs: [dir], apiKey: wallet ? null : "test-key", ...(wallet && { payment, remote: true }),
     baseUrl, outDir: join(dir, "out"), publicBase: "http://127.0.0.1:1", log: () => {} });
   const funding = wallet ? { fundRun: (terms, execute) => pool.run(terms, execute), fundDebited: pool.debited, fundOverBudget: pool.overBudget } : {};
-  return { registry, baseUrl, funding };
+  return { registry, baseUrl, funding, pool };
 }
 
 /* ---------------- NEAR and USDC ---------------- */
@@ -414,14 +422,15 @@ test("nano: a cost above what the quote or the deposit allows is charged the cap
 /* ---------------- NanoUSD ---------------- */
 
 const merchantUsd = nanusdAddressForSecret(resolveWalletKey({ seed: "11".repeat(32) })), payerUsd = nanusdAddressForSecret(resolveWalletKey({ seed: "22".repeat(32) }));
-async function usdWorld(t, { saved } = {}) {
-  const dir = scratch(t), { registry, baseUrl } = await server(dir, { saved }), mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
+async function usdWorld(t, { saved, wallet = false } = {}) {
+  const dir = scratch(t), { registry, baseUrl, pool } = await server(dir, { saved, wallet }), mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
   const stateDir = await recordedDoorState(mock);
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const control = { hold: false };
   const transport = (body) => (control.hold && body.action === "process" && body.subtype === "send" ? hanging() : mock.transport(body));
   const open = async () => {
     const door = await createNanusdDoor({ registry, transport, baseUrl, stateDir, sweepMs: 0,
+      ...(pool && { funding: { run: pool.run, pair: async () => ({ usdNano: XNO_PAIR.usdNano, raw: XNO_PAIR.atomic }), debited: pool.debited, overBudget: pool.overBudget } }),
       config: { serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null, seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
     t.after(() => door.close());
     return door;
@@ -497,7 +506,7 @@ test("nanusd: a run_noodle with any other warning still pays the 20%", async (t)
 
 const BILLED = '"Final" $0.009, which the provider billed though it failed there (HTTP 500)';
 const NOT_BILLED = '"Final" failed at the provider (HTTP 500), which stated no charge for it, so it costs you nothing';
-const OUR_INVOICE = '"Final" failed at the provider after the request was paid for or accepted, with no price reported, so it is charged at what this server paid the provider for its request in advance, $0.009';
+const OUR_INVOICE = '"Final" failed at the provider after the request was paid for or accepted, without stating its full price, so it is charged at what this server paid the provider for its request in advance, $0.009';
 /** [what the provider answers, wallet mode, what "Final" costs in nano-USD, the sentence that says so] */
 const FAILURES = [
   ["priced", false, 9_000_000n, BILLED], ["unpriced", false, 0n, NOT_BILLED], ["refunded", false, 0n, NOT_BILLED],
@@ -693,6 +702,80 @@ test("near: a 3D model that lost one of the files beside it is delivered with th
     for (const what of ["normals", "points"]) assert.match(text(res), new RegExp(`^Mesh \\(${what}\\): \\S+/out/`, "m"));
     noLink(text(res), w.file());
   }
+});
+
+test("near and usdc: an exact-1 quote for a private workflow from before 0.11 is refunded in full when nothing came back", async (t) => {
+  for (const asset of ["near", "usdc"]) {
+    reset();
+    const w = await nearWorld(t, { saved: twoSteps }), p = await nearPay(w, asset, SAVED, "poster");
+    assert.equal(w.ledger.getQuote(p.id).failTerms, "model-cost");
+    w.ledger.updateQuote(p.id, { failTerms: undefined }); // as 0.10.6 stored it
+    const res = await w.callTool(p.paid), rec = w.ledger.getQuote(p.id);
+    assert.deepEqual([rec.outcome, rec.absorbed?.meteredUsd, w.balance(asset) - p.before], ["run_failed", "0.018", p.amount]);
+    assert.match(text(res), /returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned/);
+    const n = await w.restart();
+    assert.equal(text(await n.callTool(p.paid)).split("\n")[0], text(res).split("\n")[0]);
+    assert.equal(w.balance(asset) - p.before, p.amount, "once");
+  }
+});
+
+/* A job the provider fails, after it reported a cost, is one it refunds: free on every rail, also in a run that went on without it. */
+const REFUNDED_JOB = /note: "Extra": this step failed, so the run went on without it(?!; the provider billed)/;
+for (const asset of ["near", "usdc"]) for (const terms of [TERMS.EXACT, TERMS.LEGACY]) {
+  test(`${asset} ${terms}: a skipped step whose job the provider failed and refunds is not charged`, async (t) => {
+    reset({ job: "FAILED" });
+    const w = await nearWorld(t, { terms, saved: withJob }), p = await nearPay(w, asset, SAVED, "poster"), res = await w.callTool(p.paid);
+    assert.ok(!res.isError, text(res));
+    assert.match(text(res), REFUNDED_JOB);
+    assert.equal(w.balance(asset) - p.before, p.amount - chargeOf(DRAFT, asset === "usdc" ? USDC_PAIR : NEAR_PAIR).chargedAtomic);
+  });
+}
+test("nano and nanusd saved tools: a skipped step whose job the provider failed and refunds is not charged", async (t) => {
+  reset({ job: "FAILED" });
+  const w = await nanoWorld(t, { saved: withJob }), p = await nanoPay(w, "poster", SAVED), res = await w.callTool(p.paid);
+  assert.match(text(res), REFUNDED_JOB);
+  await until(() => w.chain.transfers.length, "the change was sent");
+  assert.equal(w.chain.transfers[0][1], String(p.amount - chargeOf(DRAFT, XNO_PAIR).chargedAtomic));
+  reset({ job: "FAILED" });
+  const u = await usdWorld(t, { saved: withJob }), door = await u.open(), q = await usdPay(door, u.mock, "poster", SAVED), said = await door.wrapped.callTool(q.paid);
+  assert.match(text(said), REFUNDED_JOB);
+  assert.equal(said.structuredContent.receipt.chargedUsd, "0.0108");
+});
+
+test("nano and nanusd saved tools, wallet: a finished step with no reported price is charged at the invoice we paid, and says so", async (t) => {
+  const AT_INVOICE = /The provider reported no price for "Poster" \(step i\), so it is charged at what this server paid the provider for its request in advance, \$0\.027\./;
+  reset({ unpriced: true });
+  let w = await nanoWorld(t, { wallet: true });
+  const p = await nanoPay(w, "poster", SAVED), res = await w.callTool(p.paid);
+  assert.ok(!res.isError, text(res));
+  assert.match(text(res), AT_INVOICE);
+  await until(() => w.chain.transfers.length, "the change was sent");
+  assert.deepEqual(w.chain.transfers.map((e) => e.slice(0, 2)), [[NANO_PAYER, String(p.amount - chargeOf(M, XNO_PAIR).chargedAtomic)]]);
+  w = await w.restart();
+  assert.match(text(await w.callTool(p.paid)), AT_INVOICE);
+  reset({ unpriced: true });
+  const u = await usdWorld(t, { wallet: true }), door = await u.open(), q = await usdPay(door, u.mock, "poster", SAVED), said = await door.wrapped.callTool(q.paid);
+  assert.match(text(said), AT_INVOICE);
+  assert.deepEqual([said.structuredContent.receipt.chargedUsd, said.structuredContent.receipt.billedAs, said.priceNote], ["0.0324", undefined, undefined]);
+  door.close();
+  assert.match(text(await (await u.open()).wrapped.callTool(q.paid)), AT_INVOICE);
+});
+
+test("nano and nanusd saved tools, wallet: a skipped step that was paid for and then failed is charged at its invoice, with no fee", async (t) => {
+  const says = (res) => {
+    assert.ok(!res.isError, text(res));
+    assert.match(text(res), /The provider reported no full price for "Extra" \(step x\), so it is charged at what this server paid the provider for its request in advance, \$0\.009, though the step failed/);
+    assert.match(text(res), /A step this run paid for failed and gave no result, so you pay only the model cost, with no service fee\./);
+  };
+  reset({ bad: "unpriced" });
+  const w = await nanoWorld(t, { wallet: true, saved: skippable, author: AUTHOR }), p = await nanoPay(w, "poster", SAVED);
+  says(await w.callTool(p.paid));
+  await until(() => w.chain.transfers.length, "the change was sent");
+  assert.deepEqual(w.chain.transfers.map((e) => e.slice(0, 2)), [[NANO_PAYER, String(p.amount - chargeOf(2n * DRAFT, XNO_PAIR).costAtomic)]]);
+  reset({ bad: "unpriced" });
+  const u = await usdWorld(t, { wallet: true, saved: skippable }), door = await u.open(), q = await usdPay(door, u.mock, "poster", SAVED), res = await door.wrapped.callTool(q.paid);
+  says(res);
+  assert.deepEqual([res.structuredContent.receipt.chargedUsd, res.structuredContent.receipt.feeWaived], ["0.018", "paid_step_failed"]);
 });
 
 /* ---------------- NEAR Agent Market ---------------- */

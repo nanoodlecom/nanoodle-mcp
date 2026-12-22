@@ -232,7 +232,7 @@ test("the hosted wallet settles saved, custom and conditional graphs on Nano, NE
         // The step's invoice was paid before the time limit cut it off: that amount is charged, with no fee.
         assert.equal(r.outcome, "failed_partial"); assert.equal(r.refund.status, "sent");
         assert.match(JSON.stringify(result), /charged at what this server paid the provider for its request in advance/);
-      } else assert.match(JSON.stringify(result), /with no price reported, so it is charged at what this server paid the provider for its request in advance, \$0\.00041\..*model cost of the steps that ran, \$0\.00041, with no service fee/);
+      } else assert.match(JSON.stringify(result), /before its full price was stated, so it is charged at what this server paid the provider for its request in advance, \$0\.00041\..*model cost of the steps that ran, \$0\.00041, with no service fee/);
       const count = providerBlocks.size;
       assert.equal((await client.call(name, paidArgs)).isError, true);
       assert.equal(providerBlocks.size, count, "replaying a timed-out payment cannot pay another invoice");

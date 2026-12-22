@@ -70,6 +70,7 @@ import {
   TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals,
 } from "./sale/terms.mjs";
 import { compactNodes, BASIS, INVOICED } from "./sale/meter.mjs";
+import { FAIL_TERMS } from "./sale/failure-terms.mjs";
 import { checkoutPrice, exactPricingFields, exactPriceFigures as sharedExactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import {
   exactQuoteLines, rateLockedWords, overrunWords, partialStepsWords, partialStepsOf, partialStepView, serverStatusOf, stepLabel, PARTIAL_KEPT, PARTIAL_PENDING,
@@ -94,7 +95,8 @@ export const SALE_TERMS_SEEN = "saleTermsSeen";
  * A sale whose recipe is not the caller's: a creator-hosted workflow (run_workflow, kept as
  * resumeTool) or an operator's saved tool (any tool but run_noodle). Its graph stays private, so
  * an exact-1 run of it that fails returns only its finished outputs, never its other steps'
- * (an intermediate step can reveal a hidden prompt), and is charged only when it returns one.
+ * (an intermediate step can reveal a hidden prompt). It is charged its steps' model cost also when
+ * none finished, on a quote that said so (`failTerms`); one from before 0.11 only when it returns one.
  * A caller's own run_noodle graph returns what every finished step produced. Works on a quote
  * record ({ tool, resumeTool }) and on a call about to be quoted.
  */
@@ -921,7 +923,9 @@ export function createNearGate({
       // these arguments, boundGraphHash to the exact call that was priced,
       // checked again before a paid run.
       const record = {
-        id, tool: name, ...(resumeTool ? { resumeTool } : {}), ...(exact && { terms: TERMS.EXACT }), argsHash: v.argsHash,
+        id, tool: name, ...(resumeTool ? { resumeTool } : {}), ...(exact && { terms: TERMS.EXACT }),
+        // Sold with words that say a private workflow's failed run costs its steps also when nothing came back.
+        ...(exact && sinksOnlySource({ tool: name, resumeTool }) && { failTerms: FAIL_TERMS }), argsHash: v.argsHash,
         boundGraphHash: v.boundGraphHash, ...(v.catalogDefaults.length ? { catalogDefaults: v.catalogDefaults } : {}),
         status: "pending", author: v.author,
         ...(v.savedWorkflowKey != null && { savedWorkflowKey: v.savedWorkflowKey }),
@@ -1781,6 +1785,7 @@ export function createNearGate({
       // A creator-hosted workflow (run_workflow, kept as resumeTool) or an operator's saved tool keeps
       // its recipe private: a failed run returns only its finished outputs, never its other steps'.
       deliver: sinksOnlySource(q) ? "sinks" : "all",
+      refundIfNoOutput: sinksOnlySource(q) && q.failTerms !== FAIL_TERMS,
       // A settlement with no kind is a success (every one recorded before failed_partial existed).
       settlement: q.settlement ? { refundAtomic: q.settlement.refundYocto, kind: q.settlement.kind === "failed_partial" ? "failed_partial" : "success" } : null,
       finishedAt: q.finishedAt, outcome: q.outcome, refundId: q.refundId, refundWaived: q.refundWaived, stray: q.stray,

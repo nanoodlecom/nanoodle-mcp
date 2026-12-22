@@ -36,6 +36,8 @@ export const RUN_FAILED = Object.freeze({
   PRICE_ROSE: "Prices rose since your quote, so nothing ran and everything you sent is being returned. Ask for a new quote.",
   // Exact-1 only: the run stopped part way, and no step that ran costs the caller anything (src/sale/meter.mjs).
   nothingBilled: "The run did not complete, and no step that ran costs you anything, so nothing is charged and everything you sent is being returned. You can try again with a new quote.",
+  // Exact-1 only, a quote from before 0.11 for a workflow whose recipe is not the caller's: sold on a full refund when nothing came back.
+  noOutputs: "The run did not complete and returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. You can try again with a new quote.",
 });
 
 /**
@@ -48,8 +50,8 @@ export const RUN_FAILED = Object.freeze({
  * exact-1 run that stopped part way and is refunded in full charges nothing
  * for any step that ran (one that did is settled failed_partial instead).
  */
-export function runFailedWords({ prepError = null, error = null, started = false, creatorOnly = false, exact = false } = {}) {
-  let words = prepError ? RUN_FAILED.notStarted : exact ? RUN_FAILED.nothingBilled : RUN_FAILED.incomplete;
+export function runFailedWords({ prepError = null, error = null, started = false, creatorOnly = false, exact = false, noOutputs = false } = {}) {
+  let words = prepError ? RUN_FAILED.notStarted : exact ? (noOutputs ? RUN_FAILED.noOutputs : RUN_FAILED.nothingBilled) : RUN_FAILED.incomplete;
   if (prepError?.code === "QUOTE_BUDGET_EXCEEDED") {
     words = RUN_FAILED.QUOTE_BUDGET_EXCEEDED;
   } else if (prepError?.code === "QUOTED_WORKFLOW_CHANGED") {
@@ -68,7 +70,7 @@ export function runFailedWords({ prepError = null, error = null, started = false
   return words;
 }
 
-/** The closing advice of an exact-1 refund's first line (RUN_FAILED.nothingBilled). */
+/** The closing advice of an exact-1 refund's first line (RUN_FAILED.nothingBilled and .noOutputs). */
 const TRY_AGAIN = " You can try again with a new quote.";
 
 /**
@@ -390,10 +392,11 @@ const RATE_MOVED_OURS = "That is on us, not on what you were quoted.";
  * refunded in full (not settled failed_partial): no step that ran costs the
  * caller anything. Said as the limit, never as a provider payment that did
  * not complete: the run's own budget refused it.
- * @param {{ step?: string|null, limitUsd: string, refused?: boolean, rateMoved?: boolean }} o  as limitWords takes them
+ * @param {{ step?: string|null, limitUsd: string, refused?: boolean, noOutputs?: boolean, rateMoved?: boolean }} o  as limitWords takes them
  */
-export function limitRefundWords({ step = null, limitUsd, refused = false, rateMoved = false }) {
-  const back = "No step that ran costs you anything, so nothing is charged and everything you sent is being returned.";
+export function limitRefundWords({ step = null, limitUsd, refused = false, noOutputs = false, rateMoved = false }) {
+  const back = noOutputs ? "It returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private."
+    : "No step that ran costs you anything, so nothing is charged and everything you sent is being returned.";
   return `${limitWhy({ before: step ?? "its next step", limitUsd, refused, rateMoved })} ${rateMoved ? RATE_MOVED_OURS : ESTIMATE_LOW_OURS} ${back} You can try again with a new quote.`;
 }
 
@@ -461,8 +464,8 @@ export function partialStepsWords(steps, { capped = null } = {}) {
       // The provider stated no price, so the figure is ours, and says so.
       case "b": if (st.usd === "0") { free.push(`the provider reported no price for ${st.label}, so it costs you nothing`); break; }
         paid.push((!st.code ? `the provider reported no price for ${st.label}`
-        : PROVIDER_ERROR_CODES.has(st.code) ? `${st.label} failed at the provider after the request was paid for or accepted, with no price reported`
-          : `${st.label} stopped after the provider accepted it, with no price reported`) +
+        : PROVIDER_ERROR_CODES.has(st.code) ? `${st.label} failed at the provider after the request was paid for or accepted, without stating its full price`
+          : `${st.label} stopped after the provider accepted it, before its full price was stated`) +
         `, so it is charged at ${st.invoiced ? OUR_INVOICE : OUR_ESTIMATE}, $${st.usd}`); break;
       case "p": free.push(`${st.label} failed at the provider, which refunds failed jobs, so it costs you nothing`); break;
       case "h": free.push(st.limit && st.rateMoved ? `${st.label} was not run, because the XNO this server pays its models with fell in price after your quote, so it costs you nothing`

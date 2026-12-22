@@ -32,7 +32,8 @@
 //                           caller's: creator-hosted, or an operator's saved
 //                           tool), else "all". A failed exact-1 run is charged
 //                           its steps' model cost either way, also when it
-//                           returned nothing
+//                           returned nothing (`refundIfNoOutput`: a "sinks"
+//                           quote from before 0.11, sold on a full refund then)
 //   persist(patch)          durable before it returns; returns the UPDATED
 //                           record. run() reads the record it returns (the
 //                           failure words depend on whether "running" was
@@ -104,6 +105,7 @@
 // them in persist.
 
 import { isDeepStrictEqual } from "node:util";
+import { NODE_TYPES } from "nanoodle";
 // Nothing this module loads statically reaches nanocurrency (GPL-3.0): a free listener runs its
 // callers' workflows through it, and a run paid by the operator's own API key must never load that
 // code (tests/gpl-boundary.test.mjs). The call digest is its own module for that; a paid sale's
@@ -473,6 +475,22 @@ export function privateDetails(runResult, graph, { timedOut = false, limitStep =
 }
 
 /**
+ * Whether a finished output holds a model step's work: it is a model step that finished, or one fed,
+ * through any path, by one. Only for a quote from before 0.11 (view.refundIfNoOutput): a fixed text or
+ * the caller's own input passed through never counted there as something the run returned.
+ */
+function fedByModel(graph, runResult, sinkId) {
+  const types = new Map((graph?.nodes ?? []).filter(Boolean).map((n) => [String(n.id), n.type]));
+  const done = (id) => NODE_TYPES[types.get(id)]?.network && ["done", "gated"].includes(runResult.nodes?.[id]?.status);
+  const seen = new Set([String(sinkId)]);
+  for (const id of seen) { // a Set also visits what is added while it is walked
+    if (done(id)) return true;
+    for (const l of graph?.links ?? []) if (String(l?.to?.node) === id && l.from?.node != null) seen.add(String(l.from.node));
+  }
+  return false;
+}
+
+/**
  * @param {object} opts
  * @param {object} [opts.limits] DEFAULT_LIMITS-shaped caps for a paid graph
  * @param {(graph: object) => Promise<object>} opts.catalogsFor fresh catalogs for a saved tool's graph
@@ -742,7 +760,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
           refunded = partial;
         }
         return await refundAll(record, port, e, {
-          prepError, budget, exact, limit: refunded.limit ?? null, absorbed: refunded.absorbed ?? null,
+          prepError, budget, exact, noOutputs: refunded.noOutputs === true, limit: refunded.limit ?? null, absorbed: refunded.absorbed ?? null,
           graph: prepared?.run?.arguments?.graph ?? null,
         });
       } finally {
@@ -799,17 +817,18 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * before the run refused it, its funding was refused, a deposit-1 run failed
    * (always: deposit-1 never keeps a failed run's outputs), or an exact-1 run
    * failed with nothing billable, with outputs this server could not store, or
-   * with a result it could not save. `limit`: an exact-1 run the
+   * with a result it could not save. `noOutputs`: a private workflow's quote from
+   * before 0.11 whose run returned nothing (settlePartial). `limit`: an exact-1 run the
    * quote's limit stopped ({ step, limitUsd, refused }), said as the limit.
    * `graph`: the graph that ran, to name a step in a private workflow's details.
    */
-  async function refundAll(record, port, e, { prepError, budget, exact, limit = null, absorbed = null, graph = null }) {
+  async function refundAll(record, port, e, { prepError, budget, exact, noOutputs = false, limit = null, absorbed = null, graph = null }) {
     const msg = String((e && e.message) || e);
     // A call refused while it was being prepared (for example a quote from
     // before this server's rules changed) never reached a model.
     // A reservation refused before execute() ran (the record still "paid") reached no model.
     const started = port.read(record).status !== "paid";
-    let error = runFailedWords({ prepError, error: e, started, creatorOnly: budget?.maxRaw === 0n, exact: exact && started });
+    let error = runFailedWords({ prepError, error: e, started, creatorOnly: budget?.maxRaw === 0n, exact: exact && started, noOutputs });
     // The library words a provider-payment failure for the paying wallet's
     // owner ("may already have sent a transfer… check <status URL> before
     // paying again"). That wallet is the operator's: tell the payer what it
@@ -821,7 +840,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     if (exact && started && limit) {
       // Exact-1: the run's own budget stopped it at the quote's limit (a wallet invoice it refused reads
       // to the library as a payment that did not complete): said as the limit.
-      error = limitRefundWords(limit);
+      error = limitRefundWords({ ...limit, noOutputs });
     } else if (providerPayment) {
       // Deposit-1 keeps its words. Exact-1 first says what comes back in its own words (nothing is
       // charged), then
@@ -866,6 +885,8 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    *      A workflow whose recipe is not the caller's (view.deliver "sinks")
    *      returns only its finished outputs, and is charged its steps' cost
    *      also when none finished; the answer says so and names the steps.
+   *      A quote from before 0.11 was sold on a full refund then, and gets it
+   *      ({ noOutputs }).
    *   3. Settle: the model cost M of the steps that ran, at the locked rate,
    *      no fee, never more than the cap; no creator payout.
    *   4. Store the outputs' text (port.storeText). If that fails, nothing has
@@ -930,6 +951,10 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     // comes back. The model cost it absorbs is kept for the operator's checks (operational-state.mjs).
     if (sinksOnly && count === 0 && undelivered.size > 0) {
       return { unsaved: true, absorbed: { meteredUsd: usdOfNano(m.meteredNano), ...(m.limitHit && { limitHit: limitRecord(m) }) } };
+    }
+    if (view.refundIfNoOutput && ![...(salvaged?.delivered ?? [])].some((id) => fedByModel(graph, rr, id))) {
+      port.note(`its failed run returned none of this workflow's finished outputs, and its quote is from before 0.11; refunded in full, the operator absorbs about $${usdOfNano(m.meteredNano)} of model cost`);
+      return { noOutputs: true, limit: limitOf(m), absorbed: { meteredUsd: usdOfNano(m.meteredNano), ...(m.limitHit && { limitHit: limitRecord(m) }) } };
     }
     const s = settleExact({
       kind: "failed_partial", paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: m.meteredNano,

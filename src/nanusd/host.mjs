@@ -48,7 +48,7 @@ import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret, readLegac
 import { parseNanusdAddress } from "./address.mjs";
 import { providerPaymentFailure } from "../tools.mjs";
 import { LOST_FILE_TERMS } from "../custom-workflow.mjs";
-import { failedToolCharge, failTermsFor } from "../sale/tool-failure.mjs";
+import { failedToolCharge, failTermsFor, invoicedCost } from "../sale/tool-failure.mjs";
 import { TOOL_FAILURE_INSTRUCTIONS } from "../sale/failure-terms.mjs";
 import { openJsonStore } from "../sale/json-store.mjs";
 import { ROUTE_TABLES } from "../pay/route-core.mjs";
@@ -291,7 +291,11 @@ export async function createNanusdDoor({ registry, config, stateDir = null, tran
       const budget = record && await sale.walletBudget(record.id, record.depositUsd);
       if (!budget) throw new Error("this server cannot read the XNO/USD rate it budgets model calls with right now, so nothing was run");
       return await funding.run(budget, async () => {
-        try { return await registry.callTool({ name, arguments: args }, { ...ctx, fundedMaxUsd: budget.maxUsd }); }
+        try {
+          const result = await registry.callTool({ name, arguments: args }, { ...ctx, fundedMaxUsd: budget.maxUsd, keepRunResult: true });
+          const invoiced = invoicedCost(result, toolOf(name), funding.debited?.() ?? null);
+          return invoiced ? { ...result, costUsd: invoiced.usd, fileLost: result.fileLost, stepLost: result.stepLost || invoiced.stepLost, priceNote: invoiced.words } : result;
+        }
         catch (e) {
           // What the wallet paid the provider, read inside the run's funding scope.
           if (record.failTerms) invoices.set(record.id, { debited: funding.debited?.() ?? null, overBudget: funding.overBudget?.() ?? null });
