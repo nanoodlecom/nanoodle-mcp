@@ -624,7 +624,9 @@ uses, one layer up. Nobody ever pays off an estimate.
 Nano has no payment memo, so each quote's amount carries a few raw of random
 dust — **the amount is the memo**. Quotes expire after 15 minutes; a payment
 that arrives late is bounced straight back, and **a run that fails after
-payment is refunded automatically**. Arguments are validated *before* a quote
+payment costs at most the model cost the provider billed**: no service fee, the
+rest comes back automatically, and the reply names each step that cost anything,
+also when no finished output came back (nothing billed, everything back). Arguments are validated *before* a quote
 is issued (nobody pays for a typo). By default `run_noodle` is not sold for Nano: custom
 workflows (composed graphs and share links) are sold for NEAR or USDC on NEAR,
 by servers that run the NEAR rail (such as `https://near.nanoodle.com/mcp`),
@@ -635,7 +637,8 @@ core and on the same exact-1 terms as NEAR: the quote is the most the graph's
 models can cost plus 20%, in XNO at the locked rate, plus a tag; a run is charged
 the model cost it actually used plus 20% and the rest comes back; a run that fails
 after some steps ran is charged only those steps' model cost, with no fee, and
-returns what they produced. Saved tools keep the deposit terms above. See
+returns what they produced. Saved tools keep the deposit above, with the same rule
+for a failed run. See
 [Custom workflows paid in Nano](docs/nano-custom-workflows.md).
 
 For unpinned tools, the Nano deposit uses the higher of the catalog forecast
@@ -734,18 +737,18 @@ the form or choosing another file resets that acknowledgment. Free checking neve
 requires a payout address; malformed explicit metadata is still rejected.
 
 A failed run never pays the creator, and neither does a run that finished
-without a file it paid for: the customer pays no service fee for it. On a server selling exact-1 terms
-(`NANOODLE_SALE_TERMS=exact-1`), a hosted run that fails after some steps ran
-returns only the workflow's finished final outputs, never its other steps'
-outputs, and its failure details name only the step that failed and the
-provider's HTTP status, never the provider's error text, which can quote the
-request. An output counts only when a model step's work went into it: a fixed
-text, or the customer's own input passed through, does not. If at least one
-comes back, the customer pays the model cost of the steps that ran, with no
-service fee. If none does, the customer is refunded in full. The same holds for
-an operator's saved tools (`--graphs`). On deposit-1 terms a failed run is
-refunded in full and returns no output, but its failure details still carry the
-provider's error message, which can quote the request it refused.
+without a file, or a step, it paid for: the customer pays no service fee for it.
+What the provider billed is passed on, also for a run that gave nothing back: a
+hosted run that fails after some steps ran is charged their model cost, with no
+service fee. It returns the workflow's finished final outputs, if any, and never its
+other steps' outputs. The quote says so before payment, and the reply and receipt
+name each step and what it cost. Failure details name only the step that failed and
+the provider's HTTP status, never the provider's error text, which can quote the
+request. The same holds for an operator's saved tools (`--graphs`). Only on
+deposit-1 terms (quotes issued before 0.11, or a server that sets
+`NANOODLE_SALE_TERMS=deposit-1`) is a failed NEAR or USDC run refunded in full; its
+failure details still carry the provider's error message, which can quote the
+request it refused.
 
 Connected, named Text and Choice nodes become customer inputs automatically.
 Multiple inputs are mapped independently; no primary input selection is needed.
@@ -1417,7 +1420,7 @@ should send from its key.
 | | `NEAR_PUBLIC_ALIASES` | none | Comma-separated exact HTTP(S) origins allowed on the NEAR listener, for compatibility hostnames. |
 | | `NANOODLE_CUSTOM_RAILS` (also `--env-file`, which wins) | none | Set `nano` to sell custom workflows (`run_noodle`, with `price_noodle` and `noodle_guide`) for Nano too, on exact-1 terms whatever `NANOODLE_SALE_TERMS` says; needs `--charge-usd`. Unset, nothing about the Nano rail changes. In `--env-file` the **last** entry wins, an empty one included: `NANOODLE_CUSTOM_RAILS=` on a line after `NANOODLE_CUSTOM_RAILS=nano` turns it off, over the environment too. On a server with the Nano rail any other value stops the server at startup; a server without it (stdio, a free `--serve` listener, NEAR alone) ignores the setting, whatever its value, and says so once. Before going back to a release without it, unset it, restart, and run `node scripts/rollback-check.mjs --nano --out <out>` until it exits 0. See [Custom workflows paid in Nano](docs/nano-custom-workflows.md). |
 | | `NANOODLE_PROVIDER_REFUND_SOURCES` (also `--env-file`, last entry wins) | none | With `NANOODLE_CUSTOM_RAILS=nano` and `--charge-usd`: Nano accounts, separated by commas, that you know the model provider sends refunds from. A send from one never pays a custom quote, though the wallet never paid it (the wallet's own payees are known without this). At most 64; anything that is not a Nano address stops the server at startup, without repeating it. Ignored, and said so, without the flag. See [the provider's refunds](docs/nano-custom-workflows.md#in-wallet-mode-the-providers-refunds-are-the-operators). |
-| | `NANOODLE_SALE_TERMS` (also `--env-file`, which wins) | `deposit-1` | Terms of new NEAR/USDC quotes: `deposit-1` (a failed run is refunded in full) or `exact-1` (charged the model cost actually used plus 20%; a run that fails after some steps ran is charged only those steps' model cost, with no fee, and returns what they produced; a hosted workflow or saved tool returns only its finished outputs, and is refunded in full when none of them holds a model step's work). Each quote keeps its own terms. Any other value stops the server at startup. Before going back to an older release, run `node scripts/rollback-check.mjs --out <out>` (add `--target post-fixes` for a release that already has this release's payment fixes) until it exits 0; a missing ledger is exit 2, not a pass. See [Sale terms](docs/near-payments.md#sale-terms-nanoodle_sale_terms). |
+| | `NANOODLE_SALE_TERMS` (also `--env-file`, which wins) | `exact-1` | Terms of new NEAR/USDC quotes: `deposit-1` (a failed run is refunded in full, and the operator absorbs what it cost) or `exact-1` (charged the model cost actually used plus 20%; a run that fails after some steps ran is charged only those steps' model cost, with no fee, and returns what they produced; a hosted workflow or saved tool returns only its finished outputs, and its model cost is charged also when there are none). Each quote keeps its own terms. Any other value stops the server at startup. 0.10.6 already settles both. Before going back to a release from before `exact-1`, set `deposit-1`, restart and run `node scripts/rollback-check.mjs --out <out>` (add `--target post-fixes` for a release that already has this release's payment fixes) until it exits 0; a missing ledger is exit 2, not a pass. See [Sale terms](docs/near-payments.md#sale-terms-nanoodle_sale_terms). |
 
 NanoGPT is still paid by your API key or Nano wallet, exactly as in the other
 modes; NEAR only changes how callers pay you. Money events go to

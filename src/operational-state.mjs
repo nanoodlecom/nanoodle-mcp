@@ -92,8 +92,9 @@ const MAX_COUNTED_PAYERS = 10_000;
  *   - overruns: recent runs whose metered model cost passed the quote's
  *     estimate, the most its models were priced to cost;
  *   - limitStops: recent runs stopped at the quote's limit (settlement.limitHit,
- *     or absorbed.limitHit on a run refunded in full because it returned none
- *     of a hosted workflow's or saved tool's outputs; such a run's absorbed
+ *     or absorbed.limitHit on a run refunded in full because this server could
+ *     save none of a hosted workflow's or saved tool's outputs, or, before
+ *     0.11, because none finished; such a run's absorbed
  *     model cost above the estimate counts as an overrun);
  *   - payersOverRatio: payers who in the last day had at least `minFailures`
  *     runs settled failed_partial (charged model cost with no fee after a
@@ -155,8 +156,8 @@ function exactSaleSignals(records, seenBefore, now, { minFailures = 3, ratio = 0
       if (s.limitHit) limitStops++;
       else if (above(s.meteredUsd, q.estimatedCostUsd)) overruns++;
     }
-    // A workflow whose recipe is not the caller's that failed with none of its finished outputs is
-    // refunded in full, so it has no settlement; the model cost the operator absorbed is kept as
+    // A workflow whose recipe is not the caller's none of whose finished outputs could be saved here
+    // (or, before 0.11, none of whose outputs finished) is refunded in full, so it has no settlement; the model cost the operator absorbed is kept as
     // `absorbed` (src/sale/workflow-sale.mjs). Its limit stop or overrun is the estimator's too, and
     // the one the operator pays most for.
     const a = q.absorbed;

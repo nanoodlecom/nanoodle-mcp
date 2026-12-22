@@ -43,6 +43,7 @@ import { resolve, join } from "node:path";
 import process from "node:process";
 import { loadTools, attachEstimates, attachCatalogs } from "../src/tools.mjs";
 import { LOST_FILE_TERMS } from "../src/custom-workflow.mjs";
+import { TOOL_FAILURE_INSTRUCTIONS } from "../src/sale/failure-terms.mjs";
 import { knownUsd } from "../src/usd.mjs";
 import { warnIfFfmpegMissing } from "../src/ffmpeg-check.mjs";
 import { serveMcp } from "../src/server.mjs";
@@ -471,8 +472,8 @@ async function main() {
   if (nearMode && nearSpreadText != null && !(/^\d{1,4}$/.test(String(nearSpreadText).trim()) && Number(String(nearSpreadText).trim()) <= 2000)) {
     console.error("--near-swap-spread-bps (NEAR_SWAP_SPREAD_BPS): the swap spread must be a whole number of basis points from 0 to 2000"); usage();
   }
-  // The terms new NEAR/USDC quotes are sold on (src/sale/terms.mjs): deposit-1 unless the
-  // operator opts in to exact-1. Read once, here; every record keeps the terms it was sold on.
+  // The terms new NEAR/USDC quotes are sold on (src/sale/terms.mjs): exact-1 unless the
+  // operator sets deposit-1. Read once, here; every record keeps the terms it was sold on.
   // A value that names no terms is a typo in this server's configuration, not a chain that is
   // down: it stops the server before any RPC, with both rails on too (where a NEAR startup
   // problem otherwise leaves the Nano rail serving with NEAR off).
@@ -990,12 +991,13 @@ async function main() {
         verifyPaymentReads: guardedFunding,
         log: (line) => console.error("nanoodle-mcp: " + line),
         usage: usageLog, maintenance,
-        // Custom graphs for Nano (NANOODLE_CUSTOM_RAILS=nano): priced from the registry's catalogs; the
-        // wallet's invoices are the meter's evidence when it pays the model provider.
+        // The wallet's invoices are the meter's evidence when it pays the model provider: for a saved
+        // tool's failed run too (src/sale/tool-failure.mjs).
+        fundDebited: !apiKey ? wallet.ops.fundingDebited ?? null : null,
+        fundOverBudget: !apiKey ? wallet.ops.fundingOverBudget ?? null : null,
+        // Custom graphs for Nano (NANOODLE_CUSTOM_RAILS=nano): priced from the registry's catalogs.
         ...(nanoSellsCustom && {
           customWorkflows: true, catalogBase, providerRefundSources,
-          fundDebited: !apiKey ? wallet.ops.fundingDebited ?? null : null,
-          fundOverBudget: !apiKey ? wallet.ops.fundingOverBudget ?? null : null,
           // A step refused only because the XNO price fell since the quote: said as that, not as our estimate.
           fundRateMoved: !apiKey ? wallet.ops.fundingRateMoved ?? null : null,
         }),
@@ -1017,13 +1019,13 @@ async function main() {
         "The amount paid is a DEPOSIT: the real price is the run's actual metered model cost + 20% (the markup goes to the " +
         "workflow's author when its graph names a payout address, and to the operator when it does not), and the difference " +
         "is sent back to the paying wallet as change after the run. " +
-        "Quotes expire after 15 minutes. If a saved workflow fails after payment, the whole payment is refunded automatically. " + LOST_FILE_TERMS +
+        `Quotes expire after 15 minutes. ${TOOL_FAILURE_INSTRUCTIONS} ` + LOST_FILE_TERMS +
         // Custom graphs (NANOODLE_CUSTOM_RAILS=nano) are sold on exact-1 terms: their own failure terms.
         (nanoSellsCustom
           ? " Custom workflows are sold here too: run_noodle runs a graph you compose (design it with noodle_guide, price it free with " +
             "price_noodle). Its quote is the most the run can cost plus 20%; you pay the model cost it actually uses plus 20% and the rest " +
             "comes back after the run. If such a run fails after some steps ran, you pay only those steps' model cost, with no fee, and " +
-            "receive what they produced; if nothing ran, the whole payment is refunded."
+            "receive what they produced; if no step cost anything, the whole payment is refunded."
           : "");
       instructions = nanoInstructions;
       if (nanoSellsCustom) console.error("nanoodle-mcp: custom workflows (run_noodle) are sold for Nano too, on exact-1 terms (NANOODLE_CUSTOM_RAILS=nano)");
@@ -1281,7 +1283,7 @@ async function startNearMode({
   registry, merchant, network, rpcFlag, keyFile, envText, envFile, usdText, usdFlag, spreadText, spreadFlag, xnoUsdText,
   quoteTtlMin, paidRunMin = null, refreshS, modelPayment, nanoOps, fundingSources, maxDepositUsd, outDir, publicBase, dual, probeInvoiceRate, marketRates,
   rateMaxAgeMin = 30, quotesPerClient = 20,
-  requireExistingState = false, maintenance = null, saleTerms = "deposit-1", nanoSellsCustom = false,
+  requireExistingState = false, maintenance = null, saleTerms = "exact-1", nanoSellsCustom = false,
   assertWriter = () => {},
 }) {
   // With both rails on one server a NEAR problem must never stop the Nano rail:
@@ -1467,7 +1469,8 @@ async function startNearMode({
       // NANOODLE_SALE_TERMS=exact-1 (src/sale/terms.mjs): the quote's two numbers, and a failure after some steps ran.
       ? "The amount you send is the most you can be charged plus a small tag that always comes back; you pay the model cost the run actually uses plus the 20% service fee, " +
         "and the rest returns to the paying account automatically after the run. If the run fails after some steps ran, you pay only their model cost, with no service fee, " +
-        "and receive what they produced; if nothing ran, everything comes back. " + `${LOST_FILE_TERMS} `
+        "and receive what they produced (from a hosted or saved workflow only its finished outputs, and the model cost is charged also when there are none); " +
+        "if no step cost anything, everything comes back. " + `${LOST_FILE_TERMS} `
       : "The amount you send is a deposit, the most you can be charged; you will most likely pay the estimated cost plus the 20% service fee, " +
         "and the rest is refunded to the paying account automatically after the run. If the run fails, the whole deposit is refunded. " + `${LOST_FILE_TERMS} `) +
     `Repeating the paying call returns the stored result and never charges again. Quotes expire after ${quoteTtlMin} minutes.` +
@@ -1490,7 +1493,7 @@ async function startNearMode({
   const nearPaymentNote = (usdcEnabled ? `Every paid call accepts NEAR or USDC on NEAR ${network}. ` : `Every call is paid in native NEAR on ${network}. `) +
     "Get a quote, pay directly from an authorized agent wallet or approve the wallet payment link, and continue the same call automatically. " +
     "You pay actual model cost plus a 20% service fee; unused funds return to the paying wallet in the same asset. " +
-    (exactTerms ? "A run that fails after some steps ran is charged only their model cost, with no service fee, and returns what they produced. "
+    (exactTerms ? "A run that fails after some steps ran is charged only their model cost, with no service fee, and returns what they produced (a hosted or saved workflow only its finished outputs, if any). "
       : "Failed runs refund the whole deposit. ") +
     "price_noodle and noodle_guide are free; run_noodle runs workflows you compose yourself." +
     (usdcEnabled ? ` Choose _pay_with: "usdc" for Circle-issued USDC on NEAR, including USDC change and refunds; otherwise the quote is in native NEAR.` : "") + ratesLine;

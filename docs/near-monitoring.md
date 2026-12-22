@@ -288,13 +288,12 @@ Coverage:
   on NEAR and USDC and for a custom graph sold for Nano (`NANOODLE_CUSTOM_RAILS=nano`).
 - Exact-1 sales, as advisories (counts only, no payer, step or text), listed
   only once the NEAR ledger has sold on exact-1 terms (its `meta.saleTermsSeen`,
-  or any `exact-1` record), so a server that never set `NANOODLE_SALE_TERMS`
-  reports the same checks as before:
+  or any `exact-1` record), which with the default terms is its first new quote:
   `near-exact-estimate-exceeded` when a run in the last 30 minutes metered more
   than its quote's estimate or was stopped at the quote's limit (an estimator
   bug: the estimate is meant to be the most the models can cost), including a
-  hosted workflow or saved tool refunded in full because it returned none of its
-  outputs (its record's `absorbed`: the operator paid that run's whole model
+  hosted workflow or saved tool refunded in full because none of its outputs
+  could be saved (its record's `absorbed`: the operator paid that run's whole model
   cost), and
   `near-failed-partial-payer-ratio` when a payer had at least three runs in the
   last day settled `failed_partial` that were at least half of their paid runs,

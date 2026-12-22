@@ -298,7 +298,7 @@ test("a custom graph: quote at E + 20% in XNO plus a tag, paid by amount, run, c
       assert.equal(sc.terms, TERMS.EXACT);
       assert.equal(sc.price.maxUsd, usdOfNano(capNanoOf(est.estimateNano)));
       assert.equal(sc.price.estimatedCost.usd, usdOfNano(est.estimateNano));
-      assert.equal(sc.price.onFailure, "model cost of finished steps, no fee");
+      assert.equal(sc.price.onFailure, "model cost of the steps that ran, no fee");
       const capRaw = BigInt(sc.payment.maxChargeRaw), amount = BigInt(sc.x402.amountRaw);
       assert.equal(capRaw, (capNanoOf(est.estimateNano) * PAIR.atomic + PAIR.usdNano - 1n) / PAIR.usdNano, "the cap at the locked rate, rounded up");
       assert.ok(amount > capRaw && amount % 10n ** 22n === 0n, "the amount is on the grain grid above the cap: the tag always comes back");
@@ -419,7 +419,7 @@ test("a failure after a billable step: failed_partial, charged that step's model
   }
 });
 
-test("a failed_partial step that reported no price is charged at the most it can cost, and its reply says why", async () => {
+test("a failed_partial step that reported no price is charged at our own estimate, never called the provider's price, and its reply says why", async () => {
   const w = await world();
   try {
     const graph = failAfter();
@@ -433,7 +433,7 @@ test("a failed_partial step that reported no price is charged at the most it can
     const nodes = res.structuredContent.receipt.nodes;
     assert.equal(nodes.length, 2);
     assert.deepEqual([nodes[0].nodeId, nodes[0].name, nodes[0].basis], ["a", "Essay", "bound"]);
-    assert.ok(body.includes(`The model cost of the steps that ran: "Essay" reported no price, so it is charged at the most it can cost, $${nodes[0].usd}. "Critic" was refused by the provider, so it costs you nothing.`),
+    assert.ok(body.includes(`The model cost of the steps that ran: the provider reported no price for "Essay", so it is charged at our own estimate, the most it can cost, $${nodes[0].usd}. "Critic" was refused by the provider, so it costs you nothing.`),
       body.slice(0, 2000));
     assert.doesNotMatch(body, /our estimate's error/, "a bound step is within the estimate");
   } finally { await w.gate.stop(); await rm(w.out, { recursive: true, force: true }); }
@@ -1056,7 +1056,9 @@ test("flag off changes nothing: the tool list, the refusals and a saved tool's q
       return JSON.stringify(r).replaceAll(x.paymentId, "pay_ID").replaceAll(x.amountRaw, "RAW").replaceAll(x.amountXno, "XNO"); };
     assert.equal(a.structuredContent.x402.amountUsd, b.structuredContent.x402.amountUsd);
     assert.ok(plain(b) === plain(a), "a saved tool's quote is the same with the flag on");
-    assert.match(text(a), /If the run fails after payment, the payment is refunded automatically\.$/);
+    assert.match(text(a), /If the run fails after some steps ran, you pay only the model cost the provider billed for those steps, with no service fee/);
+    assert.doesNotMatch(text(a), /refunded automatically/);
+    assert.match(text(await off.callTool({ name: "sfw_check", arguments: { image: "https://media.example/x.png" } })), /If the run fails after payment, the payment is refunded automatically\.$/);
     assert.equal((await saved(on, b.structuredContent.x402.paymentId)).sale, undefined, "a saved tool's quote has no sale record");
     // Flag on: run_noodle, price_noodle and noodle_guide are offered.
     const onNames = on.wrapped.listTools().map((t) => t.name).sort();

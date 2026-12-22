@@ -116,13 +116,15 @@ test("an HTTP 400 costs nothing; a video job the provider failed costs nothing e
   assert.equal(mv.meteredNano, 0n);
 });
 
-test("a refused or failed request costs the caller nothing, also when the answer names a price or a job, or is a redirect", async () => {
+test("a refused or failed request is charged only when its answer states a price the provider billed; a job id, a 402's price, a refunded cost or a redirect is no bill", async () => {
   const graph = { v: 1, nodes: [image("i", "x"), { id: "v", type: "tvideo", fields: { model: "kling-v26-std", prompt: "x", duration: "5" } }], links: [] };
   const answers = {
     "400 with an id": () => json(400, { error: "bad", id: "req_1" }),
     "400 with a job": () => json(400, { error: "bad", runId: "r1" }),
     "402 with a cost": () => json(402, { error: "Insufficient balance", cost: 0.25 }),
-    "500 with a price header": () => new Response("down", { status: 500, headers: { "x-cost": "0.25" } }),
+    "500 with no price": () => json(500, { error: "down" }),
+    "500 with a zero cost": () => json(500, { error: "down", cost: 0 }),
+    "500 with a refunded cost": () => json(500, { error: "down", cost: 0.25, refunded: true }),
     "301": () => new Response(null, { status: 301, headers: { location: "/moved" } }),
     "307 to another host": () => new Response(null, { status: 307, headers: { location: "https://other.example/x" } }),
   };
@@ -134,6 +136,19 @@ test("a refused or failed request costs the caller nothing, also when the answer
       const m = byId(meterRun({ runResult: e.runResult, quoted: [{ nodeId: "i", usdNano: LINE }, { nodeId: "v", usdNano: 250_000_000n }], requestsSent: ctx.requestsSent.count, graph }));
       assert.deepEqual(m.i, [BASIS.reported, 9_000_000n], name);
       assert.equal(m.v[1], 0n, `${name}: ${m.v[0]}`);
+    }
+    // A price stated in an error answer, in a cost header or the body, is what the provider billed: charged as reported.
+    const billed = {
+      "500 with a price header": () => new Response("down", { status: 500, headers: { "x-cost": "0.25" } }),
+      "500 with a cost in the body": () => json(500, { error: "down", cost: 0.25 }),
+      "400 with a cost in the body and a job": () => json(400, { error: "bad", cost: 0.25, runId: "r1" }),
+    };
+    for (const [name, answer] of Object.entries(billed)) {
+      refuseVideo = answer;
+      const e = await failedRun(graph, { ctx: { requestsSent: { count: 0 }, pricedRequests: [{ nodeId: "i", endpoint: "image", model: KLEIN }, { nodeId: "v", endpoint: "video", model: "kling-v26-std" }] } });
+      const m = meterRun({ runResult: e.runResult, quoted: [{ nodeId: "i", usdNano: LINE }, { nodeId: "v", usdNano: 300_000_000n }], graph });
+      assert.deepEqual(byId(m).v, [BASIS.reported, 250_000_000n], name);
+      assert.equal(m.nodes.find((n) => n.nodeId === "v").code, "http", `${name}: the record keeps that the step failed`);
     }
   } finally { refuseVideo = null; }
 });
@@ -249,10 +264,10 @@ test("run-funding debited(): the invoices drawn inside a funded run, and nothing
     assert.deepEqual([...funding.debited()], []);
     funding.authorize(funding.capture(), { paymentId: "inv-1", amountRaw: "1000", amountUsd: "0.001" }, 10n ** 33n);
     const copy = funding.debited();
-    copy.add("forged");
+    copy.set("forged", 1n);
     return funding.debited();
   });
-  assert.deepEqual([...seen], ["inv-1"], "a copy: the caller cannot add evidence");
+  assert.deepEqual([...seen], [["inv-1", 1_000_000n]], "a copy: the caller cannot add evidence; each invoice keeps its amount in nano-USD");
 });
 
 const image = (id, prompt) => ({ id, type: "image", fields: { model: KLEIN, prompt, size: "1024x1024" } });
@@ -499,4 +514,19 @@ test("wallet mode: a step whose invoice the run's budget debited but whose walle
   assert.deepEqual(byId(meterRun({ runResult, quoted, graph, debited: new Set(["inv-a", "inv-c", "inv-p"]) })).b, [BASIS.provider_refused, 0n]);
   // Without wallet evidence (debited unknown), a callback that ran at all may have sent the money: its line, as before.
   assert.deepEqual(byId(meterRun({ runResult, quoted, graph })).b, [BASIS.bound, LINE]);
+});
+
+test("wallet mode: a step billed with no reported price is charged what its own invoice took, not its line, and the record says so", () => {
+  const rec = (status) => ({ nodes: { a: { status, started: true, costUsd: null } }, errors: status === "error" ? [{ nodeId: "a", code: "http", status: 500 }] : [],
+    payments: [{ paymentId: "inv-1", nodeId: "a", status: "paid" }] });
+  for (const status of ["done", "error"]) {
+    const m = meterRun({ runResult: rec(status), quoted: [{ nodeId: "a", usdNano: LINE }], debited: new Map([["inv-1", 100_000n]]) });
+    assert.deepEqual(byId(m), { a: [BASIS.bound, 100_000n] }, status);
+    assert.equal(m.nodes[0].invoice, true);
+    assert.equal(compactNodes(m.nodes)[0][5], "invoice");
+    // An amount that is not known: the line, as before.
+    const old = meterRun({ runResult: rec(status), quoted: [{ nodeId: "a", usdNano: LINE }], debited: new Set(["inv-1"]) });
+    assert.deepEqual(byId(old), { a: [BASIS.bound, LINE] });
+    assert.equal(old.nodes[0].invoice, undefined);
+  }
 });

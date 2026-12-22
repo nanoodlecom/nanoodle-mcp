@@ -32,7 +32,7 @@ import { createWorkflowProgress } from "./workflow-progress.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
-import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, withPricedPromptCaps } from "./custom-workflow.mjs";
+import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, guardBilledErrors, withPricedPromptCaps } from "./custom-workflow.mjs";
 import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES } from "./custom-workflow.mjs";
 import { estUsd, exactUsd } from "./custom-workflow.mjs";
 import { gunzipSync } from "node:zlib";
@@ -1141,22 +1141,38 @@ export function gateNotices(wf, result) {
  * result; before, the step failed). A warning's `url` can be a signed link and is never shown; the
  * reason in brackets behind a lost file names the provider's address and job, so it is cut too.
  */
-export function leftOutNotices(wf, result) {
+export function leftOutNotices(wf, result, { failed = true } = {}) {
   const warnings = result && Array.isArray(result.warnings) ? result.warnings : [];
   const byId = new Map((((wf && wf.graph) || {}).nodes || []).map((n) => [n.id, n]));
-  return warnings.map((w) => {
-    const node = byId.get(w.nodeId);
-    const what = w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message);
-    return `note: "${node ? displayName(node) : w.nodeId}": ${what}`;
-  });
+  const label = (id) => { const node = byId.get(id); return `"${node ? displayName(node) : id}"`; };
+  return [
+    ...warnings.map((w) => `note: ${label(w.nodeId)}: ${w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message)}`),
+    // A step set to skip when it fails: that it gave nothing, and what the provider billed for it
+    // (`failed: false` for a run that failed itself: its settlement accounts for every step).
+    ...(failed ? failedSteps(result) : []).map(({ nodeId, code, costUsd }) => `note: ${label(nodeId)}: ` +
+      (code === "download" ? "its file could not be collected, so the run went on without it" : "this step failed, so the run went on without it") +
+      (costUsd > 0 ? `; the provider billed $${exactUsd(costUsd)} for it, which is part of the model cost` : "")),
+  ];
+}
+
+/** The steps a finished run went on without because they failed (engine `skippedOnError`): [{ nodeId, code, costUsd }]. */
+function failedSteps(result) {
+  const errors = Array.isArray(result?.errors) ? result.errors : [];
+  return errors.filter((e) => e && result.nodes?.[e.nodeId]?.skippedOnError === true)
+    // The provider refunds a job it fails (src/sale/meter.mjs provider_refunded).
+    .map((e) => ({ nodeId: e.nodeId, code: e.code, costUsd: e.code === "job-failed" ? 0 : knownUsd(result.nodes[e.nodeId].costUsd) ?? 0 }));
 }
 
 /**
- * True when a run that finished lost a file it had paid for: the engine's "download" warning. Such a
- * run is charged its model cost with no service fee (src/sale/terms.mjs FEE_WAIVED). Any other
- * warning (an input the model does not take) changes nothing.
+ * True when a run that finished lost a file it had paid for: the engine's "download" warning, or its
+ * "download" error on a step set to skip when it fails, which lost its only file. Such a run is
+ * charged its model cost with no service fee (src/sale/terms.mjs FEE_WAIVED). Any other warning (an
+ * input the model does not take) changes nothing.
  */
-export const lostPaidFile = (result) => Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download");
+export const lostPaidFile = (result) => (Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download"))
+  || failedSteps(result).some((s) => s.code === "download");
+/** True when a run that finished went on without a step the provider had billed, and which then failed (FEE_WAIVED_STEP). */
+export const lostPaidStep = (result) => failedSteps(result).some((s) => s.costUsd > 0);
 
 /** Small enough to ride inline as an MCP image block alongside its download URL. */
 const INLINE_IMAGE_MAX = 1_500_000;
@@ -1316,6 +1332,7 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   const output = { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
   // Every paid rail charges no service fee for such a run. Not enumerable: it never reaches a reply.
   if (lostPaidFile(result)) Object.defineProperty(output, "fileLost", { value: true });
+  if (lostPaidStep(result)) Object.defineProperty(output, "stepLost", { value: true });
   return output;
 }
 
@@ -2043,6 +2060,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
   // callerMediaOptions is for tests, which inject its DNS lookup and request).
   const scopedFetch = hostedRunFetch(remote ? callerMediaFetch(globalThis.fetch, callerMediaOptions) : undefined);
   const runtimeFetch = backupKey ? nanoGptBackupFetch({ baseUrl, key: backupKey, authorize: authorizeBackup, fetch: scopedFetch }) : scopedFetch;
+  // A saved tool's run may be paid for: a failed step costs what the provider says it billed.
+  const savedFetch = guardBilledErrors(runtimeFetch);
   // Wallet mode (payment callback, no key) changes only where money comes from.
   const spendSource = apiKey || !payment ? "your API key's balance" : "your x402 Nano wallet";
   // Observed costs inform quotes and descriptions. A missing sidecar must not block startup.
@@ -2078,7 +2097,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       let wf, x402 = null, text;
       try {
         text = await readFile(path, "utf8");
-        wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: runtimeFetch });
+        wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: savedFetch });
         // The library normalizes graphs and drops unknown keys — the hand-added
         // "x402" block (per-graph price / author payout address) rides the raw file.
         const parsed = JSON.parse(text);
@@ -2380,7 +2399,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (!Object.isExtensible(error) || Object.hasOwn(error, "salvage") || Object.hasOwn(error, "runResult")) return;
           Object.defineProperties(error, {
             runResult: { value: runResult, enumerable: false, writable: true, configurable: true },
-            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || []), ...leftOutNotices(ran.sinks, runResult)]), enumerable: false, writable: true, configurable: true },
+            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || []), ...leftOutNotices(ran.sinks, runResult, { failed: false })]), enumerable: false, writable: true, configurable: true },
           });
         } catch { /* an error object that refuses new properties is thrown as it is */ }
       };
@@ -2478,7 +2497,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             || parseUsdNano(forecast.usd, { roundUp: true }) > parseUsdNano(ctx.fundedMaxUsd)) {
             throw new FundingError("QUOTE_BUDGET_EXCEEDED", "The current model estimate exceeds this quote's budget. No model work started.");
           }
-          runWf = new Workflow(graph, { apiKey: apiKey ?? null, payment, baseUrl, quiet: true, catalog, fetch: runtimeFetch });
+          runWf = new Workflow(graph, { apiKey: apiKey ?? null, payment, baseUrl, quiet: true, catalog, fetch: savedFetch });
         }
         if (tool.humanize) {
           const args = params.arguments || {};

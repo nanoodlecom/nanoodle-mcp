@@ -17,8 +17,8 @@
 //                   XNO/USD and the swap rate derived from the two ("1 NEAR = N
 //                   XNO"), and the swap margin when non-zero; locked by a quote
 //
-// Under exact-1 terms (src/sale/terms.mjs; sold only when the operator sets
-// NANOODLE_SALE_TERMS=exact-1) a quote says these instead of "deposit" and
+// Under exact-1 terms (src/sale/terms.mjs; the default, unless the operator sets
+// NANOODLE_SALE_TERMS=deposit-1) a quote says these instead of "deposit" and
 // "estimated cost":
 //   most these models can cost   the sum of the priced lines (E), each line the
 //                   most its step can cost; one number, computed in one place
@@ -26,12 +26,13 @@
 //   tag             the last digits of the amount to send; they only identify
 //                   the payment and always come back
 //   charged         the model cost the run used (metered per step; a step the
-//                   provider reported no price for, at the most it can cost, and
-//                   the receipt names it) plus 20%, never more than the most you
+//                   provider reported no price for, at our own estimate, the most it
+//                   can cost, or at its paid invoice, and the receipt names it) plus 20%, never more than the most you
 //                   can be charged
 //   paid file lost  a run that finished, but at least one file it paid for could
-//                   not be collected (the engine's "download" warning): charged
-//                   the model cost with no service fee, on every set of terms
+//                   not be collected (the engine's "download" warning), or a step
+//                   it was billed for failed and was skipped: charged the model
+//                   cost with no service fee, on every set of terms
 //   failed after some steps ran   (outcome failed_partial) charged the model
 //                   cost of the steps that ran, with no service fee, never more
 //                   than the most you can be charged; the caller receives what
@@ -41,10 +42,7 @@
 //   finished outputs   what a workflow whose recipe is not the caller's (a
 //                   creator-hosted workflow, an operator's saved tool) returns
 //                   when it fails: its finished final outputs only, never its
-//                   other steps'. It is charged as above only when it returns
-//                   at least one that a finished model step's work went into
-//                   (a fixed text or the caller's own input passed through
-//                   does not count); with none it is refunded in full
+//                   other steps'. It is charged as above also when none finished
 
 import {
   Workflow, NODE_TYPES, INPUT_SPECS, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, shareFragmentOf, planBranches,
@@ -57,9 +55,26 @@ import { T3, bindT3, t3Basis, t3Fields, t3Matches, t3Price, t3Problem } from "./
 
 export const SERVICE_FEE_RATE = 0.2;
 /** Before payment: what a run that finishes without one of its paid files costs. The same on every rail. */
-export const LOST_FILE_TERMS = "If the run finishes but a file it paid for cannot be collected, you pay only the model cost, with no service fee, and you receive the rest of the result.";
+export const LOST_FILE_TERMS = "If the run finishes but a file it paid for cannot be collected, or a step it paid for fails, you pay only the model cost, with no service fee, and you receive the rest of the result.";
 /** On the receipt of such a run (src/sale/terms.mjs FEE_WAIVED): why no service fee was charged. */
 export const FEE_WAIVED_WORDS = "At least one file this run paid for could not be collected, so you pay only the model cost, with no service fee.";
+/**
+ * Why a success was charged no service fee, as its settlement keeps it (`feeWaived`) and its receipt
+ * states it: the run finished, but at least one file it paid for could not be collected (FEE_WAIVED),
+ * or a step it paid for failed and the run went on without it (FEE_WAIVED_STEP). Decided once, when
+ * the run is settled: a restart, a retry and a replay read the stored amounts and this reason. A
+ * settlement without the field was charged on its terms as usual.
+ */
+export const FEE_WAIVED = "paid_file_lost";
+export const FEE_WAIVED_STEP = "paid_step_failed";
+/** The reason a finished run's result gives (tools.mjs emitResult `fileLost`, `stepLost`), or null. */
+export const waivedReason = (run) => (run?.fileLost === true ? FEE_WAIVED : run?.stepLost === true ? FEE_WAIVED_STEP : null);
+/** The receipt's sentence for a stored reason. */
+export const feeWaivedWords = (reason) => (reason === FEE_WAIVED_STEP
+  ? "A step this run paid for failed and gave no result, so you pay only the model cost, with no service fee." : FEE_WAIVED_WORDS);
+/** The same in the middle of the charge line. */
+export const noFeeBecause = (reason) => (reason === FEE_WAIVED_STEP
+  ? "no service fee because a paid step failed" : "no service fee because a paid file could not be collected");
 export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 40, maxGraphBytes: 200_000, maxInputKeys: 32, maxInputChars: 20_000, maxTotalInputChars: 50_000, maxDepositUsd: 2,
   // Ten per node at the node cap; the workflows this repo ships and the gallery use at most 24.
@@ -2178,19 +2193,34 @@ function requestSize(measure, body) {
 
 const PRICE_HEADERS = ["x-cost", "x-nano-cost", "x-nanogpt-pricing"];
 /**
- * An error answer to a billed request, without a price or a job id. From 0.17 on nanoodle reads both
- * from it, and the meter would charge the caller for a step the provider refused or failed. Under
- * this server's terms such a step costs the caller nothing (src/sale/meter.mjs provider_refused).
+ * An error answer to a billed request, without its job id. nanoodle (from 0.17 on) reads a job id and a
+ * price from it. The price stays: the provider says it billed the failed request, so the caller is
+ * charged it (src/sale/meter.mjs reported). A job id alone is no evidence of a bill, and such a step
+ * costs the caller nothing (provider_refused), so it is taken out. So is the price of a 402 answer,
+ * which says what the request would cost, and one the provider says it refunded.
  */
-async function withoutPrice(response) {
+async function billedError(response) {
   const text = await response.text();
   let body = null;
   try { body = JSON.parse(text); } catch { /* not JSON: its headers may still name a price */ }
-  const named = isPlainObject(body) ? ["cost", "x_nanogpt_pricing", "metadata", "id", "runId"].filter((k) => Object.hasOwn(body, k)) : [];
+  const refunded = isPlainObject(body) && [body, body.error, body.metadata, body.x_nanogpt_pricing].some((part) => part?.refunded === true);
+  const noBill = response.status === 402 || refunded;
+  const named = isPlainObject(body) ? [...(noBill ? ["cost", "x_nanogpt_pricing", "metadata"] : []), "id", "runId"].filter((k) => Object.hasOwn(body, k)) : [];
   for (const k of named) delete body[k];
   const headers = new Headers(response.headers);
-  for (const k of [...PRICE_HEADERS, "content-encoding", "content-length"]) headers.delete(k);
+  for (const k of [...(noBill ? PRICE_HEADERS : []), "content-encoding", "content-length"]) headers.delete(k);
   return new Response(named.length ? JSON.stringify(body) : text, { status: response.status, statusText: response.statusText, headers });
+}
+
+/** A saved tool's fetch: its billed requests' error answers are read as a priced graph's are (billedError); nothing is limited. */
+export function guardBilledErrors(fetch) {
+  return async (input, init) => {
+    const response = await fetch(input, init);
+    if (!(response?.status >= 400) || String(init?.method || input?.method || "GET").toUpperCase() !== "POST") return response;
+    let path = "";
+    try { path = new URL(String(input?.url ?? input)).pathname; } catch { /* not an absolute URL: not a provider request */ }
+    return BILLED_PATHS.some(([p]) => path.endsWith(p)) || path.includes("/api/x402/complete/") ? billedError(response) : response;
+  };
 }
 
 const overQuote = (message) => Object.assign(new Error(`${message}; it was not sent, so nothing was billed for it`), { code: "REQUEST_EXCEEDS_QUOTE" });
@@ -2206,7 +2236,7 @@ const overQuote = (message) => Object.assign(new Error(`${message}; it was not s
  * redirect that keeps the method (307, 308): the engine asks for `redirect: "manual"` and
  * sends the same body to the new address itself, so its limit and its count are given back.
  *
- * An error answer is passed on without a price or a job id (withoutPrice).
+ * An error answer is passed on with the price it states and without a job id (billedError).
  *
  * `sent` (optional, { count }) counts the billed requests that left: an exact-1 sale's
  * meter (src/sale/meter.mjs) reads it as evidence of which steps reached the provider.
@@ -2259,7 +2289,7 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
       if (held) held.unshift(limit); else open.push(limit);
       if (sent) sent.count--;
     }
-    return response?.status >= 400 ? withoutPrice(response) : response;
+    return response?.status >= 400 ? billedError(response) : response;
   };
 }
 
@@ -2564,13 +2594,33 @@ export function shortNear(near) {
  * their line, the most each can cost, because the provider reported no price
  * for them. A sentence that follows the charge, or "" when there are none.
  */
-function boundStepsWords(cost) {
+export function boundStepsWords(cost) {
   if (cost.billedAs !== "metered" || cost.exact !== false) return "";
   const steps = Array.isArray(cost.bound) ? cost.bound : [];
-  if (!steps.length) return " The provider did not report every price, so the run is charged at the most its models can cost.";
+  if (!steps.length) return " The provider did not report every price, so the run is charged at our estimate, the most its models can cost.";
   const label = (st) => (st.name ? `"${clipName(st.name)}" (step ${clipName(st.nodeId)})` : `step ${clipName(st.nodeId)}`);
-  if (steps.length === 1) return ` The provider reported no price for ${label(steps[0])}, so it is charged at the most it can cost, $${steps[0].usd}.`;
-  return ` The provider reported no price for ${steps.length} steps, so each is charged at the most it can cost: ${steps.map((st) => `${label(st)}, $${st.usd}`).join("; ")}.`;
+  const words = (st) => (st.failed ? ", though the step failed after its request was sent" : "");
+  // Wallet mode, the step's own invoice known (meter `invoice`): what this server paid for it, not our line.
+  const invoiced = steps.filter((st) => st.invoiced), lines = steps.filter((st) => !st.invoiced);
+  const say = (list, basis) => (!list.length ? "" : list.length === 1
+    ? ` The provider reported no price for ${label(list[0])}, so it is charged at ${basis}, $${list[0].usd}${words(list[0])}.`
+    : ` The provider reported no price for ${list.length} steps, so each is charged at ${basis}: ${list.map((st) => `${label(st)}, $${st.usd}${words(st)}`).join("; ")}.`);
+  return say(lines, OUR_ESTIMATE) + say(invoiced, OUR_INVOICE);
+}
+
+/** What a step with no reported price is charged, never said to be the provider's price. */
+export const OUR_ESTIMATE = "our own estimate, the most it can cost";
+export const OUR_INVOICE = "what this server paid the provider for its request in advance";
+
+/**
+ * A finished run's steps that the provider billed and that then failed, so the run went on without
+ * them (cost.failed): part of the model cost though they gave nothing. "" when there are none.
+ */
+export function failedStepsWords(cost) {
+  const steps = Array.isArray(cost?.failed) ? cost.failed : [];
+  if (!steps.length) return "";
+  const label = (st) => (st.name ? `"${clipName(st.name)}" (step ${clipName(st.nodeId)})` : `step ${clipName(st.nodeId)}`);
+  return ` The model cost includes ${steps.map((st) => `$${st.usd} for ${label(st)}`).join(", ")}: the provider billed ${steps.length === 1 ? "it, but the step" : "them, but the steps"} failed and gave no result.`;
 }
 
 /** At most this many outputs are named in a receipt; the rest are counted. */
@@ -2588,6 +2638,7 @@ function sinksReturnedWords(settlement) {
   const labels = (Array.isArray(settlement.partial?.outputs) ? settlement.partial.outputs : [])
     .map((o) => o?.label).filter((l) => typeof l === "string" && l !== "");
   const shown = labels.slice(0, NAMED_OUTPUTS).join(", ") + (labels.length > NAMED_OUTPUTS ? `, and ${labels.length - NAMED_OUTPUTS} more` : "");
+  if (!labels.length && settlement.partial?.count === 0) return " None of this workflow's finished outputs came back; its steps stay private.";
   return ` You received this workflow's finished outputs${shown ? ` (${shown})` : ""}; its other steps stay private.`;
 }
 
@@ -2605,7 +2656,7 @@ export function formatReceipt(receipt) {
       : `Model cost $${cost.usd}`;
     // The cost rounds up to a whole micro-USDC and the fee down (src/near/amount.mjs settleYocto).
     const charge = cost.usd == null ? "No model cost was reported, so nothing was charged."
-      : r.feeWaived ? `${billed}; charged ${ch.amount} USDC with no service fee, the cost rounded up to whole micro-USDC${ch.capped ? `, capped at ${capName}` : ""}. ${FEE_WAIVED_WORDS}${boundStepsWords(cost)}`
+      : r.feeWaived ? `${billed}; charged ${ch.amount} USDC with no service fee, the cost rounded up to whole micro-USDC${ch.capped ? `, capped at ${capName}` : ""}. ${feeWaivedWords(r.feeWaived)}${failedStepsWords(cost)}${boundStepsWords(cost)}`
       : `${billed}; charged ${ch.amount} USDC including the 20% service fee, the cost rounded up and the fee rounded down to whole micro-USDC` +
         `${ch.capped ? `, capped at ${capName} ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.${boundStepsWords(cost)}`;
     // Exact-1, failed after billable steps ran: their model cost was charged, with no fee.
@@ -2650,7 +2701,7 @@ export function formatReceipt(receipt) {
         const belowMinimum = "change below the 0.00001 NEAR minimum refund (not sent)";
         let charge;
         if (r.feeWaived) {
-          charge = ` with no service fee${ch.capped ? `, capped at ${capName}` : ""}${unsent ? `, plus ${unsent} of ${belowMinimum}` : ""}: ${amount}. ${FEE_WAIVED_WORDS}`;
+          charge = ` with no service fee${ch.capped ? `, capped at ${capName}` : ""}${unsent ? `, plus ${unsent} of ${belowMinimum}` : ""}: ${amount}. ${feeWaivedWords(r.feeWaived)}`;
         } else if (ch.capped) {
           charge = `${estimate ? ` + 20% service fee, capped at ${capName}` : ` + 20% service fee is more than ${capName}, so the charge is capped at ${capName}`}: ` +
             `${amount}, of which ${fee} is service fee${unsent ? ` and ${unsent} is ${belowMinimum}` : ""}.`;
@@ -2662,7 +2713,7 @@ export function formatReceipt(receipt) {
         const pct = rate.spreadBps ? `${bpsPct(rate.spreadBps)}% ` : "";
         const margin = ch.marketUsd != null
           ? ` NEAR amounts include the ${pct}swap margin, so the NEAR charged is worth $${ch.marketUsd} at the market rate of 1 NEAR = $${rate.nearUsd}.` : "";
-        body = `${paid} ${what}${charge}${margin}${boundStepsWords(cost)} ${refundLine}`;
+        body = `${paid} ${what}${charge}${margin}${failedStepsWords(cost)}${boundStepsWords(cost)} ${refundLine}`;
       }
       break;
     case "run_failed":

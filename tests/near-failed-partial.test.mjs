@@ -202,7 +202,7 @@ async function world({ wallet = false, usdc = false, saleTerms = TERMS.EXACT, ru
 
 const call = (w, args) => w.callTool({ name: "run_noodle", arguments: args });
 /** How many times an answer explains a step charged at the most it can cost, before its money legs. */
-const explained = (t) => t.split("\nLeg 1,")[0].split("at the most it can cost").length - 1;
+const explained = (t) => t.split("\nLeg 1,")[0].split(/our own estimate, the most it can cost|what this server paid the provider for its request in advance/).length - 1;
 /** A nano-USD integer string as the receipts print dollars. */
 const usdOf = (nano) => usdOfNano(BigInt(nano));
 const text = (r) => (r.content || []).map((c) => c.text || "").join("\n");
@@ -357,12 +357,12 @@ test("hosted time limit (s6): the finished llm is charged its model cost, the im
   assert.equal(BigInt(rec.settlement.refundYocto), amount - charged);
   assert.match(text(result), /^The run stopped at this server's time limit while "Poster" was running\./);
   assert.ok(text(result).includes(`partial: Prompt writer: ${REPLY}`), text(result));
-  assert.ok(text(result).includes('"Poster" stopped after the provider accepted it, so it is charged at the most it can cost, $0.009'), text(result));
+  assert.ok(text(result).includes('"Poster" stopped after the provider accepted it, with no price reported, so it is charged at our own estimate, the most it can cost, $0.009'), text(result));
   // Said once: the receipt that follows the step sentences does not explain "Poster" again.
   assert.equal(explained(text(result)), 1, text(result));
   assert.doesNotMatch(text(result), /The provider reported no price for "Poster"/);
   // The structured receipt still lists the step charged its line.
-  assert.deepEqual(result.structuredContent.receipt.actualCost.bound, [{ nodeId: "n3", name: "Poster", usd: "0.009" }]);
+  assert.deepEqual(result.structuredContent.receipt.actualCost.bound, [{ nodeId: "n3", name: "Poster", usd: "0.009", failed: true }]);
 });
 
 test("intake failafter: a video whose job the time limit cut off is charged its reported $0.25, no fee", async () => {
@@ -399,7 +399,7 @@ test("wallet mode (critic W1 S8): the $0.40032 invoice the wallet paid is charge
   assert.ok(text(result).includes(`partial: Essay: ${REPLY}`));
 });
 
-test("wallet mode: a provider that took the payment and then failed the request is charged its line (it billed), no output", async () => {
+test("wallet mode: a provider that took the payment and then failed the request is charged the invoice this server paid, not its line, no output", async () => {
   const w = await world({ wallet: true });
   const graph = { v: 1, nodes: [{ id: "t", type: "text", name: "Idea", fields: { text: "" } },
     { id: "l", type: "llm", name: "Writer", fields: { model: FLASH, maxTokens: 2000 } }],
@@ -409,22 +409,22 @@ test("wallet mode: a provider that took the payment and then failed the request 
   const result = await run();
   const rec = w.ledger.getQuote(pay.paymentId);
   assert.equal(result.structuredContent.receipt.outcome, "failed_partial", text(result));
-  // The invoice left the wallet, so the step's line is charged: the provider may keep that payment.
-  assert.deepEqual(rec.settlement.nodes.map((n) => n.slice(0, 3)), [["l", rec.items[0][1], "b"]]);
+  // The invoice left the wallet and the provider may keep it: that amount is charged, and the record says it is the invoice.
+  assert.deepEqual(rec.settlement.nodes.map((n) => [...n.slice(0, 3), n[5]]), [["l", "100000", "b", "invoice"]]);
   const charged = BigInt(rec.settlement.chargedYocto);
-  assert.equal(charged, C(BigInt(rec.items[0][1]), NEAR_PAIR));
+  assert.equal(charged, C(100_000n, NEAR_PAIR));
   assert.equal(BigInt(rec.settlement.refundYocto), amount - charged);
   assert.equal(rec.partial.count, 0);
-  // By hand: the wallet paid $0.0001; the caller pays the step's line, the most the step can cost, no fee.
+  // By hand: the wallet paid $0.0001; the caller pays the same, no fee.
   assert.deepEqual(nano.s.billed.slice(billed0), [{ kind: "invoice", usd: 0.0001 }]);
-  assert.ok(BigInt(rec.items[0][1]) >= 100_000n);
+  assert.ok(BigInt(rec.items[0][1]) > 100_000n, "the line is more than was paid");
   assert.doesNotMatch(text(result), /inv-\d|x402\/status/, "the operator's provider payment ids stay in the operator's log");
   // The payer reads why a step that produced nothing is charged: the provider was paid before it failed.
-  assert.ok(text(result).includes(`"Writer" failed at the provider after the request was paid for or accepted, so it is charged at the most it can cost, $${usdOf(rec.items[0][1])}.`), text(result));
+  assert.ok(text(result).includes(`"Writer" failed at the provider after the request was paid for or accepted, with no price reported, so it is charged at what this server paid the provider for its request in advance, $0.0001.`), text(result));
   assert.equal(explained(text(result)), 1, text(result));
 });
 
-test("a provider that bills a step and then answers HTTP 500: api_key charges the caller nothing for it and says Leg 2 is a lower bound; wallet charges its line", async () => {
+test("a provider that bills a step and then answers HTTP 500: api_key charges the caller nothing for it and says Leg 2 is a lower bound; wallet charges its invoice", async () => {
   const graph = failAfterGraph({ first: FLASH, maxTokens: 2000, second: "BILL_THEN_500 now." });
   for (const wallet of [false, true]) {
     const w = await world({ wallet });
@@ -445,7 +445,7 @@ test("a provider that bills a step and then answers HTTP 500: api_key charges th
       // Its status is kept: a server error after which the provider may have billed the work.
       assert.deepEqual(rec.settlement.nodes, [["a", "410000", "r"], ["b", "0", "h", "http", 500]]);
       assert.equal(kept, C(410_000n, NEAR_PAIR));
-      assert.ok(body.includes('"Critic" failed at the provider (HTTP 500), so it costs you nothing'), body);
+      assert.ok(body.includes('"Critic" failed at the provider (HTTP 500), which stated no charge for it, so it costs you nothing'), body);
       assert.doesNotMatch(body, /"Critic" was refused by the provider/);
       // Leg 2 is what the provider reported, which leaves out the bill for "Critic": a lower bound, saying why.
       assert.deepEqual([receipt.legs[1].usd, receipt.legs[1].lowerBound, receipt.legs[1].lowerBoundWhy], ["0.00041", true, "failed_at_provider"]);
@@ -455,12 +455,12 @@ test("a provider that bills a step and then answers HTTP 500: api_key charges th
       const net = keptNano - spentNano;
       assert.ok(net >= -410_000n && net <= -410_000n + 2n, `operator net ${net} nano-USD`);
     } else {
-      // Wallet (S3 R8): the step's own invoice had left the wallet before the provider failed it: charged its line.
-      assert.deepEqual(rec.settlement.nodes.map((n) => n.slice(0, 3)), [["a", "410000", "r"], ["b", rec.items[1][1], "b"]]);
-      assert.equal(kept, C(410_000n + BigInt(rec.items[1][1]), NEAR_PAIR));
-      assert.ok(body.includes(`"Critic" failed at the provider after the request was paid for or accepted, so it is charged at the most it can cost, $${usdOf(rec.items[1][1])}`), body);
+      // Wallet (S3 R8): the step's own invoice had left the wallet before the provider failed it: charged that amount.
+      assert.deepEqual(rec.settlement.nodes.map((n) => [...n.slice(0, 3), n[5]]), [["a", "410000", "r", undefined], ["b", "410000", "b", "invoice"]]);
+      assert.equal(kept, C(820_000n, NEAR_PAIR));
+      assert.ok(body.includes(`"Critic" failed at the provider after the request was paid for or accepted, with no price reported, so it is charged at what this server paid the provider for its request in advance, $0.00041`), body);
       assert.equal(receipt.legs[1].lowerBoundWhy, undefined, "no unbilled step: the lower bound is the unpriced one, as before");
-      // By hand: the caller pays the line for "Critic", at least the $0.00041 invoice; the operator loses nothing.
+      // By hand: the caller pays the $0.00041 invoice for "Critic"; the operator loses nothing.
       assert.ok(keptNano >= spentNano, `operator net ${keptNano - spentNano} nano-USD`);
     }
     assert.equal(explained(body), wallet ? 1 : 0, "each step explained once");
@@ -809,8 +809,10 @@ test("operational state: deposit-1 and exact-1 records side by side are counted 
 // ---- S4 close: a workflow whose recipe is not the caller's returns only its finished outputs ----
 
 /** What an exact-1 quote of such a workflow says a failed run costs, before payment (src/sale/words.mjs failureWords). */
-const SINKS_FAILURE = "If the run fails after some steps ran and returns at least one of this workflow's finished outputs, you pay only the model cost of the steps that ran, with no service fee, and you receive those outputs; its other steps stay private. If it returns none of them, everything you sent comes back.";
-const SINKS_ON_FAILURE = "model cost of the steps that ran, no fee, only when at least one finished output is returned; otherwise a full refund";
+const SINKS_FAILURE = "If the run fails after some steps ran, you pay only the model cost of the steps that ran, with no service fee, and you receive this workflow's finished outputs, if any; its other steps stay private. You pay that model cost also when no finished output comes back.";
+const SINKS_ON_FAILURE = "model cost of the steps that ran, no fee, also when no finished output is returned";
+/** The first line of such a run that failed at `step` with none of its outputs. */
+const noneBack = (step) => `The run failed at "${step}". No finished output of this workflow came back; its steps stay private, and what each one cost is listed below. You pay only the model cost of the steps that ran, with no service fee, and everything else you sent comes back.`;
 const HOSTED = { paymentTool: "run_workflow" }; // as src/hosted-workflows.mjs calls the gate
 
 /**
@@ -857,7 +859,7 @@ test("creator-hosted workflow (run_workflow): the quote and price_noodle state t
     assert.equal(priced.structuredContent.price.onFailure, SINKS_ON_FAILURE);
     // The caller's own graph keeps its terms.
     const own = await w.callTool({ name: "price_noodle", arguments: { graph: recipeGraph(), inputs: { Topic: "storm" } } });
-    assert.equal(own.structuredContent.price.onFailure, "model cost of finished steps, no fee");
+    assert.equal(own.structuredContent.price.onFailure, "model cost of the steps that ran, no fee");
     assert.ok(!text(own).includes(SINKS_FAILURE));
 
     const pay = q.structuredContent.payment;
@@ -902,7 +904,7 @@ test("creator-hosted workflow (run_workflow): the quote and price_noodle state t
   }
 });
 
-test("creator-hosted workflow: a failed run that returns none of its finished outputs is refunded in full (run_failed), though a private step was billed; the operator absorbs it", async () => {
+test("creator-hosted workflow: a failed run that returns none of its finished outputs is charged the model cost of the steps that ran, no fee, no creator payout, and says so", async () => {
   const w = await world();
   const args = { graph: recipeGraph({ poster: false }), inputs: { Topic: "storm" } };
   const q = await w.callTool({ name: "run_noodle", arguments: args }, HOSTED);
@@ -914,22 +916,24 @@ test("creator-hosted workflow: a failed run that returns none of its finished ou
   const result = await w.callTool({ name: "run_noodle", arguments: paid }, HOSTED);
   const rec = w.ledger.getQuote(pay.paymentId);
   const body = text(result);
-  assert.equal(result.structuredContent.receipt.outcome, "run_failed", body.slice(0, 2000));
-  assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount);
-  assert.deepEqual([rec.status, rec.outcome, rec.settlement ?? null, rec.partial ?? null], ["failed", "run_failed", null, null]);
-  assert.ok(body.startsWith("The run did not complete and returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. You can try again with a new quote."), body.slice(0, 600));
+  const receipt = result.structuredContent.receipt;
+  assert.equal(receipt.outcome, "failed_partial", body.slice(0, 2000));
+  const charged = C(410_000n, NEAR_PAIR);
+  assert.deepEqual([BigInt(receipt.charged.yocto), BigInt(receipt.refund.yocto)], [charged, amount - charged]);
+  assert.deepEqual([rec.status, rec.outcome, rec.settlement.feeYocto, rec.partial.count, rec.partial.outputs], ["failed", "failed_partial", "0", 0, []]);
+  assert.equal(body.split("\n")[0], noneBack("Critic"));
+  assert.ok(body.includes(`The model cost of the steps that ran: "Secret writer" $0.00041. "Critic" was refused by the provider, so it costs you nothing.`), body.slice(0, 2500));
+  assert.ok(body.includes("None of this workflow's finished outputs came back; its steps stay private."), body.slice(-2000));
   assert.ok(!body.includes(REPLY) && !/partial: /.test(body), "the private step's output is not shown");
-  assert.equal(refundTxs(w) - refunds0, 1, "one refund, of everything");
-  // The writer ran and was billed: that model cost is the operator's, and the log says so.
+  assert.equal(refundTxs(w) - refunds0, 1, "one refund, of the rest");
+  // The writer ran and was billed: the caller pays exactly that, and the operator absorbs nothing.
   assert.deepEqual(nano.s.billed.slice(billed0), [{ kind: "chat", usd: 0.00041 }]);
-  // At least: a step the provider billed and then failed is the operator's too, and not in the meter's figure (S4 close repair 2).
-  assert.ok(w.logs.some((l) => l.includes("returned none of this workflow's finished outputs") && l.includes("the operator absorbs about $0.00041")), w.logs.slice(-5).join("\n"));
-  // The absorbed model cost is kept on the record, for the operator's checks (older binaries ignore it).
-  assert.deepEqual(rec.absorbed, { meteredUsd: "0.00041", reportedUsd: "0.00041" });
+  assert.equal(rec.absorbed, undefined);
   // The same after a restart.
   const n = await w.restart();
   const again = await n.callTool({ name: "run_noodle", arguments: paid }, HOSTED);
-  assert.equal(again.structuredContent.receipt.outcome, "run_failed");
+  assert.deepEqual(again.structuredContent.receipt, receipt);
+  assert.equal(text(again).split("\n")[0], body.split("\n")[0]);
   assert.equal(refundTxs(w) - refunds0, 1);
 });
 
@@ -958,7 +962,7 @@ test("operator's saved tool (--graphs): its quote states the finished-outputs te
     assert.equal(result.structuredContent.receipt.settlement.deliver, "sinks");
     // The same graph as the caller's own run_noodle graph keeps every finished step (the s10 test), and its quote says so.
     const own = await call(w, { graph: recipeGraph(), inputs: { Topic: "storm" } });
-    assert.equal(own.structuredContent.price.onFailure, "model cost of finished steps, no fee");
+    assert.equal(own.structuredContent.price.onFailure, "model cost of the steps that ran, no fee");
     assert.ok(text(own).includes("you receive what they produced") && !text(own).includes(SINKS_FAILURE));
   }
 });
@@ -1030,9 +1034,6 @@ test("a failed_partial charge above the quoted bound for the graph's models says
 
 // ---- S4 close, repair 2 ----
 
-/** RUN_FAILED.noOutputs (src/sale/words.mjs): a workflow that returns only its finished outputs returned none. */
-const NO_OUTPUTS = "The run did not complete and returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. You can try again with a new quote.";
-
 /**
  * A creator's recipe whose one other final output is a join no model step needs to feed: Topic →
  * "Secret writer" (private) → "Critic" (a final output the provider refuses); "Topic preview" joins a
@@ -1053,7 +1054,7 @@ function staticSinkGraph({ joinFrom = "t" } = {}) {
   ] };
 }
 
-test("a final output no finished model step feeds is not something the run returned: a hosted workflow or saved tool whose only finished output is a label joined to the caller's input is refunded in full (S4 close repair 2)", async () => {
+test("a hosted workflow or saved tool whose only finished output is a label joined to the caller's input is charged the billed step's cost and returns that output", async () => {
   const dir = await mkdtemp(join(tmpdir(), "near-failed-partial-static-"));
   await writeFile(join(dir, "house-preview.json"), JSON.stringify(staticSinkGraph()));
   for (const kind of ["hosted", "saved"]) {
@@ -1071,16 +1072,14 @@ test("a final output no finished model step feeds is not something the run retur
       const result = await invoke({ _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER });
       const rec = w.ledger.getQuote(pay.paymentId);
       const body = text(result);
-      // The writer ran and was billed; the only output that finished holds none of that work.
+      // The writer ran and was billed: the caller pays that, and gets the one output that finished.
       assert.deepEqual(nano.s.billed.slice(billed0), [{ kind: wallet ? "invoice" : "chat", usd: 0.00041 }], label);
-      assert.equal(result.structuredContent.receipt.outcome, "run_failed", `${label}: ${body.slice(0, 1500)}`);
-      assert.deepEqual([rec.status, rec.outcome, rec.settlement ?? null, rec.partial ?? null], ["failed", "run_failed", null, null], label);
-      assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount, `${label}: everything comes back`);
+      assert.equal(result.structuredContent.receipt.outcome, "failed_partial", `${label}: ${body.slice(0, 1500)}`);
+      assert.deepEqual([rec.outcome, rec.partial.outputs, rec.settlement.feeYocto], ["failed_partial", ["j"], "0"], label);
+      const charged = C(410_000n, NEAR_PAIR);
+      assert.deepEqual([BigInt(rec.settlement.chargedYocto), BigInt(rec.settlement.refundYocto)], [charged, amount - charged], label);
       assert.equal(refundTxs(w) - refunds0, 1, `${label}: one refund`);
-      assert.ok(body.startsWith(NO_OUTPUTS), `${label}: ${body.slice(0, 600)}`);
-      assert.ok(!body.includes("You asked about") && !body.includes(REPLY), `${label}: nothing of the run is shown`);
-      assert.equal(rec.absorbed?.meteredUsd, "0.00041", label);
-      assert.ok(w.logs.some((l) => l.includes("the operator absorbs about $0.00041")), label);
+      assert.ok(body.includes("You asked about:") && !body.includes(REPLY), `${label}: its finished output, never a private step's`);
     }
   }
   // The same output fed by the writer holds work the caller paid for: settled failed_partial and returned, named.
@@ -1099,7 +1098,7 @@ test("a final output no finished model step feeds is not something the run retur
   assert.equal(rec.absorbed, undefined);
 });
 
-test("a hosted workflow that returns no output: the first line says so in wallet mode too, then what happened at the provider, never the deposit-1 words (S4 close repair 2)", async () => {
+test("a hosted workflow that returns no output: the first line says so in wallet mode too, and the step paid for in advance is charged at that amount", async () => {
   for (const kind of ["hosted", "own"]) {
     const w = await world({ wallet: true });
     // Critic, the only final output, is paid for and then fails at the provider (HTTP 500).
@@ -1115,26 +1114,25 @@ test("a hosted workflow that returns no output: the first line says so in wallet
       assert.equal(result.structuredContent.receipt.outcome, "failed_partial", body.slice(0, 1500));
       continue;
     }
-    assert.equal(result.structuredContent.receipt.outcome, "run_failed", body.slice(0, 1500));
-    assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount);
-    // The outcome, then its cause, then the advice to try again (S6 carry-over 4: the cause no longer follows the advice).
-    const outcome = NO_OUTPUTS.slice(0, -" You can try again with a new quote.".length);
-    assert.ok(body.startsWith(`${outcome} A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you. You can try again with a new quote.`), body.slice(0, 800));
-    assert.doesNotMatch(body.split("\n")[0], /deposit/);
+    assert.equal(result.structuredContent.receipt.outcome, "failed_partial", body.slice(0, 1500));
+    // Both steps' invoices ($0.00041 each) were paid: charged, though nothing came back.
+    assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount - C(820_000n, NEAR_PAIR));
+    assert.equal(body.split("\n")[0], noneBack("Critic"));
+    assert.doesNotMatch(body, /operator's and needs nothing from you/, "never called the operator's cost when it is charged");
     assert.doesNotMatch(body, /inv-\d|x402\/status/, "the provider payment ids stay in the operator's log");
     assert.ok(w.logs.some((l) => /provider payment inv-\d+ was paid, then the step did not complete/.test(l)));
     assert.equal(rec.absorbed?.limitHit, undefined);
   }
 });
 
-test("the quote's limit stopping a run before any output: said as the limit (refused before paying, or the costs reached it), refunded in full, the absorbed cost and limit stop counted for the estimator alert (S4 close repair 2)", async () => {
+test("the quote's limit stopping a run before any output: said as the limit (refused before paying, or the costs reached it), charged the steps that ran, never above the limit, and counted for the estimator alert", async () => {
   const cases = [
     // Wallet: the run's budget refuses Critic's $5 invoice; the writer's $0.00041 was paid.
-    { label: "hosted wallet", wallet: true, graph: failAfterGraph({ first: FLASH, maxTokens: 2000, second: "OVER the budget." }), refused: true, metered: "0.00041" },
+    { label: "hosted wallet", wallet: true, graph: failAfterGraph({ first: FLASH, maxTokens: 2000, second: "OVER the budget." }), refused: true, metered: "0.00041", capped: false },
     // API key: Essay's line is $0.075 and the stand-in bills $0.32, so the spend meter stops Critic.
-    { label: "hosted api_key", wallet: false, graph: failAfterGraph({ maxTokens: 1000, second: "Critique it." }), refused: false, metered: "0.32" },
+    { label: "hosted api_key", wallet: false, graph: failAfterGraph({ maxTokens: 1000, second: "Critique it." }), refused: false, metered: "0.32", capped: true },
   ];
-  for (const { label, wallet, graph, refused, metered } of cases) {
+  for (const { label, wallet, graph, refused, metered, capped } of cases) {
     const w = await world({ wallet });
     const args = { graph, inputs: { Topic: "storm" } };
     const q = await w.callTool({ name: "run_noodle", arguments: args }, HOSTED);
@@ -1143,18 +1141,21 @@ test("the quote's limit stopping a run before any output: said as the limit (ref
     const paid = { ...args, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER };
     const result = await w.callTool({ name: "run_noodle", arguments: paid }, HOSTED);
     const body = text(result), rec = w.ledger.getQuote(pay.paymentId);
-    assert.equal(result.structuredContent.receipt.outcome, "run_failed", `${label}: ${body.slice(0, 1500)}`);
-    assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount, label);
+    assert.equal(result.structuredContent.receipt.outcome, "failed_partial", `${label}: ${body.slice(0, 1500)}`);
+    const charged = BigInt(rec.settlement.chargedYocto);
+    assert.equal(charged, capped ? BigInt(rec.capYocto) : C(410_000n, NEAR_PAIR), label);
+    assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount - charged, label);
     const why = refused
       ? `We stopped this run before "Critic": paying for that step would have taken this run's model costs past this quote's limit of $${rec.depositUsd}, so it was not run.`
       : `We stopped this run before "Critic" because its model costs reached this quote's limit of $${rec.depositUsd}.`;
-    assert.ok(body.startsWith(`${why} Our estimate was too low; that is on us. It returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. You can try again with a new quote.`), `${label}: ${body.slice(0, 800)}`);
+    const paid1 = capped ? `You pay $${result.structuredContent.receipt.charged.usd}, the most this quote allows (the steps that ran cost $0.32 in models)` : "You pay only the model cost of the steps that finished, $0.00041";
+    assert.equal(body.split("\n")[0], `${why} Our estimate was too low; that is on us. ${paid1}, with no service fee, and you receive no finished output, because none was made; this workflow's steps stay private. A new quote prices the rest.`, label);
     assert.doesNotMatch(body.split("\n")[0], /payment to the provider did not complete|deposit/, label);
     // Critic was never sent: its Details say where the limit stopped the run, not that it failed there (S6 carry-over 5).
     assert.ok(body.includes(`Details: stopped before "Critic" at this quote's limit. This workflow's steps stay private, so the error's own text is not shown.`), `${label}: ${body.slice(0, 1500)}`);
     assert.doesNotMatch(body, /run failed at "Critic"/, label);
-    // Kept for the operator: what it absorbed and where the limit stopped the run.
-    assert.deepEqual([rec.absorbed?.meteredUsd, rec.absorbed?.limitHit], [metered, { nodeId: "b" }], label);
+    // Kept for the operator: the model cost and where the limit stopped the run.
+    assert.deepEqual([rec.settlement.meteredUsd, rec.settlement.capped, rec.absorbed], [metered, capped, undefined], label);
     const state = JSON.parse(await readFile(w.file, "utf8"));
     assert.equal(recentExactSaleSignals({ near: state }).limitStops, 1, `${label}: the estimator alert counts it`);
     // A replay after a restart: the same first line; nothing is sent again.
@@ -1198,7 +1199,7 @@ test("the estimator alert counts a no-output refund's limit stop and overrun fro
 test("a hosted workflow's or saved tool's failure Details name the step and the provider's status only, never the error's text, which can quote a hidden prompt (S4 close repair 2)", async () => {
   // Critic's provider refuses it with an error that quotes the request: the writer's hidden prompt and output.
   const echo = (poster) => recipeGraph({ critic: "FAIL ECHO on purpose.", poster });
-  for (const [poster, outcome] of [[true, "failed_partial"], [false, "run_failed"]]) {
+  for (const [poster, outcome] of [[true, "failed_partial"], [false, "failed_partial"]]) {
     const w = await world();
     const args = { graph: echo(poster), inputs: { Topic: "storm" } };
     const q = await w.callTool({ name: "run_noodle", arguments: args }, HOSTED);
@@ -1250,8 +1251,10 @@ test("a hosted workflow this server's time limit stopped with none of its output
       result = await w.callTool({ name: "run_noodle", arguments: { ...args, _payment_id: pay.paymentId, _payment_tx: tx, _payment_sender: PAYER } }, HOSTED);
     } finally { nano.s.hangImages = false; }
     const body = text(result);
-    assert.equal(result.structuredContent.receipt.outcome, "run_failed", `${label}: ${body.slice(0, 1500)}`);
-    assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount, `${label}: everything comes back`);
+    assert.equal(result.structuredContent.receipt.outcome, "failed_partial", `${label}: ${body.slice(0, 1500)}`);
+    // The writer's $0.00041, and with an API key the image that had been sent; the wallet had not paid for the image yet.
+    assert.equal(BigInt(result.structuredContent.receipt.refund.yocto), amount - C(wallet ? 410_000n : 9_410_000n, NEAR_PAIR), label);
+    assert.ok(body.includes(wallet ? `"Slow" was never paid for, so it costs you nothing.` : `"Slow" stopped after the provider accepted it, with no price reported, so it is charged at our own estimate, the most it can cost, $0.009`), `${label}: ${body.slice(0, 1500)}`);
     assert.ok(body.includes(`Details: stopped at this server's time limit while "Slow" was running. This workflow's steps stay private, so the error's own text is not shown.`), `${label}: ${body.slice(0, 1500)}`);
     assert.doesNotMatch(body, /run failed at "Slow"/, label);
   }
@@ -1260,9 +1263,6 @@ test("a hosted workflow this server's time limit stopped with none of its output
 test("the retry advice closes a no-output refund's first line: the outcome, then what happened at the provider, then try again (S6 carry-over 4)", async () => {
   const { withCause, RUN_FAILED } = await import("../src/sale/words.mjs");
   const why = "A model step failed at the provider after the operator paid for it, so the run stopped. That cost is the operator's and needs nothing from you.";
-  assert.equal(withCause(RUN_FAILED.noOutputs, why),
-    "The run did not complete and returned none of this workflow's finished outputs, so nothing is charged and everything you sent is being returned; its other steps stay private. " +
-    `${why} You can try again with a new quote.`);
   assert.equal(withCause(RUN_FAILED.nothingBilled, why),
     "The run did not complete, and no step that ran costs you anything, so nothing is charged and everything you sent is being returned. " +
     `${why} You can try again with a new quote.`);

@@ -48,6 +48,8 @@ import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret, readLegac
 import { parseNanusdAddress } from "./address.mjs";
 import { providerPaymentFailure } from "../tools.mjs";
 import { LOST_FILE_TERMS } from "../custom-workflow.mjs";
+import { failedToolCharge, failTermsFor } from "../sale/tool-failure.mjs";
+import { TOOL_FAILURE_INSTRUCTIONS } from "../sale/failure-terms.mjs";
 import { openJsonStore } from "../sale/json-store.mjs";
 import { ROUTE_TABLES } from "../pay/route-core.mjs";
 import { createNanusdSale } from "./sale.mjs";
@@ -59,8 +61,9 @@ export const NANUSD_INSTRUCTIONS =
   "(NanChat can pay the link), then call the same tool again with identical arguments plus \"_payment_id\". " +
   "A run_noodle quote asks for the most the run can cost (the most its models can cost + 20%) plus a small tag that always comes back: " +
   "you are charged the model cost the run actually uses + 20%, and the rest is sent back to the paying account right after the run. " +
-  "If the run fails after some steps ran, you pay only those steps' model cost with no fee and receive what they produced; if nothing ran, everything comes back. " +
-  "Saved tools hold a deposit instead: you pay the actual model cost + 20%, the rest comes back as change, and a failed run refunds the whole deposit. " +
+  "If the run fails after some steps ran, you pay only those steps' model cost with no fee and receive what they produced; if no step cost anything, everything comes back. " +
+  "Saved tools hold a deposit instead: you pay the actual model cost + 20%, the rest comes back as change. " +
+  `${TOOL_FAILURE_INSTRUCTIONS} ` +
   `${LOST_FILE_TERMS} ` +
   "Quotes expire after 30 minutes. NanoUSD is not Nano (XNO): its accounts start with usd_ and it is issued by Nanswap against USDC reserves.";
 
@@ -280,25 +283,46 @@ export async function createNanusdDoor({ registry, config, stateDir = null, tran
   // A saved tool runs as it always has; a model step the operator's Nano wallet paid per request
   // is worded for the payer, not the wallet's owner (audit critic-3), as on the NEAR rail. Paid from
   // that wallet, its invoices stay within the call's deposit, as on the Nano rail: one past it is
-  // refused before it is paid, and the call fails and is refunded in full.
+  // refused before it is paid, and the call fails and is charged as any failed run (failedCharge).
+  const invoices = new Map(); // a failed run's wallet invoices, by payment id, until it is charged
   const execute = async (name, args, ctx, { record = null } = {}) => {
     try {
       if (!funding) return await registry.callTool({ name, arguments: args }, ctx);
       const budget = record && await sale.walletBudget(record.id, record.depositUsd);
       if (!budget) throw new Error("this server cannot read the XNO/USD rate it budgets model calls with right now, so nothing was run");
-      return await funding.run(budget, () => registry.callTool({ name, arguments: args }, { ...ctx, fundedMaxUsd: budget.maxUsd }));
+      return await funding.run(budget, async () => {
+        try { return await registry.callTool({ name, arguments: args }, { ...ctx, fundedMaxUsd: budget.maxUsd }); }
+        catch (e) {
+          // What the wallet paid the provider, read inside the run's funding scope.
+          if (record.failTerms) invoices.set(record.id, { debited: funding.debited?.() ?? null, overBudget: funding.overBudget?.() ?? null });
+          throw e;
+        }
+      });
     } catch (e) {
       const provider = providerPaymentFailure(e);
       if (!provider) throw e;
       log(`nanusd: ${provider.operatorNote}`);
-      throw new Error(provider.details);
+      const said = new Error(provider.details);
+      // The run's record goes with it: what a failed run is charged is read from it.
+      for (const k of ["runResult", "salvage"]) if (e[k]) Object.defineProperty(said, k, { value: e[k], writable: true, enumerable: false });
+      throw said;
     }
+  };
+  const toolOf = (name) => (registry.tools || []).find((t) => t.name === name);
+  const failedCharge = async (record, error) => {
+    const paid = invoices.get(record.id);
+    try {
+      return await failedToolCharge({ error, tool: toolOf(record.tool), depositUsd: record.depositUsd, ...paid, note: (text) => log(`nanusd payment ${record.id}: ${text}`) });
+    } catch (e) {
+      log(`nanusd payment ${record.id}: its failed run could not be metered (${String(e?.message || e).slice(0, 160)}); refunded in full`);
+      return null;
+    } finally { invoices.delete(record.id); }
   };
   const validate = async (name, args) => {
     if (typeof registry.prepareCall === "function") await registry.prepareCall({ name, arguments: args });
   };
   // A draining door finishes paid calls and refunds; it asks nobody for a new payment.
-  const routed = route.wrapRegistry(registry, { estimate, validate, execute, publicBase, sale, closed: config.draining ? DRAINING_WORDS : null });
+  const routed = route.wrapRegistry(registry, { estimate, validate, execute, publicBase, sale, failTerms: (name) => failTermsFor(toolOf(name)), failedCharge, closed: config.draining ? DRAINING_WORDS : null });
   const wrapped = {
     ...routed,
     // price_noodle answers with this door's exact-1 figures and refusals, never the free-server note.

@@ -30,7 +30,9 @@ files at startup and serves **each file as one MCP tool**.
   (e.g. `Image: saved /path/to/poster-Image-....png`). Read or open that file
   to show the user.
 - **A failed run is not a protocol error** — it comes back as a tool result
-  with `isError: true` and the failure message as text. Malformed arguments
+  with `isError: true` and the failure message as text. On a paid server it can
+  still cost the model cost of the steps that ran, with no service fee, even with
+  no output: tell the user what the receipt says was charged, and why. Malformed arguments
   (unknown tool, unknown/missing/non-string argument) are rejected before
   anything is spent.
 - Inputs with a baked-in default can be omitted; only inputs listed in the

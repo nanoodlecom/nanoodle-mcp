@@ -10,6 +10,10 @@
  * answers with links to its own content route, as NanoGPT does; `lose` names the ones
  * that then answer 404. Offline: fake chains, no keys, no funds; the Market's stand-in
  * listens on 127.0.0.1.
+ *
+ * The section "a failed step" holds the same rule for a step that failed: what the
+ * provider billed is passed on with no fee, what it did not bill is free, and the
+ * customer reads which step cost what, also when nothing came back.
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -48,7 +52,7 @@ const M = 27_000_000n; // three pictures at $0.009, in nano-USD
 const NEAR_PAIR = { usdNano: 3_640_000_000n, atomic: 10n ** 24n }, USDC_PAIR = { usdNano: 1_000_000_000n, atomic: 1_000_000n };
 const XNO_PAIR = { usdNano: 500_000_000n, atomic: 10n ** 30n }, NANUSD_PAIR = { usdNano: 1_000_000_000n, atomic: 10n ** 30n };
 const WHY = /At least one file this run paid for could not be collected, so you pay only the model cost, with no service fee\./;
-const TERMS_WORDS = /If the run finishes but a file it paid for cannot be collected, you pay only the model cost, with no service fee, and you receive the rest of the result\./;
+const TERMS_WORDS = /If the run finishes but a file it paid for cannot be collected, or a step it paid for fails, you pay only the model cost, with no service fee, and you receive the rest of the result\./;
 const ARGS = { inputs: { Topic: "a lighthouse" } };
 const SAVED = ARGS.inputs; // a saved tool takes its inputs by name
 
@@ -68,11 +72,36 @@ const droppedInput = () => ({ v: 1, nodes: [
   { id: "r2", from: { node: "b", port: "image" }, to: { node: "e", port: "image2" } },
 ] });
 
-const up = { lose: [], cost: null, runs: 0, seq: 0, invoices: new Map(), paid: new Set() };
-const reset = (o = {}) => Object.assign(up, { lose: [], cost: null, runs: 0 }, o);
+/** A private "Draft" picture ($0.009) whose copy "Final" (model one/bad, $0.009) is the only output: the stand-in answers it as up.bad says. */
+const twoSteps = (extra = {}) => ({ v: 1, nodes: [
+  { id: "t", type: "text", name: "Topic", fields: { text: "a lighthouse" } },
+  { id: "d", type: "image", name: "Draft", fields: { model: IMAGE, size: "1024x1024" } },
+  { id: "f", type: "edit", name: "Final", fields: { model: "one/bad", size: "1024x1024" } },
+], links: [
+  { id: "l1", from: { node: "t", port: "text" }, to: { node: "d", port: "prompt" } },
+  { id: "l2", from: { node: "t", port: "text" }, to: { node: "f", port: "prompt" } },
+  { id: "l3", from: { node: "d", port: "image" }, to: { node: "f", port: "image" } },
+], ...extra });
+/** A saved tool with two outputs: "Poster", and "Extra" (model one/bad), which is skipped when it fails. */
+const skippable = (extra = {}) => ({ v: 1, nodes: [
+  { id: "t", type: "text", name: "Topic", fields: { text: "a lighthouse" } },
+  { id: "p", type: "image", name: "Poster", fields: { model: IMAGE, size: "1024x1024" } },
+  { id: "x", type: "image", name: "Extra", fields: { model: "one/bad", size: "1024x1024", onError: "skip" } },
+], links: ["p", "x"].map((to) => ({ id: `t${to}`, from: { node: "t", port: "text" }, to: { node: to, port: "prompt" } })), ...extra });
+/** What the provider answers a "one/bad" request with: a paid invoice's call gets a 400, as the engine asks again on a 5xx. */
+const BAD = {
+  priced: (status) => json(status, { error: { message: "upstream failed" }, cost: 0.009 }),
+  unpriced: (status) => json(status, { error: { message: "upstream failed" } }),
+  refunded: (status) => json(status, { error: { message: "upstream failed" }, cost: 0.009, refunded: true }),
+  lost: () => json(200, { data: [{ url: `/api/images/content?id=pic-9&sig=${SECRET}` }], cost: 0.009 }),
+};
+
+const up = { lose: [], cost: null, bad: "priced", runs: 0, seq: 0, invoices: new Map(), paid: new Set() };
+const reset = (o = {}) => Object.assign(up, { lose: [], cost: null, bad: "priced", runs: 0 }, o);
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const CATALOG = [...WORKED_CATALOGS.image, { id: "one/ref", pricing: { per_image: { "1024x1024": 0.009 }, currency: "USD" },
   supported_parameters: { max_output_images: 1, max_input_images: 1 }, architecture: { input_modalities: ["text", "image"], output_modalities: ["image"] } }];
+CATALOG.push({ ...CATALOG.at(-1), id: "one/bad" });
 let realFetch;
 async function provider(url, init = {}) {
   const u = new URL(String(url)), method = (init.method || "GET").toUpperCase();
@@ -92,14 +121,15 @@ async function provider(url, init = {}) {
       return up.lose.includes(n) ? json(404, { error: "gone" }) : new Response(Buffer.concat([PNG, Buffer.from([n])]), { status: 200, headers: { "content-type": "image/png" } });
     }
   }
-  const pictures = (body) => {
+  const pictures = (body, status = 500) => {
     up.runs++;
+    if (body.model === "one/bad") return BAD[up.bad](status);
     const n = Number(body.n) || 1;
     return json(200, { data: Array.from({ length: n }, (_, i) => ({ url: `/api/images/content?id=pic-${i}&sig=${SECRET}` })), cost: up.cost ?? Number((n * 0.009).toFixed(3)) });
   };
   if (method === "POST" && u.pathname.startsWith("/api/x402/complete/")) {
     const id = u.pathname.split("/").at(-1);
-    return up.paid.has(id) ? pictures(up.invoices.get(id)) : json(402, { error: "not settled" });
+    return up.paid.has(id) ? pictures(up.invoices.get(id), 400) : json(402, { error: "not settled" });
   }
   if (method === "POST" && u.pathname === "/api/generate-video") { up.runs++; return json(200, { runId: "job-1", cost: 0.027 }); }
   if (method === "POST" && u.pathname === "/v1/images/generations") {
@@ -129,8 +159,8 @@ const scratch = (t) => { const dir = mkdtempSync(join(tmpdir(), "lost-paid-file-
 const noLink = (...texts) => { for (const s of texts) assert.doesNotMatch(s, new RegExp(`${SECRET}|images/content`)); };
 
 /** The registry of one server: `poster` is the saved tool. `wallet`: each provider call is paid by invoice, inside its run budget. */
-async function server(dir, { wallet = false, author = null } = {}) {
-  writeFileSync(join(dir, "poster.json"), JSON.stringify(graph(author ? { x402: { author } } : {})));
+async function server(dir, { wallet = false, author = null, saved = graph } = {}) {
+  writeFileSync(join(dir, "poster.json"), JSON.stringify(saved(author ? { x402: { author } } : {})));
   const baseUrl = `https://lost-file-${++worlds}.example`, BAL = 10n ** 36n;
   let tail = Promise.resolve();
   const serial = (fn) => { const p = tail.then(fn); tail = p.catch(() => {}); return p; };
@@ -144,14 +174,14 @@ async function server(dir, { wallet = false, author = null } = {}) {
 
 /* ---------------- NEAR and USDC ---------------- */
 
-async function nearWorld(t, { terms = TERMS.EXACT, wallet = false, author = null } = {}) {
-  const dir = scratch(t), { registry, baseUrl, funding } = await server(dir, { wallet, author });
+async function nearWorld(t, { terms = TERMS.EXACT, wallet = false, author = null, saved } = {}) {
+  const dir = scratch(t), { registry, baseUrl, funding } = await server(dir, { wallet, author, saved });
   const chain = createFakeChain(), file = join(dir, "near-state.json"), payoutsSent = [];
   chain.addAccount(MERCHANT, parseNearToYocto("10"), key.publicKey);
   chain.addAccount(PAYER, parseNearToYocto("50"));
   chain.addFt(TOKEN, { [MERCHANT]: 0n, [PAYER]: 10_000_000n });
   let dust = 137;
-  const make = () => {
+  const make = (saleTerms = terms) => {
     const rpc = createNearRpc({ url: "https://rpc.fake", fetch: chain.fetch });
     const ledger = openNearLedger({ file, network: "testnet", merchant: MERCHANT });
     const refunder = createRefunder({ rpc, signer: parseNearSecretKey(key.secretKey), accountId: MERCHANT, ledger, schedule: () => null, usdcToken: TOKEN });
@@ -161,10 +191,10 @@ async function nearWorld(t, { terms = TERMS.EXACT, wallet = false, author = null
     } } });
     const gate = createNearGate({ merchantId: MERCHANT, network: "testnet", rpc, ledger, refunder, authorPayouts, baseUrl, fetch: globalThis.fetch,
       randomInt: () => dust++, rate: createNearRates({ nearUsd: "3.64", xnoUsd: "0.5", ...(wallet && { xnoRequired: true }) }), usdcEnabled: true, usdcToken: TOKEN,
-      saleTerms: terms, usage: () => {}, log: () => {}, ...(wallet && { modelPayment: "wallet", ...funding }) });
+      saleTerms, usage: () => {}, log: () => {}, ...(wallet && { modelPayment: "wallet", ...funding }) });
     return { gate, ledger, refunder, authorPayouts, callTool: gate.wrapRegistry(registry).callTool };
   };
-  const w = { ...make(), chain, payoutsSent, file: () => readFileSync(file, "utf8"), restart: async () => { const n = make(); await n.gate.resume(); return n; } };
+  const w = { ...make(), chain, payoutsSent, file: () => readFileSync(file, "utf8"), restart: async (saleTerms) => { const n = make(saleTerms); await n.gate.resume(); return n; } };
   w.balance = (asset) => (asset === "usdc" ? chain.ftBalance(TOKEN, PAYER) : chain.balance(PAYER));
   return w;
 }
@@ -292,8 +322,8 @@ test("the settlement arithmetic: fileLost drops the fee and the author's share o
 
 let blocks = 0;
 const hash = () => (++blocks).toString(16).toUpperCase().padStart(64, "0");
-async function nanoWorld(t, { wallet = false, author = null, reuse = null, hold = false } = {}) {
-  const dir = reuse?.dir ?? scratch(t), s = reuse?.s ?? await server(dir, { wallet, author });
+async function nanoWorld(t, { wallet = false, author = null, saved, reuse = null, hold = false } = {}) {
+  const dir = reuse?.dir ?? scratch(t), s = reuse?.s ?? await server(dir, { wallet, author, saved });
   const chain = reuse?.chain ?? { receivable: {}, transfers: [] }, stateFile = join(dir, "gate-state.json");
   const gate = createChargeGate({
     address: NANO_GATE, usd: 0.05, xnoUsd: 0.5, publicBase: "http://pay.test", pollMs: 10, waitMs: 300, stateFile,
@@ -307,7 +337,7 @@ async function nanoWorld(t, { wallet = false, author = null, reuse = null, hold 
   await gate.resume();
   t.after(() => gate.stop());
   return { gate, chain, callTool: gate.wrapRegistry(s.registry).callTool, state: () => readFileSync(stateFile, "utf8"),
-    restart: async () => { await gate.stop(); return nanoWorld(t, { wallet, reuse: { dir, s, chain } }); } };
+    restart: async (edit) => { await gate.stop(); if (edit) writeFileSync(stateFile, JSON.stringify(edit(JSON.parse(readFileSync(stateFile, "utf8"))))); return nanoWorld(t, { wallet, reuse: { dir, s, chain } }); } };
 }
 async function nanoPay(w, name, args) {
   const quoted = await w.callTool({ name, arguments: args });
@@ -384,8 +414,8 @@ test("nano: a cost above what the quote or the deposit allows is charged the cap
 /* ---------------- NanoUSD ---------------- */
 
 const merchantUsd = nanusdAddressForSecret(resolveWalletKey({ seed: "11".repeat(32) })), payerUsd = nanusdAddressForSecret(resolveWalletKey({ seed: "22".repeat(32) }));
-async function usdWorld(t) {
-  const dir = scratch(t), { registry, baseUrl } = await server(dir), mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
+async function usdWorld(t, { saved } = {}) {
+  const dir = scratch(t), { registry, baseUrl } = await server(dir, { saved }), mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
   const stateDir = await recordedDoorState(mock);
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const control = { hold: false };
@@ -461,6 +491,190 @@ test("nanusd: a run_noodle with any other warning still pays the 20%", async (t)
   const res = await door.wrapped.callTool(p.paid);
   assert.match(text(res), /dropped 1 image\(s\)[\s\S]*plus the 20% service fee/);
   assert.equal(res.structuredContent.receipt.chargedUsd, "0.0324");
+});
+
+/* ---------------- a failed step ---------------- */
+
+const BILLED = '"Final" $0.009, which the provider billed though it failed there (HTTP 500)';
+const NOT_BILLED = '"Final" failed at the provider (HTTP 500), which stated no charge for it, so it costs you nothing';
+const OUR_INVOICE = '"Final" failed at the provider after the request was paid for or accepted, with no price reported, so it is charged at what this server paid the provider for its request in advance, $0.009';
+/** [what the provider answers, wallet mode, what "Final" costs in nano-USD, the sentence that says so] */
+const FAILURES = [
+  ["priced", false, 9_000_000n, BILLED], ["unpriced", false, 0n, NOT_BILLED], ["refunded", false, 0n, NOT_BILLED],
+  ["unpriced", true, 9_000_000n, OUR_INVOICE],
+];
+const DRAFT = 9_000_000n;
+const NO_OUTPUT = 'No finished output of this workflow came back; its steps stay private, and what each one cost is listed below.';
+/** The reply to a failed run: which steps cost what, that nothing (or what) came back, and no fee. */
+function saysFailed(res, { name, said }) {
+  const body = text(res);
+  assert.equal(res.isError, true);
+  assert.ok(body.includes('"Draft" $0.009'), body);
+  assert.ok(body.includes(said), body);
+  if (name === "poster") { assert.ok(body.includes(NO_OUTPUT), body); assert.equal(files(res), 0); }
+  else assert.match(body, /Draft: \S+\/out\//, "a caller's own graph hands over what finished");
+  assert.match(body, /with no service fee/);
+  noLink(body);
+}
+
+for (const asset of ["near", "usdc"]) for (const [bad, wallet, finalCost, said] of FAILURES) {
+  test(`${asset}, ${wallet ? "wallet" : "API key"}: a step fails (${bad}) after another was billed: model cost, no fee, no author payout, also when no output came back`, async (t) => {
+    const pair = asset === "usdc" ? USDC_PAIR : NEAR_PAIR, { costAtomic } = chargeOf(DRAFT + finalCost, pair);
+    for (const name of ["run_noodle", "poster"]) {
+      reset({ bad });
+      const w = await nearWorld(t, { wallet, author: AUTHOR, saved: twoSteps });
+      const p = await nearPay(w, asset, name === "poster" ? SAVED : { graph: twoSteps({ x402: { author: AUTHOR } }), ...ARGS }, name);
+      assert.match(text(p.quoted), name === "poster" ? /You pay that model cost also when no finished output comes back\./ : /A failed step costs you what the provider billed us for it/);
+      const res = await w.callTool(p.paid), r = res.structuredContent.receipt;
+      saysFailed(res, { name, said });
+      assert.equal(w.balance(asset) - p.before, p.amount - costAtomic);
+      const s = w.ledger.getQuote(p.id).settlement;
+      assert.deepEqual([s.chargedYocto, s.feeYocto, s.refundYocto, s.authorPayout ?? null], [String(costAtomic), "0", String(p.amount - costAtomic), null]);
+      assert.deepEqual([r.outcome, r.serviceFee.usd], ["failed_partial", "0"]);
+      const n = await w.restart(), later = await n.callTool(p.paid);
+      assert.equal(text(later).split("\n")[0], text(res).split("\n")[0]);
+      assert.ok(text(later).includes(said));
+      await n.authorPayouts.tick();
+      assert.deepEqual([w.balance(asset) - p.before, w.payoutsSent], [p.amount - costAtomic, []]);
+    }
+  });
+}
+
+test("near: a private failed run with no output, and the process dies before the change is sent: the restart sends it once", async (t) => {
+  reset();
+  const w = await nearWorld(t, { author: AUTHOR, saved: twoSteps }), p = await nearPay(w, "near", SAVED, "poster");
+  w.refunder.refund = hanging;
+  w.callTool(p.paid).catch(() => {});
+  await until(() => w.ledger.getQuote(p.id).settlement, "the settlement was recorded");
+  const n = await w.restart(), back = p.amount - chargeOf(18_000_000n, NEAR_PAIR).costAtomic;
+  await n.gate.resume(); await n.gate.sweep(); await n.authorPayouts.tick();
+  assert.equal(w.balance("near") - p.before, back, "once");
+  const res = await n.callTool(p.paid);
+  assert.ok(text(res).includes(BILLED) && text(res).includes(NO_OUTPUT), text(res));
+  assert.deepEqual([up.runs, w.payoutsSent], [2, []]);
+});
+
+test("near and usdc: a quote sold on deposit-1 keeps its full refund, also after a restart on the new default", async (t) => {
+  for (const asset of ["near", "usdc"]) {
+    reset();
+    const w = await nearWorld(t, { terms: TERMS.LEGACY, saved: twoSteps }), p = await nearPay(w, asset, SAVED, "poster");
+    assert.match(text(p.quoted), /If the run fails, the whole deposit is refunded|A failed run refunds the whole deposit/);
+    const n = await w.restart(TERMS.EXACT), res = await n.callTool(p.paid);
+    assert.equal(res.structuredContent.receipt.outcome, "run_failed");
+    assert.equal(w.balance(asset), p.before + p.amount);
+    const fresh = await n.callTool({ name: "poster", arguments: { ...SAVED, _pay_with: asset } });
+    assert.equal(fresh.structuredContent.terms, TERMS.EXACT, "a new quote is sold on the new terms");
+  }
+});
+
+for (const [bad, wallet, finalCost, said] of FAILURES) for (const name of ["run_noodle", "poster"]) {
+  test(`nano ${name === "poster" ? "saved tool" : "custom graph"}, ${wallet ? "wallet" : "API key"}: a step fails (${bad}) after another was billed: model cost, the rest as change, no author payout, before and after a restart`, async (t) => {
+    const args = name === "poster" ? SAVED : { graph: twoSteps({ x402: { author: AUTHOR } }), ...ARGS };
+    for (const crash of [false, true]) {
+      reset({ bad });
+      let w = await nanoWorld(t, { wallet, author: AUTHOR, saved: twoSteps, hold: crash });
+      const p = await nanoPay(w, name, args), change = p.amount - chargeOf(DRAFT + finalCost, XNO_PAIR).costAtomic;
+      assert.match(text(p.quoted), name === "poster" ? /You pay that model cost also when no finished output comes back\./ : /A failed step costs you what the provider billed us for it/);
+      if (crash) {
+        w.callTool(p.paid).catch(() => {});
+        await until(() => w.chain.held, "the settlement was recorded and the change was about to be sent");
+        assert.equal(w.chain.transfers.length, 0);
+      } else {
+        const res = await w.callTool(p.paid);
+        saysFailed(res, { name, said });
+        assert.match(text(res), finalCost ? /\$0\.018, with no service fee/ : /\$0\.009, with no service fee/);
+      }
+      if (!crash) await until(() => w.chain.transfers.length, "the change was sent");
+      w = await w.restart();
+      await until(() => w.chain.transfers.length, "the change was sent");
+      const later = text(await w.callTool(p.paid));
+      assert.ok(later.includes(said.replace(/"Final"/, name === "poster" ? '"Final"' : "Step f").replace(/^Step f \$/, "step f $")) || later.toLowerCase().includes(said.replace(/"Final"/, "step f").toLowerCase()), later);
+      assert.deepEqual([w.chain.transfers, up.runs], [[[NANO_PAYER, String(change), "change:"]], 2], "one send, and nothing to the author");
+      const st = JSON.parse(w.state()), cov = nanoFundingCoverage({ quotes: st.quotes, owed: st.owed });
+      assert.deepEqual([cov.missing, cov.mismatch], [false, false], "the books reconcile");
+      noLink(w.state());
+    }
+  });
+}
+
+test("nano saved tool: a quote from before these terms (no failTerms on its record) is still refunded in full", async (t) => {
+  reset();
+  let w = await nanoWorld(t, { saved: twoSteps });
+  const quoted = await w.callTool({ name: "poster", arguments: SAVED }), x = quoted.structuredContent.x402;
+  w = await w.restart((st) => { const q = st.quotes.find((e) => e.id === x.paymentId); assert.ok(q.failTerms); delete q.failTerms; return st; });
+  w.chain.receivable[hash()] = { amount: x.amountRaw, source: NANO_PAYER };
+  const res = await w.callTool({ name: "poster", arguments: { ...SAVED, _payment_id: x.paymentId } });
+  assert.equal(res.isError, true);
+  await until(() => w.chain.transfers.length, "the refund was sent");
+  assert.deepEqual(w.chain.transfers.map((e) => e.slice(0, 2)), [[NANO_PAYER, x.amountRaw]]);
+  assert.match(text(res), /refunded/);
+});
+
+for (const [bad, , finalCost, said] of FAILURES.filter((f) => !f[1])) for (const name of ["run_noodle", "poster"]) {
+  test(`nanusd ${name === "poster" ? "saved tool" : "run_noodle"}: a step fails (${bad}) after another was billed: model cost, no fee, the rest back, before and after a restart`, async (t) => {
+    const cost = chargeOf(DRAFT + finalCost, NANUSD_PAIR).costAtomic;
+    for (const crash of [false, true]) {
+      reset({ bad });
+      const w = await usdWorld(t, { saved: twoSteps }), door = await w.open(), p = await usdPay(door, w.mock, name, name === "poster" ? SAVED : { graph: twoSteps(), ...ARGS });
+      assert.match(text(p.quoted), name === "poster" ? /You pay that model cost also when no finished output comes back\./ : /A failed step costs you what the provider billed us for it/);
+      w.control.hold = crash;
+      if (crash) {
+        door.wrapped.callTool(p.paid).catch(() => {});
+        await until(() => door.gate.send(p.id), "the settlement was recorded");
+        assert.deepEqual(w.back(), []);
+        w.control.hold = false;
+      } else {
+        const res = await door.wrapped.callTool(p.paid), r = res.structuredContent.receipt;
+        saysFailed(res, { name, said });
+        assert.deepEqual([r.kind, r.chargedUsd], ["failed_partial", finalCost ? "0.018" : "0.009"]);
+      }
+      door.close();
+      const after = await w.open();
+      await after.gate.maintain?.();
+      const later = text(await after.wrapped.callTool(p.paid));
+      assert.ok(later.toLowerCase().includes(said.toLowerCase()) || later.toLowerCase().includes(said.replace(/"Final"/, "step f").toLowerCase()), later);
+      assert.deepEqual([w.back(), up.runs], [[String(p.amount - cost)], 2], "sent once");
+    }
+  });
+}
+
+test("a saved tool's step set to skip on error: billed and lost, or billed and failed, waives the 20%; not billed, the fee stays (every rail)", async (t) => {
+  for (const [bad, extraCost, waived, note] of [
+    ["lost", 9_000_000n, "paid_file_lost", /note: "Extra": its file could not be collected, so the run went on without it; the provider billed \$0\.009 for it, which is part of the model cost/],
+    ["priced", 9_000_000n, "paid_step_failed", /note: "Extra": this step failed, so the run went on without it; the provider billed \$0\.009 for it, which is part of the model cost/],
+    ["unpriced", 0n, null, /note: "Extra": this step failed, so the run went on without it$/m],
+  ]) {
+    const why = waived === "paid_step_failed" ? /A step this run paid for failed and gave no result, so you pay only the model cost, with no service fee\./ : WHY;
+    reset({ bad, lose: [9] });
+    const n = await nanoWorld(t, { author: AUTHOR, saved: skippable }), np = await nanoPay(n, "poster", SAVED), res = await n.callTool(np.paid);
+    assert.ok(!res.isError, text(res));
+    assert.match(text(res), note);
+    const xno = chargeOf(DRAFT + extraCost, XNO_PAIR), change = np.amount - xno.costAtomic - (waived ? 0n : xno.feeAtomic);
+    await until(() => n.chain.transfers.length >= (waived ? 1 : 2), "the change was sent");
+    assert.deepEqual(n.chain.transfers.filter((x) => x[0] === NANO_PAYER), [[NANO_PAYER, String(change), "change:"]]);
+    assert.equal(n.chain.transfers.some((x) => x[0] === AUTHOR), !waived);
+    if (waived) assert.match(text(res), why); else assert.doesNotMatch(text(res), /no service fee\./);
+    noLink(text(res), n.state());
+
+    for (const asset of ["near", "usdc"]) for (const terms of waived ? [TERMS.EXACT, TERMS.LEGACY] : [TERMS.EXACT]) {
+      reset({ bad, lose: [9] });
+      const w = await nearWorld(t, { terms, author: AUTHOR, saved: skippable }), p = await nearPay(w, asset, SAVED, "poster"), out = await w.callTool(p.paid);
+      assert.ok(!out.isError, text(out));
+      assert.match(text(out), note);
+      const c = chargeOf(DRAFT + extraCost, asset === "usdc" ? USDC_PAIR : NEAR_PAIR), s = w.ledger.getQuote(p.id).settlement;
+      assert.deepEqual([s.costYocto, s.feeYocto, s.feeWaived ?? null, !!s.authorPayout], [String(c.costAtomic), waived ? "0" : String(c.feeAtomic), waived, !waived], `${asset} ${terms} ${bad}`);
+      assert.equal(w.balance(asset) - p.before, p.amount - c.costAtomic - (waived ? 0n : c.feeAtomic));
+      if (waived) assert.match(text(out), why); else assert.match(text(out), /20% service fee/);
+    }
+
+    reset({ bad, lose: [9] });
+    const u = await usdWorld(t, { saved: skippable }), door = await u.open(), up1 = await usdPay(door, u.mock, "poster", SAVED), ures = await door.wrapped.callTool(up1.paid);
+    assert.ok(!ures.isError, text(ures));
+    assert.match(text(ures), note);
+    const r = ures.structuredContent.receipt;
+    assert.deepEqual([r.feeWaived ?? null, r.chargedUsd], [waived, waived ? "0.018" : "0.0108"]);
+    if (waived) assert.match(text(ures), why);
+  }
 });
 
 /* ---------------- a file beside a 3D model ---------------- */

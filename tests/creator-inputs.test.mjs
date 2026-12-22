@@ -261,6 +261,6 @@ test("the creator page says what a failed run returns and pays: no creator fee, 
   const html = creatorPage({ publicBase: "https://near.example", creatorScriptUrl: "/creator-site.js" }).body;
   // It promises no more than every server keeps: on deposit-1 terms a failure's details still carry the
   // provider's error message, which can quote the request it refused (S4 close repair 2).
-  assert.ok(html.includes("A failed run pays no creator fee. Customers then receive at most your workflow's finished outputs, never your other steps' outputs, though a model provider's error message about the failed step may be passed on, and some quote the prompt they refused."));
+  assert.ok(html.includes("A failed run pays no creator fee: customers pay only its model cost, also when none of your workflow's outputs finished. Customers then receive at most your workflow's finished outputs, never your other steps' outputs, though a model provider's error message about the failed step may be passed on, and some quote the prompt they refused."));
   assert.doesNotMatch(html, /never shows customers what your workflow's other steps produced/);
 });

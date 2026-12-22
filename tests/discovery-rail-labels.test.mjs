@@ -31,7 +31,7 @@ test("custom Nano discovery distinguishes the default asset and partial-run term
   const tools = [tool("run_noodle", ["near", "usdc", "nano"]), tool("price_noodle"), tool("noodle_guide")];
   const text = endpointDiscovery({ name: "n", tools, publicBase: "https://nano.nanoodle.com", charged: true, near: true, usdc: true });
   assert.match(text, /Custom workflows default to NEAR.*"_pay_with": "nano".*price_noodle.*run_noodle/);
-  assert.match(text, /payment tag comes back.*billable steps/);
+  assert.match(text, /payment tag comes back.*only the model cost of the steps that ran is charged, with no service fee/);
   assert.match(lineFor(text, "run_noodle"), /quotes: NEAR, USDC on NEAR, Nano \(XNO\)\.$/);
   assert.doesNotMatch(text, /failed workflows refund the deposit/);
 });

@@ -623,10 +623,10 @@ function checkoutBreakdown(p) {
   if (!p) return "";
   const total = p.exact ? "Maximum charge" : "Estimated charge";
   const change = p.exact
-    ? "The small extra amount identifies your payment and comes back automatically. If the run fails, you pay only for billable steps, with no fee."
+    ? "The small extra amount identifies your payment and comes back automatically. If the run fails, you pay only the model cost of the steps that ran, with no fee, also when no finished output comes back."
     : `The deposit caps the charge at $${esc(p.cap)}. Expect about $${esc(p.change)} back automatically. If the run fails, the full deposit comes back.`;
   return `<p><strong>${total} $${esc(p.total)}</strong><br>Models $${esc(p.models)} + 20% service fee ($${esc(p.fee)})</p>
-    <p class="muted">${change} If a paid file cannot be collected, there is no service fee.</p>`;
+    <p class="muted">${change} If a paid file cannot be collected, or a paid step fails, there is no service fee.</p>`;
 }
 
 function nearPayPageHtml(q) {
@@ -671,7 +671,7 @@ function payPageHtml(q) {
       <div id="pay-instructions"${canPay ? "" : " hidden"}>
       <h1>Pay ${esc(q.amountXno)} XNO <span class="muted">(≈$${esc(q.usd.toFixed(q.usd < 0.01 ? 4 : 2))})</span></h1>
       <p class="muted">for one run of <code>${esc(q.tool)}</code> — scan with any Nano wallet</p>
-      ${checkoutBreakdown(q.checkout)}
+      ${checkoutBreakdown(q.checkout)}${q.failureTerms ? `<p class="muted">${esc(q.failureTerms)}</p>` : ""}
       <a class="qr" href="${esc(q.uri)}" aria-label="Open this quote in your Nano wallet">${qrSvg(q.uri)}</a>
       <div class="pay-copy">
         <button type="button" id="copy-address" hidden>Copy address</button>

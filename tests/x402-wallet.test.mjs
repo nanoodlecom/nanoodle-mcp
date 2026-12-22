@@ -226,13 +226,13 @@ test("the hosted wallet settles saved, custom and conditional graphs on Nano, NE
       }
       const result = await client.call(name, paidArgs);
       assert.equal(result.isError, true, JSON.stringify(result));
-      assert.match(JSON.stringify(result), /hosted execution limit/);
+      assert.match(JSON.stringify(result), asset === "nano" ? /The run stopped at this server's time limit/ : /hosted execution limit/);
       if (asset !== "nano") {
         const r = result.structuredContent.receipt;
-        assert.equal(r.outcome, "run_failed"); assert.equal(r.refund.status, "sent");
-        assert.equal(r.charged.usd, "0");
-        assert.equal(r.refund.amountAtomic ?? r.refund.yocto, r.deposit.amountAtomic ?? r.deposit.yocto);
-      } else assert.match(JSON.stringify(result), /was refunded/);
+        // The step's invoice was paid before the time limit cut it off: that amount is charged, with no fee.
+        assert.equal(r.outcome, "failed_partial"); assert.equal(r.refund.status, "sent");
+        assert.match(JSON.stringify(result), /charged at what this server paid the provider for its request in advance/);
+      } else assert.match(JSON.stringify(result), /with no price reported, so it is charged at what this server paid the provider for its request in advance, \$0\.00041\..*model cost of the steps that ran, \$0\.00041, with no service fee/);
       const count = providerBlocks.size;
       assert.equal((await client.call(name, paidArgs)).isError, true);
       assert.equal(providerBlocks.size, count, "replaying a timed-out payment cannot pay another invoice");
@@ -247,7 +247,7 @@ test("the hosted wallet settles saved, custom and conditional graphs on Nano, NE
       const price = await client.call("price_noodle", { graph: branchGraph, _pay_with: asset === "usdc" ? "usdc" : "near" });
       assert.equal(price.structuredContent?.pricing?.safety?.ok, true, JSON.stringify(price));
       assert.equal(price.structuredContent.pricing.estimatedCost.items.filter(item => item.type === "decide").length, 2);
-      assert.match(JSON.stringify(price.content), /all branches/);
+      assert.match(JSON.stringify(price.content), /reserves for every branch/);
       const quote = await client.call(tool, args);
       assert.ok(!quote.isError, JSON.stringify(quote));
       assert.equal(providerBlocks.size, beforeInvoices, "pricing and a quote never pay for a branch");
@@ -269,9 +269,10 @@ test("the hosted wallet settles saved, custom and conditional graphs on Nano, NE
         scenario.calls.filter(id => branchGraph.nodes.find(node => node.id === id).type === "llm").map(id => branchModels.get(id)).sort());
       if (asset !== "nano") {
         const r = settled.structuredContent.receipt;
-        assert.equal(r.outcome, scenario.error ? "run_failed" : "succeeded");
+        assert.equal(r.outcome, scenario.error ? "failed_partial" : "succeeded");
         assert.equal(r.refund.status, "sent");
-        assert.equal(Number(r.charged.usd), scenario.error ? 0 : scenario.calls.length * 0.000492);
+        // A failed run is charged the invoices it paid ($0.00041 each), with no fee; a finished one adds the 20%.
+        assert.equal(Number(r.charged.usd), Number((scenario.calls.length * (scenario.error ? 0.00041 : 0.000492)).toFixed(9)));
         assert.equal(BigInt(r.deposit.amountAtomic ?? r.deposit.yocto) - BigInt(r.refund.amountAtomic ?? r.refund.yocto),
           BigInt(r.charged.amountAtomic ?? r.charged.yocto));
       }

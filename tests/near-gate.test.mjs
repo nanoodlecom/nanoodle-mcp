@@ -1429,9 +1429,9 @@ test("exact-1: a fixed-price graph at actual = E is charged exactly its price + 
     assert.ok(text(q).includes(`Dollar amounts convert to ${unit} at the locked rate in whole ${smallest}: the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure; the most in ${unit} shown here is rounded up and the least rounded down.`), text(q));
     assert.ok(text(q).includes(`The last ${shown[2]} ${unit} only identifies your payment and always comes back.`));
     // S4: a run that fails after some steps ran is charged their model cost, with no fee (failed_partial).
-    assert.ok(text(q).includes("If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. If nothing ran, everything comes back."), text(q));
+    assert.ok(text(q).includes("If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. A failed step costs you what the provider billed us for it; if it was paid for or accepted but no price was stated, our own estimate; otherwise nothing. If no step cost anything, everything comes back."), text(q));
     assert.ok(!text(q).includes("If the run fails, everything you sent comes back."));
-    assert.equal(sc.price.onFailure, "model cost of finished steps, no fee");
+    assert.equal(sc.price.onFailure, "model cost of the steps that ran, no fee");
     if (asset === "near") assert.match(text(q), /Rate locked at \$3\.64 per NEAR until \d\d:\d\d UTC\./);
     assert.equal(sc.terms, TERMS.EXACT);
     assert.deepEqual([sc.price.minUsd, sc.price.maxUsd, sc.price.estimatedCost.usd], ["0.0108", "0.0108", "0.009"]);
@@ -1740,7 +1740,7 @@ test("exact-1: a step the provider priced nowhere is charged its line, and the r
     assert.deepEqual(actualCost.bound[0], { nodeId: "n2", name: "Prompt writer", usd: lineUsd });
     const t = text(result);
     assert.doesNotMatch(t, /Actual model cost/);
-    assert.ok(t.includes(`The provider reported no price for "Prompt writer" (step n2), so it is charged at the most it can cost, $${lineUsd}.`), t);
+    assert.ok(t.includes(`The provider reported no price for "Prompt writer" (step n2), so it is charged at our own estimate, the most it can cost, $${lineUsd}.`), t);
     // The model payment is what the provider reported, a lower bound: one step reported nothing.
     assert.match(t, /Leg 2, model payment to NanoGPT: at least \$0\.009 \([^)]*; a lower bound, as some calls reported no price\)\./);
     const leg = result.structuredContent.receipt.legs.find((l) => l.leg === "model payment");
