@@ -1,5 +1,6 @@
 /** Agent-facing discovery. Do not treat documentation as dispatch or payment policy. */
 import { workflowExample } from "./workflow-examples.mjs";
+import { LOST_FILE_TERMS } from "./custom-workflow.mjs";
 
 const SOURCE = "https://github.com/nanoodlecom/nanoodle-mcp";
 const GUIDE = "noodle_guide", PRICE = "price_noodle", RUN = "run_noodle";
@@ -88,7 +89,7 @@ export function endpointDiscovery({
   lines.push("", "## Costs and data");
   if (charged || near || nanusd) {
     lines.push("- Paid tools do not require a Nanoodle login or a NanoGPT API key from the caller. A quote is not permission to spend. Use an authorized wallet or show the checkout link for approval. After confirmed payment, resume the same tool and arguments with the original " + code("_payment_id") + "; do not pay a replacement quote to retry. Keep status/watch URLs and payment IDs private.");
-    lines.push("- The quote caps the charge. Successful calls settle at metered model cost plus a 20% markup up to that cap. Unused funds return to the payer. A graph can assign the available markup to its author, capped by what the deposit has left after cost. The graph does this by naming a payout address, and otherwise the operator keeps the markup. Review the failure terms on the quote.");
+    lines.push("- The quote caps the charge. Successful calls settle at metered model cost plus a 20% markup up to that cap. Unused funds return to the payer. A graph can assign the available markup to its author, capped by what the deposit has left after cost. The graph does this by naming a payout address, and otherwise the operator keeps the markup. Review the failure terms on the quote. " + LOST_FILE_TERMS);
     if (customNano) lines.push("- For a custom workflow paid in Nano, send the exact quoted amount. The payment tag comes back. If a run fails, only billable steps cost anything and there is no service fee. If nothing was billed, everything comes back.");
     if (charged) lines.push("- [Nano payment guide](" + SOURCE + "#charging-per-call---charge-usd): Nano quotes, monitoring and resuming an existing result.");
     if (near) lines.push("- [NEAR payment guide](" + SOURCE + "/blob/main/docs/near-payments.md): asset-specific transfers, receipts, same-asset refunds and recovery.");

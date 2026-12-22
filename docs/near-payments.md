@@ -338,7 +338,8 @@ authorRaw = floor(feeCollected × rate.usdNano × 10^30 / (rate.yocto × xnoUsdN
 
 `Atomic` means yoctoNEAR for native payments and six-decimal token units for USDC.
 The rate pair uses those same units. A deposit exhausted by model cost leaves
-no author payout. Failed, rejected and interrupted runs produce no payout.
+no author payout. Failed, rejected and interrupted runs produce no payout, and neither does
+a run that finished without a file it paid for, since no fee is collected.
 An authored workflow needs a current XNO/USD rate and a configured Nano wallet
 before payment can be quoted, even when an API key pays the model provider.
 
@@ -542,6 +543,16 @@ The receipt then says "Actual model cost $X + 20% service fee is more than the d
 the charge is capped at the deposit: $Y (N NEAR) charged, of which $F is service fee",
 and `serviceFee.usd` is that $F: what the deposit left after the model cost, `0` when the
 cost alone exceeds it.
+
+**A lost file.** A run can finish although a file it paid for could not be collected from
+the provider (one of several pictures, or a file beside a 3D model). The customer then pays
+the model cost only: `fee = 0`, `charged = min(cost, cap)`, and no creator payout. They
+receive everything that did arrive, including the other pictures of that step. The outcome
+stays `succeeded`; the settlement and the receipt carry `feeWaived: "paid_file_lost"`, and
+the receipt says why there is no service fee. This holds on both sets of
+[sale terms](#sale-terms-nanoodle_sale_terms) and for NEAR and USDC. Any other note from a
+run, such as an input the model does not take, does not change the charge. A run that lost
+every file of a step fails, and is settled as a failed run.
 
 ## Worked example
 
@@ -957,6 +968,9 @@ Why each target needs this:
   never twice, but it marks a failed run that stopped after its settlement was recorded
   and before its refund as succeeded, replays a `failed_partial` run without its outputs,
   and on USDC words that replay as "Nothing was charged" although the steps that ran were.
+- **A release that does not know `feeWaived`** needs no wait: it sends the settlement's recorded
+  refund, never more and never twice. Only its words are wrong: it replays such a run's receipt
+  as "+ 20% service fee" beside a service fee of $0.
 
 NanoGPT is paid exactly as it is today, with the operator's `NANOGPT_API_KEY` or Nano wallet.
 NEAR mode changes only how callers pay the operator.
@@ -1359,7 +1373,7 @@ Quote record:
 | `partial` | object (optional) | A `failed_partial` quote: `{ count, resultRef }`, how many steps' outputs were delivered and the result file holding their text (as for a success, 24 hours); for a hosted workflow or saved tool also `outputs`, the ids of the finished outputs it returned. |
 | `absorbed` | object (optional) | An `exact-1` hosted workflow or saved tool that failed with none of its finished outputs, refunded in full (`run_failed`): `{ meteredUsd, reportedUsd?, limitHit? }`, the model cost of the steps that ran by the meter (about what the operator pays: a step stopped mid-call counts at the most it can cost), the provider's reported total when known, and the step the quote's limit stopped (`{ nodeId }`). Read only by the operator's checks; older releases ignore it. |
 | `finishedAt` | number \| null | When the quote reached a final status. |
-| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. An `exact-1` settlement adds `terms`, `meteredUsd` (the metered model cost), `capped` and `nodes`, one `[nodeId, nano-USD charged, basis, error code, HTTP status]` per priced step (the basis is a one-letter code from `src/sale/meter.mjs`; the error code only when the step failed, the status only for a provider server error), and a `failed_partial` one adds `kind: "failed_partial"`, plus `limitHit: { nodeId }` when the quote's limit stopped the run. |
+| `settlement` | object \| null | `{ costUsd, exact, billedAs, reportedUsd, costYocto, feeYocto, chargedYocto, refundYocto, foldedYocto }`. `feeWaived: "paid_file_lost"` is present only when the run finished without a file it paid for, and explains a `feeYocto` of 0. `foldedYocto` is change below the minimum refund added to the charge (absent on settlements written by earlier releases, where the receipt works it out). Written while the quote is still `running`, before the refund intent. An `exact-1` settlement adds `terms`, `meteredUsd` (the metered model cost), `capped` and `nodes`, one `[nodeId, nano-USD charged, basis, error code, HTTP status]` per priced step (the basis is a one-letter code from `src/sale/meter.mjs`; the error code only when the step failed, the status only for a provider server error), and a `failed_partial` one adds `kind: "failed_partial"`, plus `limitHit: { nodeId }` when the quote's limit stopped the run. |
 | `notStarted` | `true` (optional) | Set on a `run_failed` quote whose paid call was refused while it was being prepared, before any model ran. |
 | `refundId` | string \| null | Links to the refund record. |
 | `workflow` | object (optional) | Completed execution graph for the payment page. Includes steps, links and status. Workflow input values and provider output stay out of the graph. |

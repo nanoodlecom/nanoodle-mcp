@@ -29,6 +29,9 @@
 //                   provider reported no price for, at the most it can cost, and
 //                   the receipt names it) plus 20%, never more than the most you
 //                   can be charged
+//   paid file lost  a run that finished, but at least one file it paid for could
+//                   not be collected (the engine's "download" warning): charged
+//                   the model cost with no service fee, on every set of terms
 //   failed after some steps ran   (outcome failed_partial) charged the model
 //                   cost of the steps that ran, with no service fee, never more
 //                   than the most you can be charged; the caller receives what
@@ -53,6 +56,10 @@ import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { T3, bindT3, t3Basis, t3Fields, t3Matches, t3Price, t3Problem } from "./meshy-t3.mjs";
 
 export const SERVICE_FEE_RATE = 0.2;
+/** Before payment: what a run that finishes without one of its paid files costs. The same on every rail. */
+export const LOST_FILE_TERMS = "If the run finishes but a file it paid for cannot be collected, you pay only the model cost, with no service fee, and you receive the rest of the result.";
+/** On the receipt of such a run (src/sale/terms.mjs FEE_WAIVED): why no service fee was charged. */
+export const FEE_WAIVED_WORDS = "At least one file this run paid for could not be collected, so you pay only the model cost, with no service fee.";
 export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 40, maxGraphBytes: 200_000, maxInputKeys: 32, maxInputChars: 20_000, maxTotalInputChars: 50_000, maxDepositUsd: 2,
   // Ten per node at the node cap; the workflows this repo ships and the gallery use at most 24.
@@ -2480,7 +2487,7 @@ export function formatQuote({ pricing, payment, now = Date.now() }) {
     return {
       text: [
         `PAYMENT REQUIRED (USDC, ${pay.network}) — deposit ${pay.amount} USDC to ${pay.payTo}.`,
-        `The deposit is the most you can be charged. Pay actual model cost + 20% service fee; unused USDC returns to the paying account. A failed run refunds the whole deposit.`,
+        `The deposit is the most you can be charged. Pay actual model cost + 20% service fee; unused USDC returns to the paying account. A failed run refunds the whole deposit. ${LOST_FILE_TERMS}`,
         ...(pay.payUrl ? [`Pay in your wallet: ${pay.payUrl}`] : []), next,
         `Use the NEAR network. Token contract: ${pay.tokenContract}. Amount: ${pay.amountAtomic} integer units (${pay.amount} USDC, six decimals).`,
         `Quoted in USDC at 1 USD per USDC. Includes ${pay.dustAmount} USDC of unique refundable dust. Network gas is paid separately.`,
@@ -2513,7 +2520,7 @@ export function formatQuote({ pricing, payment, now = Date.now() }) {
       `Then call this tool again with the same arguments plus _payment_id: "${pay.paymentId}", _payment_tx: <your transaction hash> and _payment_sender: <the account you paid from>.`,
     ]),
     `The payment id is a secret; do not share it. The quote expires in about ${mins} minute${mins === 1 ? "" : "s"} (${pay.expiresAt}).`,
-    `If the run fails, the whole deposit is refunded.`,
+    `If the run fails, the whole deposit is refunded. ${LOST_FILE_TERMS}`,
     ...(pay.payUrl ? ["", next] : []),
     "",
     depositWhySentence(pricing),
@@ -2598,6 +2605,7 @@ export function formatReceipt(receipt) {
       : `Model cost $${cost.usd}`;
     // The cost rounds up to a whole micro-USDC and the fee down (src/near/amount.mjs settleYocto).
     const charge = cost.usd == null ? "No model cost was reported, so nothing was charged."
+      : r.feeWaived ? `${billed}; charged ${ch.amount} USDC with no service fee, the cost rounded up to whole micro-USDC${ch.capped ? `, capped at ${capName}` : ""}. ${FEE_WAIVED_WORDS}${boundStepsWords(cost)}`
       : `${billed}; charged ${ch.amount} USDC including the 20% service fee, the cost rounded up and the fee rounded down to whole micro-USDC` +
         `${ch.capped ? `, capped at ${capName} ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.${boundStepsWords(cost)}`;
     // Exact-1, failed after billable steps ran: their model cost was charged, with no fee.
@@ -2641,7 +2649,9 @@ export function formatReceipt(receipt) {
         const unsent = ch.unsentRefund ? `$${ch.unsentRefund.usd}` : null;
         const belowMinimum = "change below the 0.00001 NEAR minimum refund (not sent)";
         let charge;
-        if (ch.capped) {
+        if (r.feeWaived) {
+          charge = ` with no service fee${ch.capped ? `, capped at ${capName}` : ""}${unsent ? `, plus ${unsent} of ${belowMinimum}` : ""}: ${amount}. ${FEE_WAIVED_WORDS}`;
+        } else if (ch.capped) {
           charge = `${estimate ? ` + 20% service fee, capped at ${capName}` : ` + 20% service fee is more than ${capName}, so the charge is capped at ${capName}`}: ` +
             `${amount}, of which ${fee} is service fee${unsent ? ` and ${unsent} is ${belowMinimum}` : ""}.`;
         } else if (unsent) {

@@ -118,3 +118,9 @@ test("wallet pending, error and refund copy names only the quoted asset", () => 
     }
   }
 });
+
+test("a finished run charged no service fee says why on the page", () => {
+  const p = page({ initial: { status: "settled", receipt: { outcome: "succeeded", feeWaived: "paid_file_lost" } } });
+  assert.match(p.elements.get("#near-status").textContent, /^Complete\. At least one file this run paid for could not be collected, so you pay only the model cost, with no service fee\. Unused NEAR is returned/);
+  assert.match(page({ initial: { status: "settled", receipt: { outcome: "succeeded" } } }).elements.get("#near-status").textContent, /^Complete\. Unused NEAR/);
+});

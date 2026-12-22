@@ -555,7 +555,8 @@ function landingHtml({ name, version, tools: visible, nanoEstimate, publicBase, 
       <p class="muted">Your agent shows the maximum charge and a payment link. Scan the QR code with a Nano wallet,
       then return to your agent for the result. A 3D model can take a few minutes.</p>
       <p class="muted">The amount you send is a <strong>deposit</strong>. For a successful run, you pay the metered model
-      cost plus a 20% service fee, up to the quoted cap. Unused funds return to the paying wallet.</p>
+      cost plus a 20% service fee, up to the quoted cap. If a paid file cannot be collected, there is no service fee.
+      Unused funds return to the paying wallet.</p>
       <p class="muted">That 20% is the <strong>workflow author's</strong> cut. A graph that
       names a Nano address in its own JSON is paid the markup on-chain, run by run, capped by whatever the
       deposit has left after the model's cost. ${authored === 0
@@ -625,7 +626,7 @@ function checkoutBreakdown(p) {
     ? "The small extra amount identifies your payment and comes back automatically. If the run fails, you pay only for billable steps, with no fee."
     : `The deposit caps the charge at $${esc(p.cap)}. Expect about $${esc(p.change)} back automatically. If the run fails, the full deposit comes back.`;
   return `<p><strong>${total} $${esc(p.total)}</strong><br>Models $${esc(p.models)} + 20% service fee ($${esc(p.fee)})</p>
-    <p class="muted">${change}</p>`;
+    <p class="muted">${change} If a paid file cannot be collected, there is no service fee.</p>`;
 }
 
 function nearPayPageHtml(q) {

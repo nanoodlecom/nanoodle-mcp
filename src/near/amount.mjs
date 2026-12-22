@@ -129,8 +129,9 @@ export function depositYocto(depositUsd, rate, isTaken, randomInt = cryptoRandom
  * below minRefundYocto. `foldedYocto` is the
  * part of the charge that is change too small to send, never cost or fee.
  * An unknown cost charges nothing and refunds the whole deposit.
+ * `noFee`: the fee is 0 (src/sale/terms.mjs FEE_WAIVED).
  */
-export function settleYocto({ depositYocto: deposit, capYocto: cap = deposit, costUsd, rate, minRefundYocto = MIN_REFUND_YOCTO }) {
+export function settleYocto({ depositYocto: deposit, capYocto: cap = deposit, costUsd, rate, minRefundYocto = MIN_REFUND_YOCTO, noFee = false }) {
   if (typeof deposit !== "bigint" || deposit < 0n) throw new NearError("BAD_AMOUNT", "depositYocto must be a non-negative bigint");
   if (typeof cap !== "bigint" || cap < 0n || cap > deposit) throw new NearError("BAD_AMOUNT", "capYocto must be a bigint from 0 to the deposit");
   if (typeof minRefundYocto !== "bigint" || minRefundYocto < 0n) throw new NearError("BAD_AMOUNT", "minRefundYocto must be a non-negative bigint");
@@ -141,7 +142,7 @@ export function settleYocto({ depositYocto: deposit, capYocto: cap = deposit, co
   let chargedYocto = 0n;
   if (known) {
     costYocto = usdToYocto(typeof costUsd === "string" ? costUsd.trim() : costUsd, rate, "ceil");
-    feeYocto = costYocto / 5n;
+    feeYocto = noFee ? 0n : costYocto / 5n;
     chargedYocto = costYocto + feeYocto;
     if (chargedYocto > cap) chargedYocto = cap;
   }

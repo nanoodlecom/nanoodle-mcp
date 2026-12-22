@@ -63,6 +63,8 @@ export function costLines(p, run, { budgetUsd, listingPriceUsd = null, quoted = 
   lines.push(`- Estimated cost + 20%: $${exactUsd(p.depositUsd)} (rounded up to the cent), checked against this agent's per-job budget of $${exactUsd(budgetUsd)} before the job was started.`);
   lines.push("");
   lines.push(actualCostLine(run));
+  // The marketplace releases a hire's whole price or returns all of it: nothing can come back for one file.
+  if (run.fileLost) lines.push("At least one file this run paid for could not be collected. The price of this job is fixed on the marketplace, so it is not reduced for that file.");
   return lines;
 }
 

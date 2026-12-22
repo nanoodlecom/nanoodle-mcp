@@ -35,7 +35,7 @@ import {
 } from "../sale/terms.mjs";
 import { compactNodes } from "../sale/meter.mjs";
 import {
-  exactQuoteLines, onFailureTerms, partialStepsOf, partialStepView, partialStepsWords, partialOverrunWords,
+  exactQuoteLines, onFailureTerms, ON_LOST_FILE, FEE_WAIVED_WORDS, partialStepsOf, partialStepView, partialStepsWords, partialOverrunWords,
   PARTIAL_PENDING, everythingSentWords, overrunWords,
 } from "../sale/words.mjs";
 import { quotedSteps, exactPriceFigures } from "../sale/price.mjs";
@@ -149,7 +149,7 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
             nodes: compactNodes(s.nodes ?? []),
             ...(s.reportedUsd != null && { reportedUsd: String(s.reportedUsd) }),
             ...(s.limitHit && { limitHit: { nodeId: s.limitHit.nodeId == null ? null : String(s.limitHit.nodeId) } }),
-            ...(s.overrun && { overrun: true }),
+            ...(s.overrun && { overrun: true }), ...(s.feeWaived && { feeWaived: s.feeWaived }),
           },
           ...(partial && { partial: { count: partial.count } }),
         };
@@ -217,7 +217,8 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
         refund: refund > 0n ? { ref: send?.status === "sent" ? send.ref : null, status: send?.status ?? "owed", to: q.payment.payer,
           amountAtomic: refund.toString(), amountDisplay: nanusd(refund), amountUsd: rawToUsdExact(refund), kind: success ? "change" : "refund" } : null,
       },
-      markup: success ? "model cost + 20%" : st ? "model cost of the steps that ran, no fee" : "nothing charged",
+      ...(st?.feeWaived && { feeWaived: st.feeWaived }),
+      markup: st?.feeWaived ? "model cost, no fee" : success ? "model cost + 20%" : st ? "model cost of the steps that ran, no fee" : "nothing charged",
       ...(st?.kind === "failed_partial" && { nodes: steps(q).map(partialStepView), ...(st.limitHit && { limitHit: { nodeId: st.limitHit.nodeId ?? null } }) }),
     };
   }
@@ -254,7 +255,7 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
       charge = `Charged ${nanusd(charged)}: the model cost of the steps that ran, $${st.meteredUsd}, with no service fee${cappedWords}.`;
     } else {
       charge = `Charged ${nanusd(charged)}: the model cost this run used, $${st.meteredUsd} (${nanusd(cost < charged ? cost : charged)}), ` +
-        `plus the 20% service fee (${nanusd(charged > cost ? charged - cost : 0n)})${cappedWords}.`;
+        (st.feeWaived ? `with no service fee${cappedWords}. ${FEE_WAIVED_WORDS}` : `plus the 20% service fee (${nanusd(charged > cost ? charged - cost : 0n)})${cappedWords}.`);
       if (st.overrun) {
         charge += " " + overrunWords({ modelUsd: st.meteredUsd, estimateUsd: q.sale?.estimatedCostUsd ?? "?", chargedUsd: rawToUsdExact(charged), capped: st.capped === true });
       }
@@ -350,7 +351,7 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
           minUsd: allFixed ? fixedUsd : floorUsd ?? "0", maxUsd: s.depositUsd,
           estimatedCost: { usd: s.estimatedCostUsd, items },
           serviceFee: { rate: "0.2", appliesTo: "actual model cost" },
-          onFailure: onFailureTerms(),
+          onFailure: onFailureTerms(), onLostFile: ON_LOST_FILE,
         },
         payment: {
           ...route.paymentBlock(q, publicBase),

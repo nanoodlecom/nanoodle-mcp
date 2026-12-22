@@ -1151,6 +1151,13 @@ export function leftOutNotices(wf, result) {
   });
 }
 
+/**
+ * True when a run that finished lost a file it had paid for: the engine's "download" warning. Such a
+ * run is charged its model cost with no service fee (src/sale/terms.mjs FEE_WAIVED). Any other
+ * warning (an input the model does not take) changes nothing.
+ */
+export const lostPaidFile = (result) => Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download");
+
 /** Small enough to ride inline as an MCP image block alongside its download URL. */
 const INLINE_IMAGE_MAX = 1_500_000;
 const EXT_MIME = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
@@ -1169,6 +1176,13 @@ function* resultPorts(wf, result) {
       yield { key: `${key}.${port.name}`, nodeId, value: port.type === "text" ? raw : new MediaRef(raw) };
     }
   }
+}
+
+/** The pictures a sink's step returned beside the one in its output, when that step lost another of them; else none. */
+export function otherPictures(result, { nodeId, value }) {
+  const pictures = result.nodes?.[nodeId]?.out?.images;
+  if (!Array.isArray(pictures) || !result.warnings?.some((w) => w?.code === "download" && w.nodeId === nodeId)) return [];
+  return [...new Set(pictures)].filter((p) => typeof p === "string" && p && p !== value.url);
 }
 
 /**
@@ -1258,6 +1272,16 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
         failedReads?.add(o.nodeId);
         throw e;
       }
+      // An output that lost one of its pictures is handed over with every picture that did arrive.
+      for (const picture of otherPictures(result, o)) {
+        const key = `${o.key} (another picture)`;
+        try {
+          content.push(...await saveArtifact(new MediaRef(picture, { fetch: wf.client?.fetch }), key, prefix, outDir, artifacts, publicBase));
+        } catch {
+          hostedRunOptions(); // past the run's deadline this throws, as every other write does
+          content.push({ type: "text", text: `note: "${o.key}": another picture could not be saved and is left out` });
+        }
+      }
     } else {
       content.push({ type: "text", text: String(value) });
       textOutput = true;
@@ -1277,7 +1301,10 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   // distinguishes generated text from result notices and media pointers.
   // Every serving layer strips BOTH before replying to an MCP client.
   // costExact rides along so the gate can label a lower-bound total as one instead of as the actual cost
-  return { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
+  const output = { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
+  // Every paid rail charges no service fee for such a run. Not enumerable: it never reaches a reply.
+  if (lostPaidFile(result)) Object.defineProperty(output, "fileLost", { value: true });
+  return output;
 }
 
 /** The most characters of a node id one operator log line repeats (logSafeId). */

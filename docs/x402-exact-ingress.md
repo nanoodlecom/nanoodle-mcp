@@ -204,6 +204,13 @@ thrown outcomes, state is `unknown`, requiring reconciliation. `not_required`
 is valid only on completed success. These are reports from the trusted authority;
 this adapter never initiates a refund transfer or infers one from an exception.
 
+A run that finishes although a file it paid for could not be collected is
+`completed` with refund state `not_required`. The other rails drop their service
+fee for such a run, but here the exact amount was settled in full before the run
+started, so this adapter keeps it and returns nothing. An operator who wants to
+return the fee must send it as a separate partial refund
+(`src/integrations/x402-refund-executor.mjs`). Decide this before launch.
+
 Quote shape:
 
 ```js

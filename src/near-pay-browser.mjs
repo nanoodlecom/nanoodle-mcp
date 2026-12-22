@@ -35,7 +35,7 @@ function render(state) {
     pending: `Ready to pay. Approve the ${asset} deposit in your wallet.`,
     paid: "Payment confirmed. Your agent is continuing — no further payment needed.",
     running: "Payment confirmed. Your workflow is running.",
-    settled: `Complete. Unused ${asset} is returned to the wallet that paid.`,
+    settled: `Complete. ${state.receipt?.feeWaived ? "At least one file this run paid for could not be collected, so you pay only the model cost, with no service fee. " : ""}Unused ${asset} is returned to the wallet that paid.`,
     // Exact-1, failed after some steps ran (failed_partial): their model cost is charged and their outputs are kept.
     // A workflow whose recipe is not the caller's (settlement.deliver "sinks") returns only its finished outputs.
     failed: state.receipt?.outcome === "failed_partial"

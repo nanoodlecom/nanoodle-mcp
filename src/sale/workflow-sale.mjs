@@ -73,7 +73,9 @@
 //   refundFields(refund)    the record fields that reference that refund
 //   settlementFields(s, { res, body, resultRef, partial })  the record fields
 //                           for a settlement (the core's settlement is never
-//                           stored as it is); for s.kind "failed_partial",
+//                           stored as it is); s.feeWaived, when set, is kept
+//                           with it, so the receipt can say why there is no
+//                           fee; for s.kind "failed_partial",
 //                           `partial` is { count, resultRef, outputs }: how many
 //                           steps' outputs were delivered, where their text is,
 //                           and (deliver "sinks") the ids of the outputs delivered.
@@ -390,6 +392,8 @@ function exactReadable(view) {
  * run is then charged its reported total when that is exact, and otherwise
  * the whole estimate, both still capped, and the operator is told. A run that
  * finished is always settled, so it never waits for a restart to be refunded.
+ * `res.fileLost` (tools.mjs emitResult): a paid file could not be collected, so
+ * no fee is charged (terms.mjs FEE_WAIVED).
  */
 function settleMetered(view, prepared, res, { debited = null, requestsSent = null, note = null } = {}) {
   const rr = res.runResult;
@@ -412,7 +416,7 @@ function settleMetered(view, prepared, res, { debited = null, requestsSent = nul
     exact = reported != null;
   } else exact = !meter.nodes.some((n) => n.basis === BASIS.bound);
   const s = settleExact({
-    kind: "success", paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: meter.meteredNano,
+    kind: "success", fileLost: res.fileLost === true, paidAtomic: view.paidAtomic, capAtomic: view.capAtomic, meteredNano: meter.meteredNano,
     pair: view.pair, minRefundAtomic: view.minRefundAtomic, author: view.author, xnoUsd: view.xnoUsd,
   });
   return { ...s, nodes: meter.nodes, estimateNano: view.estimateNano, overrun: meter.meteredNano > view.estimateNano, exact,
