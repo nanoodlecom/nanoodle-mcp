@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Workflow, estimateGraphCost } from "nanoodle";
-import { priceGraph, refusalsForQuote, depositUsdFor, bindPaidGraph, forecastGraphCost, guardPricedRequests, withPricedPromptCaps } from "../src/custom-workflow.mjs";
+import { checkGraphSafety, priceGraph, refusalsForQuote, depositUsdFor, bindPaidGraph, forecastGraphCost, guardPricedRequests, withPricedPromptCaps } from "../src/custom-workflow.mjs";
 
 const REAL = JSON.parse(readFileSync(new URL("./fixtures/pricing/real-catalog-shapes.json", import.meta.url), "utf8"));
 const link = (id, from, fromPort, to, toPort) => ({ id, from: { node: from, port: fromPort }, to: { node: to, port: toPort } });
@@ -434,9 +434,9 @@ test("a text field given as an array is priced at the text the runner sends, not
   };
   for (const [label, g] of Object.entries(cases)) {
     const p = price(g);
-    const sentBytes = chatBytes(await sent(p.boundGraph));
-    assert.ok(sentBytes >= 17999, `${label}: the run sent ${sentBytes} bytes`);
-    assert.ok(inTokens(item(p).basis) >= sentBytes, `${label}: ${item(p).basis} for ${sentBytes} bytes sent`);
+    // nanoodle 0.17.1 refuses a list in a text field before the run starts, so nothing is sent or billed.
+    assert.deepEqual(await sent(p.boundGraph), [], `${label}: nothing was sent`);
+    assert.ok(inTokens(item(p).basis) >= 17999, `${label}: ${item(p).basis} for 17,999 bytes or more`);
   }
   // A system prompt given as an array: priced at its text (the runner may refuse it, but never bills it for less).
   const sys = price(one("llm", { model: MODEL, maxTokens: 16, prompt: "hi", system: [big] }));
@@ -654,6 +654,30 @@ test("pricing-2: a request carrying more than was priced is refused before it re
   assert.equal(calls.length, before + 6);
 });
 
+test("pricing-2: a request answered with a 307 or 308 may be sent again to the new address, once, and counts once", async () => {
+  const seen = [];
+  const graph = one("llm", { model: "x/m", prompt: "hi", maxTokens: 16 });
+  const limits = [{ nodeId: "n", model: "x/m", endpoint: "chat", measure: "tokens", limit: 16 }];
+  const run = async (answer) => {
+    seen.length = 0;
+    const count = { count: 0 };
+    const fetch = guardPricedRequests(async (url, init) => { seen.push(new URL(url).pathname); return answer(seen.length, init); }, limits, { sent: count });
+    const wf = new Workflow(graph, { apiKey: "k", quiet: true, catalog: REAL, fetch });
+    const result = await wf.run({}).catch((e) => e.result);
+    return { result, count: count.count, fetch };
+  };
+  const ok = () => new Response(JSON.stringify({ choices: [{ message: { content: "hello" } }] }), { status: 200, headers: { "content-type": "application/json" } });
+  for (const status of [307, 308]) {
+    const r = await run((n) => (n === 1 ? new Response(null, { status, headers: { location: "/moved/api/v1/chat/completions" } }) : ok()));
+    assert.equal(r.result.nodes.n.status, "done", JSON.stringify(r.result.errors));
+    assert.deepEqual(seen, ["/api/v1/chat/completions", "/moved/api/v1/chat/completions"]);
+    assert.equal(r.count, 1, "one billed request");
+    // The limit is used up by the request that was answered.
+    await assert.rejects(r.fetch("https://nano-gpt.com/api/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "x/m", max_tokens: 16, messages: [] }) }),
+      (e) => e.code === "REQUEST_EXCEEDS_QUOTE");
+  }
+});
+
 test("pricing-2: two nodes on one model each get their own limit, and the smallest that fits is used", async () => {
   const seen = [];
   const inner = async (url, init) => { seen.push(JSON.parse(init.body).input.length); return new Response("{}", { status: 200 }); };
@@ -744,4 +768,37 @@ test("pricing-2: the run's catalog limits a per-character model's prompt to what
   assert.equal(out.chat, cats.chat);
   assert.equal(cats.audio[0].supported_parameters.max_chars, undefined, "the shared catalog is not changed");
   assert.equal(withPricedPromptCaps(cats, []), cats);
+});
+
+test("what the engine refuses before a run is refused at quote time: a list as text, and a picture for a model that takes none", async () => {
+  const picture = { id: "i", type: "image", fields: { model: "img", prompt: "x" } };
+  const catalogs = {
+    chat: [["blind", false], ["sees", true]].map(([id, vision]) => ({ id, context_length: 100000, pricing: { prompt: 1, completion: 1 }, capabilities: { vision } })),
+    image: [{ id: "img", pricing: { per_image: { "1024x1024": 0.01 } }, supported_parameters: {} }],
+    model3d: [["words", ["text"]], ["both", ["text", "image"]]].map(([id, input_modalities]) => ({ id, pricing: { per_run: 0.1 }, architecture: { input_modalities } })),
+  };
+  const ran = async (graph) => new Workflow(graph, { apiKey: "k", quiet: true, catalog: catalogs, fetch: async () => { throw new Error("reached"); } })
+    .run({}).then(() => null, (e) => (e.result ? "started" : "refused"));
+
+  const text = (type, fields, k) => {
+    const graph = { v: 1, ...one(type, fields) };
+    const bad = checkGraphSafety(graph, { paid: true }).refusals.filter((r) => r.code === "BAD_FIELD");
+    assert.equal(bad.length, k ? 1 : 0, JSON.stringify(bad));
+    if (k) assert.match(bad[0].message, new RegExp(`fields\\.${k} must be text`));
+    return graph;
+  };
+  for (const [type, fields, k] of [["llm", { model: "sees", prompt: ["a"] }, "prompt"], ["llm", { model: "sees", prompt: "a", system: { a: 1 } }, "system"],
+    ["text", { text: ["a"] }, "text"], ["choice", { options: ["a", "b"], selected: "a" }, "options"]]) {
+    assert.equal(await ran(text(type, fields, k)), "refused", k);
+  }
+  text("text", { text: 5 }, null);
+
+  const wired = (type, port, fields) => ({ nodes: [picture, { id: "n", type, fields }], links: [link("1", "i", "image", "n", port)] });
+  for (const [type, port, no, yes] of [["llm", "img1", "blind", "sees"], ["model3d", "image", "words", "both"]]) {
+    const refused = wired(type, port, { model: no, prompt: "x" }), fine = wired(type, port, { model: yes, prompt: "x" });
+    assert.match(refusalsForQuote(price(refused, catalogs)).map((r) => r.message).join(), /takes no pictures/);
+    assert.equal(await ran(refused), "refused");
+    assert.deepEqual(refusalsForQuote(price(fine, catalogs)), []);
+    assert.equal(await ran(fine), "started");
+  }
 });

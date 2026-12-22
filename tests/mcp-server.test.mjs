@@ -912,6 +912,23 @@ test("gateNotices: a closed Decide gate reads as a result, naming what it skippe
   assert.deepEqual(gateNotices(wf, null), []);
 });
 
+test("leftOutNotices: what a run left out is named, never with a link, a query or a provider job", async () => {
+  const { leftOutNotices } = await import("../src/tools.mjs");
+  const signed = "https://files.example/b.png?X-Amz-Signature=SUPERSECRET";
+  const wf = { graph: { nodes: [{ id: "i", name: "Picture" }, { id: "m", name: "Model" }] } };
+  assert.deepEqual(leftOutNotices(wf, { warnings: [
+    { nodeId: "i", code: "download", url: signed, message: `picture 2 of 2 could not be collected and is left out (couldn't download the file (403): ${signed}; job run-123)` },
+    { nodeId: "m", code: "input-dropped", message: `background image ignored, see ${signed}` },
+    { nodeId: "gone", code: "input-dropped", message: "dropped 1 image(s) over this model's limit of 1" },
+  ] }), [
+    'note: "Picture": picture 2 of 2 could not be collected and is left out',
+    'note: "Model": background image ignored, see https://files.example/…',
+    'note: "gone": dropped 1 image(s) over this model\'s limit of 1',
+  ]);
+  assert.deepEqual(leftOutNotices(wf, { outputs: {} }), []);
+  assert.deepEqual(leftOutNotices(wf, null), []);
+});
+
 test("tools/call: a closed ⚖️ Decide gate is a normal result (not isError)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-gate-"));
   await writeFile(join(dir, "cat-gate.json"), JSON.stringify({

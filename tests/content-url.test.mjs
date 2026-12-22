@@ -56,7 +56,7 @@ test("relative content URL: authed redirect becomes a presigned absolute URL, ke
   assert.equal(seen.length, 1, "the presigned host is not fetched (and so never sees the key)");
   assert.equal(seen[0].redirect, "manual");
   assert.equal(seen[0].headers.Authorization, "Bearer " + KEY);
-  assert.equal(seen[0].headers["x-api-key"], KEY);
+  assert.equal(seen[0].headers["x-api-key"], undefined, "one credential header is enough");
   assert.match(seen[0].url, /^https:\/\/nano-gpt\.com\/api\/generate-video\/content\?runId=grok1&model=grok-imagine-video-1\.5-lite$/);
   assert.equal(seen[0].url.includes(KEY), false);
 });
@@ -109,7 +109,7 @@ test("same-origin /api URL and a second /api hop are followed; image and audio p
   assert.equal(await c.resolveContentUrl("/v1/audio/content?runId=a1"), presigned["/v1/audio/content"]);
 });
 
-test("200 body under the cap is inlined as a data URL; over the cap throws without secrets", async () => {
+test("200 body is inlined as a data URL, also over the inline cap", async () => {
   const mp4 = Buffer.from([0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
   const small = await client(async () => fakeRes({
     status: 200,
@@ -120,19 +120,15 @@ test("200 body under the cap is inlined as a data URL; over the cap throws witho
   assert.ok(small.length <= MEDIA_INLINE_MAX);
   assert.deepEqual(Buffer.from(dataUrlBytes(small).bytes), mp4);
 
-  await assert.rejects(
-    client(async () => fakeRes({
-      status: 200,
-      headers: { "content-type": "video/mp4", "content-length": "4900000" },
-      body: "not-inlined",
-    })).resolveContentUrl(RELATIVE),
-    (e) => {
-      assert.match(e.message, /too large to send inline/);
-      assert.match(e.message, /did not redirect/);
-      assertNoSecrets(e.message, ["grok1", "not-inlined"]);
-      return true;
-    },
-  );
+  // A finished result was paid for, so its size is no reason to refuse it.
+  const large = Buffer.concat([mp4, Buffer.alloc(MEDIA_INLINE_MAX)]);
+  const kept = await client(async () => fakeRes({
+    status: 200,
+    headers: { "content-type": "video/mp4", "content-length": String(large.length) },
+    body: large,
+  })).resolveContentUrl(RELATIVE);
+  assert.ok(kept.length > MEDIA_INLINE_MAX);
+  assert.ok(Buffer.from(dataUrlBytes(kept).bytes).equals(large));
 });
 
 test("failed content fetch scrubs the API key and presigned query from the error", async () => {
@@ -427,7 +423,7 @@ test("one-take graph: Grok relative URL is a readable absolute videoUrl and the 
   const content = srv.of("GET /api/generate-video/content");
   assert.equal(content.length, 1);
   assert.equal(content[0].headers.authorization, "Bearer " + KEY);
-  assert.equal(content[0].headers["x-api-key"], KEY);
+  assert.equal(content[0].headers["x-api-key"], undefined);
   assert.equal(content[0].query.model, "grok-imagine-video-1.5-lite");
   for (const r of srv.requests) {
     if (r.path.startsWith("/files/")) {

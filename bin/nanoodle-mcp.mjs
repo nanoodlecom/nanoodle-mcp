@@ -42,6 +42,7 @@ import { readFile, mkdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import process from "node:process";
 import { loadTools, attachEstimates, attachCatalogs } from "../src/tools.mjs";
+import { LOST_FILE_TERMS } from "../src/custom-workflow.mjs";
 import { knownUsd } from "../src/usd.mjs";
 import { warnIfFfmpegMissing } from "../src/ffmpeg-check.mjs";
 import { serveMcp } from "../src/server.mjs";
@@ -1016,7 +1017,7 @@ async function main() {
         "The amount paid is a DEPOSIT: the real price is the run's actual metered model cost + 20% (the markup goes to the " +
         "workflow's author when its graph names a payout address, and to the operator when it does not), and the difference " +
         "is sent back to the paying wallet as change after the run. " +
-        "Quotes expire after 15 minutes. If a saved workflow fails after payment, the whole payment is refunded automatically." +
+        "Quotes expire after 15 minutes. If a saved workflow fails after payment, the whole payment is refunded automatically. " + LOST_FILE_TERMS +
         // Custom graphs (NANOODLE_CUSTOM_RAILS=nano) are sold on exact-1 terms: their own failure terms.
         (nanoSellsCustom
           ? " Custom workflows are sold here too: run_noodle runs a graph you compose (design it with noodle_guide, price it free with " +
@@ -1466,9 +1467,9 @@ async function startNearMode({
       // NANOODLE_SALE_TERMS=exact-1 (src/sale/terms.mjs): the quote's two numbers, and a failure after some steps ran.
       ? "The amount you send is the most you can be charged plus a small tag that always comes back; you pay the model cost the run actually uses plus the 20% service fee, " +
         "and the rest returns to the paying account automatically after the run. If the run fails after some steps ran, you pay only their model cost, with no service fee, " +
-        "and receive what they produced; if nothing ran, everything comes back. "
+        "and receive what they produced; if nothing ran, everything comes back. " + `${LOST_FILE_TERMS} `
       : "The amount you send is a deposit, the most you can be charged; you will most likely pay the estimated cost plus the 20% service fee, " +
-        "and the rest is refunded to the paying account automatically after the run. If the run fails, the whole deposit is refunded. ") +
+        "and the rest is refunded to the paying account automatically after the run. If the run fails, the whole deposit is refunded. " + `${LOST_FILE_TERMS} `) +
     `Repeating the paying call returns the stored result and never charges again. Quotes expire after ${quoteTtlMin} minutes.` +
     (usdcEnabled ? ` This server also accepts Circle-issued USDC on NEAR: add _pay_with: "usdc" when quoting custom or predefined workflows. ` +
       `The quote names the exact USDC token contract, six-decimal amount and pay URL. Use one ft_transfer with 1 yoctoNEAR attached; gas is separate. ` +

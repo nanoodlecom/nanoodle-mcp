@@ -60,6 +60,8 @@
 import { randomUUID, createHash } from "node:crypto";
 import { parseUsdNano, usdNanoToAtomic, atomicToUsdNano, formatUsdNano } from "./money.mjs";
 import { memoryStore, JsonStoreError } from "../sale/json-store.mjs";
+import { FEE_WAIVED } from "../sale/terms.mjs";
+import { FEE_WAIVED_WORDS, LOST_FILE_TERMS } from "../custom-workflow.mjs";
 import {
   nearQuoteScopes, MAX_OPEN_NEAR_QUOTES, MAX_OPEN_NEAR_QUOTES_PER_CLIENT, MAX_NEAR_QUOTE_REQUESTS_PER_CLIENT,
   NEAR_QUOTES_BUSY_SHARE, NEAR_QUOTES_ROOM_CLIENTS, NEAR_QUOTE_REQUESTS_BUSY,
@@ -179,6 +181,9 @@ function checkRouteRecords(store) {
     }
   }
 }
+
+/** What a deposit-terms result says when its run was charged no service fee (FEE_WAIVED). */
+const feeWaivedLine = (receipt) => `Charged $${receipt.chargedUsd}. ${FEE_WAIVED_WORDS}`;
 
 /**
  * @param {object} o
@@ -509,11 +514,12 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
 
   /**
    * Settle a paid quote after its run. Shared formula (both production
-   * gates): charged = min(actual + 20%, deposit) at the locked pair;
+   * gates): charged = min(actual + 20%, deposit) at the locked pair, or
+   * min(actual, deposit) when `fileLost` (a paid file could not be collected, FEE_WAIVED);
    * a failed run refunds the whole deposit. The outcome and its send are
    * written together, before the send goes out. Idempotent.
    */
-  async function settle(id, { actualUsd, runOk }) {
+  async function settle(id, { actualUsd, runOk, fileLost = false }) {
     let q = record(id);
     if (!q) throw new Error(`unknown quote ${id}`);
     if (q.receipt) {
@@ -524,9 +530,11 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
 
     const pair = { usdNano: BigInt(q.pair.usdNano), atomic: BigInt(q.pair.atomic) };
     const depositAtomic = BigInt(q.depositAtomic);
+    const waived = runOk && fileLost === true;
     let chargedAtomic = 0n, chargedNano = 0n;
     if (runOk) {
-      chargedNano = (parseUsdNano(actualUsd) * MARKUP_NUM) / MARKUP_DEN;
+      chargedNano = parseUsdNano(actualUsd);
+      if (!waived) chargedNano = (chargedNano * MARKUP_NUM) / MARKUP_DEN;
       const depositNano = atomicToUsdNano(depositAtomic, pair);
       if (chargedNano > depositNano) chargedNano = depositNano;
       chargedAtomic = usdNanoToAtomic(chargedNano, pair);
@@ -542,7 +550,8 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
         refund: changeAtomic > 0n ? { ref: null, to: q.payment.payer, amountAtomic: changeAtomic.toString(), amountDisplay: adapter.formatAtomic(changeAtomic), amountUsd: formatUsdNano(atomicToUsdNano(changeAtomic, pair)), kind: runOk ? "change" : "refund" } : null,
       },
       chargedUsd: formatUsdNano(chargedNano),
-      markup: "model cost + 20%",
+      ...(waived && { feeWaived: FEE_WAIVED }),
+      markup: waived ? "model cost, no fee" : "model cost + 20%",
     };
     if (changeAtomic > 0n) adapter.validateAddress(q.payment.payer);
     // The outcome and the debt in one write: a restart finds both or neither (then the run is interrupted, refunded whole).
@@ -783,7 +792,7 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
     const quoteResult = (q) => ({
       content: [{ type: "text", text:
         `PAYMENT REQUIRED — send exactly ${adapter.formatAtomic(BigInt(q.depositAtomic))} (about $${q.depositUsd}) to ${q.merchant} on the ${q.network} network, then call the same tool again with the same arguments plus "_payment_id": "${q.id}". ` +
-        `The deposit caps the charge: you pay the actual model cost + 20%, and the rest returns to the paying account in ${q.asset}.` +
+        `The deposit caps the charge: you pay the actual model cost + 20%, and the rest returns to the paying account in ${q.asset}. ${LOST_FILE_TERMS}` +
         `${adapter.straySendWords ? ` ${adapter.straySendWords}` : ""} Quote expires ${q.expiresAt}.` }],
       structuredContent: { payment: paymentBlock(q, publicBase) },
     });
@@ -885,9 +894,11 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
             structuredContent: { receipt }, isError: true });
         }
         const actualUsd = result?.costUsd ?? result?.structuredContent?.costUsd ?? q.estimateUsd;
-        const receipt = await settle(paymentId, { actualUsd: String(actualUsd), runOk: true });
+        const receipt = await settle(paymentId, { actualUsd: String(actualUsd), runOk: true, fileLost: result?.fileLost === true });
+        const answer = result && typeof result === "object" ? result : { content: [{ type: "text", text: String(result ?? "") }] };
         return remember(paymentId, {
-          ...(result && typeof result === "object" ? result : { content: [{ type: "text", text: String(result ?? "") }] }),
+          ...answer,
+          ...(receipt.feeWaived && { content: [...(answer.content || []), { type: "text", text: feeWaivedLine(receipt) }] }),
           structuredContent: { ...(result?.structuredContent || {}), receipt },
         });
       });
@@ -897,7 +908,8 @@ export function createPaymentRoute({ adapter, now = Date.now, store = null, log 
     function storedAnswer(q) {
       const paidText = q.payment ? adapter.formatAtomic(BigInt(q.payment.amountAtomic)) : null;
       if (q.status === "settled") {
-        return { content: [{ type: "text", text: "This call finished and its payment was settled. Its result was not retained across a server restart, and this payment will not run it again. Request a new quote to run it again." }],
+        return { content: [{ type: "text", text: "This call finished and its payment was settled. Its result was not retained across a server restart, and this payment will not run it again. Request a new quote to run it again." },
+          ...(q.receipt?.feeWaived ? [{ type: "text", text: feeWaivedLine(q.receipt) }] : [])],
           structuredContent: { receipt: receiptOf(q) } };
       }
       const sent = db.get("sends", q.id);

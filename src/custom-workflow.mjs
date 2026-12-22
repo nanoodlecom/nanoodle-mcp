@@ -29,6 +29,9 @@
 //                   provider reported no price for, at the most it can cost, and
 //                   the receipt names it) plus 20%, never more than the most you
 //                   can be charged
+//   paid file lost  a run that finished, but at least one file it paid for could
+//                   not be collected (the engine's "download" warning): charged
+//                   the model cost with no service fee, on every set of terms
 //   failed after some steps ran   (outcome failed_partial) charged the model
 //                   cost of the steps that ran, with no service fee, never more
 //                   than the most you can be charged; the caller receives what
@@ -44,7 +47,7 @@
 //                   does not count); with none it is refunded in full
 
 import {
-  Workflow, NODE_TYPES, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, shareFragmentOf, planBranches,
+  Workflow, NODE_TYPES, INPUT_SPECS, SETTING_SPECS, displayName, topoSort, estimateGraphCost, graphModelKinds, decodeShareUrl, shareFragmentOf, planBranches,
 } from "nanoodle";
 import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
@@ -53,6 +56,10 @@ import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { T3, bindT3, t3Basis, t3Fields, t3Matches, t3Price, t3Problem } from "./meshy-t3.mjs";
 
 export const SERVICE_FEE_RATE = 0.2;
+/** Before payment: what a run that finishes without one of its paid files costs. The same on every rail. */
+export const LOST_FILE_TERMS = "If the run finishes but a file it paid for cannot be collected, you pay only the model cost, with no service fee, and you receive the rest of the result.";
+/** On the receipt of such a run (src/sale/terms.mjs FEE_WAIVED): why no service fee was charged. */
+export const FEE_WAIVED_WORDS = "At least one file this run paid for could not be collected, so you pay only the model cost, with no service fee.";
 export const DEFAULT_LIMITS = Object.freeze({
   maxNodes: 40, maxGraphBytes: 200_000, maxInputKeys: 32, maxInputChars: 20_000, maxTotalInputChars: 50_000, maxDepositUsd: 2,
   // Ten per node at the node cap; the workflows this repo ships and the gallery use at most 24.
@@ -365,7 +372,7 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
       const hop = shareFragmentOf(next.hash);
       if (hop && cap != null) checkShareFragment(hop, cap, false);
       if (!HTTP_URL_RE.test(next.href)) {
-        // Preserve fragment-only decoding for app redirects. SDK 0.16 follows
+        // Preserve fragment-only decoding for app redirects. SDK 0.17 follows
         // only HTTP(S) share URLs, so never pass it a different scheme to fetch.
         if (!hop) throw badShareLink("a non-HTTP redirect must carry a share fragment");
         return new Response(null, { status: 302, headers: { location: hop } });
@@ -477,6 +484,16 @@ const isPaidNode = (n) => graphModelKinds({ nodes: [n] }).size > 0;
 export const MODEL_ID_FIELDS = Object.freeze(Object.fromEntries(Object.entries(SETTING_SPECS)
   .map(([type, specs]) => [type, Object.freeze((Array.isArray(specs) ? specs : []).filter((s) => s && s.kind === "model").map((s) => s.f))])
   .filter(([, fields]) => fields.length)));
+
+/**
+ * The fields that must hold text, per node type (nanoodle values.mjs). The engine refuses a run
+ * with a list or an object in one, so it is refused here, before anyone pays for that run.
+ */
+const TEXT_KINDS = new Set(["textarea", "text", "model", "choice"]);
+const TEXT_FIELDS = new Map(Object.keys(NODE_TYPES).map((type) => [type, [...new Set([
+  ...[...(INPUT_SPECS[type] || []), ...(SETTING_SPECS[type] || [])].filter((s) => TEXT_KINDS.has(s.kind)).map((s) => s.f),
+  ...(type === "choice" ? ["options", "selected"] : []),
+])]]));
 
 /**
  * A model id as the engine sends it: trimmed text (nanoodle nodes.mjs mdl()).
@@ -845,6 +862,11 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       code: "CANNOT_RUN", nodeId: n.id, type: n.type,
       message: `${label(n)} ${why}; as written the run would fail at this node, after the nodes before it were billed`,
     });
+    for (const k of TEXT_FIELDS.get(n.type) || []) {
+      if (f[k] == null || typeof f[k] !== "object" || wired.has(k)) continue;
+      refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type,
+        message: `${label(n)}: fields.${k} must be text, not ${Array.isArray(f[k]) ? "a list" : "an object"}` });
+    }
     if (n.type === "edit") {
       const model = modelIdOf(f.model);
       // An own-property lookup: the engine's table is a plain object, so a model named "constructor" would find a function.
@@ -1185,6 +1207,12 @@ const textBytes = (v) => (v == null ? 0 : LEN_ONLY.has(v) ? v.length : Buffer.by
 /** Bytes in the longest line of a choice's options (what a choice, or a decide in choose mode, outputs). */
 const longestLineBytes = (v) => Math.max(0, ...(v == null ? "" : asText(v)).split("\n").map((s) => Buffer.byteLength(s.trim(), "utf8")));
 
+/** Does the catalog say that this 3D model works from text alone? (nanoodle catalog.mjs model3dInputMods) */
+function textOnly3d(entry) {
+  const takes = [entry?.modalities, entry?.architecture?.input_modalities].find((m) => Array.isArray(m)) || [];
+  return takes.includes("text") && !takes.includes("image") && !takes.includes("3d");
+}
+
 /**
  * The graph a paid server will actually run, with every quantity the price
  * depends on written into it, so the provider is asked for exactly what was
@@ -1201,7 +1229,8 @@ const longestLineBytes = (v) => Math.max(0, ...(v == null ? "" : asText(v)).spli
  *   - music: duration set (30 s, clamped to the model's range) when the model takes one,
  *     and a duration outside that range clamped into it (the run would send it as given).
  * Models whose catalog price comes from a live quote are refused, and so is a maxTokens
- * too large to send as a whole number (the run would then send no limit at all).
+ * too large to send as a whole number (the run would then send no limit at all), and a picture
+ * wired to a model that the catalog says takes none (the engine refuses that run).
  * Pure; returns a new graph.
  */
 export function bindPaidGraph(workflowGraph, catalogs) {
@@ -1227,6 +1256,15 @@ export function bindPaidGraph(workflowGraph, catalogs) {
       refusals.push({
         code: "LIVE_PRICED_MODEL", nodeId: n.id, type: n.type, model: clipName(model),
         message: `${label(n)} uses model "${clipName(model)}", whose exact price is only set by a live provider quote at run time, so this server cannot hold a deposit that covers it; pick another ${kind} model listed by noodle_guide`,
+      });
+    }
+    // The engine refuses to run a picture wired to a model that takes none. Said here, before anyone pays.
+    const noPictures = n.type === "llm" ? wiredInto(g, n.id, /^img\d+$/) > 0 && entry?.capabilities && !entry.capabilities.vision
+      : n.type === "model3d" && wiredInto(g, n.id, /^image\d*$/) > 0 && textOnly3d(entry);
+    if (noPictures) {
+      refusals.push({
+        code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
+        message: `${label(n)} uses model "${clipName(model)}", which takes no pictures; remove the image wire, or pick a ${kind} model that takes them`,
       });
     }
     if (n.type === "llm" && (f.maxTokens == null || String(f.maxTokens).trim() === "")) {
@@ -2138,6 +2176,23 @@ function requestSize(measure, body) {
   return 0;
 }
 
+const PRICE_HEADERS = ["x-cost", "x-nano-cost", "x-nanogpt-pricing"];
+/**
+ * An error answer to a billed request, without a price or a job id. From 0.17 on nanoodle reads both
+ * from it, and the meter would charge the caller for a step the provider refused or failed. Under
+ * this server's terms such a step costs the caller nothing (src/sale/meter.mjs provider_refused).
+ */
+async function withoutPrice(response) {
+  const text = await response.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* not JSON: its headers may still name a price */ }
+  const named = isPlainObject(body) ? ["cost", "x_nanogpt_pricing", "metadata", "id", "runId"].filter((k) => Object.hasOwn(body, k)) : [];
+  for (const k of named) delete body[k];
+  const headers = new Headers(response.headers);
+  for (const k of [...PRICE_HEADERS, "content-encoding", "content-length"]) headers.delete(k);
+  return new Response(named.length ? JSON.stringify(body) : text, { status: response.status, statusText: response.statusText, headers });
+}
+
 const overQuote = (message) => Object.assign(new Error(`${message}; it was not sent, so nothing was billed for it`), { code: "REQUEST_EXCEEDS_QUOTE" });
 
 /**
@@ -2147,7 +2202,11 @@ const overQuote = (message) => Object.assign(new Error(`${message}; it was not s
  * priced. The smallest limit that fits is used up; a request that fits none is refused
  * before it is sent (an Error with code REQUEST_EXCEEDS_QUOTE, which fails the node). A
  * request answered 402 keeps its limit for its x402 replay (the same body, stamped with
- * the settled payment id), which is the same billed request.
+ * the settled payment id), which is the same billed request. So is one answered with a
+ * redirect that keeps the method (307, 308): the engine asks for `redirect: "manual"` and
+ * sends the same body to the new address itself, so its limit and its count are given back.
+ *
+ * An error answer is passed on without a price or a job id (withoutPrice).
  *
  * `sent` (optional, { count }) counts the billed requests that left: an exact-1 sale's
  * meter (src/sale/meter.mjs) reads it as evidence of which steps reached the provider.
@@ -2196,8 +2255,11 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
     if (!replay && response && response.status === 402) {
       if (!awaitingReplay.has(init.body)) awaitingReplay.set(init.body, []);
       awaitingReplay.get(init.body).push(limit);
+    } else if (response && (response.status === 307 || response.status === 308)) {
+      if (held) held.unshift(limit); else open.push(limit);
+      if (sent) sent.count--;
     }
-    return response;
+    return response?.status >= 400 ? withoutPrice(response) : response;
   };
 }
 
@@ -2425,7 +2487,7 @@ export function formatQuote({ pricing, payment, now = Date.now() }) {
     return {
       text: [
         `PAYMENT REQUIRED (USDC, ${pay.network}) — deposit ${pay.amount} USDC to ${pay.payTo}.`,
-        `The deposit is the most you can be charged. Pay actual model cost + 20% service fee; unused USDC returns to the paying account. A failed run refunds the whole deposit.`,
+        `The deposit is the most you can be charged. Pay actual model cost + 20% service fee; unused USDC returns to the paying account. A failed run refunds the whole deposit. ${LOST_FILE_TERMS}`,
         ...(pay.payUrl ? [`Pay in your wallet: ${pay.payUrl}`] : []), next,
         `Use the NEAR network. Token contract: ${pay.tokenContract}. Amount: ${pay.amountAtomic} integer units (${pay.amount} USDC, six decimals).`,
         `Quoted in USDC at 1 USD per USDC. Includes ${pay.dustAmount} USDC of unique refundable dust. Network gas is paid separately.`,
@@ -2458,7 +2520,7 @@ export function formatQuote({ pricing, payment, now = Date.now() }) {
       `Then call this tool again with the same arguments plus _payment_id: "${pay.paymentId}", _payment_tx: <your transaction hash> and _payment_sender: <the account you paid from>.`,
     ]),
     `The payment id is a secret; do not share it. The quote expires in about ${mins} minute${mins === 1 ? "" : "s"} (${pay.expiresAt}).`,
-    `If the run fails, the whole deposit is refunded.`,
+    `If the run fails, the whole deposit is refunded. ${LOST_FILE_TERMS}`,
     ...(pay.payUrl ? ["", next] : []),
     "",
     depositWhySentence(pricing),
@@ -2543,6 +2605,7 @@ export function formatReceipt(receipt) {
       : `Model cost $${cost.usd}`;
     // The cost rounds up to a whole micro-USDC and the fee down (src/near/amount.mjs settleYocto).
     const charge = cost.usd == null ? "No model cost was reported, so nothing was charged."
+      : r.feeWaived ? `${billed}; charged ${ch.amount} USDC with no service fee, the cost rounded up to whole micro-USDC${ch.capped ? `, capped at ${capName}` : ""}. ${FEE_WAIVED_WORDS}${boundStepsWords(cost)}`
       : `${billed}; charged ${ch.amount} USDC including the 20% service fee, the cost rounded up and the fee rounded down to whole micro-USDC` +
         `${ch.capped ? `, capped at ${capName} ($${(r.serviceFee || {}).usd ?? "0"} of service fee collected)` : ""}.${boundStepsWords(cost)}`;
     // Exact-1, failed after billable steps ran: their model cost was charged, with no fee.
@@ -2586,7 +2649,9 @@ export function formatReceipt(receipt) {
         const unsent = ch.unsentRefund ? `$${ch.unsentRefund.usd}` : null;
         const belowMinimum = "change below the 0.00001 NEAR minimum refund (not sent)";
         let charge;
-        if (ch.capped) {
+        if (r.feeWaived) {
+          charge = ` with no service fee${ch.capped ? `, capped at ${capName}` : ""}${unsent ? `, plus ${unsent} of ${belowMinimum}` : ""}: ${amount}. ${FEE_WAIVED_WORDS}`;
+        } else if (ch.capped) {
           charge = `${estimate ? ` + 20% service fee, capped at ${capName}` : ` + 20% service fee is more than ${capName}, so the charge is capped at ${capName}`}: ` +
             `${amount}, of which ${fee} is service fee${unsent ? ` and ${unsent} is ${belowMinimum}` : ""}.`;
         } else if (unsent) {

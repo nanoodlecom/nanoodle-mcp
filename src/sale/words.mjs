@@ -15,6 +15,9 @@
 
 import { PROVIDER_ERROR_CODES, BASIS } from "./meter.mjs";
 import { usdOfNano } from "./terms.mjs";
+import { FEE_WAIVED_WORDS, LOST_FILE_TERMS } from "../custom-workflow.mjs";
+
+export { FEE_WAIVED_WORDS, LOST_FILE_TERMS };
 
 /** The reply's first line when a paid run ends without a result, by what stopped it. */
 export const RUN_FAILED = Object.freeze({
@@ -173,15 +176,16 @@ export function exactQuoteLines(o) {
   const lines = [`PAYMENT REQUIRED (${o.header}). Send exactly ${o.amount} ${o.unit} to ${o.payTo} in one transfer.`];
   const most = `never more than $${o.capUsd} (${o.capAmount} ${o.unit}): ${ESTIMATE_PHRASE}, $${o.estimateUsd}, plus 20%.`;
   if (o.allFixed) {
-    lines.push(`This graph has fixed prices only: if it succeeds you pay exactly $${o.fixedUsd ?? o.capUsd} (${o.capAmountExact ? "" : "about "}${o.capAmount} ${o.unit}).`);
+    lines.push(`This graph has fixed prices only: if it succeeds with every file collected you pay exactly $${o.fixedUsd ?? o.capUsd} (${o.capAmountExact ? "" : "about "}${o.capAmount} ${o.unit}).`);
   } else {
     let pay = `You pay the model cost this run actually uses plus a 20% service fee, ${most}`;
-    if (o.floorUsd) pay += ` You will pay at least $${o.floorUsd} (${o.floorAmount} ${o.unit}, its fixed-price steps plus 20%) and at most $${o.capUsd};${o.textSteps ? " text steps add only the tokens they use." : " the other steps add only what they use."}`;
+    if (o.floorUsd) pay += ` When every file is collected you will pay at least $${o.floorUsd} (${o.floorAmount} ${o.unit}, its fixed-price steps plus 20%) and at most $${o.capUsd};${o.textSteps ? " text steps add only the tokens they use." : " the other steps add only what they use."}`;
     else if (o.textSteps) pay += " Text steps bill by the tokens they actually use, so most runs cost much less; a lower maxTokens lowers this amount.";
     lines.push(pay);
   }
   lines.push(`The last ${o.tag} ${o.unit} only identifies your payment and always comes back. Everything you are not charged returns to ${o.returnTo}, right after the run.`);
   lines.push(o.partialOnFailure ? failureWords({ sinksOnly: o.sinksOnly }) : "If the run fails, everything you sent comes back.");
+  lines.push(LOST_FILE_TERMS);
   if (o.rateLine) lines.push(o.rateLine);
   lines.push(roundingWords(o));
   return lines;
@@ -209,6 +213,9 @@ export const failureWords = ({ sinksOnly = false } = {}) => (sinksOnly
 export const onFailureTerms = ({ sinksOnly = false } = {}) => (sinksOnly
   ? "model cost of the steps that ran, no fee, only when at least one finished output is returned; otherwise a full refund"
   : "model cost of finished steps, no fee");
+
+/** Structured `price.onLostFile` beside it (LOST_FILE_TERMS): what `minUsd` and the payment's least charge do not cover. */
+export const ON_LOST_FILE = "model cost, no fee";
 
 /**
  * How dollar figures become amounts in the asset (terms.mjs chargeOf): whole

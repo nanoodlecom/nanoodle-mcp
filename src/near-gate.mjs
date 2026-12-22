@@ -73,7 +73,7 @@ import { compactNodes, BASIS } from "./sale/meter.mjs";
 import { checkoutPrice, exactPricingFields, exactPriceFigures as sharedExactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import {
   exactQuoteLines, rateLockedWords, overrunWords, partialStepsWords, partialStepsOf, partialStepView, serverStatusOf, stepLabel, PARTIAL_KEPT, PARTIAL_PENDING,
-  onFailureTerms, partialOverrunWords, PARTIAL_PENDING_SINKS,
+  onFailureTerms, ON_LOST_FILE, partialOverrunWords, PARTIAL_PENDING_SINKS,
 } from "./sale/words.mjs";
 
 // Moved to the sale core with prepare(); still exported here for the callers that import them from the gate.
@@ -487,6 +487,8 @@ export function createNearGate({
         ...(bound.length && { bound, boundUsd: usdOfNano(bound.reduce((sum, b) => sum + parseUsdNano(b.usd), 0n)) }),
       },
       serviceFee: { usd: usd(feeCollected) },
+      // Why a success was charged no service fee (src/sale/terms.mjs FEE_WAIVED).
+      ...(s?.feeWaived && { feeWaived: s.feeWaived }),
       charged: {
         ...amountFields(q, chargedYocto),
         usd: usd(chargedYocto),
@@ -565,7 +567,7 @@ export function createNearGate({
     const exact = q.terms === TERMS.EXACT && q.settlement;
     const modelUsd = (q.settlement?.terms === TERMS.EXACT ? q.settlement.meteredUsd : null) ?? r.actualCost.usd ?? "0";
     const capWords = exact ? ", capped at the most this quote allows" : ", capped at the deposit";
-    let madeOf = `${costWord} $${modelUsd} + 20% service fee${ch.capped ? capWords : ""}`;
+    let madeOf = `${costWord} $${modelUsd}${r.feeWaived ? ", no service fee because a paid file could not be collected" : " + 20% service fee"}${ch.capped ? capWords : ""}`;
     // Exact-1: models that cost more than the quote's bound are our estimate's error, never the caller's.
     // (Said only when both figures can be read; an odd record still replays its receipt.)
     const above = (a, b) => { try { return parseUsdNano(a) > parseUsdNano(b); } catch { return false; } };
@@ -1044,7 +1046,7 @@ export function createNearGate({
       minUsd: allFixed ? fixedUsd : floorUsd ?? "0", maxUsd: capUsd,
       estimatedCost: { usd: estimateUsd, items },
       serviceFee: { rate: "0.2", appliesTo: "actual model cost" },
-      onFailure: onFailureTerms({ sinksOnly }),
+      onFailure: onFailureTerms({ sinksOnly }), onLostFile: ON_LOST_FILE,
     };
     if (structured.pricing) exactPricingFields(structured.pricing, { capUsd, summary: words.slice(0, 2).join(" ") });
     if (structured.near) {
@@ -1839,7 +1841,7 @@ export function createNearGate({
             modelPayment, billedAs: "metered", reportedUsd: s.reportedUsd,
             costYocto: s.costAtomic.toString(), feeYocto: s.feeAtomic.toString(),
             chargedYocto: s.chargedAtomic.toString(), refundYocto: s.refundAtomic.toString(), foldedYocto: s.foldedAtomic.toString(),
-            capped: s.capped, nodes: compactNodes(s.nodes),
+            capped: s.capped, nodes: compactNodes(s.nodes), ...(s.feeWaived && { feeWaived: s.feeWaived }),
             ...(s.authorPayoutRaw > 0n ? { authorPayout: { to: q.author, amountRaw: s.authorPayoutRaw.toString() } } : {}),
           } : {
             costUsd: s.costUsd, exact: s.exact,
@@ -1847,6 +1849,7 @@ export function createNearGate({
             billedAs: s.billedAs, reportedUsd: s.reportedUsd,
             costYocto: s.costAtomic.toString(), feeYocto: s.feeAtomic.toString(),
             chargedYocto: s.chargedAtomic.toString(), refundYocto: s.refundAtomic.toString(), foldedYocto: s.foldedAtomic.toString(),
+            ...(s.feeWaived && { feeWaived: s.feeWaived }),
             ...(s.authorPayoutRaw > 0n ? { authorPayout: { to: q.author, amountRaw: s.authorPayoutRaw.toString() } } : {}),
           },
         };

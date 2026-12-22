@@ -45,6 +45,11 @@ without the Nano rail (stdio, a free `--serve` listener, NEAR alone) ignores
   most. The rest of what was sent comes back as change right after the run.
   When the graph names an author (`x402.author`), the fee collected goes to
   them, in raw as charged.
+- **A success that lost a paid file** (one of several pictures could not be
+  collected from the provider) is charged the model cost only: no fee and no
+  author payout. The caller gets everything that did arrive, and the receipt
+  says why. `settleReceipt.feeWaived` and `receipt.feeWaived` are
+  `"paid_file_lost"`. Saved tools paid in Nano follow the same rule.
 - **A failure after billable steps ran** (`failed_partial`) is charged only the
   model cost of those steps, with no fee and no author payout. The caller gets
   what the finished steps produced, which step failed, and, in NEAR's words,

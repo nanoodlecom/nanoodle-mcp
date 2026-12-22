@@ -19,6 +19,10 @@
 // (failed_partial); one where no step that ran cost anything is refunded in
 // full.
 //
+// On either terms a run that finished without a file it paid for (the engine's
+// "download" warning) is still a success, charged its model cost with no fee
+// and no author payout (FEE_WAIVED).
+//
 // Amounts are in a rail's atomic units (yoctoNEAR, micro-USDC) as integers;
 // a rail passes its own grid and minimum refund. Nothing here reads a store,
 // sends money or knows a rail's record fields: src/sale/workflow-sale.mjs
@@ -40,6 +44,15 @@ import { exactUsd, depositUsdFor } from "../custom-workflow.mjs";
  * refunded in full, never guessed at (src/sale/workflow-sale.mjs).
  */
 export const TERMS = Object.freeze({ LEGACY: "deposit-1", EXACT: "exact-1" });
+
+/**
+ * Why a success was charged no service fee, as its settlement keeps it
+ * (`feeWaived`) and its receipt states it: the run finished, but at least one
+ * file it paid for could not be collected. Decided once, when the run is
+ * settled: a restart, a retry and a replay read the stored amounts and this
+ * reason. A settlement without the field was charged on its terms as usual.
+ */
+export const FEE_WAIVED = "paid_file_lost";
 
 /**
  * The server's NANOODLE_SALE_TERMS: the terms new NEAR/USDC quotes are sold
@@ -131,7 +144,8 @@ export function legacyCapAtomic({ paidAtomic, baseAtomic, depositUsd, pair, grid
  * choose the models here. Then cost + 20% at the locked rate, capped at
  * `capAtomic`; change below `minRefundAtomic` is folded into the charge (it
  * is neither cost nor fee). With an author, the author gets the service fee
- * collected, in Nano raw at the locked XNO/USD rate.
+ * collected, in Nano raw at the locked XNO/USD rate. `run.fileLost`: no fee
+ * (FEE_WAIVED).
  *
  * Returns the sale's settlement in memory, in the sale's own names; it is
  * never stored as it is (each rail's port maps it onto its record).
@@ -150,6 +164,7 @@ export function settleLegacy({ paidAtomic, capAtomic, estimatedCostUsd, run, pai
     costUsd: settleUsd,
     rate: { usdNano: BigInt(pair.usdNano), yocto: BigInt(pair.atomic) },
     ...(minRefundAtomic != null ? { minRefundYocto: minRefundAtomic } : {}),
+    noFee: run.fileLost === true,
   });
   const costUsd = s.known ? knownUsd(settleUsd) : null;
   // The author gets the service fee collected; change too small to refund is neither cost nor fee.
@@ -161,7 +176,7 @@ export function settleLegacy({ paidAtomic, capAtomic, estimatedCostUsd, run, pai
     costUsd, exact: s.known ? run.costExact !== false && billedAs === "reported" : false,
     billedAs, reportedUsd: reportedUsd ?? null,
     costAtomic: s.costYocto, feeAtomic: s.feeYocto, chargedAtomic: s.chargedYocto, refundAtomic: s.refundYocto, foldedAtomic: s.foldedYocto,
-    authorPayoutRaw: authorRaw,
+    authorPayoutRaw: authorRaw, ...(run.fileLost === true && { feeWaived: FEE_WAIVED }),
   };
 }
 
@@ -189,7 +204,8 @@ export const legacyDepositUsd = depositUsdFor;
 //   charge(M) = C(M) + min(floor(C(M)/5), C6(M) - C(M))     cost + fee; C6(M) = ceil(6M * atomic / (5 usdNano)),
 //                                                           the exact 1.2 x M rounded up once
 //   capAtomic = C(capNano)                                  (a graph of fixed prices only: charge(E))
-//   floor     = min(charge(F), capAtomic)                   the least a successful run is charged
+//   floor     = min(charge(F), capAtomic)                   the least a successful run is charged, when every
+//                                                           file it paid for is collected (else C(M), FEE_WAIVED)
 //   request   = roundUp(capAtomic, grid) + tag              the tag only identifies the payment and comes back
 //
 // A dollar figure the quote states for an amount it charges in the asset (the
@@ -360,18 +376,20 @@ export function exactQuoteMoney({ estimateNano, fixedNano = 0n, pair, grid = 1n 
 /**
  * Settle an exact-1 sale from the metered model cost M (src/sale/meter.mjs):
  *   success:        cost + fee = chargeOf(M),         charged = min(cost + fee, cap)
+ *     fileLost:     cost = C(M), fee = 0,             charged = min(cost, cap)   (FEE_WAIVED)
  *   failed_partial: cost = C(M), fee = 0,             charged = min(cost, cap)
  *   refund = paid - charged; change below the minimum refund is folded into the charge.
  * The author (success only) is paid the fee collected, never cost or folded change.
  */
-export function settleExact({ kind = "success", paidAtomic, capAtomic, meteredNano, pair, minRefundAtomic = null, author = null, xnoUsd = null }) {
+export function settleExact({ kind = "success", fileLost = false, paidAtomic, capAtomic, meteredNano, pair, minRefundAtomic = null, author = null, xnoUsd = null }) {
   if (kind !== "success" && kind !== "failed_partial") throw new TypeError(`unknown exact-1 settlement kind ${kind}`);
   const paid = BigInt(paidAtomic), M = BigInt(meteredNano), p = atomicPair(pair);
   if (paid < 0n || M < 0n) throw new RangeError("amounts cannot be negative");
   // A cap above what was sent cannot be charged: what was sent caps it.
   const cap = minOf(BigInt(capAtomic), paid);
   const { costAtomic, feeAtomic: successFee } = chargeOf(M, p);
-  const feeAtomic = kind === "success" ? successFee : 0n;
+  const waived = kind === "success" && fileLost === true;
+  const feeAtomic = kind === "success" && !waived ? successFee : 0n;
   let chargedAtomic = costAtomic + feeAtomic;
   const capped = chargedAtomic > cap;
   if (capped) chargedAtomic = cap;
@@ -382,10 +400,11 @@ export function settleExact({ kind = "success", paidAtomic, capAtomic, meteredNa
     foldedAtomic = refundAtomic;
     refundAtomic = 0n;
   }
-  const authorRaw = author && kind === "success"
+  const authorRaw = author && kind === "success" && !waived
     ? authorPayoutRaw({ costYocto: costAtomic, feeYocto: feeAtomic, chargedYocto: chargedAtomic - foldedAtomic }, { usdNano: p.usdNano, yocto: p.atomic }, parseUsdNano(xnoUsd))
     : 0n;
-  return { kind, terms: TERMS.EXACT, meteredNano: M, costAtomic, feeAtomic, chargedAtomic, refundAtomic, foldedAtomic, capped, authorPayoutRaw: authorRaw };
+  return { kind, terms: TERMS.EXACT, meteredNano: M, costAtomic, feeAtomic, chargedAtomic, refundAtomic, foldedAtomic, capped, authorPayoutRaw: authorRaw,
+    ...(waived && { feeWaived: FEE_WAIVED }) };
 }
 
 /** PRICE_ROSE: today's estimate for the same bound graph is above the one the quote was sold on. */

@@ -1423,7 +1423,7 @@ test("exact-1: a fixed-price graph at actual = E is charged exactly its price + 
     const shown = asset === "near" ? ["0.003105", "0.002968", "0.000137"] : ["0.010937", "0.0108", "0.000137"];
     assert.match(text(q), new RegExp(`^PAYMENT REQUIRED \\(${asset === "near" ? "NEAR testnet" : "USDC on NEAR testnet"}\\)\\. Send exactly ${shown[0]} ${unit} to ${MERCHANT} in one transfer\\.`));
     // The NEAR figure is the charge rounded up to six decimals, so it is "about"; USDC shows the charge itself.
-    assert.ok(text(q).includes(`This graph has fixed prices only: if it succeeds you pay exactly $0.0108 (${asset === "near" ? "about " : ""}${shown[1]} ${unit}).`), text(q));
+    assert.ok(text(q).includes(`This graph has fixed prices only: if it succeeds with every file collected you pay exactly $0.0108 (${asset === "near" ? "about " : ""}${shown[1]} ${unit}).`), text(q));
     const smallest = asset === "near" ? "yoctoNEAR" : "micro-USDC (0.000001 USDC)";
     // The fee rounds down, so a dollar figure is within one unit of its charge either way (stage S3 repair 2).
     assert.ok(text(q).includes(`Dollar amounts convert to ${unit} at the locked rate in whole ${smallest}: the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure; the most in ${unit} shown here is rounded up and the least rounded down.`), text(q));
@@ -1584,7 +1584,7 @@ test("exact-1 price_noodle: the two numbers first, and the deposit fields as the
   assert.match(words, /\nPriced steps \(the most each can cost; fixed prices\):\n- .*: \$0\.009 — /);
   assert.match(words, /\nTotal: \$0\.009; with the 20% service fee, at most \$0\.0108\.\nRate: 1 NEAR = \$3\.64 /);
   assert.equal(sc.pricing.summary, r.content[0].text.split("\n")[0]);
-  assert.match(sc.pricing.summary, /^This server sells on exact terms: .* This graph has fixed prices only: if it succeeds you pay exactly \$0\.0108\.$/);
+  assert.match(sc.pricing.summary, /^This server sells on exact terms: .* This graph has fixed prices only: if it succeeds with every file collected you pay exactly \$0\.0108\.$/);
   assert.deepEqual([sc.pricing.deposit.headroom, sc.pricing.deposit.why, sc.pricing.refund.likelyUsd],
     ["1", "the most you can be charged: the most these models can cost, plus 20%", "0"]);
   // The paid intake and the cap limit, as the quote applies them.
@@ -1609,7 +1609,7 @@ test("exact-1 with a swap margin: the quote names the rate its NEAR amounts use,
   // $0.0108 at the margin's rate, rounded up to the grid shown: 0.0108 / 3.466666667 = 0.0031153...
   const pay = q.structuredContent.payment;
   assert.equal(pay.maxChargeNear, "0.003116");
-  assert.ok(text(q).includes("if it succeeds you pay exactly $0.0108 (about 0.003116 NEAR)."), text(q));
+  assert.ok(text(q).includes("if it succeeds with every file collected you pay exactly $0.0108 (about 0.003116 NEAR)."), text(q));
   const rec = w.ledger.getQuote(pay.paymentId);
   assert.equal(BigInt(rec.capYocto), (10_800_000n * BigInt(rec.rate.yocto) + 3_640_000_000n - 1n) / 3_640_000_000n);
   assert.equal(rec.rate.yocto, String(10n ** 24n * 10500n / 10000n));
@@ -1759,11 +1759,11 @@ test("exact-1 quote words: the least and the fixed price in dollars are what is 
   const q = await call(w, "run_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS, _pay_with: "usdc" });
   assert.ok(!q.isError, text(q));
   assert.equal(q.structuredContent.payment.maxChargeUsdc, "0.000001");
-  assert.ok(text(q).includes("This graph has fixed prices only: if it succeeds you pay exactly $0.000001 (0.000001 USDC)."), text(q));
+  assert.ok(text(q).includes("This graph has fixed prices only: if it succeeds with every file collected you pay exactly $0.000001 (0.000001 USDC)."), text(q));
   assert.equal(q.structuredContent.price.minUsd, "0.000001");
   assert.ok(text(q).includes("the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure"), text(q));
   const p = await call(w, "price_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS, _pay_with: "usdc" });
   assert.ok(!p.isError, text(p));
-  assert.match(p.structuredContent.pricing.summary, /if it succeeds you pay exactly \$0\.000001\.$/);
+  assert.match(p.structuredContent.pricing.summary, /if it succeeds with every file collected you pay exactly \$0\.000001\.$/);
   assert.equal(p.structuredContent.price.minUsd, "0.000001");
 });

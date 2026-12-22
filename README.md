@@ -699,6 +699,9 @@ take   = min(markup, deposit − cost) → author (or kept, if no author field)
 change = deposit − cost − take       → back to the payer
 ```
 
+When a run finishes but a file it paid for could not be collected, `markup` is 0:
+the caller pays the model cost only, and no author is paid.
+
 The same `x402.author` field also works on the NEAR service, for both saved workflows
 and custom graphs passed to `run_noodle`. The customer pays in **NEAR or USDC on NEAR**;
 the author still receives **Nano**, from the same Nano wallet pool used to fund models.
@@ -730,7 +733,8 @@ for the same graph, name and description to host without creator payouts. Editin
 the form or choosing another file resets that acknowledgment. Free checking never
 requires a payout address; malformed explicit metadata is still rejected.
 
-A failed run never pays the creator. On a server selling exact-1 terms
+A failed run never pays the creator, and neither does a run that finished
+without a file it paid for: the customer pays no service fee for it. On a server selling exact-1 terms
 (`NANOODLE_SALE_TERMS=exact-1`), a hosted run that fails after some steps ran
 returns only the workflow's finished final outputs, never its other steps'
 outputs, and its failure details name only the step that failed and the
@@ -1223,7 +1227,7 @@ descriptions:
 | Term | Meaning |
 |---|---|
 | **estimated cost** | The model cost the run is expected to have, itemized per paid node (node, model, basis, USD), from NanoGPT's public catalog. Text steps are priced at their `maxTokens` and at the longest text that can reach them, one input token per UTF-8 byte. |
-| **service fee** | 20% of the **actual** model cost. A receipt shows the fee collected, which is less when the charge is capped. |
+| **service fee** | 20% of the **actual** model cost. A receipt shows the fee collected, which is less when the charge is capped, and 0 when the run could not collect a file it paid for. |
 | **likely charge** | Estimated cost + 20% service fee: what you will most likely pay. |
 | **deposit** | The most you can be charged. It is held up front and is the amount you send: the likely charge × 2 (× 1.25 when every model has a fixed price), rounded up to the next cent, minimum $0.01. |
 | **charged** | Actual model cost + 20% service fee, capped at the deposit (without its dust). If the provider does not report the full cost of a run, the estimated cost is charged instead. |

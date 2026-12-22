@@ -152,7 +152,7 @@ function mount(root) {
     const refundStatus = receipt?.refund?.status;
     const refundMessage = refundStatus === "sent" ? "Change returned to your wallet." : refundStatus === "pending" ? "Returning your unused deposit…" : refundStatus === "skipped" ? "No change is due." : `Refund status: ${refundStatus}.`;
     node("studio-status").textContent = receipt
-      ? `${receipt.outcome === "succeeded" ? "Your result is ready."
+      ? `${receipt.outcome === "succeeded" ? receipt.feeWaived ? "Your result is ready. At least one file this run paid for could not be collected, so you pay only the model cost, with no service fee." : "Your result is ready."
         : partial ? "This run failed after some steps ran: you pay only their model cost, with no service fee, and what they produced is below."
         : "This run did not complete."} ${refundMessage}`
       : session.phase === "checking" ? session.view.next || "Checking for your original transfer…"

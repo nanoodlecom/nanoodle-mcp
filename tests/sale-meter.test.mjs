@@ -27,7 +27,7 @@ const CATALOGS = {
     { id: "flux-kontext", pricing: { per_image: { "1024x1024": 0.04 }, currency: "USD" } },
   ],
 };
-let realFetch, out, registry, keepAlive, sent, invoices = 0;
+let refuseVideo = null, realFetch, out, registry, keepAlive, sent, invoices = 0;
 
 before(async () => {
   realFetch = globalThis.fetch;
@@ -45,6 +45,10 @@ before(async () => {
     }
     if (method === "POST" && u === "/v1/images/generations") {
       // The image prompt sets the reported price: "COST108" reports $0.0108, else the $0.009 tier.
+      // LOSTPIC answers two pictures, the second behind a signed provider link that finds nothing.
+      if (/LOSTPIC/.test(JSON.parse(init.body).prompt)) {
+        return json(200, { data: [{ b64_json: PNG }, { url: "/api/images/content?id=job-77&X-Amz-Signature=SUPERSECRET" }], cost: 0.018 });
+      }
       return json(200, { data: [{ b64_json: PNG }], cost: /COST108/.test(JSON.parse(init.body).prompt) ? 0.0108 : 0.009 });
     }
     if (method === "POST" && u === "/api/v1/chat/completions") {
@@ -58,6 +62,7 @@ before(async () => {
       if (/BOOM/.test(prompt)) return json(502, { error: { message: "stub: upstream failed" } });
       return json(200, { choices: [{ message: { content: "ok" } }], x_nanogpt_pricing: { costUsd: 0.4 } });
     }
+    if (method === "POST" && u === "/api/generate-video" && refuseVideo) return refuseVideo();
     if (method === "POST" && u === "/api/generate-video") return json(200, { runId: "vid1", cost: 0.25 });
     if (method === "GET" && u.startsWith("/api/video/status")) return json(200, { data: { status: "FAILED", error: "content policy" } });
     return json(404, { error: `stub: no route ${method} ${u}` });
@@ -109,6 +114,28 @@ test("an HTTP 400 costs nothing; a video job the provider failed costs nothing e
   const mv = meterRun({ runResult: video.runResult, quoted: [{ nodeId: "v", usdNano: 250_000_000n }], graph });
   assert.deepEqual(byId(mv), { v: [BASIS.provider_refunded, 0n] });
   assert.equal(mv.meteredNano, 0n);
+});
+
+test("a refused or failed request costs the caller nothing, also when the answer names a price or a job, or is a redirect", async () => {
+  const graph = { v: 1, nodes: [image("i", "x"), { id: "v", type: "tvideo", fields: { model: "kling-v26-std", prompt: "x", duration: "5" } }], links: [] };
+  const answers = {
+    "400 with an id": () => json(400, { error: "bad", id: "req_1" }),
+    "400 with a job": () => json(400, { error: "bad", runId: "r1" }),
+    "402 with a cost": () => json(402, { error: "Insufficient balance", cost: 0.25 }),
+    "500 with a price header": () => new Response("down", { status: 500, headers: { "x-cost": "0.25" } }),
+    "301": () => new Response(null, { status: 301, headers: { location: "/moved" } }),
+    "307 to another host": () => new Response(null, { status: 307, headers: { location: "https://other.example/x" } }),
+  };
+  try {
+    for (const [name, answer] of Object.entries(answers)) {
+      refuseVideo = answer;
+      const ctx = { requestsSent: { count: 0 }, pricedRequests: [{ nodeId: "i", endpoint: "image", model: KLEIN }, { nodeId: "v", endpoint: "video", model: "kling-v26-std" }] };
+      const e = await failedRun(graph, { ctx });
+      const m = byId(meterRun({ runResult: e.runResult, quoted: [{ nodeId: "i", usdNano: LINE }, { nodeId: "v", usdNano: 250_000_000n }], requestsSent: ctx.requestsSent.count, graph }));
+      assert.deepEqual(m.i, [BASIS.reported, 9_000_000n], name);
+      assert.equal(m.v[1], 0n, `${name}: ${m.v[0]}`);
+    }
+  } finally { refuseVideo = null; }
 });
 
 test("a provider server error (5xx) still costs the caller nothing, and keeps its status for the receipt", async () => {
@@ -257,10 +284,40 @@ test("the spend meter never stops what a billed step started: an image whose pri
   assert.deepEqual(m2.limitHit, { nodeId: "e" });
 });
 
+test("a paid picture that could not be collected is named to the caller, without its link, on a finished and on a failed run", async () => {
+  const pic = { ...image("i", "LOSTPIC"), name: "Pic" };
+  pic.fields.variations = 2;
+  const note = /note: \\"Pic\\": picture 2 of 2 could not be collected and is left out/;
+  const ok = await registry.callTool({ name: "run_noodle", arguments: { graph: { v: 1, nodes: [pic], links: [] }, inputs: {} } }, { keepRunResult: true });
+  assert.equal(ok.isError, undefined);
+  assert.equal(ok.runResult.nodes.i.costUsd, 0.018);
+  const failed = await failedRun({ v: 1, nodes: [pic, llm("a", "BAD")], links: [] });
+  for (const reply of [JSON.stringify(ok), JSON.stringify(await failed.salvage())]) {
+    assert.match(reply, note);
+    assert.doesNotMatch(reply, /SUPERSECRET|job-77/);
+  }
+});
+
+test("a graph the engine refuses before the run starts sends nothing and leaves no record to charge", async () => {
+  const edit = (prompt) => ({ id: "e", type: "edit", fields: { model: "flux-kontext", prompt } });
+  const alone = { v: 1, nodes: [edit("make it blue")], links: [] };
+  const after = { v: 1, nodes: [image("i", "a lighthouse"), edit("")], links: [{ from: { node: "i", port: "image" }, to: { node: "e", port: "image" } }] };
+  for (const [graph, why] of [[alone, /no image input/], [after, /no edit instruction/]]) {
+    const ctx = pricedCtx(graph), before = sent.length;
+    const e = await failedRun(graph, { ctx });
+    assert.match(e.message, why);
+    assert.equal(sent.length, before, "nothing was sent");
+    assert.equal(ctx.requestsSent.count, 0);
+    assert.equal(e.runResult, undefined);
+    assert.equal(e.salvage, undefined);
+  }
+});
+
 test("api_key: a step that fails in its runner before sending anything costs nothing; one that sent and reported nothing is charged its line", async () => {
   const quoted = (...ids) => ids.map((nodeId) => ({ nodeId, usdNano: nodeId === "e" ? 40_000_000n : 9_000_000n }));
   // An edit with no image input: no request left at all.
-  const alone = { v: 1, nodes: [{ id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "make it blue" } }], links: [] };
+  // (onError: a step that may be skipped is not refused before the run starts.)
+  const alone = { v: 1, nodes: [{ id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "make it blue", onError: "skip" } }], links: [] };
   const c1 = pricedCtx(alone);
   const before = sent.length;
   const e1 = await failedRun(alone, { ctx: c1 });
@@ -272,7 +329,7 @@ test("api_key: a step that fails in its runner before sending anything costs not
   // Without the count there is no evidence it was not sent: its line, as before.
   assert.deepEqual(byId(meterRun({ runResult: e1.runResult, quoted: quoted("e"), graph: alone })), { e: [BASIS.bound, 40_000_000n] });
   // A billed image, then an edit whose instruction is empty: the one request that left is the image's.
-  const after = { v: 1, nodes: [image("i", "a lighthouse"), { id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "" } }],
+  const after = { v: 1, nodes: [image("i", "a lighthouse"), { id: "e", type: "edit", fields: { model: "flux-kontext", prompt: "", onError: "skip" } }],
     links: [{ from: { node: "i", port: "image" }, to: { node: "e", port: "image" } }] };
   const c2 = pricedCtx(after);
   const e2 = await failedRun(after, { ctx: c2 });

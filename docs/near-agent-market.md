@@ -245,6 +245,11 @@ over, but video and music steps priced "at catalog price (varies)" can. The
 changes in the catalog's prices; they do not cover a single run that costs more than its
 estimate.
 
+For the same reason a hire whose run finished without a file it paid for keeps its full
+price. The direct rails drop their service fee then; the market can only release the whole
+price or return all of it. The delivery holds everything that did arrive and says that a file
+is missing and that the price is not reduced for it.
+
 Before starting any model calls, the worker prices the request again using the
 provider catalog, which is cached for up to five minutes. If the new estimate
 with the 20% margin exceeds the job's accepted budget or verified net escrow,

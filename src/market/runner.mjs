@@ -20,7 +20,7 @@ import { NANOGPT_API_ORIGIN } from "../nanogpt-origin.mjs";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaRef } from "nanoodle";
-import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, extForMedia, ParamsError } from "../tools.mjs";
+import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, otherFiles, extForMedia, ParamsError } from "../tools.mjs";
 import { guardCostReports } from "../provider-costs.mjs";
 import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd, guardPricedRequests, withPricedPromptCaps } from "../custom-workflow.mjs";
 import { runFundingBudget } from "../run-funding.mjs";
@@ -173,25 +173,37 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
             if (d !== e && !isOperatorSideFailure(d.message)) d.buyerMessage = d.message;
             throw d;
           }
-          const outputs = [];
+          const outputs = [], unsaved = [];
           let n = 0;
+          const saveFile = async (key, media) => {
+            const bytes = Buffer.from(await media.bytes(hostedRunOptions()));
+            const ext = extForMedia(bytes, media.mime);
+            const safe = String(key).replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60) || "output";
+            const filename = `${String(++n).padStart(2, "0")}-${safe}.${ext}`;
+            const path = join(outDir, filename);
+            writeFileSync(path, bytes, { mode: 0o600 });
+            outputs.push({ key, kind: "file", path, filename, byteSize: bytes.length, mime: media.mime || null });
+          };
           for (const o of wf.outputs) {
             const value = result.outputs[o.key];
             if (value === undefined) continue;
             if (value instanceof MediaRef) {
-              const bytes = Buffer.from(await value.bytes(hostedRunOptions()));
-              const ext = extForMedia(bytes, value.mime);
-              const safe = String(o.key).replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60) || "output";
-              const filename = `${String(++n).padStart(2, "0")}-${safe}.${ext}`;
-              const path = join(outDir, filename);
-              writeFileSync(path, bytes, { mode: 0o600 });
-              outputs.push({ key: o.key, kind: "file", path, filename, byteSize: bytes.length, mime: value.mime || null });
+              await saveFile(o.key, value);
+              // An output whose step lost a file is delivered with every other file of that step that did arrive.
+              for (const { url, what } of otherFiles(result, { nodeId: o.nodeId, value })) {
+                try {
+                  await saveFile(`${o.key} (${what})`, new MediaRef(url, { fetch: wf.client.fetch }));
+                } catch {
+                  hostedRunOptions(); // past the run's deadline this throws
+                  unsaved.push(`note: "${o.key}": ${what} could not be saved and is left out`);
+                }
+              }
             } else {
               outputs.push({ key: o.key, kind: "text", text: String(value) });
             }
           }
           const costUsd = typeof result.costUsd === "number" && Number.isFinite(result.costUsd) ? result.costUsd : null;
-          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices], outputs };
+          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices, ...leftOutNotices(wf, result), ...unsaved], outputs, ...(lostPaidFile(result) && { fileLost: true }) };
           if (onRunComplete) await onRunComplete(run);
           return run;
         };

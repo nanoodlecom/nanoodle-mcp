@@ -5,7 +5,7 @@
 // whichever rail is asked.
 import { TERMS, capNanoOf, usdOfNano } from "./terms.mjs";
 import { knownUsd, parseUsdNano } from "../usd.mjs";
-import { ESTIMATE_PHRASE, failureWords, onFailureTerms } from "./words.mjs";
+import { ESTIMATE_PHRASE, failureWords, onFailureTerms, LOST_FILE_TERMS, ON_LOST_FILE } from "./words.mjs";
 
 /** Display only. Derive the checkout breakdown from the stored quote, never
  * today's catalog or sale mode. No graph fields, inputs or wallet data. */
@@ -79,10 +79,10 @@ export function exactPriceFigures(result, { computed, estimate, lines, note = nu
     minUsd: floorUsd, maxUsd: capUsd,
     estimatedCost: { usd: estimateUsd, items: lines.map((l, i) => ({ nodeId: l.nodeId, node: pricing.items[i].node, usd: usdOfNano(l.usdNano), fixedPrice: l.fixed })) },
     serviceFee: { rate: "0.2", appliesTo: "actual model cost" },
-    onFailure: onFailureTerms({ sinksOnly }),
+    onFailure: onFailureTerms({ sinksOnly }), onLostFile: ON_LOST_FILE,
   };
-  const least = allFixed ? ` This graph has fixed prices only: if it succeeds you pay exactly $${fixedUsd}.`
-    : floorUsd !== "0" ? ` You will pay at least $${floorUsd} (its fixed-price steps plus 20%).` : "";
+  const least = allFixed ? ` This graph has fixed prices only: if it succeeds with every file collected you pay exactly $${fixedUsd}.`
+    : floorUsd !== "0" ? ` When every file is collected you will pay at least $${floorUsd} (its fixed-price steps plus 20%).` : "";
   const summary = `This server sells on exact terms: you pay the model cost the run actually uses plus a 20% service fee, never more than $${capUsd}${inAsset}: ${ESTIMATE_PHRASE}, $${estimateUsd}, plus 20%.${least}`;
   exactPricingFields(sc.pricing, { capUsd, summary });
   const refusals = computed.safety?.refusals || [];
@@ -90,7 +90,7 @@ export function exactPriceFigures(result, { computed, estimate, lines, note = nu
     summary,
     "A quote states the exact amount to send, with a small tag on top that identifies your payment and always comes back. Everything you are not charged returns right after the run. " +
       (sinksOnly ? failureWords({ sinksOnly })
-        : "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced; if nothing ran, everything you sent comes back."),
+        : "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced; if nothing ran, everything you sent comes back.") + ` ${LOST_FILE_TERMS}`,
     ...(note ? ["", note] : []),
     "",
     ...(computed.safety?.ok === false

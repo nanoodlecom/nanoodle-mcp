@@ -23,6 +23,7 @@ import { HUMANIZE_TOOL, HUMANIZE_FALLBACKS, HUMANIZE_INPUT_CAPS, ONE_THREAD_PREF
 import { humanizeCeilingDepositUsd, humanizeDeciderReserveUsd, humanizeDepositUsd, humanizePriceTable } from "./humanize-deposit.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { guardCostReports } from "./provider-costs.mjs";
+import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
 import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "./hosted-run.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
@@ -1134,6 +1135,29 @@ export function gateNotices(wf, result) {
   });
 }
 
+/**
+ * What a finished run left out, as lines the caller must see: a wired picture the model does not
+ * take, or a paid file that could not be collected (nanoodle >= 0.17.1 keeps the rest of the step's
+ * result; before, the step failed). A warning's `url` can be a signed link and is never shown; the
+ * reason in brackets behind a lost file names the provider's address and job, so it is cut too.
+ */
+export function leftOutNotices(wf, result) {
+  const warnings = result && Array.isArray(result.warnings) ? result.warnings : [];
+  const byId = new Map((((wf && wf.graph) || {}).nodes || []).map((n) => [n.id, n]));
+  return warnings.map((w) => {
+    const node = byId.get(w.nodeId);
+    const what = w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message);
+    return `note: "${node ? displayName(node) : w.nodeId}": ${what}`;
+  });
+}
+
+/**
+ * True when a run that finished lost a file it had paid for: the engine's "download" warning. Such a
+ * run is charged its model cost with no service fee (src/sale/terms.mjs FEE_WAIVED). Any other
+ * warning (an input the model does not take) changes nothing.
+ */
+export const lostPaidFile = (result) => Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download");
+
 /** Small enough to ride inline as an MCP image block alongside its download URL. */
 const INLINE_IMAGE_MAX = 1_500_000;
 const EXT_MIME = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
@@ -1152,6 +1176,25 @@ function* resultPorts(wf, result) {
       yield { key: `${key}.${port.name}`, nodeId, value: port.type === "text" ? raw : new MediaRef(raw) };
     }
   }
+}
+
+/**
+ * The other files a sink's step returned beside the one in its output, when that step lost any of its
+ * files (another picture of several, or a depth map or point cloud beside a 3D model); else none.
+ * Each is { url, what }. The engine's `assets` list is text, not a file, and is never read.
+ */
+export function otherFiles(result, { nodeId, value }) {
+  const out = result.nodes?.[nodeId]?.out;
+  if (!out || !result.warnings?.some((w) => w?.code === "download" && w.nodeId === nodeId)) return [];
+  const files = new Map();
+  for (const [port, v] of Object.entries(out)) {
+    const pictures = port === "images" && Array.isArray(v);
+    for (const url of pictures ? v : [v]) {
+      if (typeof url !== "string" || !/^(?:https?|data|blob):/i.test(url) || url === value.url || files.has(url)) continue;
+      files.set(url, pictures || port === "image" ? "another picture" : port);
+    }
+  }
+  return [...files].map(([url, what]) => ({ url, what }));
 }
 
 /**
@@ -1212,7 +1255,7 @@ async function saveArtifact(value, key, prefix, outDir, list, publicBase) {
  */
 async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, notices, exactCost = false, failedReads = null }) {
   const content = notices.map((text) => ({ type: "text", text }));
-  for (const text of gateNotices(wf, result)) content.push({ type: "text", text });
+  for (const text of [...gateNotices(wf, result), ...leftOutNotices(wf, result)]) content.push({ type: "text", text });
   const gateName = (id) => {
     const g = (result.gated || []).find((x) => x.nodeId === id);
     return g ? g.name : id;
@@ -1241,6 +1284,16 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
         failedReads?.add(o.nodeId);
         throw e;
       }
+      // An output whose step lost a file is handed over with every other file of that step that did arrive.
+      for (const { url, what } of otherFiles(result, o)) {
+        const key = `${o.key} (${what})`;
+        try {
+          content.push(...await saveArtifact(new MediaRef(url, { fetch: wf.client?.fetch }), key, prefix, outDir, artifacts, publicBase));
+        } catch {
+          hostedRunOptions(); // past the run's deadline this throws, as every other write does
+          content.push({ type: "text", text: `note: "${o.key}": ${what} could not be saved and is left out` });
+        }
+      }
     } else {
       content.push({ type: "text", text: String(value) });
       textOutput = true;
@@ -1260,7 +1313,10 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   // distinguishes generated text from result notices and media pointers.
   // Every serving layer strips BOTH before replying to an MCP client.
   // costExact rides along so the gate can label a lower-bound total as one instead of as the actual cost
-  return { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
+  const output = { content, costUsd: Number.isFinite(result.costUsd) ? result.costUsd : null, costExact: result.costExact !== false, textOutput };
+  // Every paid rail charges no service fee for such a run. Not enumerable: it never reaches a reply.
+  if (lostPaidFile(result)) Object.defineProperty(output, "fileLost", { value: true });
+  return output;
 }
 
 /** The most characters of a node id one operator log line repeats (logSafeId). */
@@ -2324,7 +2380,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           if (!Object.isExtensible(error) || Object.hasOwn(error, "salvage") || Object.hasOwn(error, "runResult")) return;
           Object.defineProperties(error, {
             runResult: { value: runResult, enumerable: false, writable: true, configurable: true },
-            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || [])]), enumerable: false, writable: true, configurable: true },
+            salvage: { value: salvageFor(runResult, ran, [...(progress?.notices || []), ...leftOutNotices(ran.sinks, runResult)]), enumerable: false, writable: true, configurable: true },
           });
         } catch { /* an error object that refuses new properties is thrown as it is */ }
       };

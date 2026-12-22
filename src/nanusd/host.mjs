@@ -47,6 +47,7 @@ import { createNanusdRpc, createHttpTransport } from "./rpc.mjs";
 import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret, readLegacyJournalText } from "./wallet.mjs";
 import { parseNanusdAddress } from "./address.mjs";
 import { providerPaymentFailure } from "../tools.mjs";
+import { LOST_FILE_TERMS } from "../custom-workflow.mjs";
 import { openJsonStore } from "../sale/json-store.mjs";
 import { ROUTE_TABLES } from "../pay/route-core.mjs";
 import { createNanusdSale } from "./sale.mjs";
@@ -60,6 +61,7 @@ export const NANUSD_INSTRUCTIONS =
   "you are charged the model cost the run actually uses + 20%, and the rest is sent back to the paying account right after the run. " +
   "If the run fails after some steps ran, you pay only those steps' model cost with no fee and receive what they produced; if nothing ran, everything comes back. " +
   "Saved tools hold a deposit instead: you pay the actual model cost + 20%, the rest comes back as change, and a failed run refunds the whole deposit. " +
+  `${LOST_FILE_TERMS} ` +
   "Quotes expire after 30 minutes. NanoUSD is not Nano (XNO): its accounts start with usd_ and it is issued by Nanswap against USDC reserves.";
 
 /** The door's durable store, in the server's state directory. */

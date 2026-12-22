@@ -315,14 +315,15 @@ test("the exact-1 words: the design's G2 quote, the fixed and mixed sentences, t
     smallestUnit: "yoctoNEAR",
   });
   // The design's G2 text, then the sentence that says how its amounts round.
-  assert.equal(g2.length, 6);
+  assert.equal(g2.length, 7);
   // The cost rounds up and the fee down, so the sentence says a charge is within one unit either way (S3 repair 2).
-  assert.equal(g2[5], "Dollar amounts convert to NEAR at the locked rate in whole yoctoNEAR: the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure; the most in NEAR shown here is rounded up and the least rounded down.");
-  assert.deepEqual(g2.slice(0, 5), [
+  assert.equal(g2[6], "Dollar amounts convert to NEAR at the locked rate in whole yoctoNEAR: the model cost rounds up and the 20% fee rounds down, so a charge is less than one unit away from its dollar figure; the most in NEAR shown here is rounded up and the least rounded down.");
+  assert.deepEqual(g2.slice(0, 6), [
     "PAYMENT REQUIRED (NEAR mainnet). Send exactly 0.027491 NEAR to merchant.near in one transfer.",
     "You pay the model cost this run actually uses plus a 20% service fee, never more than $0.0995664 (0.027354 NEAR): the most these models can cost for this graph, $0.082972, plus 20%. Text steps bill by the tokens they actually use, so most runs cost much less; a lower maxTokens lowers this amount.",
     "The last 0.000137 NEAR only identifies your payment and always comes back. Everything you are not charged returns to the account that paid, in NEAR, right after the run.",
     "If the run fails after some steps ran, you pay only those steps' model cost, with no service fee, and you receive what they produced. If nothing ran, everything comes back.",
+    "If the run finishes but a file it paid for cannot be collected, you pay only the model cost, with no service fee, and you receive the rest of the result.",
     "Rate locked at $3.64 per NEAR until 12:30 UTC.",
   ]);
   // Until partial settlement lands (S4), an exact-1 failure is refunded in full, and the quote says so.
@@ -330,25 +331,25 @@ test("the exact-1 words: the design's G2 quote, the fixed and mixed sentences, t
     floorUsd: null, allFixed: true, textSteps: false, tag: "0.000137", returnTo: "the account that paid, in NEAR", partialOnFailure: false, rateLine: null,
     smallestUnit: "yoctoNEAR" });
   // The NEAR figure is the charge rounded up for display, so it is "about"; the dollar price is exact.
-  assert.equal(now[1], "This graph has fixed prices only: if it succeeds you pay exactly $0.3 (about 0.082418 NEAR).");
+  assert.equal(now[1], "This graph has fixed prices only: if it succeeds with every file collected you pay exactly $0.3 (about 0.082418 NEAR).");
   assert.equal(now[3], "If the run fails, everything you sent comes back.");
-  assert.equal(now.length, 5);
-  assert.match(now[4], /^Dollar amounts convert to NEAR at the locked rate in whole yoctoNEAR: the model cost rounds up and the 20% fee rounds down,/);
+  assert.equal(now.length, 6);
+  assert.match(now[5], /^Dollar amounts convert to NEAR at the locked rate in whole yoctoNEAR: the model cost rounds up and the 20% fee rounds down,/);
   // The fixed price in dollars, when the caller gives it, is what the amount charged is worth (exactQuoteMoney fixedUsdNano).
   const worth = exactQuoteLines({ header: "USDC on NEAR mainnet", unit: "USDC", amount: "0.000138", payTo: "m.near", capUsd: "0.0000012", capAmount: "0.000001",
     capAmountExact: true, fixedUsd: "0.000001", estimateUsd: "0.000001", floorUsd: null, allFixed: true, textSteps: false, tag: "0.000137", returnTo: "x",
     partialOnFailure: false, rateLine: null, smallestUnit: "micro-USDC (0.000001 USDC)" });
-  assert.equal(worth[1], "This graph has fixed prices only: if it succeeds you pay exactly $0.000001 (0.000001 USDC).");
+  assert.equal(worth[1], "This graph has fixed prices only: if it succeeds with every file collected you pay exactly $0.000001 (0.000001 USDC).");
   const usdcFixed = exactQuoteLines({ header: "USDC on NEAR mainnet", unit: "USDC", amount: "0.300137", payTo: "m.near", capUsd: "0.3", capAmount: "0.3",
     capAmountExact: true, estimateUsd: "0.25", floorUsd: null, allFixed: true, textSteps: false, tag: "0.000137", returnTo: "x", partialOnFailure: false,
     rateLine: null, smallestUnit: "micro-USDC (0.000001 USDC)" });
-  assert.equal(usdcFixed[1], "This graph has fixed prices only: if it succeeds you pay exactly $0.3 (0.3 USDC).");
+  assert.equal(usdcFixed[1], "This graph has fixed prices only: if it succeeds with every file collected you pay exactly $0.3 (0.3 USDC).");
   // With a swap margin the rate line names the rate the amounts use.
   assert.equal(rateLockedWords({ usdPerUnit: "3.64", unit: "NEAR", until: Date.UTC(2026, 11, 15, 12, 30), margin: "; swap margin 5%: NEAR amounts use 1 NEAR = $3.466666667" }),
     "Rate locked at $3.64 per NEAR until 12:30 UTC; swap margin 5%: NEAR amounts use 1 NEAR = $3.466666667.");
   const mixed = exactQuoteLines({ header: "NEAR mainnet", unit: "NEAR", amount: "1", payTo: "m.near", capUsd: "0.3251", capAmount: "0.089313", estimateUsd: "0.270916",
     floorUsd: "0.3", floorAmount: "0.082417", allFixed: false, textSteps: true, tag: "0.000137", returnTo: "x", partialOnFailure: false, rateLine: null });
-  assert.ok(mixed[1].endsWith("You will pay at least $0.3 (0.082417 NEAR, its fixed-price steps plus 20%) and at most $0.3251; text steps add only the tokens they use."), mixed[1]);
+  assert.ok(mixed[1].endsWith("When every file is collected you will pay at least $0.3 (0.082417 NEAR, its fixed-price steps plus 20%) and at most $0.3251; text steps add only the tokens they use."), mixed[1]);
   assert.equal(overrunWords({ modelUsd: "0.014", estimateUsd: "0.013", chargedUsd: "0.0156", capped: true }),
     "These models cost $0.014, more than the $0.013 we quoted as their most. That is our estimate's error: you pay $0.0156, the most this quote allows, and we cover the rest.");
   assert.equal(limitWords({ stepName: "Upscale", limitUsd: "0.0996", paidUsd: "0.0812" }),
