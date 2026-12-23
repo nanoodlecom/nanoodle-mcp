@@ -51,6 +51,10 @@ export const HUMANIZE_MODEL_PRICES = Object.freeze({
   // Catalog rate, identical to Starry Ocean's row, so a legacy graph's
   // quote does not move.
   "gemma-4-12b-it": [0.05, 0.25],
+  // Delisted 2026-12-23 (removed from the catalog; endpoint answered 503).
+  // Replaced as Writer C the same day by gemma-4-12b-it, the slot's fallback
+  // lineage (Cydonia's fallback target, Starry Ocean's base model); row
+  // retained for stale mounts.
   "thedrummer/artemis-31b-v1.2": [0.1, 0.45],
   // Replaced as Writer D on 2026-11-23 (humanize-opt cycles 7-8: Hy4 Flash
   // posted 19/20 faithful across two in-set trials vs antislop's 13/20);

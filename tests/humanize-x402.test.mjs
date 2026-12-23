@@ -17,7 +17,7 @@ const DRAFT = "Thanks for sharing this, the drop from 14 to 6 minutes on CI is r
 // paths are exercised here with a stand-in pair injected through loadTools'
 // humanizeFallbacks option; the stub rewrites the graph's current C pin
 // (CURRENT_C) to the synthetic primary.
-const CYD = "TheDrummer/Cydonia-24B-v4.3", STARRY = "gemma-4-12b-it-starry-ocean", ANTI = "qwen/qwen3.8-27b-antislop", CURRENT_C = "thedrummer/artemis-31b-v1.2";
+const CYD = "TheDrummer/Cydonia-24B-v4.3", STARRY = "gemma-4-12b-it-starry-ocean", ANTI = "qwen/qwen3.8-27b-antislop", CURRENT_C = "gemma-4-12b-it";
 const PRICE = 0.0001;
 delete process.env.NANOGPT_API_KEY; // keyless runs only: never fall back to an ambient key
 

@@ -132,6 +132,9 @@ const LETTERS = ["A", "B", "C", "D", "E"];
  */
 export const HUMANIZE_FALLBACKS = Object.freeze({
   "TheDrummer/Cydonia-24B-v4.3": "gemma-4-12b-it",
+  // Delisted 2026-12-23; its replacement as Writer C is the fallback target,
+  // so a stale mounted graph is rescued on the 429/5xx/timeout paths.
+  "thedrummer/artemis-31b-v1.2": "gemma-4-12b-it",
 });
 export const NEAR_COPY_RATIO = 0.6;
 export const PRIMARY_TIMEOUT_MS = 30000;
