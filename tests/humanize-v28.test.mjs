@@ -9,7 +9,7 @@ import { loadTools } from "../src/tools.mjs";
 import { ONE_THREAD_PREFIX, guidanceUnits, HUMANIZE_INPUT_CAPS, humanizeExtraProperties, sentencesOf, finalSentence, ensureEnding, recordReviewPrice, TITLE_OUTPUT_MAX, humanizeWriterRecord, rebuildHumanizeResult, collectSpans, writerNote, guardRetryPrompt, placeholderBudget, codePoints, MAX_CHARS_LIMIT, reinsertSpans, checkHumanizeInputs, forceRepair, moveQuestionToEnd, applyHumanizeFallback, echoesInstruction, isParagraphOutput, assessWriterOutput } from "../src/humanize.mjs";
 
 const JOKE = "Guilty, I paid for ears I don't have.";
-const MODELS = ["meta-llama/llama-4-maverick", "deepseek/deepseek-v4.1-flash-1017", "thedrummer/artemis-31b-v1.2", "qwen/qwen3.8-27b-antislop", "inception/mercury-3"];
+const MODELS = ["meta-llama/llama-4-maverick", "deepseek/deepseek-v4.1-flash-1017", "gemma-4-12b-it", "qwen/qwen3.8-27b-antislop", "inception/mercury-3"];
 
 function judge(winner, order, why = "ok") {
   return JSON.stringify({
@@ -1005,7 +1005,7 @@ test("the decider prompt is the writers' own outputs, with no MCP rebuild (#98)"
   // D and E share tencent/hy4-flash since 2026-11-23; the mock tells them
   // apart by the voice line in their system prompts, as the wrapper does.
   const lines = { A: "MAVERICK-LINE", B: "DEEPSEEK-LINE", C: "ARTEMIS-LINE", D: "PLAIN-LINE", E: "HY4-LINE" };
-  const models = { A: "meta-llama/llama-4-maverick", B: "deepseek/deepseek-v4.1-flash-1017", C: "thedrummer/artemis-31b-v1.2", D: "tencent/hy4-flash", E: "tencent/hy4-flash" };
+  const models = { A: "meta-llama/llama-4-maverick", B: "deepseek/deepseek-v4.1-flash-1017", C: "gemma-4-12b-it", D: "tencent/hy4-flash", E: "tencent/hy4-flash" };
   const letterOf = (body) => {
     if (body.model === "tencent/hy4-flash") {
       const sys = (body.messages || []).filter((m) => m.role === "system").map((m) => m.content).join("\n");

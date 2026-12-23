@@ -42,16 +42,15 @@ function covers(args) {
 
 test("the catalog and a legacy mounted graph keep their respective writer C price reserves", () => {
   const gemmaBase = "gemma-4-12b-it";
-  const artemis = "thedrummer/artemis-31b-v1.2";
   const cydonia = "TheDrummer/Cydonia-24B-v4.3";
   const currentWriter = humanizeWriterRecord(graph).C;
-  assert.equal(currentWriter.model, artemis);
+  assert.equal(currentWriter.model, gemmaBase);
   assert.equal(currentWriter.fallbackModel, null);
 
   const legacy = structuredClone(graph);
   legacy.nodes.find((node) => node.id === currentWriter.nodeId).fields.model = cydonia;
-  const writerLabel = legacy.nodes.find((node) => node.fields?.sep?.includes(`[C] ${artemis}`));
-  writerLabel.fields.sep = writerLabel.fields.sep.replace(artemis, cydonia);
+  const writerLabel = legacy.nodes.find((node) => node.fields?.sep?.includes(`[C] ${gemmaBase}`));
+  writerLabel.fields.sep = writerLabel.fields.sep.replace(gemmaBase, cydonia);
   const legacyWriter = humanizeWriterRecord(legacy).C;
   assert.equal(legacyWriter.model, cydonia);
   assert.equal(legacyWriter.fallbackModel, gemmaBase);
@@ -110,11 +109,11 @@ test("short, typical, and maximum-length deposits cover their own worst case and
   assert.ok(short < typical, `${short} should be under the 1,500-character draft`);
   assert.ok(typical < maximum, `${typical} should be under the capped request`);
   assert.ok(typical <= 0.012, `typical deposit ${typical} is above $0.012`);
-  assert.equal(typical.toFixed(8), "0.00954790");
-  assert.equal(maximum.toFixed(8), "0.03034516");
+  assert.equal(typical.toFixed(8), "0.00932473");
+  assert.equal(maximum.toFixed(8), "0.02977221");
   const ceiling = humanizeCeilingDepositUsd(graph);
   assert.ok(maximum <= ceiling + 1e-12);
-  assert.equal(ceiling.toFixed(8), "0.05948152");
+  assert.equal(ceiling.toFixed(8), "0.05850383");
   assert.equal(ceiling.toFixed(8), graph.x402.usd.toFixed(8));
 });
 
@@ -272,7 +271,7 @@ test("the quote is at least the max charge, including a restore that grows 1732 
   const emberDeposit = humanizeDepositUsd(graph, ember);
   assert.ok(emberDeposit >= emberCharge);
   const ceiling = humanizeCeilingDepositUsd(graph);
-  assert.equal(ceiling.toFixed(8), "0.05948152");
+  assert.equal(ceiling.toFixed(8), "0.05850383");
   assert.ok(emberDeposit <= ceiling);
   assert.ok(grewDeposit <= ceiling);
   assert.equal(graph.x402.usd, ceiling);
