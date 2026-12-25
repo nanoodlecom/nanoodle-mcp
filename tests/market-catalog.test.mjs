@@ -36,11 +36,13 @@ const WORKED = (idea = "a lighthouse at dawn") => brief({ graph: WORKED_GRAPH, i
 
 let nano;
 let DEPOSIT; // what WORKED_GRAPH needs as a listing's own workflow (estimated cost + 20%), at the stand-in's prices
+let LOW; // a price equal to its unrounded cost + 20%: after the market's 5% fee it does not cover it
 before(async () => {
   nano = nanoGptMock(); await nano.listen();
   const r = await createWorkflowRunner({ apiKey: NANO_KEY, budgetUsd: 5, baseUrl: nano.url }).price({ graph: WORKED_GRAPH, inputs: { Idea: PROBE_BRIEF } });
   assert.ok(r.ok, JSON.stringify(r.refusals));
   DEPOSIT = r.pricing.depositUsd;
+  LOW = fmtUsd(r.pricing.estimatedCostUsd * 1.2);
 });
 after(async () => { await nano.close(); });
 
@@ -137,9 +139,9 @@ test("recommendPrice: the smallest whole-cent price whose 95% covers the need, a
   for (const bad of [-0.01, NaN, Infinity, "0.3", undefined]) assert.throws(() => recommendPrice({ depositUsd: bad }), TypeError);
 });
 
-test("budgetFromPrice: 95% rounded down to the cent, exactly (0.2 × 0.95 is 0.19, not 0.18)", () => {
-  const cases = [["0.5000", 0.47], [1, 0.95], ["1.00", 0.95], ["0.40", 0.38], [0.2, 0.19], ["0.03", 0.02], [0.05, 0.04],
-    ["12.00", 11.4], [1.15, 1.09], [0.01, 0], ["0.019999", 0.01], ["abc", 0], [-1, 0]];
+test("budgetFromPrice: 95% to the millionth of a dollar, rounded down; nothing when under a cent", () => {
+  const cases = [["0.5000", 0.475], ["0.30", 0.285], [1, 0.95], ["1.00", 0.95], ["0.40", 0.38], [0.2, 0.19], ["0.03", 0.0285], [0.05, 0.0475],
+    ["12.00", 11.4], [1.15, 1.0925], [0.01, 0], ["0.010526", 0], ["0.010527", 0.01], ["0.019999", 0.018999], ["abc", 0], [-1, 0]];
   for (const [p, want] of cases) assert.equal(budgetFromPrice(p), want, String(p));
   assert.equal(usdMicros("0.5000"), 500_000);
   assert.equal(usdMicros("12.1234567"), 12_123_456);
@@ -150,7 +152,7 @@ test("budgetFromPrice: 95% rounded down to the cent, exactly (0.2 × 0.95 is 0.1
 });
 
 test("priceVerdict: too low, ok, could be lowered, unknown", () => {
-  assert.equal(priceVerdict({ priceUsd: 0.39, depositUsd: 0.37 }).verdict, "ok"); // 0.3705 → 0.37 covers 0.37
+  assert.equal(priceVerdict({ priceUsd: 0.39, depositUsd: 0.37 }).verdict, "ok"); // 0.3705 covers 0.37
   assert.equal(priceVerdict({ priceUsd: 0.38, depositUsd: 0.37 }).verdict, "too-low");
   assert.match(priceVerdict({ priceUsd: 0.38, depositUsd: 0.37 }).text, /^too low: the worker would decline this listing's own workflow$/);
   assert.equal(priceVerdict({ priceUsd: 0.40, depositUsd: 0.37 }).verdict, "lower");
@@ -330,7 +332,7 @@ test("several listings: each runs on its own token and state; custom:false decli
     const row = (id) => m.rows.get(id).assignment;
     assert.equal(row(plainImg).status, "submitted");
     assert.match(m.rows.get(plainImg).versions[0].markdown, /ran its default workflow \(Idea to image\)/);
-    assert.match(m.rows.get(plainImg).versions[0].markdown, /listing's fixed price \(\$0\.5\)[\s\S]*per-job budget of \$0\.47/);
+    assert.match(m.rows.get(plainImg).versions[0].markdown, /listing's fixed price \(\$0\.5\)[\s\S]*per-job budget of \$0\.475/);
     assert.equal(row(blockImg).status, "cancelled");
     assert.equal(row(blockImg).cancelReason, "rejected");
     assert.equal(row(blockImg).startedAt, null);
@@ -346,12 +348,12 @@ test("several listings: each runs on its own token and state; custom:false decli
     assert.deepEqual(Object.keys(stateOf("img-one")).sort(), [plainImg, blockImg].sort());
     assert.deepEqual(Object.keys(stateOf("wf-any")).sort(), [plainAny, blockAny].sort());
     assert.equal(stateOf("img-one")[blockImg].decline.code, "CUSTOM_NOT_OFFERED");
-    assert.equal(stateOf("img-one")[plainImg].budgetUsd, 0.47);
+    assert.equal(stateOf("img-one")[plainImg].budgetUsd, 0.475);
     assert.ok(!existsSync(join(files.stateDir, "later-one")));
 
     // Logs name the listing.
     assert.equal(count(logs, /^\[later-one\] skipped: no token file at .*later-one \(add it and restart to serve this listing\)$/), 1);
-    assert.match(logs.join("\n"), /^\[img-one\] price \$0\.50 \(from the market\); per-job budget \$0\.47; its workflow "Idea to image": estimated cost \$[\d.]+, with 20% \$[\d.]+, recommended price \$[\d.]+$/m);
+    assert.match(logs.join("\n"), /^\[img-one\] price \$0\.50 \(from the market\); per-job budget \$0\.475; its workflow "Idea to image": estimated cost \$[\d.]+, with 20% \$[\d.]+, recommended price \$[\d.]+$/m);
     assert.match(logs.join("\n"), /\[wf-any\] price \$1\.00 \(from the market\); per-job budget \$0\.95$/m);
     assert.match(logs.join("\n"), /\[img-one\] assignment \w+: new hire "Poster"/);
     assert.match(logs.join("\n"), /\[wf-any\] assignment \w+: delivered/);
@@ -402,7 +404,7 @@ test("a job keeps the budget it was accepted under when the listing's budget cha
 });
 
 test("price refresh: a price changed on the market takes effect; the drift alarm is logged once per price/need and once on recovery", async () => {
-  const low = fmtUsd(DEPOSIT); // budget = floor(0.95 × need) < need
+  const low = LOW; // budget = 0.95 × need < need
   const rec = recommendPrice({ depositUsd: DEPOSIT });
   const m = createMarketMock({ handle: "img-one", priceAmount: low });
   await m.listen();
@@ -416,7 +418,7 @@ test("price refresh: a price changed on the market takes effect; the drift alarm
     assert.equal(listing.worker().budget().budgetUsd, budgetFromPrice(low));
     // Meanwhile the worker declines the over-budget job: nothing is spent.
     const runs0 = nano.runs();
-    const tooLow = m.hire({ agent: "img-one", description: "a lighthouse at dawn" });
+    const tooLow = m.hire({ agent: "img-one", description: PROBE_BRIEF }); // the longest brief, as the listing is priced
     await until(() => m.rows.get(tooLow).assignment.status === "cancelled", "the over-budget job declined");
     assert.match(m.rows.get(tooLow).assignment.cancelDetail, /estimated cost plus 20%/);
     assert.equal(nano.runs(), runs0);
@@ -443,7 +445,7 @@ test("price refresh: a price changed on the market takes effect; the drift alarm
     await until(() => logs.includes("[img-one] NEEDS OPERATOR — price $0.01 leaves no budget after the market's 5% fee; every hire is declined until it is raised"), "the zero-budget alarm");
     const zero = m.hire({ agent: "img-one", description: "a lighthouse at dawn" });
     await until(() => m.rows.get(zero).assignment.status === "cancelled", "a hire at a price that leaves no budget declined");
-    m.setPrice("img-one", fmtUsd(DEPOSIT));
+    m.setPrice("img-one", LOW);
     await until(() => count(logs, /NEEDS OPERATOR — price \$[\d.]+ no longer covers/) === 2, "the alarm for the same pair again, after a recovery");
     noSecrets(logs);
     assert.deepEqual(m.violations, []);
@@ -462,7 +464,7 @@ test("a draft listing is priced with its own token; without it the catalog's pri
   ]);
   // First the market lets an agent token read its own draft; then it does not.
   const { svc, logs } = await startCatalog(m, files);
-  assert.match(logs.join("\n"), /^\[draft-a\] price \$0\.50 \(from the market \(read with the agent token\)\); per-job budget \$0\.47/m);
+  assert.match(logs.join("\n"), /^\[draft-a\] price \$0\.50 \(from the market \(read with the agent token\)\); per-job budget \$0\.475/m);
   assert.match(logs.join("\n"), /^\[draft-b\] price \$0\.80 \(from the market \(read with the agent token\)\)/m);
   svc.stop();
   assert.equal(await svc.done, 0);
@@ -473,7 +475,7 @@ test("a draft listing is priced with its own token; without it the catalog's pri
   try {
     const all = () => logs2.join("\n");
     assert.match(all(), /^\[draft-b\] the price was not read on the market \(GET \/v1\/agents\/draft-b \(with the agent token\): HTTP 404\); using \$0\.50 from the catalog's priceUsd$/m);
-    assert.match(all(), /^\[draft-b\] price \$0\.50 \(from the catalog's priceUsd\); per-job budget \$0\.47/m);
+    assert.match(all(), /^\[draft-b\] price \$0\.50 \(from the catalog's priceUsd\); per-job budget \$0\.475/m);
     assert.match(all(), /^\[draft-c\] OFF — no price: not read on the market \(.*HTTP 404\) and the catalog has no priceUsd; this listing takes no jobs and is tried again in 0 s$/m);
     assert.match(all(), /draft-c \(off: no price\)/);
     // A hire on the listing without a price is left alone: not started, not declined.
@@ -495,7 +497,7 @@ test("a draft listing is priced with its own token; without it the catalog's pri
 
 test("MARKET_AUTO_PRICE allowed: a price below the recommendation is raised with the agent token; a higher one is never lowered", async () => {
   const rec = recommendPrice({ depositUsd: DEPOSIT });
-  const m = createMarketMock({ handle: "img-low", priceAmount: fmtUsd(DEPOSIT), pricePatch: "allowed" });
+  const m = createMarketMock({ handle: "img-low", priceAmount: LOW, pricePatch: "allowed" });
   await m.listen();
   m.addAgent({ handle: "img-high", token: TOKEN2, priceAmount: "5.00" });
   const files = catalogFiles([{ handle: "img-low", token: MOCK_TOKEN, graph: "default" }, { handle: "img-high", token: TOKEN2, graph: "default" }], { once: true });
@@ -506,7 +508,7 @@ test("MARKET_AUTO_PRICE allowed: a price below the recommendation is raised with
     assert.equal(patches.length, 1, "only the low listing is patched");
     assert.deepEqual(patches[0].body, { price_amount: fmtUsd(rec) });
     assert.equal(patches[0].path, `/v1/pricing-plans/${m.agent("img-low").plans[0].pricing_plan_id}`);
-    const line = `[img-low] price raised on the market from $${fmtUsd(DEPOSIT)} to $${fmtUsd(rec)} (MARKET_AUTO_PRICE)`;
+    const line = `[img-low] price raised on the market from $${LOW} to $${fmtUsd(rec)} (MARKET_AUTO_PRICE)`;
     assert.ok(logs.includes(line), logs.join("\n"));
     assert.ok(NOTIFY_LINES.test(line));
     assert.equal(Number(m.agent("img-low").plans[0].price_amount), rec);
@@ -519,7 +521,7 @@ test("MARKET_AUTO_PRICE allowed: a price below the recommendation is raised with
 });
 
 test("MARKET_AUTO_PRICE refused (403): logged once, never tried again for that listing; the drift alarm stands", async () => {
-  const m = createMarketMock({ handle: "img-low", priceAmount: fmtUsd(DEPOSIT), pricePatch: "forbidden" });
+  const m = createMarketMock({ handle: "img-low", priceAmount: LOW, pricePatch: "forbidden" });
   await m.listen();
   const files = catalogFiles([{ handle: "img-low", token: MOCK_TOKEN, graph: "default" }]);
   const { svc, logs } = await startCatalog(m, files, { MARKET_AUTO_PRICE: "1" });
@@ -529,7 +531,7 @@ test("MARKET_AUTO_PRICE refused (403): logged once, never tried again for that l
     assert.equal(m.calls("PATCH", /^\/v1\/pricing-plans\//).length, 1);
     assert.equal(count(logs, /^\[img-low\] NEEDS OPERATOR — the market does not let the agent token change this listing's price \(HTTP 403\); MARKET_AUTO_PRICE is off for it until restart, so set the price on the market yourself$/), 1);
     assert.equal(count(logs, /^\[img-low\] NEEDS OPERATOR — price \$[\d.]+ no longer covers/), 1);
-    assert.equal(m.agent("img-low").plans[0].price_amount, fmtUsd(DEPOSIT));
+    assert.equal(m.agent("img-low").plans[0].price_amount, LOW);
     // patchListingPrice reports the status; a non-uuid plan id is not sent.
     assert.deepEqual(await patchListingPrice({ baseUrl: m.url, planId: "nope", token: MOCK_TOKEN, priceUsd: 1 }), { ok: false, status: null });
     noSecrets(logs);
@@ -658,7 +660,7 @@ test("market-catalog.mjs plan and check: cost, cost + 20%, recommendation, the m
   const m = createMarketMock({ handle: "img-ok", priceAmount: fmtUsd(rec) });
   await m.listen();
   m.addAgent({ handle: "img-rich", token: TOKEN2, priceAmount: "2.00" });
-  m.addAgent({ handle: "img-low", token: TOKEN3, priceAmount: fmtUsd(DEPOSIT) });
+  m.addAgent({ handle: "img-low", token: TOKEN3, priceAmount: LOW });
   const files = catalogFiles([
     { handle: "img-ok", graph: "default" }, { handle: "img-rich", graph: "default" }, { handle: "img-low", graph: "default" },
     { handle: "img-draft", graph: "default", priceUsd: 0.01 * Math.round(rec * 100) }, { handle: "wf-any", custom: true, priceUsd: 1 },
@@ -695,6 +697,14 @@ test("marketNeedUsd: estimated cost + 20%, rounded up to the cent, at least $0.0
     assert.equal(marketNeedUsd(est), want, `estimate ${est}`);
   }
   for (const bad of [-1, NaN, Infinity, "0.1", undefined]) assert.throws(() => marketNeedUsd(bad), TypeError);
+  // Rounding alone never puts a job over its budget: the song listing's $0.30 pays $0.285,
+  // which covers $0.234527 + 20% = $0.281433 but not the $0.29 it rounds to.
+  for (const [est, budget, want] of [
+    [0.234527, 0.285, 0.281433], [0.234527, 0.29, 0.29], [0.234527, 0.281433, 0.281433], [0.234527, 0.281432, 0.29],
+    [0.001, 0.005, 0.01], [0.25, 0.30, 0.30], [0.25, 0.299999, 0.30],
+  ]) assert.equal(marketNeedUsd(est, budget), want, `estimate ${est} within ${budget}`);
+  assert.equal(priceVerdict({ priceUsd: 0.30, depositUsd: marketNeedUsd(0.234527, budgetFromPrice(0.30)) }).verdict, "ok");
+  assert.equal(priceVerdict({ priceUsd: 0.29, depositUsd: marketNeedUsd(0.234527, budgetFromPrice(0.29)) }).verdict, "too-low");
   // The runner reports that figure (not the direct rails' deposit) and refuses on it alone.
   const runner = createWorkflowRunner({ apiKey: NANO_KEY, budgetUsd: 5, baseUrl: nano.url });
   const args = { graph: WORKED_GRAPH, inputs: { Idea: "a lighthouse at dawn" } };
@@ -703,7 +713,7 @@ test("marketNeedUsd: estimated cost + 20%, rounded up to the cent, at least $0.0
   assert.equal(fits.pricing.depositUsd, marketNeedUsd(fits.pricing.estimatedCostUsd));
   const exact = await runner.price(args, { budgetUsd: fits.pricing.depositUsd });
   assert.equal(exact.ok, true, "a budget equal to cost + 20% is enough");
-  const under = await runner.price(args, { budgetUsd: fits.pricing.depositUsd - 0.01 });
+  const under = await runner.price(args, { budgetUsd: 0.011 }); // cost + 20% is $0.01156
   assert.equal(under.ok, false);
   assert.deepEqual(under.refusals.map((r) => r.code), ["OVER_BUDGET"]);
   assert.match(under.refusals[0].message, /estimated cost plus 20% is \$[\d.]+; this listing covers at most \$[\d.]+/);

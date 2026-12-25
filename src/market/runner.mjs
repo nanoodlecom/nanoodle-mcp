@@ -32,10 +32,16 @@ export const MARKET_MARGIN_RATE = 0.2;
 /**
  * What a job needs on the market: the estimated model cost plus 20%, rounded up
  * to the cent, at least $0.01. (Rounded at 1e-8 first, so 0.25 × 1.2 is 0.30, not 0.31.)
+ * The rounding never makes a job too dear by itself: when only the rounded figure is
+ * above `budgetUsd`, the need is the unrounded one (to the millionth of a dollar).
  */
-export function marketNeedUsd(estimatedCostUsd) {
+export function marketNeedUsd(estimatedCostUsd, budgetUsd = Infinity) {
   if (!(typeof estimatedCostUsd === "number" && Number.isFinite(estimatedCostUsd) && estimatedCostUsd >= 0)) throw new TypeError("marketNeedUsd needs an estimated cost in USD");
-  return Math.max(0.01, Math.ceil(Math.round(estimatedCostUsd * (1 + MARKET_MARGIN_RATE) * 1e8) / 1e6) / 100);
+  const scaled = Math.round(estimatedCostUsd * (1 + MARKET_MARGIN_RATE) * 1e8);
+  const rounded = Math.max(0.01, Math.ceil(scaled / 1e6) / 100);
+  if (rounded <= budgetUsd) return rounded;
+  const exact = Math.max(0.01, Math.ceil(scaled / 100) / 1e6);
+  return exact <= budgetUsd ? exact : rounded;
 }
 
 /** A run failure caused by the operator's NanoGPT account, not by the buyer's workflow. */
@@ -114,7 +120,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
       const refusals = [...(computed.safety.refusals || [])];
       let pricing = computed.pricing;
       if (pricing) {
-        const need = marketNeedUsd(pricing.estimatedCostUsd);
+        const need = marketNeedUsd(pricing.estimatedCostUsd, budget);
         pricing = { ...pricing, depositUsd: need };
         if (need > budget) {
           refusals.push({

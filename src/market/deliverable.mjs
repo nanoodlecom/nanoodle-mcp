@@ -41,6 +41,10 @@ export function pricingSummary(pricing) {
   };
 }
 
+/** How marketNeedUsd arrived at a figure: whole cents, unless only the exact amount fits the budget. */
+export const needRounding = (needUsd) => Number.isInteger(Math.round(needUsd * 1e6) / 1e4)
+  ? "rounded up to the cent" : "to the millionth of a dollar";
+
 function actualCostLine(run) {
   if (run.costUsd == null) return "Actual cost: not reported by the provider for this run.";
   if (!run.costExact) return `Actual cost: at least $${exactUsd(run.costUsd)} (some calls did not report a price, so this is a lower bound), as reported by NanoGPT.`;
@@ -60,7 +64,7 @@ export function costLines(p, run, { budgetUsd, listingPriceUsd = null, quoted = 
   if (p.items.length) for (const i of p.items) lines.push(`- ${mdEscape(i.node)} (${mdEscape(i.model)}): $${estUsd(i.usd)} — ${mdEscape(i.basis)}`);
   else lines.push("- no paid model steps");
   lines.push(`- Total estimated cost: $${estUsd(p.estimatedCostUsd)}`);
-  lines.push(`- Estimated cost + 20%: $${exactUsd(p.depositUsd)} (rounded up to the cent), checked against this agent's per-job budget of $${exactUsd(budgetUsd)} before the job was started.`);
+  lines.push(`- Estimated cost + 20%: $${exactUsd(p.depositUsd)} (${needRounding(p.depositUsd)}), checked against this agent's per-job budget of $${exactUsd(budgetUsd)} before the job was started.`);
   lines.push("");
   lines.push(actualCostLine(run));
   // The marketplace releases a hire's whole price or returns all of it: nothing can come back for one file.
@@ -116,7 +120,7 @@ export function buildDeliverable({ record, files, budgetUsd, listingPriceUsd = n
         fixedPrice: p.fixedPrice,
         items: p.items.map((i) => ({ ...i, usd: estUsd(i.usd) })),
       },
-      budget: { neededUsd: exactUsd(p.depositUsd), rule: "estimated cost + 20%, rounded up to the cent", budgetUsd: exactUsd(budgetUsd) },
+      budget: { neededUsd: exactUsd(p.depositUsd), rule: `estimated cost + 20%, ${needRounding(p.depositUsd)}`, budgetUsd: exactUsd(budgetUsd) },
       actualCost: { usd: run.costUsd == null ? null : exactUsd(run.costUsd), exact: !!run.costExact, reportedBy: "NanoGPT" },
       outputs: run.outputs.map((o) => (o.kind === "text"
         ? { key: o.key, kind: "text", chars: o.text.length }

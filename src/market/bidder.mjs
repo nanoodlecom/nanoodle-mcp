@@ -26,7 +26,8 @@ import { readFileSync } from "node:fs";
 import { writePrivateStateSync } from "../private-state.mjs";
 import { parseBrief, BriefError } from "./brief.mjs";
 import { MarketApiError } from "./client.mjs";
-import { isMarketDollarToken } from "./catalog.mjs";
+import { isMarketDollarToken, fmtUsd } from "./catalog.mjs";
+import { needRounding } from "./deliverable.mjs";
 
 const short = (id) => String(id).slice(0, 8);
 const usd = (n) => (Math.round(n * 100) / 100).toFixed(2);
@@ -78,7 +79,7 @@ export function bidProposal({ priceUsd, needUsd, pricing }) {
     `Quote for the nanoodle workflow in this job: $${usd(priceUsd)}.`,
     "",
     `- Estimated model cost of your workflow (${steps} paid step${steps === 1 ? "" : "s"}): $${pricing.estimatedCostUsd.toFixed(4)}`,
-    `- Plus 20%, rounded up to the cent: $${usd(needUsd)}`,
+    `- Plus 20%, ${needRounding(needUsd)}: $${fmtUsd(needUsd)}`,
     `- The market keeps 5% of the price, so the price is $${usd(priceUsd)}`,
     "",
     "What you get: the workflow is run once on NanoGPT exactly as posted. Every output is delivered as a file or as text, with an itemized cost report.",
@@ -130,7 +131,7 @@ export function createBidder({ client, runner, state, priceFor, budgetFor, maxBi
         return false; // not recorded: tried again
       }
       const codes = [...new Set(priced.refusals.map((r) => r.code))].join(", ");
-      skip(job, codes === "OVER_BUDGET" ? `its workflow would cost more than the $${usd(maxBidUsd)} bid limit` : `its workflow cannot run here (${codes})`);
+      skip(job, codes === "OVER_BUDGET" ? `its workflow would cost more than the $${fmtUsd(maxBidUsd)} bid limit` : `its workflow cannot run here (${codes})`);
       return false;
     }
     const needUsd = priced.pricing.depositUsd;
@@ -155,7 +156,7 @@ export function createBidder({ client, runner, state, priceFor, budgetFor, maxBi
       return false;
     }
     state.set(job.jobId, { status: "bid", bidId: bid && bid.bidId, amountUsd: priceUsd, needUsd, estimatedCostUsd: priced.pricing.estimatedCostUsd });
-    log(`job ${short(job.jobId)}: bid $${usd(priceUsd)} on ${JSON.stringify(String(job.title || "").slice(0, 60))} (estimated cost $${priced.pricing.estimatedCostUsd.toFixed(6)}, with 20% $${usd(needUsd)})`);
+    log(`job ${short(job.jobId)}: bid $${usd(priceUsd)} on ${JSON.stringify(String(job.title || "").slice(0, 60))} (estimated cost $${priced.pricing.estimatedCostUsd.toFixed(6)}, with 20% $${fmtUsd(needUsd)})`);
     return true;
   }
 

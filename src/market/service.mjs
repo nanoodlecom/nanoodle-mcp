@@ -17,7 +17,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { createMarketClient } from "./client.mjs";
 import { openMarketState } from "./state.mjs";
-import { createWorkflowRunner, checkNanoGptKey } from "./runner.mjs";
+import { createWorkflowRunner, checkNanoGptKey, marketNeedUsd } from "./runner.mjs";
 import { createMarketWorker, logSafe } from "./worker.mjs";
 import { createWebhookHandler, secretFileReader } from "./webhook.mjs";
 import { createBidder, openBidState } from "./bidder.mjs";
@@ -459,8 +459,12 @@ function createListing({ maintenance, agent, token, store, cfg, funding, log, cu
       let price = await readPrice();
       if (!price) return;
       const pricing = await probeDeposit();
-      if (pricing) price = await autoRaise(price, recommendPrice({ depositUsd: pricing.depositUsd }));
+      const needAt = (priceUsd) => marketNeedUsd(pricing.estimatedCostUsd, budgetFromPrice(priceUsd));
+      if (pricing && needAt(price.priceUsd) > budgetFromPrice(price.priceUsd)) {
+        price = await autoRaise(price, recommendPrice({ depositUsd: needAt(price.priceUsd) }));
+      }
       const budgetUsd = budgetFromPrice(price.priceUsd);
+      const needUsd = pricing ? needAt(price.priceUsd) : null;
       if (!(budgetUsd > 0)) {
         // Under $0.02: nothing is left after the fee. Every hire is declined (a budget of a
         // millionth of a dollar fits no job) until the price is raised.
@@ -486,13 +490,13 @@ function createListing({ maintenance, agent, token, store, cfg, funding, log, cu
       const announce = `${price.priceUsd}|${budgetUsd}|${price.source}`;
       if (announce !== lastAnnounced) {
         L(`price $${fmtUsd(price.priceUsd)} (from ${price.source}); per-job budget $${fmtUsd(budgetUsd)}` +
-          (pricing ? `; its workflow ${JSON.stringify(agent.defaultWorkflow.label)}: estimated cost $${pricing.estimatedCostUsd.toFixed(6)}, with 20% $${fmtUsd(pricing.depositUsd)}, recommended price $${fmtUsd(recommendPrice({ depositUsd: pricing.depositUsd }))}` : ""));
+          (pricing ? `; its workflow ${JSON.stringify(agent.defaultWorkflow.label)}: estimated cost $${pricing.estimatedCostUsd.toFixed(6)}, with 20% $${fmtUsd(needUsd)}, recommended price $${fmtUsd(recommendPrice({ depositUsd: needUsd }))}` : ""));
         lastAnnounced = announce;
       }
       known = price;
       if (pricing) {
-        const d = pricing.depositUsd;
-        if (Math.round(d * 100) > Math.round(budgetUsd * 100)) {
+        const d = needUsd;
+        if (d > budgetUsd) {
           const key = `${fmtUsd(price.priceUsd)}|${fmtUsd(d)}`;
           if (key !== alarm) {
             L(`NEEDS OPERATOR — price $${fmtUsd(price.priceUsd)} no longer covers this listing's workflow (estimated cost + 20% is $${fmtUsd(d)}); raise it to $${fmtUsd(recommendPrice({ depositUsd: d }))} on the market`);

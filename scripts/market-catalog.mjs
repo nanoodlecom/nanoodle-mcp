@@ -13,7 +13,7 @@
 import { parseArgs } from "node:util";
 import { join } from "node:path";
 import { MarketConfigError } from "../src/market/service.mjs";
-import { createWorkflowRunner } from "../src/market/runner.mjs";
+import { createWorkflowRunner, marketNeedUsd } from "../src/market/runner.mjs";
 import { readCatalog, fetchListingPrice, priceVerdict, recommendPrice, budgetFromPrice, fmtUsd, REPO_ROOT, listingWorkflowPriceSample } from "../src/market/catalog.mjs";
 
 const USAGE = `Usage: node scripts/market-catalog.mjs plan|check [--agents-file <file>] [--base-url <url>] [--nanogpt-base <url>]
@@ -53,13 +53,14 @@ export async function plan({ file, baseUrl, nanogptBase, out = (l) => process.st
       rows.push({ handle: a.handle, priceUsd, verdict: "refused" });
       continue;
     }
-    const v = priceVerdict({ priceUsd: priceUsd ?? null, depositUsd: r.pricing.depositUsd });
+    const needUsd = marketNeedUsd(r.pricing.estimatedCostUsd, priceUsd == null ? undefined : budgetFromPrice(priceUsd));
+    const v = priceVerdict({ priceUsd: priceUsd ?? null, depositUsd: needUsd });
     out(`  estimated cost  $${r.pricing.estimatedCostUsd.toFixed(6)}`);
-    out(`  cost + 20%      $${fmtUsd(r.pricing.depositUsd)} (what the payout must cover)`);
-    out(`  recommended     $${fmtUsd(recommendPrice({ depositUsd: r.pricing.depositUsd }))}`);
+    out(`  cost + 20%      $${fmtUsd(needUsd)} (what the payout must cover)`);
+    out(`  recommended     $${fmtUsd(recommendPrice({ depositUsd: needUsd }))}`);
     out(`  price           ${priceLine}`);
     out(`  verdict         ${v.text}`);
-    rows.push({ handle: a.handle, priceUsd, estimatedCostUsd: r.pricing.estimatedCostUsd, depositUsd: r.pricing.depositUsd, recommendedUsd: v.recommendedUsd, verdict: v.verdict });
+    rows.push({ handle: a.handle, priceUsd, estimatedCostUsd: r.pricing.estimatedCostUsd, depositUsd: needUsd, recommendedUsd: v.recommendedUsd, verdict: v.verdict });
   }
   return rows;
 }
