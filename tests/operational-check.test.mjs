@@ -2491,7 +2491,8 @@ test("nearby NEAR finalized heads must agree at each endpoint's observed height"
     assert.deepEqual(report.admission, { nano: true, near: kind === "agree", usdc: kind === "agree", market: true });
     assert.deepEqual(f.calls.filter(({ body }) => body?.method === "block" && typeof body.params.block_id === "number")
       .map(({ url, body }) => [url.hostname, body.params.block_id]).sort(),
-    [["near-0.example", 98], ["near-0.example", 99]]);
+    // A server error is asked once more before the overlap counts as unverified.
+    [["near-0.example", 98], ["near-0.example", 99], ...(kind === "missing" ? [["near-0.example", 99]] : [])]);
     assert.doesNotMatch(JSON.stringify(report), /observed-9[89]|private-other-fork|near-[012]\.example/);
   }
 });

@@ -9,7 +9,7 @@ export const NEAR_NETWORKS = Object.freeze({
   }),
   mainnet: Object.freeze({
     rpcUrl: "https://free.rpc.fastnear.com",
-    rpcUrls: Object.freeze(["https://free.rpc.fastnear.com", "https://rpc.mainnet.near.org"]),
+    rpcUrls: Object.freeze(["https://free.rpc.fastnear.com", "https://near.drpc.org"]),
     explorer: "https://nearblocks.io",
   }),
 });

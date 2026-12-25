@@ -454,6 +454,58 @@ test("a frozen head stops listening without advancing or refreshing the durable 
   watcher.stop();
 });
 
+test("a briefly unreachable RPC keeps quotes open for a minute and loses no payment", async () => {
+  for (const code of ["RPC_HTTP", "RPC_TIMEOUT", "RPC_ERROR", "RPC_SYNCING"]) {
+    // The clock starts at the chain's newest block, so only the scan can expire.
+    const w = await world(); let at = Date.now() - 60_000, down = false;
+    const watcher = createNearWatcher({ ...w.opts, now: () => at,
+      rpc: { ...w.rpc, block: ref => down ? Promise.reject(new NearError(code, "unreachable")) : w.rpc.block(ref) } });
+    await watcher.start();
+    const before = w.ledger.getMeta("paymentWatch"), scan = watcher.status().lastScanAt;
+    w.quote(); const tx = w.pay(); down = true;
+    await watcher.tick();
+    assert.equal(watcher.status().listening, true, code);
+    assert.equal(watcher.status().error, code, "the failure stays visible");
+    at = Date.parse(scan) + 60_000; await watcher.tick();
+    assert.equal(watcher.status().listening, true, code);
+    at += 1;
+    assert.equal(watcher.status().listening, false, "failed scans never extend the minute");
+    assert.equal(watcher.status().lastScanAt, scan);
+    assert.deepEqual(w.ledger.getMeta("paymentWatch"), before);
+    down = false; await watcher.tick();
+    assert.equal(watcher.status().listening, true);
+    assert.deepEqual(w.observed, [{ hash: tx, sender: "payer.testnet" }]);
+    await watcher.stop();
+  }
+});
+
+test("a wrong or stale chain answer, or no scan yet, closes quotes at once", async () => {
+  for (const code of ["RPC_BAD_RESPONSE", "RPC_STALE", "RPC_WRONG_NETWORK", "TX_NOT_FINAL", "WATCH_FAILED"]) {
+    const w = await world(); let down = false;
+    const watcher = createNearWatcher({ ...w.opts,
+      rpc: { ...w.rpc, block: ref => down ? Promise.reject(new NearError(code, "refused")) : w.rpc.block(ref) } });
+    await watcher.start(); assert.equal(watcher.status().listening, true);
+    down = true; await watcher.tick();
+    assert.equal(watcher.status().listening, false, code);
+    await watcher.stop();
+  }
+  const w = await world();
+  const watcher = createNearWatcher({ ...w.opts, rpc: { block: async () => { throw new NearError("RPC_HTTP", "down"); } } });
+  await watcher.start();
+  assert.equal(watcher.status().listening, false, "a start without one complete scan never opens quotes");
+  await watcher.stop();
+});
+
+test("an unreachable RPC is retried every ten seconds while quotes are open, then backs off", async () => {
+  const w = await world(), delays = []; let at = Date.now(), down = false, next;
+  const watcher = createNearWatcher({ ...w.opts, now: () => at, schedule: (fn, ms) => { delays.push(ms); next = fn; return null; },
+    rpc: { ...w.rpc, block: ref => down ? Promise.reject(new NearError("RPC_HTTP", "unreachable")) : w.rpc.block(ref) } });
+  await watcher.start(); down = true;
+  for (let i = 0; i < 9; i++) { at += delays.at(-1); await next(); }
+  assert.deepEqual(delays, [2_000, 4_000, 8_000, 10_000, 10_000, 10_000, 10_000, 10_000, 60_000, 60_000]);
+  await watcher.stop();
+});
+
 test("a malformed or future finalized head is rejected before writing initial state", async () => {
   const w = await world(), at = Date.now();
   for (const timestamp of [undefined, "not-a-number", String(BigInt(at + 30_001) * 1_000_000n)]) {

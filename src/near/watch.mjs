@@ -11,6 +11,16 @@ import { assertFreshBlock, MAX_HEAD_AGE_MS, MAX_CLOCK_SKEW_MS, nearBlockIdentity
 import { PAYMENT_WATCH_META } from "./quote-capacity.mjs";
 import { requireNearAccountChanges, requireNearReceiptTransaction } from "./rpc.mjs";
 
+// "Could not ask", never "the answer was wrong": a rate limit, a timeout or a
+// provider's server error. Chain disagreements, stale heads and unfinished
+// transactions are not here; they close quotes at once.
+const UNREACHABLE = new Set(["RPC_HTTP", "RPC_TIMEOUT", "RPC_ERROR", "RPC_SYNCING"]);
+// How long after the last complete scan a merely unreachable RPC leaves quotes
+// open. No payment is missed: the cursor does not move until a scan completes,
+// and each quote still needs its own fresh finalized funding read.
+const UNREACHABLE_GRACE_MS = 60_000;
+const GRACE_RETRY_MS = 10_000;
+
 function previousBlockHash(block) {
   const prev = block.header.prev_hash;
   if (typeof prev !== "string" || !prev || prev === block.header.hash) {
@@ -72,6 +82,10 @@ export function createNearWatcher({
   }
   let timer = null, stopped = true, inflight = null, failures = 0, lastError = null, lastScanAt = null, lastHeadAt = null;
   function save(next) { ledger.setMeta(PAYMENT_WATCH_META, next); state = next; }
+  function inGrace() {
+    const sinceScan = lastScanAt === null ? -1 : now() - Date.parse(lastScanAt);
+    return UNREACHABLE.has(lastError) && sinceScan >= 0 && sinceScan <= UNREACHABLE_GRACE_MS;
+  }
 
   async function inspect(block, { atHead = false } = {}) {
     const pending = pendingQuotes();
@@ -218,7 +232,9 @@ export function createNearWatcher({
   }
   async function loop() {
     await tick();
-    if (!stopped) timer = schedule(loop, Math.min(60_000, pollMs * 2 ** Math.min(failures, 5)));
+    // Retry sooner while quotes are still open. The RPC pool honors any rate
+    // limit itself, so these retries cannot reach a provider that refused us.
+    if (!stopped) timer = schedule(loop, Math.min(inGrace() ? GRACE_RETRY_MS : 60_000, pollMs * 2 ** Math.min(failures, 5)));
   }
   return {
     tick,
@@ -239,7 +255,7 @@ export function createNearWatcher({
       const fresh = lastHeadAt !== null && now() - lastHeadAt <= maxHeadAgeMs && lastHeadAt - now() <= maxClockSkewMs
         && lastScanAt !== null && now() - Date.parse(lastScanAt) <= 120_000 && now() >= Date.parse(lastScanAt);
       const paused = maintenance && !maintenance.accepting();
-      return { listening: !stopped && !lastError && fresh && !paused, merchant: merchantId, height: state?.height ?? null,
+      return { listening: !stopped && (!lastError || inGrace()) && fresh && !paused, merchant: merchantId, height: state?.height ?? null,
         backfilling: !!state?.backfill, lastScanAt, headAt: lastHeadAt === null ? null : new Date(lastHeadAt).toISOString(),
         error: lastError || (paused ? "SERVICE_DRAINING" : !stopped && !fresh ? "RPC_STALE" : null) };
     },
