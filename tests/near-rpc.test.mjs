@@ -330,9 +330,75 @@ test("pool: unnamed RPC errors fail over on watcher and funding reads", async ()
       : method === "EXPERIMENTAL_receipt_to_tx" ? receiptLookup : []);
     assert.ok(calls.includes(`a.test ${method}`));
     assert.equal(calls.at(-1), `b.test ${method}`);
-    assert.match(logs[0], /a\.test failed \(RPC_ERROR\)/);
+    assert.match(logs[0], /a\.test failed \(RPC_ERROR -32000\)/);
     assert.doesNotMatch(logs.join('\n'), /UNTRUSTED_DETAIL/);
   }
+});
+
+const serverError = () => ({ body: { error: { code: -32603, message: "UNTRUSTED_DETAIL" } } });
+
+test("pool: when no endpoint is left, a read asks one that had a server error once more", async () => {
+  for (const [name, blip] of [["unnamed RPC error", serverError], ["HTTP 502", () => ({ status: 502, text: "bad gateway" })]]) {
+    let failures = 1;
+    const pauses = [];
+    const { fetch, calls } = hostFetch({
+      "a.test": req => req.method === "block" && failures-- > 0 ? blip() : ok()(req), "b.test": limited });
+    const pool = createNearRpcPool({ urls: "https://a.test,https://b.test", chainId: "mainnet", fetch, now: () => 1_000,
+      pause: async ms => { pauses.push(ms); } });
+    assert.equal((await pool.block({ finality: "final" })).method, "block", name);
+    assert.deepEqual(calls, ["a.test status", "a.test block", "b.test status", "a.test status", "a.test block"], name);
+    assert.deepEqual(pauses, [500], name);
+
+    // Only once: a provider that is really down still fails the call.
+    failures = Infinity; calls.length = 0;
+    await assert.rejects(pool.block({ finality: "final" }), name === "HTTP 502" ? { code: "RPC_HTTP" } : { code: "RPC_ERROR" });
+    assert.equal(calls.filter(call => call === "a.test block").length, 2, name);
+  }
+});
+
+test("pool: broadcasts, transaction lookups and rate limits never get an extra round", async () => {
+  const pause = async () => { assert.fail("no extra round"); };
+  for (const [method, send] of [["send_tx", pool => pool.sendTx("AAAA")], ["tx", pool => pool.txStatus({ txHash: TX_HASH, senderId: "s.near" })]]) {
+    const { fetch, calls } = hostFetch({ "a.test": req => req.method === "status" ? ok()(req) : serverError() });
+    const pool = createNearRpcPool({ urls: "https://a.test", chainId: "mainnet", fetch, pause });
+    await assert.rejects(send(pool), { code: "RPC_ERROR" });
+    assert.deepEqual(calls, ["a.test status", `a.test ${method}`]);
+  }
+  const { fetch, calls } = hostFetch({ "a.test": limited });
+  await assert.rejects(createNearRpcPool({ urls: "https://a.test", fetch, pause }).status(), { code: "RPC_HTTP" });
+  assert.deepEqual(calls, ["a.test status"]);
+});
+
+test("pool: an outage never hides an endpoint that answered with the wrong chain state", async () => {
+  const wrong = req => req.method === "block" ? { body: { result: { header: { height: 90, hash: "another-block" } } } } : ok()(req);
+  for (const down of [serverError, limited, () => ({ status: 503, text: "" })]) {
+    for (const hosts of [{ "a.test": wrong, "b.test": down }, { "a.test": down, "b.test": wrong }]) {
+      const { fetch, calls } = hostFetch(hosts);
+      const pool = createNearRpcPool({ urls: "https://a.test,https://b.test", fetch, pause: async () => { assert.fail("no extra round"); } });
+      await assert.rejects(pool.block({ blockId: BLOCK_HASH }), { code: "RPC_BAD_RESPONSE" });
+      assert.deepEqual(calls, ["a.test block", "b.test block"]);
+    }
+  }
+});
+
+test("pool: one server error does not hand the next provider thirty seconds of traffic", async () => {
+  let t = 1_000, failing = true;
+  const { fetch, calls } = hostFetch({ "a.test": req => failing ? serverError() : ok()(req), "b.test": ok() });
+  const pool = createNearRpcPool({ urls: "https://a.test,https://b.test", fetch, now: () => t });
+  const first = async () => { calls.length = 0; await pool.status(); return calls[0]; };
+  // A provider that keeps failing rests longer each time, up to the full cooldown.
+  for (const rest of [3_000, 6_000, 12_000, 24_000, 30_000, 30_000]) {
+    assert.equal(await first(), "a.test status");
+    t += rest - 1;
+    assert.equal(await first(), "b.test status", `still resting before ${rest} ms`);
+    t += 1;
+  }
+  failing = false;
+  assert.equal(await first(), "a.test status");
+  assert.deepEqual(calls, ["a.test status"]);
+  failing = true; await first();
+  t += 3_000;
+  assert.equal(await first(), "a.test status", "a good answer resets the rest");
 });
 
 test("pool: node-local discovery errors fail over while a skipped height remains definitive", async () => {

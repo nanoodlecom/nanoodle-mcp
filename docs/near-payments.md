@@ -200,6 +200,12 @@ Only one transaction in that block gets this retry. Older blocks and other
 errors follow the usual backoff. The watcher still verifies FINAL status, the
 transfer, and the matching quote before accepting payment. When no peer can
 complete the read, the cursor stays unchanged and the watcher retries with backoff.
+If the RPC was only unreachable (rate limited, timed out, syncing or a server
+error), new quotes stay open for up to one minute after the last complete scan
+while the watcher retries at least every ten seconds. Every quote still needs
+its own fresh finalized funding read. A chain disagreement, a stale head or an
+unfinished transaction closes new quotes at once. `GET /near/health` shows the
+failure in `watcher.error` during that minute.
 When recovering a large gap, the watcher saves the last fully checked block
 and the new finalized tip. It checks every intervening block that could
 contain a payment and verifies the join by height and hash. It checks the
@@ -843,7 +849,7 @@ either rail per call (see [One server, both rails](#one-server-both-rails)).
 |---|---|---|---|
 | `--near-merchant <account>` | `NEAR_MERCHANT` | (none: NEAR mode off) | Account that receives payments and sends refunds. |
 | `--near-network testnet\|mainnet` | `NEAR_NETWORK` | `testnet` | Network to verify and refund on. |
-| `--near-rpc <url[,url]>` | `NEAR_RPC_URL` | testnet `https://test.rpc.fastnear.com`, then `https://rpc.testnet.near.org`; mainnet `https://free.rpc.fastnear.com`, then `https://rpc.mainnet.near.org` | JSON-RPC endpoint(s), comma-separated, tried in order. Use providers you trust: each one attests finality. See [The RPC](#the-rpc-no-node-of-your-own). |
+| `--near-rpc <url[,url]>` | `NEAR_RPC_URL` | testnet `https://test.rpc.fastnear.com`, then `https://rpc.testnet.near.org`; mainnet `https://free.rpc.fastnear.com`, then `https://near.drpc.org` | JSON-RPC endpoint(s), comma-separated, tried in order. Use providers you trust: each one attests finality. See [The RPC](#the-rpc-no-node-of-your-own). |
 | `--near-key-file <path>` | `NEAR_PRIVATE_KEY` (`ed25519:...`; also read from `--env-file`) | (required) | Full-access key of the merchant account, used to sign refunds. A key file is a JSON file with `account_id`, `public_key` and `private_key`: legacy near-cli credentials, or what `scripts/near-testnet-accounts.mjs` writes. Its `account_id` must equal the merchant account. near-cli-rs key files have no `account_id` and are refused; use `NEAR_PRIVATE_KEY` for those. The key is never logged or echoed, and never accepted on the command line. |
 | `--near-usd <n>` | `NEAR_USD` (also read from `--env-file`) | (live) | Static NEAR/USD rate for tests and demos. See [Rates](#rates-and-the-swap-margin). |
 | `--xno-usd <n>` | | (live) | Static XNO/USD rate; the same flag the Nano charge mode uses. Without it, XNO/USD comes from NanoGPT's own x402 invoices, else CoinGecko. |

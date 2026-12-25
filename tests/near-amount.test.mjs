@@ -201,6 +201,8 @@ test("account ids", () => {
 test("explorer links", () => {
   assert.equal(NEAR_NETWORKS.testnet.rpcUrl, "https://test.rpc.fastnear.com");
   assert.equal(NEAR_NETWORKS.mainnet.rpcUrl, "https://free.rpc.fastnear.com");
+  // rpc.mainnet.near.org answers 429 "THIS ENDPOINT IS DEPRECATED" (checked 2026-12-24).
+  assert.deepEqual(NEAR_NETWORKS.mainnet.rpcUrls, ["https://free.rpc.fastnear.com", "https://near.drpc.org"]);
   assert.equal(explorerTxUrl("testnet", "HGcec6L7AjpSUAUcGe5EJ2WduQeUe7pGwwdzBv7WaTs1"), "https://testnet.nearblocks.io/txns/HGcec6L7AjpSUAUcGe5EJ2WduQeUe7pGwwdzBv7WaTs1");
   assert.equal(explorerAccountUrl("mainnet", "merchant.near"), "https://nearblocks.io/address/merchant.near");
   assert.throws(() => explorerTxUrl("devnet", "x"), TypeError);

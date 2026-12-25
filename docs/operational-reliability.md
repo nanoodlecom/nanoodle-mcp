@@ -74,7 +74,8 @@ fail over; semantic negative transaction answers remain authoritative. Historica
 payment blocks retain their original verification rules. A timed-out broadcast
 still resolves by its existing transaction hash, without constructing a replacement.
 The watcher does not advance or refresh its cursor on a stale head. Its cached
-health also expires, and new NEAR/USDC quotes pause while monitoring is unhealthy;
+health also expires, and new NEAR/USDC quotes pause while monitoring is unhealthy
+(an RPC that is only unreachable gets one minute from the last complete scan);
 existing payment verification, outcomes and refunds remain accessible. Fault tests
 cover frozen/syncing/wrong-chain nodes, cached-head expiry and outage recovery.
 PR #125 deployed this behavior before the subsequent funding-guard release.

@@ -176,6 +176,13 @@ export function parseRpcUrls(value) {
 const TRANSPORT_CODES = new Set(["RPC_HTTP", "RPC_TIMEOUT", "RPC_BAD_RESPONSE", "RPC_STALE", "RPC_SYNCING"]);
 const RECOVERABLE_READS = new Set(["status", "block", "query", "gas_price", "EXPERIMENTAL_protocol_config",
   "EXPERIMENTAL_changes", "EXPERIMENTAL_receipt_to_tx"]);
+// One bad backend behind a provider's load balancer. The provider itself is
+// usually fine on the next request, so this is not treated like an outage.
+const BLIP_REST_MS = 3_000;
+const BLIP_RETRY_MS = 500;
+// An endpoint answered, but not with this chain's current state.
+const chainDoubt = (error) => error?.code === "RPC_BAD_RESPONSE" || error?.code === "RPC_STALE";
+const isServerBlip = (error) => error?.code === "RPC_ERROR" || (error?.code === "RPC_HTTP" && error.data?.status >= 500);
 const RECEIPT_LOOKUP_NODE_ERRORS = new Set(["UNKNOWN_RECEIPT", "UNSUPPORTED", "OUTCOMES_NOT_STORED",
   "DEPTH_EXCEEDED", "BUDGET_EXCEEDED", "INTERNAL_ERROR"]);
 const ACCOUNT_CHANGES_NODE_ERRORS = new Set(["UNKNOWN_BLOCK", "NOT_SYNCED_YET", "SHARD_NOT_APPLIED", "INTERNAL_ERROR"]);
@@ -215,6 +222,15 @@ function isTransactionHistoryRead(method, params) {
  *  - An endpoint that failed rests for `cooldownMs`, then is tried again in its
  *    place, so a dead first entry does not slow every call. A rate limit
  *    excludes the endpoint even if its peers also fail, honoring Retry-After.
+ *  - An unnamed server error or HTTP 5xx rests the endpoint for a few seconds,
+ *    doubling up to `cooldownMs` while it keeps happening. A long first rest
+ *    would push all traffic onto the next provider and spend its (often small)
+ *    request allowance. If a read then has no endpoint left, those endpoints
+ *    are asked once more after a short pause. Broadcasts and transaction
+ *    lookups never get this extra round.
+ *  - A read that fails everywhere reports a wrong or stale answer over a mere
+ *    outage, whichever came last. The watcher closes quotes at once on the
+ *    first and tolerates the second briefly, so one must not hide the other.
  *  - With `chainId`, an endpoint's network is rechecked every `recheckMs`.
  *    One on another network is dropped for good: a testnet node must
  *    never vouch for a mainnet payment.
@@ -235,7 +251,7 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
   if (!Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0) throw new TypeError("maxClockSkewMs must be a nonnegative integer");
   if (!Number.isSafeInteger(cooldownMs) || cooldownMs < 0) throw new TypeError("cooldownMs must be a nonnegative integer");
   const endpoint = (url, archiveOnly) => ({ url, archiveOnly, client: createNearRpc({ url, fetch, timeoutMs, now }),
-    checkedAt: null, headAt: null, checking: null, finalAnchor: null, finalChecking: null, wrongChain: false, downUntil: 0, limitedUntil: 0 });
+    checkedAt: null, headAt: null, checking: null, finalAnchor: null, finalChecking: null, wrongChain: false, downUntil: 0, limitedUntil: 0, blips: 0 });
   const primaryPeers = list.map(url => endpoint(url, false));
   const archivePeers = archive.map(url => endpoint(url, true));
   const host = (url) => { try { return new URL(url).host; } catch { return "rpc"; } };
@@ -340,7 +356,14 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
     if (!ready.length) throw limited(Math.min(...usable.map(ep => ep.limitedUntil)));
     const order = [...ready.filter(ep => ep.downUntil <= t), ...ready.filter(ep => ep.downUntil > t)];
     let lastErr = null;
-    for (const ep of order) {
+    const blipped = [];
+    async function* attempts() {
+      yield* order;
+      if (!blipped.length || chainDoubt(lastErr)) return;
+      await pause(BLIP_RETRY_MS);
+      yield* blipped.splice(0).filter(ep => ep.limitedUntil <= now());
+    }
+    for await (const ep of attempts()) {
       if (ep.wrongChain) continue;
       let attempted = false;
       try {
@@ -381,6 +404,7 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
           }
         }
         if (ep.downUntil <= t) ep.downUntil = 0;
+        ep.blips = 0;
         return result;
       } catch (e) {
         if (e?.code === "RPC_WRONG_NETWORK" && ep.wrongChain) continue;
@@ -395,13 +419,20 @@ export function createNearRpcPool({ urls, archiveUrls, chainId = null, fetch = g
           || discoveryReadCanFailOver(method, params, e)
           || (e?.code === "RPC_ERROR" && (!attempted || RECOVERABLE_READS.has(method)));
         if (!retry || (method === "send_tx" && attempted && e.code !== "RPC_HTTP")) throw e;
-        lastErr = e;
+        if (!(RECOVERABLE_READS.has(method) && chainDoubt(lastErr) && !chainDoubt(e))) lastErr = e;
         ep.checkedAt = null;
         ep.headAt = null;
         const status = e?.data?.status;
-        const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? ` ${status}` : "";
-        if (ep.downUntil <= now() && order.length > 1) log(`NEAR RPC ${host(ep.url)} failed (${e.code}${httpStatus}); trying the next endpoint`);
-        ep.downUntil = Math.max(ep.downUntil, now() + cooldownMs);
+        const blip = isServerBlip(e);
+        // Numbers only: a provider's error text is untrusted and stays out of the log.
+        const detail = Number.isInteger(status) && status >= 100 && status <= 599 ? ` ${status}`
+          : e?.code === "RPC_ERROR" && Number.isSafeInteger(e.data?.code) ? ` ${e.data.code}` : "";
+        if (ep.downUntil <= now() && order.length > 1) log(`NEAR RPC ${host(ep.url)} failed (${e.code}${detail}); trying the next endpoint`);
+        // Concurrent failures and the extra round below count as one.
+        if (!blip) ep.blips = 0;
+        else if (ep.blips === 0 || ep.downUntil <= now()) ep.blips++;
+        ep.downUntil = Math.max(ep.downUntil, now() + (blip ? Math.min(cooldownMs, BLIP_REST_MS * 2 ** Math.min(ep.blips - 1, 5)) : cooldownMs));
+        if (blip && RECOVERABLE_READS.has(method)) blipped.push(ep);
       }
     }
     if (lastErr) throw lastErr;
