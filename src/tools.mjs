@@ -355,7 +355,7 @@ export function extForMedia(bytes, mime) {
   if (ascii(0, 4) === "GIF8") return "gif";
   if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return "webm";
   if (ascii(0, 4) === "OggS") return "ogg";
-  if (ascii(0, 3) === "ID3") return "mp3";
+  if (ascii(0, 3) === "ID3" || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0)) return "mp3"; // ID3 tag or bare MPEG frame sync, matching the JS SDK's sniffMime
   return "bin";
 }
 

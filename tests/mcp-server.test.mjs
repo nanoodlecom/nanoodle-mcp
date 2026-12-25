@@ -893,6 +893,8 @@ test("extForMedia: mime wins; magic bytes rescue octet-stream media", async () =
   assert.equal(extForMedia(Buffer.from('{"asset":{"version":"2.0"}}'), "model/gltf+json"), "bin");
   assert.equal(extForMedia(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), null), "png");
   assert.equal(extForMedia(new Uint8Array([0xff, 0xd8, 0xff]), ""), "jpg");
+  assert.equal(extForMedia(new Uint8Array([0x49, 0x44, 0x33, 0x04]), null), "mp3"); // ID3-tagged MP3
+  assert.equal(extForMedia(new Uint8Array([0xff, 0xfb, 0x90, 0x00]), "application/octet-stream"), "mp3"); // untagged MP3: bare frame sync (D25)
   assert.equal(extForMedia(new Uint8Array([1, 2, 3, 4]), null), "bin"); // truly unknown stays bin
 });
 
