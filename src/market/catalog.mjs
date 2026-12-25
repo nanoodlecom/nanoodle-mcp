@@ -81,17 +81,17 @@ export function fmtUsd(usd) {
 }
 
 /**
- * The per-job budget a price pays for: price × 0.95 (the market's 5% fee),
- * rounded DOWN to the cent.
+ * The per-job budget a price pays for: price × 0.95 (the market's 5% fee), to the
+ * millionth of a dollar, rounded DOWN. Not to the cent: a $0.30 hire pays $0.285, and
+ * dropping that half cent declined jobs the payout covers.
  * @param {number|string} priceUsd
- * @returns {number} dollars (0 when the price is unreadable)
+ * @returns {number} dollars (0 when the price is unreadable or pays less than a cent)
  */
 export function budgetFromPrice(priceUsd) {
   const micros = usdMicros(priceUsd);
   if (!Number.isSafeInteger(micros) || micros < 0) return 0;
-  // micros × (10000 − 500) / 10000 → micro-dollars after the fee; / 10000 → cents.
-  const cents = BigInt(micros) * BigInt(10_000 - MARKET_PLATFORM_FEE_BPS) / 100_000_000n;
-  return Number(cents) / 100;
+  const payout = Number(BigInt(micros) * BigInt(10_000 - MARKET_PLATFORM_FEE_BPS) / 10_000n);
+  return payout < 10_000 ? 0 : payout / 1e6;
 }
 
 export const isMarketDollarToken = token => token === "USD" || token === "USDC";
@@ -137,8 +137,7 @@ export function priceVerdict({ priceUsd, depositUsd }) {
   const recommendedUsd = recommendPrice({ depositUsd });
   if (priceUsd == null) return { verdict: "unknown", recommendedUsd, budgetUsd: null, text: `no price known; set $${fmtUsd(recommendedUsd)}` };
   const budgetUsd = budgetFromPrice(priceUsd);
-  const cents = (x) => Math.round(x * 100);
-  if (cents(depositUsd) > cents(budgetUsd)) return { verdict: "too-low", recommendedUsd, budgetUsd, text: "too low: the worker would decline this listing's own workflow" };
+  if (usdMicros(depositUsd) > usdMicros(budgetUsd)) return { verdict: "too-low", recommendedUsd, budgetUsd, text: "too low: the worker would decline this listing's own workflow" };
   if (usdMicros(priceUsd) > usdMicros(recommendedUsd)) return { verdict: "lower", recommendedUsd, budgetUsd, text: `could be lowered to $${fmtUsd(recommendedUsd)}` };
   return { verdict: "ok", recommendedUsd, budgetUsd, text: "ok" };
 }

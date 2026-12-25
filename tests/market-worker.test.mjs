@@ -150,7 +150,7 @@ test("the fee is checked again after the shared Nano reservation and before any 
 test("direct hires use verified escrow even when the listing's displayed price is higher", async () => {
   const r = await rig();
   try {
-    const low = r.m.hire({ description: WORKED(), priceUsd: "0.02" });
+    const low = r.m.hire({ description: WORKED(), priceUsd: "0.012" }); // leaves $0.0114; cost + 20% is $0.01156
     const unknown = r.m.hire({ description: WORKED(), priceUsd: "unavailable" });
     const foreign = r.m.hire({ description: WORKED(), priceUsd: "1.00", escrowToken: "NEAR" });
     const covered = r.m.hire({ description: WORKED(), priceUsd: "0.10", escrowToken: "USDC" });
@@ -161,10 +161,26 @@ test("direct hires use verified escrow even when the listing's displayed price i
     assert.match(r.store.get(unknown).lastError, /escrow could not be verified/);
     assert.equal(r.store.get(foreign).decline.code, "MARKET_ESCROW_CURRENCY");
     assert.equal(r.store.get(covered).phase, "submitted");
-    assert.equal(r.store.get(covered).budgetUsd, 0.09);
+    assert.equal(r.store.get(covered).budgetUsd, 0.095);
     assert.equal(r.store.get(covered).listingPriceUsd, 0.10);
     assert.equal(r.m.calls("POST", /\/start$/).length, 1);
     assert.equal(nano.runs() - before, 1);
+  } finally { r.store.close(); await r.m.close(); }
+});
+
+test("a hire whose payout covers cost + 20% only before rounding to the cent is run, within that exact amount", async () => {
+  const r = await rig();
+  try {
+    // $0.02 leaves $0.019: under the rounded $0.02, above the exact cost + 20%.
+    const id = r.m.hire({ description: WORKED(), priceUsd: "0.02" });
+    const before = nano.runs();
+    await r.once();
+    const rec = r.store.get(id);
+    assert.equal(rec.phase, "submitted", JSON.stringify(rec.decline));
+    assert.equal(rec.budgetUsd, 0.019);
+    assert.ok(rec.pricing.depositUsd >= rec.pricing.estimatedCostUsd * 1.2 - 1e-9 && rec.pricing.depositUsd <= rec.budgetUsd, String(rec.pricing.depositUsd));
+    assert.equal(nano.runs() - before, 1);
+    assert.match(r.m.rows.get(id).versions[0].markdown, /Estimated cost \+ 20%: \$0\.0115\d+ \(to the millionth of a dollar\), checked against this agent's per-job budget of \$0\.019 /);
   } finally { r.store.close(); await r.m.close(); }
 });
 

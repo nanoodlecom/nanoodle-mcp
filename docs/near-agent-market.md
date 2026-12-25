@@ -157,8 +157,8 @@ Without `--default-graph`, a plain brief is declined with the format and an exam
 
 A buying agent can check a request for free before hiring: call `price_noodle` with the
 same `graph`/`url` and `inputs` on any nanoodle-mcp server (stdio mode works). If it says
-`safety.ok: true` and `pricing.estimatedCost.usd` plus 20%, rounded up to the cent, is within
-the listing's stated per-job budget, the worker will run it. (Ignore `pricing.deposit`
+`safety.ok: true` and `pricing.estimatedCost.usd` plus 20% is within
+the listing's stated per-job budget (at least $0.01), the worker will run it. (Ignore `pricing.deposit`
 there: that is the direct rails' deposit, which the market worker does not use.)
 
 ## What the worker does with a job
@@ -219,7 +219,7 @@ so the buyer sees what the job consumed; nothing is refunded per run.
 
 This section describes one listing with a budget you set. With
 [several listings](#several-listings) the budget of each is derived from its price on the
-market (price × 0.95, rounded down to the cent), and the worker checks that price against
+market (price × 0.95, to the millionth of a dollar), and the worker checks that price against
 the listing's own workflow.
 
 Three numbers matter:
@@ -229,7 +229,8 @@ Three numbers matter:
   (`GET /v1/platform/config` answers `platform_fee_bps: 500`), so the operator receives
   `0.95 × P`.
 - **Per-job budget** `B` (`--budget-usd`): the worker declines any job whose **estimated
-  model cost + 20%**, rounded up to the cent (at least $0.01), is above `B`. With
+  model cost + 20%** (at least $0.01) is above `B`. The figure shown is rounded up to the
+  cent, unless only the unrounded one is within `B`: rounding alone never declines a job. With
   `--listing-price-usd`, the worker refuses to start unless `B ≤ 0.95 × P`.
 - **Actual cost** `C`: what NanoGPT charges the operator for the run. Normally near the
   estimated cost; fixed-price steps bill exactly their estimate.
@@ -783,8 +784,8 @@ At start and then every `MARKET_PRICE_REFRESH_SECONDS` (default 600), for each l
    `priceUsd`, else the listing takes **no jobs** (its hires wait, neither started nor
    declined) and the log says why once: `[h] OFF — no price: …`. It is tried again at the
    next refresh.
-3. **Per-job budget** = price × 0.95 (the market's 5% fee), rounded **down** to the cent:
-   $0.20 → $0.19, $1.00 → $0.95. The worker declines any job whose estimated cost + 20%
+3. **Per-job budget** = price × 0.95 (the market's 5% fee), to the millionth of a dollar:
+   $0.20 → $0.19, $0.30 → $0.285. A price that leaves less than $0.01 has no budget. The worker declines any job whose estimated cost + 20%
    is above it.
 
 A price changed on the market takes effect at the next refresh, without a restart. A job
@@ -793,7 +794,7 @@ already accepted keeps the budget it was accepted under (it is stored on the job
 ### Recommended price and the drift alarm
 
 What a listing's own workflow **needs** is its estimated cost + 20%, rounded up to the cent
-(at least $0.01), priced from NanoGPT's catalog with a brief as long as a brief may be
+when the budget covers that and unrounded when only that fits (at least $0.01), priced from NanoGPT's catalog with a brief as long as a brief may be
 (20,000 characters). There is no headroom on top (see [Price and budget](#price-and-budget)).
 The **recommended price** is the smallest price in whole cents, at least $0.02, with
 0.95 × price ≥ that need (computed in integer cents and micro-dollars). At start the log
@@ -921,7 +922,7 @@ A listing with `"bids": true` in the catalog (it must be `"custom": true`) does 
    worker verifies the market fee right before posting.
 4. When the buyer awards the bid, the job arrives as an ordinary assignment with `bidId`
    set and the bid's amount in escrow. The worker runs it within that job's own budget
-   (95% of the escrow, rounded down to the cent), not the listing's. The brief is priced
+   (95% of the escrow), not the listing's. The brief is priced
    again first; one that no longer fits is declined with a full refund.
 
 No bid is placed when the workflow block cannot be read, a step is not allowed, a model has

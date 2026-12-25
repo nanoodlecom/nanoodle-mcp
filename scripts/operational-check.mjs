@@ -1495,7 +1495,7 @@ export async function runOperationalCheck(config, deps = {}) {
         const priced = await priceWorkflow(args, freshPriceOptions).catch(() => null);
         const estimate = priced?.pricing?.estimatedCostUsd;
         need(priced?.safety?.ok === true && Number.isFinite(estimate) && estimate >= 0, "market-pending-price-unavailable");
-        const needUsd = marketNeedUsd(estimate);
+        const needUsd = marketNeedUsd(estimate, budgetUsd);
         need(needUsd <= budgetUsd, "market-pending-price-over-budget");
         prices.set(assignmentId, needUsd);
       }
@@ -1511,9 +1511,10 @@ export async function runOperationalCheck(config, deps = {}) {
       need(priced.safety.ok && priced.pricing, "workflow-not-priceable");
       const listing = await fetchListingPrice({ baseUrl: config.marketUrl, handle: agent.handle, fetch: request });
       need(listing.ok && listing.listingStatus === "live", "market-price-unavailable");
-      const needUsd = marketNeedUsd(priced.pricing.estimatedCostUsd);
+      const listingBudgetUsd = budgetFromPrice(listing.priceUsd);
+      const needUsd = marketNeedUsd(priced.pricing.estimatedCostUsd, listingBudgetUsd);
       if (config.marketProviderKeyFile) need(marketCreditUsd >= needUsd, "market-provider-credit-insufficient");
-      need(budgetFromPrice(listing.priceUsd) >= needUsd, "market-workflow-underpriced");
+      need(listingBudgetUsd >= needUsd, "market-workflow-underpriced");
       const remote = await mcp("tools/call", { name: "price_noodle", arguments: { graph: agent.defaultWorkflow.graph, inputs: { [agent.defaultWorkflow.inputName]: "A lighthouse at dawn" } } });
       need(!remote.isError && remote.structuredContent?.pricing?.safety?.ok, "mcp-pricing-unavailable");
       if (marketUsesWallet) await checkUsdRunCapital(`workflow-nano-capital-market-${agent.handle}`, needUsd, Boolean(authorAddress(agent.defaultWorkflow.graph.x402)));

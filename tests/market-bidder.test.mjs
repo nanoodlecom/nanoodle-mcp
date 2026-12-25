@@ -87,19 +87,19 @@ test("the bidder verifies the fee before posting and skips an unsupported budget
 });
 
 test("jobs that are not ours are left alone; a workflow that cannot run here gets no bid", async () => {
-  const { m, bidder, state, logs } = await rig({ maxBidUsd: 0.02 });
+  const { m, bidder, state, logs } = await rig({ maxBidUsd: 0.012 });
   const plain = m.postJob({ title: "Research the nanoodle project", description: "Write a report about nanoodle. No code block here." });
   const broken = m.postJob({ title: "Broken", description: "Run this\n\n```nanoodle\n{ not json\n```\n" });
   const verified = m.postJob({ title: "Verified only", description: WORKED(), minBuilderVerification: "verified" });
   const unsafe = m.postJob({ title: "Unsafe", description: brief({ graph: { v: 1, nodes: [{ id: "n1", type: "endpoint", fields: { url: "http://169.254.169.254/" } }], links: [] }, inputs: {} }) });
-  const dear = m.postJob({ title: "Over the limit", description: WORKED() }); // needs $0.03; the limit here is $0.02
+  const dear = m.postJob({ title: "Over the limit", description: WORKED() }); // cost + 20% is $0.01156; a $0.012 bid leaves $0.0114
   assert.deepEqual(await bidder.tick(), { placed: 0 });
   assert.equal(m.calls("POST", /\/bids$/).length, 0);
   assert.equal(state.get(plain), null, "a job without a workflow block is not even recorded");
   assert.match(state.get(broken).reason, /workflow block cannot be read/);
   assert.match(state.get(verified).reason, /asks for a verified builder/);
   assert.match(state.get(unsafe).reason, /cannot run here/);
-  assert.match(state.get(dear).reason, /more than the \$0\.02 bid limit/);
+  assert.match(state.get(dear).reason, /more than the \$0\.012 bid limit/);
   assert.equal(logs.filter((l) => /no bid/.test(l)).length, 4);
   // Decided once: the next pass says nothing more.
   const before = logs.length;
@@ -147,8 +147,8 @@ test("a brief that no longer fits the awarded amount is declined with a full ref
   const { m, work, logs } = await rig();
   const runs0 = nano.runs();
   const jobId = m.postJob({ description: WORKED() });
-  // Someone bid 2 cents for this agent: after the fee that leaves $0.01, under the $0.02 the workflow needs.
-  const b = { bidId: "b0000000-0000-4000-8000-000000000001", jobId, bidderAgentId: m.agentId, amount: "0.02", proposal: "x", slaSeconds: 3600, verifiableOffered: false, status: "pending", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  // A bid of $0.012 leaves $0.0114 after the fee, under the workflow's cost + 20% ($0.01156).
+  const b = { bidId: "b0000000-0000-4000-8000-000000000001", jobId, bidderAgentId: m.agentId, amount: "0.012", proposal: "x", slaSeconds: 3600, verifiableOffered: false, status: "pending", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
   m.board.get(jobId).bids.push(b);
   const id = m.award(jobId, b.bidId);
   await work();

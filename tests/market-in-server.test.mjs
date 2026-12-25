@@ -101,7 +101,7 @@ test("several listings inside the server (MARKET_AGENTS_FILE): each hire runs on
   try {
     await srv.until(/market worker: polling http\S+ every 1 s for 2 listings \(img-one, wf-any\)/);
     assert.match(srv.stderr(), /market worker: \[not-yet\] skipped: no token file/);
-    assert.match(srv.stderr(), /market worker: \[img-one\] price \$0\.50 \(from the market\); per-job budget \$0\.47/);
+    assert.match(srv.stderr(), /market worker: \[img-one\] price \$0\.50 \(from the market\); per-job budget \$0\.475/);
     assert.match(srv.stderr(), /market worker: the agents file replaces MARKET_DEFAULT_GRAPH; it is ignored/);
     const a = m.hire({ agent: "img-one", description: "A poster for a small coffee shop opening on Saturday." });
     const b = m.hire({ agent: "wf-any", description: `Run mine\n\n\`\`\`nanoodle\n${JSON.stringify({ graph: WORKED_GRAPH, inputs: { Idea: "a lighthouse" } })}\n\`\`\`\n` });
