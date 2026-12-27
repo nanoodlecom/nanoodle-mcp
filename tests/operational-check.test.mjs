@@ -3065,6 +3065,99 @@ test("Nano remote counter variation, missing samples and local regression are di
   assert.equal(report(35, "1029", "9205").ok, true, "the next sample starts from the new local counter");
 });
 
+test("a slow NEAR node times out before it can become the reference for later probes", async t => {
+  // The stalled provider answered after 10 seconds, inside the old 12s
+  // probe timeout. Scale only the deadlines, with no live RPC or long wait.
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms < 10_000 ? 10 : 2_000));
+  for (const all of [false, true]) {
+    const f = fixture(({ url, body, init }) => {
+      if (body?.method !== "status" || (!all && url.hostname !== "near-1.example")) return;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(Response.json({ jsonrpc: "2.0", id: body.id,
+          result: { chain_id: "mainnet", sync_info: { syncing: false } } })), 200);
+        init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal.reason); }, { once: true });
+      });
+    });
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    const report = await runScheduledOperationalCheck(f.config, f.deps);
+    const stage = name => report.checks.find(c => c.stage === name);
+    assert.deepEqual(stage("near-node-1"), { stage: "near-node-1", ok: false, code: "RPC_TIMEOUT", domains: [] });
+    assert.deepEqual(f.calls.filter(c => c.url.hostname === "near-1.example").map(c => c.body.method), ["status"]);
+    assert.equal(stage("near-rpc-ready").ok, !all);
+    assert.deepEqual(report.admission, { nano: true, near: !all, usdc: !all, market: true });
+  }
+});
+
+test("a long readiness pass needs a newer bound wallet read at each expiry and never retries a failed proof", async t => {
+  for (const scenario of ["healthy", "changed-writer", "changed-capital", "reused", "failed", "first-failed"]) {
+    let clock = NOW, reads = 0;
+    const f = fixture(({ url, body }) => {
+      if (body?.action === "account_history") clock = NOW + 65_000;
+      if (url.hostname === "market.example") clock = NOW + 145_000;
+      if (body?.method === "block" && url.hostname.startsWith("near-")) return Response.json({ id: body.id,
+        result: { header: { height: 100, hash: "same-block", timestamp_nanosec: String(BigInt(clock) * 1_000_000n) } } });
+      if (url.pathname === "/near/health") return Response.json({ active: true, network: "mainnet", merchant: "nanoodle.near",
+        funding: { enforced: true, ok: true, checkedAt: clock, canQuoteNear: true, canQuoteUsdc: true },
+        watcher: { listening: true, lastScanAt: new Date(clock).toISOString(), height: 100, backfilling: false } });
+    });
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    f.deps.now = () => clock;
+    const original = f.deps.readJson;
+    f.deps.readJson = path => {
+      const initial = original(path);
+      if (path !== "/state/funding-health.json") return initial;
+      const sample = structuredClone(initial);
+      sample.nanoRpc.configuration = rpcPeerSetId(f.config.nanoRpcUrls);
+      sample.nanoRpc.cooldowns = [];
+      sample.process = { pid: 103, uid: 45, bootId: "abcabcab-cabc-abca-bcab-cabcabcabcab", startTicks: "191828" };
+      sample.checkedAt = new Date(clock).toISOString();
+      sample.nanoRpc.lastReadAt = clock;
+      if (++reads === 2 && scenario === "first-failed") throw Error("PRIVATE_READ_FAILURE");
+      if (reads === 3) {
+        if (scenario === "changed-writer") sample.process.startTicks = "191830";
+        if (scenario === "changed-capital") sample.reservedRaw = "201";
+        if (scenario === "reused") sample.nanoRpc.lastReadAt = NOW + 65_000;
+        if (scenario === "failed") sample.ok = false;
+      }
+      return sample;
+    };
+    const report = await runOperationalCheck(f.config, f.deps);
+    assert.equal(clock, NOW + 145_000);
+    assert.equal(reads, scenario === "first-failed" ? 2 : 3, scenario);
+    const ok = scenario === "healthy";
+    assert.equal(report.checks.find(c => c.stage === "nano-funding-evidence-freshness").ok, ok, scenario);
+    assert.deepEqual(report.admission, { nano: ok, near: ok, usdc: ok, market: ok }, scenario);
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE_READ_FAILURE|abcabcab|191828|191830/);
+  }
+});
+
+test("NEAR refund telemetry that ages during checkout probes must be replaced by a fresh healthy sample", async t => {
+  for (const scenario of ["fresh", "stale", "wrong-merchant", "stopped", "regressed", "unhealthy", "usdc-closed",
+    "already-stale", "already-unhealthy"]) {
+    let clock = NOW, reads = 0;
+    const f = fixture(({ url }) => {
+      if (url.pathname.endsWith("nq_operational_probe_unissued")) clock = NOW + 10_000;
+      if (url.pathname !== "/near/health") return;
+      const first = ++reads === 1;
+      const checkedAt = first ? NOW - (scenario === "already-stale" ? 60_001 : 55_000)
+        : scenario === "stale" ? NOW - 55_000 : clock;
+      return Response.json({ active: true, network: "mainnet",
+        merchant: !first && scenario === "wrong-merchant" ? "other.near" : "nanoodle.near",
+        watcher: { listening: first || scenario !== "stopped", lastScanAt: new Date(clock).toISOString(),
+          height: !first && scenario === "regressed" ? 99 : 100, backfilling: false },
+        funding: { enforced: true, ok: scenario !== (first ? "already-unhealthy" : "unhealthy"),
+          checkedAt, canQuoteNear: true, canQuoteUsdc: first || scenario !== "usdc-closed" } });
+    });
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    f.deps.now = () => clock;
+    const report = await runOperationalCheck(f.config, f.deps);
+    assert.equal(reads, scenario.startsWith("already-") ? 1 : 2, scenario);
+    assert.deepEqual(report.admission, { nano: true, near: ["fresh", "usdc-closed"].includes(scenario),
+      usdc: scenario === "fresh", market: true }, scenario);
+  }
+});
+
 test("an expiring standby report can be replaced once by a new read for exactly the same checkout state", async t => {
   for (const scenario of ["fresh", "late-expiry", "unchanged-read", "unchanged-file-time", "future", "expired", "failed", "unreadable",
     "writer", "policy", "configuration", "checkpoint", "confirmed", "balance", "reserved", "liabilities", "quorum", "cooling", "no-identity"]) {

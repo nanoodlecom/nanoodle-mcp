@@ -52,6 +52,9 @@ import { runFundingBudget } from "../src/run-funding.mjs";
 import { atomicJson, canonicalCanaryOutput, checkGraph, DEFAULT_CHECK_MAX_NEAR, isCanarySample } from "./near-check.mjs";
 
 const ALL = ["nano", "near", "usdc", "market"];
+// Match the public probe. A slow endpoint can otherwise return a newer
+// block than every fast peer and delay each subsequent read in this pass.
+const NEAR_PROBE_TIMEOUT_MS = 6_000;
 const NEAR_BACKFILL_ALERT_MS = 5 * 60_000;
 const NEAR_DISCOVERY_MAX_PROOF_AGE_MS = 27 * 3600_000;
 const NANO_TELEMETRY_AGE_MS = 90_000;
@@ -357,7 +360,8 @@ export async function runScheduledOperationalCheck(config, deps = {}) {
 
 export async function runOperationalCheck(config, deps = {}) {
   const now = deps.now || Date.now, read = deps.readJson || readJson;
-  const request = createProbeFetch({ fetch: deps.fetch || globalThis.fetch, timeoutMs: config.timeoutMs || 12_000 });
+  const timeoutMs = config.timeoutMs || 12_000;
+  const request = createProbeFetch({ fetch: deps.fetch || globalThis.fetch, timeoutMs });
   const priceWorkflow = deps.computePrice || computePrice;
   const pricePublishedWorkflow = deps.priceSavedWorkflow || priceSavedWorkflow;
   const providerUsesWallet = config.providerUsesWallet !== false;
@@ -625,15 +629,14 @@ export async function runOperationalCheck(config, deps = {}) {
       fundingPause: pause?.recoveredAt != null ? pause : null };
   }
   let runtimeFunding = await check("runtime-funding", () => readRuntimeFunding(true));
-  let refreshedFunding = false;
+  let fundingInvalidated = false;
   function freshFunding(at) {
-    if (!runtimeFunding) return false;
+    if (!runtimeFunding || fundingInvalidated) return false;
     if (at < runtimeFunding.expiresAt) return true;
-    if (refreshedFunding) return false;
-    refreshedFunding = true;
-    // Other probes can outlast the original proof. Re-read the local file
-    // once, without using a standby request or extending an old chain read.
-    // A different writer, checkpoint, policy or reservation needs a new pass.
+    // A long pass can outlast more than one proof. At each expiry read the
+    // local file once. A failed renewal invalidates the rest of this pass.
+    // Never poll, spend a standby request or extend an old chain read.
+    fundingInvalidated = true;
     const { process: writer, configuration } = runtimeFunding.binding;
     if (!Number.isSafeInteger(writer?.pid) || writer.pid < 1 || !Number.isSafeInteger(writer.uid) || writer.uid < 0
         || !/^[1-9]\d*$/.test(writer.startTicks) || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(writer.bootId)
@@ -644,6 +647,7 @@ export async function runOperationalCheck(config, deps = {}) {
           || next.lastReadAt <= runtimeFunding.lastReadAt || next.lastReadAt > next.checkedAt
           || next.expiresAt <= at || !isDeepStrictEqual(runtimeFunding.binding, next.binding)) return false;
       runtimeFunding = next;
+      fundingInvalidated = false;
       return true;
     } catch { return false; }
   }
@@ -704,7 +708,7 @@ export async function runOperationalCheck(config, deps = {}) {
     await check(`nano-node-${index}`, async () => {
       need(!nanoCooldowns.some(item => item.peer === index), "nano-rpc-rate-limited");
       // Share a deadline across the whole peer proof, including its body.
-      const deadline = AbortSignal.timeout(config.timeoutMs || 12_000);
+      const deadline = AbortSignal.timeout(timeoutMs);
       const rpc = body => nanoRpc(url, body, deadline);
       checkNanoGenesis(await rpc({ action: "block_info", hash: NANO_GENESIS, json_block: "true" }));
       const info = await rpc({ action: "account_info", account: config.nanoAddress, representative: "true", include_confirmed: "true", receivable: "true" });
@@ -786,7 +790,7 @@ export async function runOperationalCheck(config, deps = {}) {
     let view;
     const paymentReads = await check(`nano-payment-read-peer-${index}`, async () => {
       const url = directUrls[index];
-      const deadline = AbortSignal.timeout(config.timeoutMs || 12_000);
+      const deadline = AbortSignal.timeout(timeoutMs);
       const rpc = body => nanoRpc(url, body, deadline);
       const receivableRequest = { action: "receivable", account, count: String(NANO_RECEIVABLE_COUNT), threshold: "1",
         source: "true", include_only_confirmed: "true" };
@@ -876,7 +880,8 @@ export async function runOperationalCheck(config, deps = {}) {
   const nearNodes = (await Promise.all(config.nearRpcUrls.map((url, index) => check(`near-node-${index}`, async () => {
     // Keep peers independent for comparison and honor a refusal throughout
     // this check, even if a later stage tries the same peer.
-    const rpc = createNearRpcPool({ urls: [url], fetch: request, timeoutMs: config.timeoutMs || 12_000, now });
+    const rpc = createNearRpcPool({ urls: [url], fetch: request, now,
+      timeoutMs: Math.min(timeoutMs, NEAR_PROBE_TIMEOUT_MS) });
     const status = await rpc.status();
     need(status.chain_id === config.network, "near-wrong-network");
     need(status.sync_info?.syncing === false, "near-node-syncing");
@@ -904,11 +909,12 @@ export async function runOperationalCheck(config, deps = {}) {
     need(canonical.size === heights.length + 1, "near-finalized-overlap-unverified");
     return highest;
   }, ["near", "usdc"]);
-  let refundHealth = null;
-  const watcherHealth = await check("near-payment-watcher", async () => {
-    const health = await http(config.site + "/near/health");
+  async function readNearHealth() {
+    const health = await http(config.site + "/near/health", { cache: "no-store" });
     need(health.active && health.merchant === config.merchant && health.network === config.network, "near-listener-not-active");
-    refundHealth = health;
+    return health;
+  }
+  function checkedWatcher(health) {
     const age = now() - Date.parse(health.watcher?.lastScanAt);
     need(health.watcher?.listening && Number.isFinite(age) && age < 120_000 && age >= -30_000, "near-watcher-stale");
     need(Number.isSafeInteger(health.watcher.height) && health.watcher.height >= 0
@@ -919,6 +925,12 @@ export async function runOperationalCheck(config, deps = {}) {
       need(lag >= -120, "near-watcher-ahead");
     }
     return health.watcher;
+  }
+  let refundHealth = null;
+  let watcherHealth = await check("near-payment-watcher", async () => {
+    const health = await readNearHealth();
+    refundHealth = { funding: health.funding, observedAt: now() };
+    return checkedWatcher(health);
   }, ["near", "usdc"]);
   if (config.nearDiscoveryReport) {
     const sample = await check("near-canary-discovery-proof", () => {
@@ -1069,13 +1081,25 @@ export async function runOperationalCheck(config, deps = {}) {
       need(response.status === 404 && (await response.json())?.error === "Unknown or expired payment", "near-payment-result-response-invalid");
     }, ["near", "usdc"]),
   ]);
-  const fundingHealth = refundHealth && await check("near-refund-funding", async () => {
-    const funding = refundHealth.funding;
+  function checkedRefundFunding(funding, observedAt) {
     need(funding?.enforced === true, "near-refund-funding-not-enforced");
-    const age = now() - funding.checkedAt;
+    const age = observedAt - funding.checkedAt;
     need(Number.isSafeInteger(funding.checkedAt) && age <= 60_000 && age >= -30_000, "near-refund-funding-stale");
     need(funding.ok === true, REFUND_FUNDING_CODES.get(funding.code) || "near-refund-funding-unhealthy");
     return funding;
+  }
+  const fundingHealth = refundHealth && await check("near-refund-funding", async () => {
+    // Receipt history and checkout probes may have used up a healthy
+    // sample's remaining lifetime. Never retry a failure seen on arrival.
+    const first = checkedRefundFunding(refundHealth.funding, refundHealth.observedAt);
+    const at = now();
+    if (at - first.checkedAt <= 60_000) return checkedRefundFunding(first, at);
+    need(first.canQuoteNear === true && first.canQuoteUsdc === true, "near-refund-funding-stale");
+    const next = await readNearHealth();
+    const watcher = checkedWatcher(next);
+    need(!watcherHealth || watcher.height >= watcherHealth.height, "near-watcher-behind");
+    watcherHealth = watcher;
+    return checkedRefundFunding(next.funding, now());
   }, ["near", "usdc"]);
   if (fundingHealth) for (const [asset, key] of [["near", "canQuoteNear"], ["usdc", "canQuoteUsdc"]]) {
     await check(`${asset}-refund-admission`, async () => {

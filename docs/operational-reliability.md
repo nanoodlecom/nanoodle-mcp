@@ -29,6 +29,23 @@ changes, live read-only observations, enabled schedules and authenticated alert
 receipt. Paid inference is not part of the recurring readiness probes. Record
 material remaining limits rather than treating a green public GET as proof.
 
+## Slow providers during the five-minute check
+
+The monitor gives each NEAR RPC request at most six seconds. A slow reply to
+the initial status or finalized block probe removes that peer from this pass
+and raises an advisory. A late answer can otherwise make the slowest peer
+look like the freshest and delay every subsequent request. The monitor
+requires a fresh peer and agreement at the overlapping finalized heights.
+If all peers time out, NEAR and USDC readiness fail.
+
+The monitor may outlast more than one wallet observation. At each expiry,
+it reads the local file once and requires newer report and chain timestamps
+from the same writer, with the same checkpoint, policy, balances and
+reservations. A failed renewal invalidates the remaining pass. A healthy
+NEAR refund observation that expires during the receipt checks also needs
+a fresh listener response with a valid watcher. The live wallet and refund
+guards continue to make each payment decision independently.
+
 ## Next runtime safety work
 
 The monitor observes the reservations enforced by the running app.
