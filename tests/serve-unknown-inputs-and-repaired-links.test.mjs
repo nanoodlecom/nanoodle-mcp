@@ -41,7 +41,8 @@ after(async () => { globalThis.fetch = realFetch; await Promise.all(dirs.map((d)
 async function registryFor({ remote = false } = {}) {
   const out = await mkdtemp(join(tmpdir(), "unknown-inputs-"));
   dirs.push(out);
-  return loadTools({ dirs: [], apiKey: "test-key", baseUrl: BASE, outDir: out, publicBase: "http://127.0.0.1:1", log: () => {}, remote });
+  return loadTools({ dirs: [], apiKey: "test-key", baseUrl: BASE, outDir: out,
+    publicBase: remote ? "http://127.0.0.1:1" : null, log: () => {}, remote });
 }
 const text = (r) => (r.content || []).map((c) => c.text || "").join("\n");
 

@@ -24,6 +24,7 @@ import { createNearFunding } from "../src/near/funding.mjs";
 import { USDC_CONTRACTS } from "../src/near/ft.mjs";
 import { RETAIN_NEAR_QUOTE_MS } from "../src/near/quote-capacity.mjs";
 import { createFakeChain, throwawayNearKey, GAS_YOCTO, WORKED_CATALOGS, WORKED_GRAPH, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
+import { PNG_DATA_URL } from "./fixtures/sdk/mock-server.mjs";
 import { TERMS, legacyCapAtomic, settleLegacy, usdOfNano } from "../src/sale/terms.mjs";
 import { parseUsdNano } from "../src/usd.mjs";
 
@@ -829,10 +830,18 @@ test("price_noodle answers with the pricing vocabulary and NEAR figures, and cre
   assert.match(text(r), /You will most likely pay about \$0\.0116 \(0\.003174 NEAR\)/);
   assert.equal(w.ledger.quotes().length, 0);
 
-  const bad = await call(w, "price_noodle", { graph: { nodes: [{ id: "u", type: "upload", fields: {} }], links: [] } });
+  const graph = { nodes: [{ id: "u", type: "upload", name: "Photo", fields: {} }], links: [] };
+  const bad = await call(w, "price_noodle", { graph });
   assert.ok(!bad.isError, "unsafe graphs are reported, not errors");
   assert.equal(bad.structuredContent.pricing.safety.ok, false);
-  assert.equal(bad.structuredContent.pricing.safety.refusals[0].code, "NODE_NOT_ALLOWED");
+  const missing = bad.structuredContent.pricing.safety.refusals[0];
+  assert.equal(missing.code, "UNSAFE_FIELD");
+  assert.equal(missing.nodeId, "u");
+  assert.match(missing.message, /image input/i);
+  const photo = await call(w, "price_noodle", { graph, inputs: { Photo: PNG_DATA_URL } });
+  assert.equal(photo.structuredContent.free, true);
+  assert.equal(photo.structuredContent.pricing.deposit.usd, "0");
+  assert.equal(w.ledger.quotes().length, 0);
 });
 
 test("a quote carries the exact deposit with dust, the locked rate and the itemized pricing", async () => {
@@ -868,18 +877,19 @@ test("a quote carries the exact deposit with dust, the locked rate and the itemi
   assert.notEqual(saved.structuredContent.payment.amountYocto, DEPOSIT.toString(), "dust keeps open amounts unique");
 });
 
-test("refused graphs never create a quote: upload, endpoint, unpriced model, deposit cap, short link", async () => {
+test("missing uploads, private endpoints, unpriced models, excessive deposits and short links never create a quote", async () => {
   const runsBefore = mock.runs();
   const w = await world();
   const cases = [
-    [{ graph: { nodes: [{ id: "u", type: "upload", name: "Photo", fields: {} }, { id: "e", type: "edit", fields: { model: "blackforestlabs/flux-3/klein/edit-image", prompt: "x" } }], links: [{ from: { node: "u", port: "image" }, to: { node: "e", port: "image" } }] } }, "NODE_NOT_ALLOWED"],
-    [{ graph: { nodes: [{ id: "x", type: "endpoint", fields: { url: "" } }], links: [] } }, "NODE_NOT_ALLOWED"],
+    [{ graph: { nodes: [{ id: "u", type: "upload", name: "Photo", fields: {} }, { id: "e", type: "edit", fields: { model: "blackforestlabs/flux-3/klein/edit-image", prompt: "x" } }], links: [{ from: { node: "u", port: "image" }, to: { node: "e", port: "image" } }] } }, "UNSAFE_FIELD"],
+    [{ graph: { nodes: [{ id: "x", type: "endpoint", fields: { url: "https://127.0.0.1/private", prompt: "Hello" } }], links: [] } }, "UNSAFE_ENDPOINT"],
     [{ graph: { nodes: [{ id: "m", type: "llm", fields: { model: "made-up/model", prompt: "hi" } }], links: [] } }, "UNPRICED_NODE"],
     [{ url: "https://da.gd/abcd" }, "SHORT_LINK"],
   ];
   for (const [args, code] of cases) {
     const r = await call(w, "run_noodle", args);
     assert.equal(r.isError, true, code);
+    assert.equal(r.structuredContent.payment, undefined);
     assert.ok(r.structuredContent.refusals.some((x) => x.code === code), `${code}: ${text(r)}`);
   }
   const unpriced = await call(w, "run_noodle", cases[2][0]);
@@ -1333,7 +1343,7 @@ test("quotes are capped and stale unpaid quotes are pruned while the server runs
   assert.equal(typeof stored.estimatedCostUsd, "string");
 });
 
-test("NEAR price_noodle: an unpriced node makes safety.ok false; vision, modelOpts and live-priced models are refused", async () => {
+test("NEAR refuses a missing model, Vision without an image, and invalid token limits", async () => {
   const w = await world();
   const noModel = await call(w, "price_noodle", { graph: { nodes: [{ id: "t", type: "text", name: "Idea", fields: { text: "hi" } }, { id: "l", type: "llm", fields: {} }], links: [{ from: { node: "t", port: "text" }, to: { node: "l", port: "prompt" } }] } });
   const s = noModel.structuredContent.pricing.safety;
@@ -1342,22 +1352,25 @@ test("NEAR price_noodle: an unpriced node makes safety.ok false; vision, modelOp
   assert.equal(s.refusals[0].message, 'node "LLM" (llm) has no model set; set fields.model to a chat model listed by noodle_guide');
   const vision = await call(w, "run_noodle", { graph: { nodes: [{ id: "v", type: "vision", fields: { model: "z-ai/glm-5.3-flash" } }], links: [] } });
   assert.equal(vision.isError, true);
-  assert.equal(vision.structuredContent.refusals[0].code, "NODE_NOT_ALLOWED");
+  assert.equal(vision.structuredContent.refusals[0].code, "CANNOT_RUN");
+  assert.equal(vision.structuredContent.refusals[0].nodeId, "v");
+  assert.match(vision.structuredContent.refusals[0].message, /needs an image/i);
   const opts = await call(w, "run_noodle", { graph: { nodes: [{ id: "l", type: "llm", fields: { model: "z-ai/glm-5.3-flash", prompt: "hi", maxTokens: "abc" } }], links: [] } });
   assert.equal(opts.isError, true);
   assert.equal(opts.structuredContent.refusals[0].code, "BAD_FIELD");
   assert.equal(w.ledger.quotes().length, 0);
 });
 
-test("NEAR tool schemas describe what this server accepts (no media inputs, no short links)", async () => {
+test("NEAR tool schemas describe typed media, inline documents and the short-link restriction", async () => {
   const w = await world();
   for (const name of ["run_noodle", "price_noodle"]) {
     const t = w.listTools().find((x) => x.name === name);
-    assert.match(t.inputSchema.properties.inputs.description, /accepts no media inputs/);
+    assert.match(t.inputSchema.properties.inputs.description, /Media inputs take a public HTTPS URL or an inline base64 data: URL/);
+    assert.match(t.inputSchema.properties.inputs.description, /Documents require an inline base64 data: URL/);
     assert.match(t.inputSchema.properties.url.description, /short links are refused here/);
   }
   const rn = w.listTools().find((x) => x.name === "run_noodle");
-  assert.doesNotMatch(rn.description, /da\.gd|TinyURL|fragment-less short links trigger/);
+  assert.doesNotMatch(rn.description, /da\.gd|TinyURL|fragment-less short links trigger|refuses short links, media inputs/);
 });
 
 for (const name of ["idea-poster", "run_noodle"]) test(`maintenance preserves the same paid NEAR quote for ${name} without inference or a refund`, async t => {

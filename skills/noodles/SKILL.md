@@ -77,13 +77,24 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` accepts text inputs. Wire media from matching outputs
-in the same graph or use built-in samples. Uploads, paths, media URLs and
-inline files are refused. A valid custom media graph without model steps
-or a creator payout runs free without a deposit. For example, set `qr`
-fields to `{"text":"Welcome","look":"plain"}`. In mixed graphs the model
-steps and normal fees still apply. Lip Sync uses a paid model. Trimming
-its audio is free. Saved tools keep their own terms.
+Hosted `run_noodle` on nanoodle-mcp 0.16.0 supports all 56 executor
+node types. Check the actual model, settings, wires and inputs with
+`price_noodle`. A model-free graph with an upload, Split text, Compare,
+a media processor or a Custom endpoint can run free without a creator
+payout. Saved tools keep their own terms.
+
+- Use named file inputs for larger files. A hosted upload takes a
+  base64 `data:` URL. Images, audio, video and self-contained GLBs
+  can also use direct public HTTPS links. Documents must be inline.
+  Only stdio reads local paths.
+- Some models receive a temporary public HTTPS link to a file. Anyone
+  with that link can read the file during the run. Keep it private.
+- A Custom endpoint sends data to a separate service. Check the
+  destination and what will be sent. Use a fixed public HTTPS URL,
+  no credentials and a service that explicitly accepts the POST.
+- Vision and Inpaint are paid. Audio and video models need bounded
+  prices. Use a fixed cut or a supported `maxSourceSeconds` limit
+  for recordings of unknown length. A limit does not trim the source.
 
 If `price_noodle` returns `structuredContent.free` set to `true`, call
 `run_noodle` with the same arguments and no payment fields.

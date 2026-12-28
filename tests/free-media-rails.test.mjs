@@ -175,6 +175,26 @@ for (const asset of ["nano", "near", "usdc", "nanusd"]) {
     });
   }
 
+  test(`${asset}: a document, Split and Compare can feed a QR without opening a sale`, async (t) => {
+    const h = await host(t, asset);
+    const args = { graph: {
+      v: 1,
+      nodes: [
+        { id: "copy", type: "dupload", name: "Invitation", fields: {} },
+        { id: "parts", type: "split", fields: { names: "title" } },
+        { id: "check", type: "compare", fields: { op: "contains", value: "open" } },
+        { id: "code", type: "qr", fields: { look: "plain" } },
+      ],
+      links: [
+        link("copy", "parts", "text"),
+        { from: { node: "parts", port: "title" }, to: { node: "check", port: "text" } },
+        { from: { node: "check", port: "yes" }, to: { node: "code", port: "text" } },
+      ],
+    }, inputs: { Invitation: "data:text/plain;base64," + Buffer.from('{"title":"Open day"}').toString("base64") } };
+    assert.equal(free(await h.price(args)).pricing.deposit.usd, "0");
+    await checkImage(h, await h.execute(args), 1024);
+  });
+
   test(`${asset}: paid mixed graphs still require their own quote and a payment id never starts a free call`, async (t) => {
     const h = await host(t, asset);
     const priced = await h.price(mixed);
@@ -213,7 +233,7 @@ for (const asset of ["nano", "near", "usdc", "nanusd"]) {
     h.noSpend();
   });
 
-  test(`${asset}: a QR never exempts restricted nodes and a text-only graph has nothing to sell`, async (t) => {
+  test(`${asset}: a QR never exempts unpriced or unknown nodes and a text-only graph has nothing to sell`, async (t) => {
     const h = await host(t, asset);
     async function refused(args, code) {
       const price = await h.price(args);
@@ -235,10 +255,7 @@ for (const asset of ["nano", "near", "usdc", "nanusd"]) {
     await refused(withNode({ id: "unknown", type: "llm", fields: { prompt: "Caption", model: "unknown/model" } }), "UNPRICED_NODE");
     const author = "nano_3i1aq1cchnmbn9x5rsbap8b15akfh7wj7pwskuzi7ahz8oq6cobd99d4r3b7";
     await refused({ ...badge, graph: { ...graph, x402: { author } } }, "NOTHING_TO_SELL");
-    for (const type of ["endpoint", "vision", "split", "compare", "upload", "aupload", "vupload", "mupload", "dupload",
-      "inpaint", "vedit", "videosound", "splitsong", "remix", "transcribe", "cleanvoice"]) {
-      await refused(withNode({ id: "unsafe", type, fields: {} }), "NODE_NOT_ALLOWED");
-    }
+    await refused(withNode({ id: "unknown", type: "future-step", fields: {} }), "UNKNOWN_NODE");
     assert.equal(h.runs(), 0);
     assert.equal(await h.quoteCount(), 0);
     h.noSpend();

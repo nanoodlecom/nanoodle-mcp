@@ -133,13 +133,21 @@ test("all video frames get downloads while only the first is sent inline", async
     outputs: { Frames: new MediaRef(frames.frame1) }, nodes: { f: done(frames) },
     warnings: [], errors: [], gated: [], payments: [], costUsd: 0, costExact: true,
   }));
-  const call = { name: "run_noodle", arguments: { graph: flow, inputs: { Source: asData("video/mp4", "video") } } };
+  const source = await readFile(new URL("./fixtures/sdk/clipA.mp4", import.meta.url));
+  const call = { name: "run_noodle", arguments: { graph: flow, inputs: { Source: asData("video/mp4", source) } } };
   const { content } = await registry.callTool(call);
   assert.equal(content.filter(block => block.type === "image").length, 1);
   const links = content.filter(block => block.text?.includes("https://pay.test/out/"));
   assert.equal(links.length, 2);
   assert.match(links[1].text, /^Frames\.frame2: .*\.jpg$/);
-  assert.equal((await readdir(outDir)).length, 2);
+  const saved = await readdir(outDir);
+  assert.equal(saved.length, 2);
+  for (const link of links) {
+    const name = link.text.split("/out/")[1];
+    assert.match(name, /-[a-f0-9]{12}\.jpg$/);
+    assert.ok(saved.includes(name));
+    assert.equal((await readFile(join(outDir, name))).toString(), "a screenshot");
+  }
 });
 
 test("the selected image stays first, repeated variations are skipped and a missed download waives the fee", async t => {

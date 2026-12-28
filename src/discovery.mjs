@@ -1,6 +1,7 @@
 /** Agent-facing discovery. Do not treat documentation as dispatch or payment policy. */
 import { workflowExample } from "./workflow-examples.mjs";
 import { LOST_FILE_TERMS } from "./custom-workflow.mjs";
+import { creatorDataInstructions } from "./creator-instructions.mjs";
 
 const SOURCE = "https://github.com/nanoodlecom/nanoodle-mcp";
 const GUIDE = "noodle_guide", PRICE = "price_noodle", RUN = "run_noodle";
@@ -128,8 +129,9 @@ export function creatorDiscovery(hosted, tools) {
     "- `run_workflow`: quote, then run with the same inputs and original `_payment_id` when payment is confirmed. Accepted assets: " + rails.map(r => ASSETS[r] || r).join(", ") + ".",
     "",
     "Caller inputs:",
-    ...fields.map(key => "- " + code(key) + (required.has(key) ? " (required)" : " (optional)")),
+    ...fields.map(key => "- " + code(key) + (properties[key]["x-nanoodle-kind"] ? " · " + properties[key]["x-nanoodle-kind"] : "") + (required.has(key) ? " (required)" : " (optional)")),
     "",
+    ...creatorDataInstructions(hosted).flatMap(line => [line, ""]),
     "Quote and authorize payment separately. Resume the same run after payment rather than paying twice. Inputs are sent to the host and NanoGPT, and generated media is available via temporary URLs. The submitted recipe is retained. " + (hosted.author ? "The graph has a Nano creator payout address." : "No creator payout is configured."),
     "",
     "## More information",

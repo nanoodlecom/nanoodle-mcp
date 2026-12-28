@@ -94,17 +94,19 @@ export function nearSitePage({ version, publicBase, merchant, network, tools, ca
   };
 }
 
-export function studioHtml({ config, tools, usdc }) { return `      <section id="studio" class="near-section"><div class="section-heading"><p class="eyebrow">TRY IT HERE</p><h2>Run a workflow.</h2><p>${config.hosted ? "Give this workflow your inputs, choose how to pay, then get a quote. Watch the steps run and get your result here." : "Pick one above or bring your own graph. Eligible media-only graphs run immediately for free. For paid workflows, review the quote before paying."}</p></div>
+export function studioHtml({ config, tools, usdc, creatorNotice = "" }) { return `      <section id="studio" class="near-section"><div class="section-heading"><p class="eyebrow">TRY IT HERE</p><h2>Run a workflow.</h2><p>${config.hosted ? "Give this workflow your inputs, choose how to pay, then get a quote. Watch the steps run and get your result here." : "Pick one above or bring your own graph. Eligible media-only graphs run immediately for free. For paid workflows, review the quote before paying."}</p></div>
         <div id="near-studio" class="studio" data-config="${esc(JSON.stringify(config))}"><form id="studio-form" class="studio-form">
           <div ${config.hosted ? "hidden" : ""} class="studio-modes" role="tablist" aria-label="Workflow source"><button type="button" role="tab" aria-selected="true" data-mode="saved">Ready-made</button><button type="button" role="tab" aria-selected="false" data-mode="custom">Your workflow</button></div>
           <div id="saved-fields"><label for="studio-tool">Workflow</label><select id="studio-tool">${tools.map(t => `<option value="${esc(t.name)}">${esc(t.title || nearWorkflowCopy[t.name]?.title || t.name.replace(/[-_]/g, " "))}</option>`).join("")}</select><div id="studio-saved-inputs"></div></div>
           <div id="custom-fields" hidden><label for="studio-graph">Workflow graph <a href="https://nanoodle.com" target="_blank" rel="noopener noreferrer">Open editor ↗</a></label><textarea id="studio-graph" rows="10" spellcheck="false" aria-describedby="graph-help"></textarea><p id="graph-help" class="form-help">Paste your graph JSON from the editor. Media steps can use files made in this graph. Free runs start as soon as you submit.</p></div>
           <div id="custom-inputs" hidden><label for="studio-inputs">Inputs <span>JSON</span></label><textarea id="studio-inputs" rows="4" spellcheck="false"></textarea></div>
+          ${creatorNotice}
           <div class="studio-bottom"><div><label for="studio-asset">Pay with</label><select id="studio-asset"><option value="near">NEAR</option>${usdc?.enabled ? '<option value="usdc">USDC on NEAR</option>' : ""}</select></div><button type="submit" class="primary-button" id="studio-quote">Get a quote ↗</button></div><p id="studio-error" role="alert"></p>
         </form><div class="studio-summary"><div class="summary-label">YOUR RUN</div><div id="studio-empty"><h3>${config.hosted ? "A quote comes first." : "Your result or quote will appear here."}</h3><p>For paid runs, see the deposit before paying. Unused funds return to your wallet.</p></div>
           <div id="studio-payment" hidden>
             <div class="studio-run-head"><h3 id="studio-quoted-tool"></h3><span id="studio-stage" class="studio-stage"></span></div>
             <div id="studio-deposit"><p class="quote-caption">Maximum deposit</p><div id="studio-amount" class="quote-amount"></div><p id="studio-breakdown"></p></div>
+            ${config.hosted ? '<p id="studio-storage-warning" role="alert" hidden>Keep this tab open. Your browser could not save this quote. Refreshing or closing the tab will prevent it from resuming after payment.</p>' : ""}
             <a id="studio-pay" class="primary-link" target="_blank" rel="noopener noreferrer">Pay &amp; start workflow ↗</a>
             <p id="studio-status" role="status" aria-live="polite"></p><p id="studio-payment-note" class="form-help">Your wallet opens in a new tab. Keep this tab open for the live run.</p>
           </div>

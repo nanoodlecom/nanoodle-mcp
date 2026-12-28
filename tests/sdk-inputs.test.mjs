@@ -1,5 +1,4 @@
-/** Local file inputs and hosted restrictions introduced with nanoodle 0.25.
- * Only the local Document node executes. Game checks end before any chat. */
+/** Local file inputs and hosted file restrictions. Game checks end before any chat. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -21,7 +20,7 @@ async function fixture(t, mode = {}) {
   for (const [name, g] of Object.entries({ document, start: graph("game"), edit: graph("game", { game }) })) {
     await writeFile(join(dir, name + ".json"), JSON.stringify(g));
   }
-  const registry = await loadTools({ dirs: [dir], outDir, ...mode, allowUnsafeGraphs: true, apiKey: null,
+  const registry = await loadTools({ dirs: [dir], outDir, allowUnsafeGraphs: true, ...mode, apiKey: null,
     baseUrl: "http://127.0.0.1:1", log() {} });
   return { root, outDir, registry };
 }
@@ -103,16 +102,25 @@ test("a local Document input preserves file type, content and text", async t => 
   }
 });
 
-test("HTTP refuses saved and inline Document workflows even with graph checks off", async t => {
-  const { root, registry } = await fixture(t, { remote: true });
-  assert.ok(!registry.listTools().some(t => t.name === "document"));
-  assert.match(registry.failures.find(f => f.file === "document.json").reason, /local executor/);
-  for (const Notes of [join(root, "notes.md"), "https://example.invalid/notes.txt", data("text/markdown", "# A note")]) {
-    const args = { graph: document, inputs: { Notes } };
-    await assert.rejects(registry.prepareRunNoodle(args), /local executor/);
-    const { structuredContent } = await registry.callTool({ name: "price_noodle", arguments: args });
-    assert.equal(structuredContent.thisServer.ok, false);
-    assert.equal(structuredContent.thisServer.refusals[0].code, "NODE_NOT_ALLOWED");
+test("HTTP saved and custom Documents take inline files only, even with graph checks off", async t => {
+  for (const allowUnsafeGraphs of [false, true]) {
+    const { root, registry } = await fixture(t, { remote: true, allowUnsafeGraphs });
+    const tool = registry.listTools().find(t => t.name === "document");
+    assert.match(tool.inputSchema.properties.Notes.description, /data: URL/);
+    assert.doesNotMatch(tool.inputSchema.properties.Notes.description, /file path/);
+    for (const Notes of [join(root, "notes.md"), "https://example.invalid/notes.txt", data("application/pdf", "Not a PDF")]) {
+      const args = { graph: document, inputs: { Notes } };
+      await assert.rejects(registry.prepareCall({ name: "document", arguments: { Notes } }), /document/i);
+      await assert.rejects(registry.prepareRunNoodle(args), /document|PDF/i);
+      const { structuredContent } = await registry.callTool({ name: "price_noodle", arguments: args });
+      assert.equal(structuredContent.thisServer.ok, false);
+    }
+    const inputs = { Notes: data("text/markdown", "# A note") };
+    for (const call of [{ name: "document", arguments: inputs }, { name: "run_noodle", arguments: { graph: document, inputs } }]) {
+      const result = await registry.callTool(call);
+      assert.ok(result.content.some(c => c.text?.includes("# A note")));
+      assert.ok(result.content.some(c => c.text?.endsWith(".md")));
+    }
   }
 });
 

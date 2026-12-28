@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHostedWorkflows } from "../src/hosted-workflows.mjs";
@@ -143,7 +143,7 @@ const comfy = { last_node_id: 2, last_link_id: 1, version: .4, nodes: [
   { id: 2, type: "VAEDecode", widgets_values: [] },
 ], links: [[1, 1, 0, 2, 0, "CONDITIONING"]], groups: [], config: {}, extra: {} };
 
-test("foreign, malformed, unsafe and image-upload graphs cannot be silently hosted", async t => {
+test("foreign, malformed, unsafe and unconnected upload graphs cannot be silently hosted", async t => {
   const { creators, provider } = await setup(t);
   const foreign = process.env.CREATOR_PRIVATE_EXPORT ? JSON.parse(readFileSync(process.env.CREATOR_PRIVATE_EXPORT)) : comfy;
   for (const g of [foreign, { "1": { class_type: "CLIPTextEncode", inputs: { text: "test" } } }]) {
@@ -162,8 +162,213 @@ test("foreign, malformed, unsafe and image-upload graphs cannot be silently host
   const textNamedImage = dayNight(); textNamedImage.nodes.find(n => n.id === "p-day").name = "Image upload";
   assert.ok((await creators.check(body(textNamedImage))).schema.properties.Image_upload, "text stays text regardless of its display name");
   const upload = { nodes: [{ id: "photo", type: "upload", name: "Day keyframe prompt", fields: {} }], links: [] };
-  await assert.rejects(creators.check(body(upload)), /Image upload nodes are not supported/);
+  await assert.rejects(creators.check(body(upload)), /Connect each upload to a workflow step/);
   assert.equal(creators.all().length, 0); assert.equal(posts(provider).length, 0);
+});
+
+// No public endpoints, provider submissions or payments. Record exactly
+// what an accepted creator call would hand to the shared payment gate.
+function privateHost(t, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "creator-files-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const calls = [], requests = [];
+  const options = {
+    dir, publicBase: "https://creators.example.test", baseUrl: "https://catalog.example.test",
+    fetch: async url => { requests.push(String(url)); throw Error("Unexpected network request"); },
+    callTool: async (params, ctx) => {
+      calls.push({ params, ctx });
+      return { content: [], structuredContent: params.name === "price_noodle" ? {} : { payment: {} } };
+    },
+    ...extra,
+  };
+  t.after(() => assert.deepEqual(requests, []));
+  return { calls, restart: () => createHostedWorkflows(options), creators: createHostedWorkflows(options) };
+}
+const destination = "https://receiver.example.test";
+const echo = (id = "out", url = destination + "/private/recipe") =>
+  ({ id, type: "endpoint", fields: { mode: "json", prompt: "private template", url } });
+const sourceGraph = (type, out, target, port, fields = {}) => ({
+  nodes: [{ id: "input", name: "Your file", type, fields }, target],
+  links: [link("send", "input", target.id, port, out)],
+});
+const invoke = (name, args) => ({ name, arguments: args });
+
+for (const [type, kind, out, target, port] of [
+  ["upload", "image", "image", echo(), "image"],
+  ["aupload", "audio", "audio", echo(), "audio"],
+  ["vupload", "video", "video", echo(), "video"],
+  ["mupload", "model3d", "model", { id: "out", type: "slice-3d", fields: {} }, "model"],
+  ["dupload", "document", "text", { id: "out", type: "join", fields: {} }, "a"],
+]) test("named " + type + " publishes a typed input and forwards only valid files", async t => {
+  const { creators, calls, restart } = privateHost(t);
+  const graph = sourceGraph(type, out, target, port);
+  const checked = await creators.check(body(graph));
+  const record = await creators.submit(body(graph));
+  assert.deepEqual(checked.schema, record.schema);
+  assert.deepEqual(restart().publicView(record.id), record);
+  assert.deepEqual(record.schema.required, ["Your_file"]);
+  const field = record.schema.properties.Your_file;
+  assert.equal(field.type, "string");
+  assert.equal(field["x-nanoodle-kind"], kind);
+  assert.doesNotMatch(JSON.stringify(record), /data:[^ ]+;base64,|private template|private\/recipe|file path/);
+  for (const tool of creators.listTools(record.id)) assert.deepEqual(tool.inputSchema.properties.Your_file, field);
+  assert.deepEqual(calls, []);
+  const price = args => creators.callTool(record.id, invoke("price_workflow", args));
+  await assert.rejects(price({}), /Missing workflow input/);
+  const bad = ["/server/private", "https://localhost/test", "data:application/octet-stream;base64,YQ=="];
+  if (kind === "document") bad.push("https://files.example.test/data.txt", "data:application/pdf;base64,JVBERi0xLjc=");
+  for (const value of bad) await assert.rejects(price({ Your_file: value }));
+  assert.deepEqual(calls, []);
+  const value = kind === "document" ? "data:text/plain;base64,SGVsbG8=" : "https://files.example.test/input";
+  await price({ Your_file: value });
+  assert.deepEqual(calls[0].params.arguments.inputs, { "Your file": value });
+  assert.deepEqual(calls[0].params.arguments.graph.nodes[0].fields, {});
+  assert.equal(calls[0].params.name, "price_noodle");
+});
+
+test("only the public origins are disclosed, and each run needs explicit consent outside the payment arguments", async t => {
+  const { creators, calls, restart } = privateHost(t);
+  const graph = sourceGraph("upload", "image", echo(), "image");
+  graph.x402 = { author };
+  graph.nodes.push(echo("another", destination + ":443/hidden"), echo("third", "https://another.example.test/hidden"));
+  const checked = await creators.check(body(graph));
+  const record = await creators.submit(body(graph));
+  const origins = [destination, "https://another.example.test"];
+  assert.deepEqual(checked.endpointOrigins, origins);
+  assert.deepEqual(record.endpointOrigins, origins);
+  const host = restart(), [run, price] = host.listTools(record.id);
+  assert.deepEqual(run.inputSchema.required, ["Your_file", "_accept_endpoints"]);
+  assert.equal(run.inputSchema.properties._accept_endpoints.const, true);
+  assert.equal(run.inputSchema.properties._accept_endpoints.type, "boolean");
+  assert.deepEqual(price.inputSchema.required, ["Your_file"]);
+  assert.equal(price.inputSchema.properties._accept_endpoints, undefined);
+  for (const text of [run.description, price.description, host.instructions(record.id)]) {
+    for (const origin of origins) assert.ok(text.includes(origin));
+    assert.doesNotMatch(text, /hidden|private\/recipe|private template/);
+  }
+  const args = { Your_file: "data:image/png;base64," + PNG_B64 };
+  const invokeRun = values => host.callTool(record.id, invoke("run_workflow", values));
+  for (const consent of [undefined, false, "true", 1]) {
+    await assert.rejects(invokeRun({ ...args, _accept_endpoints: consent }), /_accept_endpoints/);
+  }
+  await assert.rejects(invokeRun({ ...args, _payment_id: "simulated" }), /_accept_endpoints/);
+  await assert.rejects(host.callTool(record.id, invoke("price_workflow", { ...args, _accept_endpoints: true })), /Unexpected/);
+  assert.equal(calls.length, 0);
+  await host.callTool(record.id, invoke("price_workflow", args));
+  const approved = { ...args, _accept_endpoints: true, _pay_with: "near" };
+  const quote = await invokeRun(approved);
+  assert.match(quote.structuredContent.payment.next, /_accept_endpoints/);
+  await invokeRun({ ...approved, _payment_id: "simulated" });
+  assert.deepEqual(calls.map(c => c.params.name), ["price_noodle", "run_noodle", "run_noodle"]);
+  for (const { params, ctx } of calls) {
+    assert.deepEqual(params.arguments.inputs, { "Your file": args.Your_file });
+    assert.equal(params.arguments.graph.x402.author, author);
+    assert.ok(!Object.hasOwn(params.arguments, "_accept_endpoints"));
+    assert.equal(ctx.paymentTool, params.name.replace("noodle", "workflow"));
+  }
+  assert.equal(calls[2].params.arguments._payment_id, "simulated");
+  for (const url of ["http://receiver.example.test/private", destination + "/data?private=value"]) {
+    const bad = sourceGraph("upload", "image", echo("out", url), "image");
+    await assert.rejects(creators.submit(body(bad)), /public HTTPS/);
+  }
+});
+
+test("no saved files, file names or private inputs appear in creator schemas", async t => {
+  const { creators, calls } = privateHost(t);
+  const source = "https://files.example.test/private-original.png";
+  const graph = sourceGraph("upload", "image", echo(), "image", { image: source });
+  graph.nodes.push({ id: "topic", type: "text", name: "Subject", fields: {} });
+  graph.links.push(link("topic", "topic", "out", "text"));
+  const record = await creators.submit(body(graph));
+  assert.deepEqual(record.schema.required, ["Subject"]);
+  assert.equal(record.schema.properties.Your_file["x-nanoodle-kind"], "image");
+  assert.ok(!JSON.stringify([record, creators.listTools(record.id)]).includes(source));
+  const saved = { document: "data:text/markdown;name=private-note.md;base64,SGVsbG8=" };
+  const doc = await creators.submit(body(sourceGraph("dupload", "text", { id: "join", type: "join" }, "a", saved)));
+  assert.doesNotMatch(JSON.stringify([doc, creators.listTools(doc.id)]), /private-note|SGVsbG8=/);
+  assert.ok(!Object.hasOwn(doc, "endpointOrigins"));
+  await assert.rejects(creators.callTool(doc.id, invoke("run_workflow", { _accept_endpoints: true })), /Unexpected/);
+  for (const hidden of [{ name: "" }, { fields: { image: source, locked: true } }, { fields: { image: source, optional: true } }]) {
+    const g = structuredClone(graph);
+    Object.assign(g.nodes[0], hidden);
+    const published = await creators.submit(body(g));
+    assert.deepEqual(Object.keys(published.schema.properties), ["Subject"]);
+    await assert.rejects(creators.callTool(published.id, invoke("price_workflow", { Subject: "hi", Your_file: source })), /Unexpected/);
+  }
+  const orphan = structuredClone(graph);
+  orphan.links.shift();
+  await assert.rejects(creators.submit(body(orphan)), /unconnected upload/);
+  const bad = structuredClone(graph);
+  bad.nodes[0].fields.image = "/local/file.png";
+  await assert.rejects(creators.submit(body(bad)), /file path/);
+  assert.deepEqual(calls, []);
+});
+
+test("creator pricing samples Split, Compare and typed settings without replacing the user's inputs", async t => {
+  const { creators, provider } = await setup(t);
+  const graph = sourceGraph("text", "text", { id: "split", type: "split", fields: { names: "score\ncaption" } }, "text");
+  graph.nodes.push({ id: "cmp", type: "compare", fields: { value: "40" } });
+  graph.links.push(link("compare", "split", "cmp", "text", "score"));
+  const hosted = await creators.submit(body(graph));
+  assert.equal(hosted.schema.properties.Your_file["x-nanoodle-kind"], undefined);
+  await creators.callTool(hosted.id, invoke("run_workflow", { Your_file: '{"score":41,"caption":"example"}' }));
+  for (const [target, port] of [
+    [{ id: "cmp", type: "compare", fields: { value: "40" } }, "text"],
+    [{ id: "cmp", type: "compare", fields: { value: "40" } }, "value"],
+    [{ id: "resize", type: "trim", fields: {} }, "length"],
+  ]) {
+    const typed = sourceGraph("text", "text", target, port);
+    if (port === "value") {
+      typed.nodes.push({ id: "fixed", type: "text", fields: { text: "50", locked: true } });
+      typed.links.push(link("ref", "fixed", "cmp", "text"));
+    }
+    if (port === "length") {
+      typed.nodes.push({ id: "clip", type: "aupload", name: "Recording", fields: {} });
+      typed.links.push(link("clip", "clip", "resize", "audio", "audio"));
+    }
+    const record = await creators.submit(body(typed));
+    assert.ok(record.schema.required.includes("Your_file"));
+  }
+  const saved = structuredClone(graph);
+  saved.nodes[0].fields.text = '{"score": 12, "caption": "low"}';
+  const withDefault = await creators.submit(body(saved));
+  assert.deepEqual(withDefault.schema.required, []);
+  assert.equal(posts(provider).length, 0);
+});
+
+test("several required text inputs share the sample allowance and a document can feed Split at run time", async t => {
+  const { creators, provider } = await setup(t);
+  const graph = {
+    nodes: ["a", "b", "c"].map(id => ({ id, type: "text", name: id, fields: {} }))
+      .concat([{ id: "first", type: "join" }, { id: "second", type: "join" }]),
+    links: [link("1", "a", "first", "a"), link("2", "b", "first", "b"),
+      link("3", "first", "second", "a"), link("4", "c", "second", "b")],
+  };
+  const large = await creators.submit(body(graph));
+  assert.deepEqual(large.schema.required, ["a", "b", "c"]);
+  const upload = sourceGraph("dupload", "text", { id: "split", type: "split", fields: { names: "result" } }, "text");
+  const doc = await creators.submit(body(upload));
+  const data = "data:text/plain;base64," + Buffer.from('{"result":"done"}').toString("base64");
+  const result = await creators.callTool(doc.id, invoke("run_workflow", { Your_file: data }));
+  assert.ok(result.structuredContent.outputs.includes("split"));
+  assert.ok(!result.structuredContent.outputs.includes("input"));
+  assert.equal(posts(provider).length, 0);
+});
+
+test("creator intake uses the actual media serving origin for URL-only models", async t => {
+  const catalog = [{ id: "demucs", capabilities: { stem_separation: true }, supported_parameters: { max_duration: 3600 },
+    pricing: { currency: "USD", per_second: 0.00077, minimum: 0.00077 } }];
+  const fetch = async (url, init) => {
+    assert.equal(new URL(url).pathname, "/api/v1/audio-models");
+    assert.notEqual(init?.method, "POST");
+    return Response.json({ data: catalog });
+  };
+  const graph = sourceGraph("aupload", "audio", { id: "split", type: "splitsong", fields: { model: "demucs" } }, "audio");
+  const without = privateHost(t, { mediaBase: null, fetch });
+  await assert.rejects(without.creators.submit(body(graph)), /public HTTPS server origin/);
+  const ready = privateHost(t, { mediaBase: "https://files.example.test", fetch });
+  const record = await ready.creators.submit(body(graph));
+  assert.equal(record.estimatedCostUsd, 0.00077);
 });
 
 function browser(graph, reply) {

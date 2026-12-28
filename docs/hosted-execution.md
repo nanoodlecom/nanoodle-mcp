@@ -121,8 +121,8 @@ in the same hosted workflow.
 
 ## Media processing
 
-A valid [custom media graph](near-payments.md#which-graphs-a-paid-server-will-run)
-with no model steps or creator payout runs free. These jobs share the
+An [eligible custom workflow](near-payments.md#which-graphs-a-paid-server-will-run)
+with no model steps or creator payout runs free. Media jobs share the
 same queue and deadline as paid media runs. Each process runs one workflow
 with media or browser steps at a time. Its steps run one at a time and up
 to four more workflows can wait. Queue time counts against the deadline.
@@ -142,7 +142,7 @@ Check the following on that same account.
   `acrossfade`. `overlayvideo` uses `overlay`. Checks depend on the graph,
   so a missing video filter does not block a plain QR code.
 - **Source files** for hosted custom workflows come from
-  [allowed upstream steps](near-payments.md#media-sources) or built-in
+  [uploads or earlier steps](near-payments.md#media-sources) or built-in
   samples. [Saved tools](../README.md#serve-mode--host-your-noodles-as-a-service---serve)
   that process caller media on the server require inline `data:` inputs.
   Only stdio can read a local path.
@@ -160,3 +160,92 @@ and content sniffing disabled. Download it to play locally. The normal
 `--out-ttl` applies. [Agent Market](near-agent-market.md#the-deliverable)
 delivers a compressed file. See [the pricing rules](near-payments.md#patchling-steps)
 for model calls and repair limits.
+
+## Public HTTPS links
+
+Hosted custom workflows can read [media uploads](near-payments.md#media-sources)
+and send data to [Custom endpoints](#custom-endpoints). Both use direct
+HTTPS URLs on port 443. Use a public DNS name and a simple path made
+of ASCII letters, digits, `/`, `-`, `.`, `_` or `~`. Keep the full URL
+within 2,048 characters. The server refuses literal IPs, private or local
+addresses, credentials, queries, fragments, percent escapes, double
+slashes in the path and `.` or `..` path segments.
+
+A quote checks the URL format without connecting. At execution time the
+server checks all resolved addresses and connects only to a checked
+address. It sends no saved credentials or cookies. Redirects, partial
+responses and HTTP content compression are refused. For a media download,
+return HTTP 200 with the complete file within 20 seconds, including DNS
+lookup. The server checks the actual media type and size before use.
+
+## Temporary media links
+
+Some model ports require a URL. For example, Clean voice, Split song
+and Sound for video need the provider to fetch a file. The host can
+make the file available over HTTPS for the duration of the run. This
+can include a file you supplied or an output made by an earlier step.
+**Anyone with the temporary URL can read the file while it is live.**
+Use a provider you trust. Keep the URL out of logs and shared messages.
+
+The host holds a checked copy in memory. It removes the copy when the
+run finishes, fails, stops or times out. Links last at most 30 minutes.
+A file returned to the caller as a workflow output has its own `/out/`
+link and [retention period](../README.md#privacy--what-your-server-keeps).
+
+**For operators.** Set the listener’s public URL to a reachable HTTPS
+origin, such as `--public-url https://noodles.example.com`. Route
+`/stage/` requests to the same process that runs the workflow. Allow
+`GET`, `HEAD` and byte ranges. Disable caching and keep the full
+paths out of proxy access logs.
+
+## Custom endpoints
+
+A hosted `endpoint` sends data to a service outside Nanoodle. Review
+the destination, data and service terms before running. The step adds
+no model charge on MCP. The service can have its own costs or side
+effects. `price_noodle` does not contact the service.
+
+Use up to four endpoint steps. Set `fields.url` to a fixed
+[public HTTPS link](#public-https-links) on a separate host from the
+model provider. Set `fields.mode` directly and leave Authorization blank.
+Wires cannot change the address, mode, headers or credentials. Send
+text or a prompt. Each supported media port accepts one wire from the
+matching upload node.
+
+| Mode | Optional uploads | Expected result |
+| --- | --- | --- |
+| `json` | Image, audio, video | JSON with `text` or `data` |
+| `chat` | Image, audio | Text in `choices[0].message.content` |
+| `image` | Image | One image in `data[0].b64_json` or an inline `data[0].url` |
+| `audio` | Audio | Inline `url` in JSON or raw `audio/mpeg` or `audio/wav` |
+| `video` | Image, video | Inline `url` in JSON |
+
+For example, set `mode` to `json` and `prompt` to `Hello!`. The service
+receives `{"text":"Hello!"}` and can return `{"text":"Hello back"}`.
+Use `application/json` for JSON. Return media in the response itself,
+with a base64 `data:` URL where the response calls for a URL. The
+server does not follow links in endpoint responses.
+
+**Service consent.** Before sending a body, the server calls `OPTIONS`.
+The service must return a successful response with headers like these.
+
+```http
+Access-Control-Allow-Origin: https://mcp.nanoodle.com
+Access-Control-Allow-Methods: POST
+Access-Control-Allow-Headers: content-type, x-nanoodle-endpoint
+```
+
+The service may use `*` for the origin. It must explicitly list the
+method and both header names. A mixed run checks consent before model
+work and may repeat the check before sending. The POST uses the same
+checked destination and these headers.
+
+```http
+Origin: https://mcp.nanoodle.com
+Content-Type: application/json
+X-Nanoodle-Endpoint: 1
+```
+
+Return the allow-origin header on the POST response too. Allow at most
+4 MiB in each direction, including any base64. DNS, OPTIONS and POST
+share a 15-second deadline. OPTIONS has its own five-second limit.

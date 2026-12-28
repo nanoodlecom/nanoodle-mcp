@@ -228,7 +228,7 @@ test("intake-9: when every listed size costs the same, any size is priced at tha
   assert.match(unpriced(p).reason, /^size "7777x7777" is not one of the sizes its catalog prices \(/);
   const [r] = refusalsForQuote(p);
   assert.equal(r.code, "UNPRICED_NODE");
-  assert.match(r.message, /set fields\.size to one of them, or pick a image model listed by noodle_guide$/);
+  assert.match(r.message, /set fields\.size to one of them, or pick an image model listed by noodle_guide$/);
 });
 
 /* ---------------- pricing-6 / pricing-12: edits always send their source images, and one request ---------------- */

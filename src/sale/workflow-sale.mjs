@@ -116,7 +116,7 @@ import {
   DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, readGraphArgs, assertGraphSafe, priceGraph, refusalsForQuote,
   exactUsd, MODEL_ID_FIELDS, pricedLines, bindPaidGraph, limitRefusals,
 } from "../custom-workflow.mjs";
-import { providerPaymentFailure } from "../tools.mjs";
+import { providerPaymentFailure, stagingRefusals } from "../tools.mjs";
 import { withHostedRun } from "../hosted-run.mjs";
 import { assertMakerHost } from "../maker-host.mjs";
 import { canRenderFree } from "../free-media.mjs";
@@ -516,8 +516,8 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * Throws GraphArgsError / ParamsError / GraphRefusedError.
    *
    * `allowFreeMedia` applies only to the initial call for a custom workflow.
-   * After the normal checks, a graph with media to render and no provider
-   * calls can go directly to runFreeMedia, before creating any quote.
+   * After the normal checks, a graph of unmetered operations with no
+   * creator payout can go directly to runFreeMedia without a quote.
    *
    * `unpaid` (stage S10): a free listener's run_noodle (rail "none"), which
    * nobody pays for. Its call is checked exactly as that listener has always
@@ -574,12 +574,16 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       graph = tool.wf.graph;
       inputs = args;
       catalogs = await catalogsFor(graph);
+      // A saved tool skips prepareRunNoodle at quote time. Check the same
+      // serving origin before asking for payment for a link-only input.
+      const problems = stagingRefusals(graph, catalogs, registry.publicBase);
+      if (problems.length) throw new GraphRefusedError(problems);
       metadata = tool.x402;
     }
     await assertMakerHost(graph);
     graph = withCatalogDefaults(graph, defaults);
     const pricing = priceGraph(graph, catalogs, { inputs });
-    // Only the first call for a caller's own graph can render immediately.
+    // Only the first call for a caller's own graph can execute immediately.
     // A payment id always resumes its recorded sale, including older quotes.
     const run = { name: RUN_NOODLE, arguments: { graph: pricing.boundGraph, inputs } };
     if (allowFreeMedia && !paid && name === RUN_NOODLE && !tool && canRenderFree(graph, pricing, metadata)) {
@@ -816,8 +820,9 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     return executeUnpaid(call.registry, prepared.run, { ...ctx, boundRun: true });
   }
 
-  /** No wallet or model access. The registry checks the bound graph again
-   * and uses a network-disabled executor. Keep hosted deadlines and salvage. */
+  /** No wallet or model access. The registry rechecks the bound graph and
+   * isolates any uploads or endpoint calls from the provider transport.
+   * Keep hosted deadlines and salvage. */
   async function runFreeMedia(registry, prepared, ctx) {
     if (!prepared.freeMedia || prepared.run?.name !== RUN_NOODLE) throw new TypeError("expected a free media workflow");
     const answer = await executeUnpaid(registry, prepared.run, { ...ctx, freeMedia: true, legacyMedia: prepared.legacyMedia });

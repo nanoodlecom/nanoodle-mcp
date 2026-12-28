@@ -1,6 +1,7 @@
 import { WORKFLOW_META_KEY } from "./workflow-progress.mjs";
 import { createRunView, resultText } from "./run-view.mjs";
 import { isExpiredPayment } from "./near/payment-view.mjs";
+import { addCreatorUpload, creatorUploadKind, creatorUploadValues } from "./creator-uploads.mjs";
 export { resultText } from "./run-view.mjs";
 let rpcId = 0;
 export async function callMcp(name, args, { onProgress = () => {}, onWorkflow = () => {}, fetch: request = globalThis.fetch, endpoint = "/mcp" } = {}) {
@@ -39,6 +40,7 @@ export function savedInputs(schema) {
   for (const key of schema?.required || []) {
     if (key.startsWith("_")) continue;
     const field = schema.properties?.[key] || {};
+    if (creatorUploadKind(field)) continue;
     result[key] = field.default ?? field.enum?.[0] ?? (field.type === "number" || field.type === "integer" ? field.minimum ?? 1 : "a lighthouse at dawn");
   }
   return result;
@@ -47,11 +49,29 @@ export function savedInputs(schema) {
 export function startStudio({ config, rpc = callMcp, status, update, storage, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const sessions = [], monitoring = new Set();
   const storageKey = `nanoodle-near-studio:v1${config.hosted ? `:${config.hosted}` : ""}`;
+  const hasUploads = config.hosted && Object.values(config.tools?.find(t => t.name === "run_workflow")?.schema?.properties || {}).some(creatorUploadKind);
+  const needsConsent = config.hosted && config.endpointOrigins?.length;
+  const approved = (name, args) => !needsConsent || (name === "run_workflow" && args?._accept_endpoints === true);
   const request = (name, args, options) => rpc(name, args, { ...options, endpoint: config.mcpPath || "/mcp" });
   // Only paid runs have a resumable identifier. Keep free results in this tab's
   // history without storing the graph or replaying it on reload.
   const persist = () => { try { storage?.setItem(storageKey, JSON.stringify(sessions.filter(s => s.payment).map(({ result, ...session }) => session))); } catch {} };
-  const changed = session => { persist(); update(session, sessions); };
+  // Uploads may be larger than a tab's storage quota. Write only the
+  // immutable requests needed to resume active quotes, never progress,
+  // replies or finished requests. A failed setItem leaves older quotes
+  // intact. Exclude the oversized run from subsequent writes too.
+  function persistUploads(session) {
+    const finished = session.phase === "finished";
+    if (finished) delete session.args;
+    else if (session.canResume !== undefined) return;
+    try {
+      const active = sessions.filter(s => s.payment && s.phase !== "finished" && s.canResume !== false);
+      storage.setItem(storageKey, JSON.stringify(active.map(({ name, args, payment, pricing, title }) =>
+        ({ name, args, payment, pricing, title, phase: "checking" }))));
+      session.canResume = true;
+    } catch { session.canResume = false; }
+  }
+  const changed = session => { if (hasUploads) persistUploads(session); else persist(); update(session, sessions); };
   async function monitor(session) {
     const id = session.payment.paymentId;
     if (monitoring.has(id)) return;
@@ -83,6 +103,7 @@ export function startStudio({ config, rpc = callMcp, status, update, storage, pa
   return {
     sessions,
     async quote(name, args, { title } = {}) {
+      if (!approved(name, args)) throw new Error("Approve the external destinations before requesting a quote.");
       if (sessions.filter(s => s.phase !== "finished").length >= 10) throw new Error("This tab already has ten open quotes. Finish a payment or wait for an earlier quote to expire.");
       const snapshot = JSON.parse(JSON.stringify(args));
       const result = await request(name, snapshot), payment = result.structuredContent?.payment;
@@ -104,6 +125,11 @@ export function startStudio({ config, rpc = callMcp, status, update, storage, pa
         for (const session of previous.slice(-10)) {
           if (!session?.payment || session.payment.payTo !== config.merchant || !/^nq_[A-Za-z0-9_-]+$/.test(session.payment.paymentId)
             || !session.args || typeof session.args !== "object" || typeof session.name !== "string" || !/^[A-Za-z0-9_-]+$/.test(session.name)) continue;
+          if (!approved(session.name, session.args)) continue;
+          if (hasUploads) {
+            if (session.phase === "finished") continue;
+            session.canResume = true;
+          }
           restored.push(session);
         }
         sessions.push(...restored);
@@ -129,6 +155,11 @@ function mount(root) {
     { id: "writer", type: "llm", fields: { model: "meta-llama/llama-3.3-70b-instruct", system: "Reply with one vivid sentence about the topic.", maxTokens: 48 } },
   ], links: [{ id: "topic-writer", from: { node: "topic", port: "text" }, to: { node: "writer", port: "prompt" } }] };
   let mode = "saved", selected = null, quoting = false;
+  const uploads = [], consent = config.hosted && config.endpointOrigins?.length ? node("creator-accept-endpoints") : null;
+  if (consent) {
+    consent.checked = false;
+    window.addEventListener("pageshow", () => { consent.checked = false; });
+  }
   const runView = createRunView("studio");
   const safeUrl = value => {
     const url = new URL(value, location.origin), canonical = new URL(config.publicBase).origin;
@@ -150,6 +181,7 @@ function mount(root) {
     const title = session.title || (session.name === "run_noodle" ? "Your workflow" : config.tools.find(t => t.name === session.name)?.title || session.name.replace(/[-_]/g, " "));
     node("studio-quoted-tool").textContent = title;
     const waiting = session.phase === "waiting";
+    if (config.hosted) node("studio-storage-warning").hidden = session.phase === "finished" || session.canResume !== false;
     node("studio-deposit").hidden = node("studio-pay").hidden = node("studio-payment-note").hidden = !waiting;
     node("studio-receipt").hidden = !p;
     if (!p) {
@@ -177,7 +209,7 @@ function mount(root) {
       ? `${receipt.outcome === "succeeded" ? receipt.feeWaived ? `Your result is ready. ${receipt.feeWaived === "paid_step_failed" ? "A step this run paid for failed and gave no result" : "At least one file this run paid for could not be collected"}, so you pay only the model cost, with no service fee.` : "Your result is ready."
         : partial ? "This run failed after some steps ran: you pay only their model cost, with no service fee, and any output it returned is below."
         : "This run did not complete."} ${refundMessage}`
-      : session.phase === "checking" ? session.view.next || "Checking for your original transfer…"
+      : session.phase === "checking" ? session.view?.next || "Checking for your original transfer…"
       : session.message || (session.phase === "waiting" ? "Pay the exact deposit in your wallet to start." : session.phase === "running" ? "Payment confirmed. Preparing your workflow…" : `Quote ${session.view?.status || "finished"}.`);
     runView.render({ ...session, receipt });
   }
@@ -195,6 +227,7 @@ function mount(root) {
     node("studio-quote").textContent = submitLabel();
     document.querySelectorAll("[data-mode]").forEach(button => button.setAttribute("aria-selected", String(button.dataset.mode === mode)));
     if (mode === "saved") {
+      uploads.length = 0;
       const schema = config.tools.find(t => t.name === node("studio-tool").value)?.schema;
       const fields = node("studio-saved-inputs"); fields.replaceChildren();
       const defaults = { ...savedInputs(schema), ...config.tools.find(t => t.name === node("studio-tool").value)?.defaults };
@@ -202,6 +235,11 @@ function mount(root) {
       summary.textContent = "Advanced instructions"; advanced.append(summary); advanced.className = "form-help";
       for (const [key, field] of Object.entries(schema?.properties || {})) {
         if (key.startsWith("_")) continue;
+        const kind = config.hosted && creatorUploadKind(field);
+        if (kind) {
+          uploads.push(addCreatorUpload(fields, key, kind, schema.required?.includes(key), uploads.length));
+          continue;
+        }
         const label = document.createElement("label"), input = document.createElement(field.enum ? "select" : "textarea");
         if (field.enum) for (const value of field.enum) { const option = document.createElement("option"); option.value = option.textContent = value; input.append(option); }
         label.textContent = key.replace(/_/g, " "); input.id = `saved-${key}`; label.htmlFor = input.id;
@@ -234,10 +272,25 @@ function mount(root) {
       const template = mode === "saved" ? config.tools.find(t => t.name === node("studio-tool").value) : null;
       const name = mode === "custom" || template?.graph ? "run_noodle" : node("studio-tool").value;
       const args = mode === "custom" ? { graph: JSON.parse(node("studio-graph").value), inputs } : template?.graph ? { graph: template.graph, inputs } : inputs;
+      args._pay_with = node("studio-asset").value;
+      if (consent) {
+        if (!consent.checked || name !== "run_workflow") throw new Error("Approve the external destinations before requesting a quote.");
+        consent.disabled = true; args._accept_endpoints = true;
+      }
+      if (uploads.length && name === "run_workflow") {
+        for (const { file, source } of uploads) file.disabled = source.disabled = true;
+        Object.assign(args, await creatorUploadValues(uploads));
+      }
       if (mode === "custom") node("studio-quote").textContent = "Waiting for result or quote…";
-      const session = await studio.quote(name, { ...args, _pay_with: node("studio-asset").value }, { title: template?.title }); selected = session; render(session, studio.sessions);
+      const session = await studio.quote(name, args, { title: template?.title });
+      for (const { file, source } of uploads) file.value = source.value = "";
+      selected = session; render(session, studio.sessions);
     } catch (error) { node("studio-error").textContent = error.message; }
-    finally { quoting = false; node("studio-quote").disabled = false; node("studio-quote").textContent = submitLabel(); }
+    finally {
+      if (consent) consent.disabled = consent.checked = false;
+      for (const { file, source } of uploads) file.disabled = source.disabled = false;
+      quoting = false; node("studio-quote").disabled = false; node("studio-quote").textContent = submitLabel();
+    }
   });
   const command = () => node("connect-client").value === "url" ? `${config.publicBase}${config.mcpPath || "/mcp"}` : `${node("connect-client").value} mcp add --transport http nanoodle ${config.publicBase}${config.mcpPath || "/mcp"}`;
   const copy = node("connect-copy"), note = document.querySelector("#connect .copy-note");

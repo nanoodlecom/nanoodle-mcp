@@ -132,10 +132,10 @@ test("pricingVocabulary lists refusals and unpriced nodes", () => {
   const p = priceGraph(safety.workflowGraph, CATS);
   const { structured, text } = pricingVocabulary(p, { safety });
   assert.equal(structured.pricing.safety.ok, false);
-  assert.equal(structured.pricing.safety.refusals[0].code, "NODE_NOT_ALLOWED");
+  assert.deepEqual(structured.pricing.safety.refusals.map(r => [r.nodeId, r.type, r.code]), [["u", "upload", "UNSAFE_FIELD"]]);
   assert.deepEqual(structured.pricing.unpriced.map((u) => [u.nodeId, u.node, u.type, u.model]), [["x", "Ghost", "llm", "no/such"]]);
   assert.match(text, /^This workflow cannot run on this server as written: 1 problem/);
-  assert.match(text, /Problems to fix before this can run:\n- node "Image input" \(upload\) is not allowed/);
+  assert.match(text, /Problems to fix before this can run:\n- .*Supply the image input/i);
 });
 
 const PAYMENT = {
@@ -270,11 +270,12 @@ test("authoringGuide: node types, rules, example, and filtered priced models", (
   assert.deepEqual(llm.textPorts, ["prompt", "system"]);
   // The guide describes the LLM ports that can be wired in a paid graph.
   assert.match(g.text, /^- llm \(LLM\): wire text into \[prompt, system\]; media inputs \[img1, img2/m);
-  assert.match(g.text, /^Model kinds: chat -> llm, game, draw2d, build3d, motiondirector; decision -> decide, decide-branch; image -> image, edit;/m);
+  assert.match(g.text, /^Model kinds: chat -> llm, game, draw2d, build3d, motiondirector, vision; decision -> decide, decide-branch; image -> image, edit, inpaint;/m);
   assert.deepEqual(llm.keyFields, ["model", "system", "prompt", "maxTokens"]);
   assert.deepEqual(llm.outputs, [{ name: "text", type: "text" }]);
   const ep = g.structured.nodeTypes.find((t) => t.type === "endpoint");
-  assert.equal(ep.allowed, false);
+  assert.equal(ep.allowed, true);
+  assert.match(ep.fields, /public HTTPS/);
   assert.ok(g.structured.wiringRules.length >= 5);
   assert.equal(g.structured.example.nodes.length, 3);
   // the example graph is itself safe
@@ -284,7 +285,7 @@ test("authoringGuide: node types, rules, example, and filtered priced models", (
   const baseline = priceGraph(assertGraphSafe(graph, { inputs }), CATS, { inputs });
   assert.equal(baseline.items.length, 1);
   assert.equal(baseline.unpriced.length, 0);
-  assert.match(g.text, /not the full editor inventory/);
+  assert.doesNotMatch(g.text, /Refused node types|not the full editor inventory/);
   // all kinds, sorted by their smallest unit price (image $0.008, video $0.35, chat $0.1+$0.3, chat $1.25+$2.25)
   assert.deepEqual(g.structured.models.map((m) => m.id), [
     "blackforestlabs/flux-3/klein/text-to-image", "kling-v26-pro", "z-ai/glm-5.3-flash", "z-ai/glm-5.3-uncensored"]);

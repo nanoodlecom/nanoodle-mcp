@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { RunError, Workflow } from "nanoodle";
+import { NODE_TYPES, RunError, Workflow } from "nanoodle";
 import { withHostedRun } from "../src/hosted-run.mjs";
 import { withMakerSlot } from "../src/maker-host.mjs";
 import { computePrice, loadTools } from "../src/tools.mjs";
@@ -53,7 +53,7 @@ test("free rendering has no credentials, wallet, backup or network transport and
   const calls = t.mock.method(Workflow.prototype, "run", async function (inputs, options) {
     assert.equal(this.client.apiKey, null);
     assert.equal(this.client.payment, null);
-    await assert.rejects(this.client.fetch("https://provider.invalid/v1/chat/completions", { method: "POST" }), /cannot make network requests/);
+    await assert.rejects(this.client.fetch("https://provider.invalid/v1/chat/completions", { method: "POST" }), /cannot call a model/);
     assert.equal(options.maxConcurrency, 1);
     assert.ok(options.signal instanceof AbortSignal);
     return original.call(this, inputs, options);
@@ -79,14 +79,16 @@ test("free rendering has no credentials, wallet, backup or network transport and
   assert.equal((await readdir(outDir)).length, 2);
 });
 
-test("the internal free path refuses models, uploads, share links and non-media tools before execution", async t => {
+test("the internal free path refuses models, share links and non-media tools before execution", async t => {
   const { load } = await setup(t);
   const registry = await load({ remote: true, allowUnsafeGraphs: true, apiKey: "fake-test-key" });
   const ran = t.mock.method(Workflow.prototype, "run", () => assert.fail("no graph should run"));
-  for (const type of ["llm", "lipsync", "motiondirector", "image", "game", "endpoint", "upload"]) {
+  for (const type of Object.keys(NODE_TYPES).filter(type => NODE_TYPES[type].network)) {
     const g = graph();
     g.nodes.push({ id: "other", type, fields: { prompt: "hello", model: "fixture" } });
-    await assert.rejects(registry.callTool(run(g), free), /free|not allowed|upstream|input/i, type);
+    // Steps with required media may fail preflight before the free-path check.
+    await assert.rejects(registry.callTool(run(g), free), e => /without model calls/.test(e.message)
+      || e.refusals?.some(r => r.nodeId === "other" && r.type === type && ["CANNOT_RUN", "UNSAFE_FIELD"].includes(r.code)), type);
   }
   for (const url of ["https://da.gd/demo", "https://nanoodle.com/#g=example", "#j=example"]) {
     await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { url } }, free), /requires a workflow graph/);

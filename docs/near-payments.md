@@ -4,8 +4,8 @@ nanoodle-mcp sells workflow runs for native NEAR or Circle-issued USDC on NEAR. 
 workflow graph, ask what it will cost, pay one NEAR transfer, get the result, and
 receive the unused part of its deposit back in the same asset. Nobody needs a Nanoodle account or API key.
 
-A [custom media workflow](#which-graphs-a-paid-server-will-run) without
-model steps or a creator payout can run immediately with no deposit.
+An [eligible custom workflow](#which-graphs-a-paid-server-will-run) with
+no model steps or creator payout can run immediately with no deposit.
 The native NEAR examples below retain their original amount fields. See
 [USDC on NEAR](#usdc-on-near) for token payments and [the browser studio](#browser-studio) for the website.
 
@@ -453,7 +453,7 @@ that."
 
 ### How the deposit is computed
 
-[Free custom media runs](#which-graphs-a-paid-server-will-run) skip the
+[Free custom runs](#which-graphs-a-paid-server-will-run) skip the
 deposit entirely. For paid runs under deposit terms, the server uses
 this calculation.
 
@@ -618,7 +618,7 @@ input at one token per byte, plus 200. See [Pricing assumptions](#pricing-assump
 
 | Tool | Paid in NEAR mode? | Purpose |
 |---|---|---|
-| `run_noodle` | [Free for eligible media graphs](#which-graphs-a-paid-server-will-run), otherwise paid | Runs a workflow given as `graph` (an inline nanoodle graph object) **or** `url` (a nanoodle share link), with `inputs`. |
+| `run_noodle` | [Free for eligible custom graphs](#which-graphs-a-paid-server-will-run), otherwise paid | Runs a workflow given as `graph` (an inline nanoodle graph object) **or** `url` (a nanoodle share link), with `inputs`. |
 | `price_noodle` | no, free | The same `graph` / `url` / `inputs` as `run_noodle`. Returns the itemized price and safety verdict without creating a quote. Use it to iterate on a design. |
 | `noodle_guide` | no, free | How to author a graph: allowed node types, their ports and fields, a complete example, and the priced models per kind with unit prices (`kind`, `search`, `limit` filters). |
 | saved-graph tools | yes | Every graph in `--graphs` that passes the same safety checks. They are priced the same itemized way. |
@@ -687,7 +687,7 @@ NEAR amounts with at most six decimals, marked `≈` when rounded.
 This block was copied from a real run of the worked example (`node scripts/near-simulate.mjs`
 prints the same figures).
 
-For a [free media run](#which-graphs-a-paid-server-will-run), `price_noodle`
+For a [free custom run](#which-graphs-a-paid-server-will-run), `price_noodle`
 returns `structuredContent.free` set to `true`, `pricing.deposit.usd` set
 to `"0"` and no payment instructions. Call `run_noodle` with the same
 arguments to get the output immediately.
@@ -1121,54 +1121,105 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.15.0 accepts 40 of the 56 node
-types in `nanoodle` 0.27.0. It checks inputs, wiring, model prices and
-[host support](hosted-execution.md#browser-checks) before quoting or
-running the workflow.
+Hosted `run_noodle` in nanoodle-mcp 0.16.0 supports all 56 node types
+in `nanoodle` 0.28.0. The server checks fields, typed wires, model
+prices and [host support](hosted-execution.md#browser-checks). A price
+check does not visit a supplied URL or contact a custom service.
 
-**No deposit for media processing alone.** A valid custom graph with at
-least one media step, no model steps and no `x402.author` runs free.
-Try the [plain QR example](../README.md#what-a-paid-server-will-run).
+**When a graph runs free.** Include at least one media processor, upload,
+Split text, Compare or Custom endpoint. Leave out models and creator
+payouts (`x402.author`). Try the [score check](../README.md#check-a-score-without-a-model)
+or the [plain QR example](../README.md#what-a-paid-server-will-run).
 When `price_noodle` returns `structuredContent.free` set to `true`,
 call `run_noodle` with the same arguments and no payment fields.
-In a mixed graph the server charges for model usage and the normal fees.
-Rendering, encoding and trimming add no charge. Saved tools and workflows
-with creator payouts keep their existing terms. Text or notes alone still
-cannot start an exact-1 sale.
+A third-party endpoint can have its own charges.
 
-| Node type | Allowed | Why |
+In mixed graphs the server charges for model usage and the normal fees.
+File handling, rendering, encoding and text logic add no charge. Saved
+tools and workflows with creator payouts keep their existing terms.
+Text, Choice, Join and Comment alone cannot start an exact-1 sale.
+
+| Node type | Allowed | Requirements and behavior |
 |---|---|---|
 | `text`, `choice`, `join` | yes | Pure text logic. |
 | `comment` | yes | A note with no execution. |
+| `split`, `compare` | yes | [Read named outputs and route branches](#text-and-branches) without a model. |
+| `upload`, `aupload`, `vupload`, `mupload` | yes | [Typed files](#media-sources) inline or through direct public HTTPS links. |
+| `dupload` | yes | Inline PDF, TXT, Markdown or CSV only. |
+| `endpoint` | yes | A [public HTTPS service](hosted-execution.md#custom-endpoints) must explicitly accept the POST. |
 | `llm`, `decide` | yes | NanoGPT chat and decision models. |
+| `vision` | yes | A picture, a vision model with a known context and a bounded answer. |
 | `game`, `draw2d`, `build3d` | yes | Generate and test code in a sandboxed browser. The quote covers the build, edits and possible repairs. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
 | `image`, `edit` | yes | NanoGPT image models. |
+| `inpaint` | yes | A picture, a mask and a priceable inpainting model. |
 | `tvideo`, `ivideo` | yes | NanoGPT video models. A LoRA URL goes to the provider. The server never fetches it. |
+| `vedit`, `videosound` | yes | A video and prompt with a supported source or output [price bound](#pricing-media-inputs). |
 | `music`, `tts` | yes | NanoGPT audio models. |
+| `remix`, `transcribe`, `splitsong` | yes | An audio wire and a supported recording or generation price. |
+| `cleanvoice` | yes | One audio or video wire and a bounded recording length. |
 | `model3d` | yes | NanoGPT 3D models. Any image must come from an allowed upstream step. |
-| `lipsync` | yes | A paid avatar video model uses generated audio and a portrait if required. The server must be able to bound its price. |
+| `lipsync` | yes | A paid avatar video model uses audio and a portrait if required. The server must be able to bound its price. |
 | `animate2d`, `particles`, `transitionimage` | yes | Render a film from generated media, text or built-in samples. |
 | `transitionvideo` | yes | Crossfade or wipe between two upstream clips. |
 | `qr`, `lettering`, `mask`, `resize`, `composite` | yes | Make or process pictures. |
 | `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` | yes | Animate a depth map, render a model or make a sprite stack. |
 | `trim`, `mixaudio`, `extractaudio`, `soundtrack` | yes | Cut, mix or extract sound, or add it to a clip. |
 | `trimvideo`, `overlayvideo`, `vframes`, `vlettering`, `combine` | yes | Edit, sample, title or join clips. |
-| `vision` | **no** | Its chat call carries no output limit, so its cost has no upper bound. Use `llm` with the image on `img1`. |
-| `split`, `compare` | **no** | The price calculation does not cover their dynamic outputs and branches. |
-| `vedit`, `videosound`, `splitsong`, `remix`, `transcribe`, `cleanvoice` | **no** | Billed by the length of input media, which is unknown before the run. |
-| `upload`, `aupload`, `vupload`, `mupload`, `dupload` | **no** | Caller-supplied media or documents can require the server to read local files, fetch URLs or decode arbitrary data. |
-| `inpaint` | **no** | Takes its image and mask straight from fields and composites the mask locally. |
-| `endpoint` | **no** | POSTs to a URL written in the graph, which would let a caller reach internal addresses. |
-| anything else (including the retired `draw`) | **no** | Unknown to the engine. |
+| Unknown types, including the retired `draw` | **no** | The executor cannot run them. |
+
+### Text and branches
+
+Use `split.fields.names` for up to eight newline-separated output names.
+Wire a JSON answer or a list into `split.text`. A field called `score`
+appears on output `score`. To read the first two list items, set
+`names` to `"1\n2"`. A missing field stops the run unless you set
+`missing` to `empty`.
+
+Wire text into `compare.text`. Set `op` to `at least`, `at most`,
+`equals` or `contains` and supply `value`. The input comes out on
+`yes` or `no`. Wire `compare.yes` to `qr.text` to make a QR code only
+when the condition holds. An output of Split text named `yes` is
+ordinary text. Check the whole graph, including steps behind a branch,
+with `price_noodle` before running it.
 
 ### Media sources
 
-Custom graphs accept text inputs, including choices. For media, wire
-matching outputs made in the same workflow. Leave an optional picture
-port empty to use a built-in sample where the node provides one.
-Never put a path, media URL or inline file into a media field. Use
-[stdio](../README.md#run-a-shared-workflow) for files on your computer.
+Wire outputs from earlier steps or use one of the input nodes below.
+Set the file on its field or pass it by the input name in `inputs`.
+Prefer `inputs` for large files because graph JSON has its own
+[200,000-byte cap](#caps). Supply standard base64 `data:` URLs with a
+matching media type. The server validates the contents and rejects paths,
+playlists and SVG files. Only [stdio](../README.md#run-a-shared-workflow)
+reads local paths.
+
+| Input node | Field | Accepted files | Maximum per file |
+| --- | --- | --- | ---: |
+| `upload` | `image` | PNG, JPEG, GIF, WebP, AVIF, HEIC | 3 MiB |
+| `aupload` | `audio` | WAV, MP3, AAC, M4A, Ogg, FLAC | 16 MiB |
+| `vupload` | `video` | MP4, MOV, WebM, MKV | 16 MiB |
+| `mupload` | `model` | Self-contained GLB v2 with embedded assets | 16 MiB |
+| `dupload` | `document` | UTF-8 TXT, Markdown or CSV | 64 KiB |
+| `dupload` | `document` | PDF, file output only | 1 MiB |
+
+The limits apply to decoded files. Keep their combined size at or below
+20 MiB. For PNG, JPEG, GIF and WebP, use at most 33,554,432 pixels
+and no more than 16,384 pixels on either side. Embed GLB assets in
+the binary chunk. The server rejects URI references inside the model.
+
+For documents use `text/plain`, `text/markdown`, `text/csv` or
+`application/pdf`. For example, `data:text/plain;base64,SGVsbG8=`
+contains `Hello`. For a text document, wire `dupload.text` to a text
+input such as `llm.prompt`. A PDF can only be returned as a file.
+
+The first four nodes also accept a [direct public HTTPS link](hosted-execution.md#public-https-links)
+in the file field or `fields.url`. The server downloads and checks the
+file at run time. A model that needs a link may read that file through
+a [temporary public HTTPS URL](hosted-execution.md#temporary-media-links).
+Anyone with the temporary link can read the file during the run.
+
+Leave optional picture ports empty to use built-in samples where
+available. Examples of matching wires follow.
 
 | To make | Example wiring |
 | --- | --- |
@@ -1178,7 +1229,42 @@ Never put a path, media URL or inline file into a media field. Use
 | A sprite preview | `build3d.model` → `slice-3d.model`, then `slice-3d.sheet` → `sprite-stack-render.sheet` |
 | A talking portrait | `tts.audio` → `trim.audio` → `lipsync.audio`, plus `image.image` → `lipsync.image` |
 
-**Lip Sync** is a paid video model. Wire a generated portrait if the
+### Pricing media inputs
+
+**Vision** reads a picture on `image`. Supply the question in `fields.q`.
+Choose a compatible chat model with `noodle_guide`. The server reserves
+the model’s context for the visual input and caps the answer with
+`maxTokens`. The default is 2,000 tokens, limited by the catalog.
+
+**Inpaint** takes both `image` and `mask` as image wires or validated
+picture inputs. White on the mask marks the area to repaint. The estimate
+uses the requested number of pictures and the per-image price at the
+selected size. If the model matches the source size, the server reserves
+the highest applicable price. Omit LoRAs and custom model options.
+
+**Recordings and clips.** For a step billed by the length of its input,
+the server needs a maximum duration. It can use a measurable inline
+file, a fixed cut or a supported length from an earlier step. If the
+length is unknown, set `fields.maxSourceSeconds` on the consuming step
+to a positive whole number. For example, `{"maxSourceSeconds":10}` on
+Transcribe sets a ten-second ceiling. The limit does not trim a recording.
+A source over the limit stops that request before submission. A model’s
+own limits still apply.
+
+| Step | What to supply |
+| --- | --- |
+| `transcribe` | One `audio` wire. A recording that requires multiple requests is refused. For generated audio or files of unknown size or format, keep the cut within 110 seconds. |
+| `cleanvoice` | One `audio` or `video` wire. The estimate reserves at least 60 seconds to cover the SDK fallback. |
+| `splitsong` | An `audio` wire and a recording that fits the selected model’s limit. |
+| `remix` | An `audio` wire, a prompt and lyrics when the selected model requires them. |
+| `vedit` | A `video` wire and a prompt. The price depends on source length or requested output duration and resolution. Omit references and custom options. |
+| `videosound` | A `video` wire and a sound prompt. The soundtrack covers up to 30 seconds. |
+
+Check the actual model with `price_noodle`. Unknown rates, unbounded
+requests and unsupported options stop the quote. Some of these models
+need [temporary media links](hosted-execution.md#temporary-media-links).
+
+**Lip Sync** is a paid video model. Wire a portrait if the
 model requires one. For a two-speaker model, connect a second voice to
 `audio2`. To bound per-second pricing, feed each voice through `trim`
 or `extractaudio` with a fixed positive `fields.length` in seconds.
@@ -1256,7 +1342,9 @@ deposit applies. A deposit above the server's cap is refused.
 
 ### Wiring and field rules
 
-- Only an allowed upstream step can feed a **media port**. See the
+- Wire a matching file output into each **media port**. Use [upload
+  nodes](#media-sources) for your own files or supply the supported
+  Inpaint fields directly. See the
   [media examples](#media-sources). Besides the
   [Patchling ports](#patchling-steps), image inputs include `img1`, `img2`, …
   on `llm` and `decide`, `image`, `image2`, … on `edit`, `ref1`, `ref2`, … on
@@ -1264,8 +1352,8 @@ deposit applies. A deposit above the server's cap is refused.
   The `model` port of `model3d` takes a generated 3D model. For
   `slice-3d` and `render3d`, an upstream `model3d` step can also supply
   additional GLBs on `model2`, `model3` and so on.
-- A **text port** can receive `prompt` on all allowed model steps except
-  `decide`, which takes `text`, `question`, `options` and `levels`. Additional
+- A **text port** can receive `prompt` on model steps that expose it.
+  `decide` takes `text`, `question`, `options` and `levels`. Additional
   text ports are `system` on `llm`, `plan` on `motiondirector`, `a` and `b` on
   `join`, `negativePrompt` on `image` and `edit`, and `lyrics` and
   `negative_prompt` on `music`.
@@ -1292,13 +1380,14 @@ deposit applies. A deposit above the server's cap is refused.
   `meshy/t3-preview` accepts [specific typed settings](../README.md#what-a-paid-server-will-run).
   Use literal booleans for switches. An explicit export list must include GLB.
   External texture references and overrides of the model or input are refused.
-- `fields.maxTokens` on an `llm` or Patchling step must be a whole number of at least 1, or absent.
+- `fields.maxTokens` on an `llm`, `vision` or Patchling step must be a whole number of at least 1, or absent.
   `fields.duration` on `tvideo`, `ivideo`, `lipsync` and `music` must be a number of seconds, or absent.
-- Fields cannot start with `http:`, `https:`, `data:`, `file:` or `blob:`
-  except in two cases. `tvideo` or `ivideo` can receive an HTTPS LoRA URL.
-  A `qr` node can encode a single HTTP or HTTPS URL in `fields.text`.
-  The server never fetches either URL. QR pictures still need wires.
-- A `url` must be a full share link whose first `#` fragment is `#g=`, `#j=` or `#a=`.
+- Use URLs only in the specified [file fields](#media-sources) and
+  [Custom endpoint](hosted-execution.md#custom-endpoints) destinations.
+  Two other uses do not fetch the URL on this server. `tvideo` and
+  `ivideo` can pass an HTTPS LoRA URL to the provider, and `qr` can
+  encode an HTTP or HTTPS address as text. File and blob URLs are refused.
+- The top-level `url` argument must be a full share link whose first `#` fragment is `#g=`, `#j=` or `#a=`.
   Short links (da.gd, TinyURL), and any url whose first fragment is something else, are
   refused, because resolving them makes the server follow redirects to wherever they
   point. The link is decoded on the server with no network request. A link damaged in
@@ -1316,8 +1405,11 @@ deposit applies. A deposit above the server's cap is refused.
 | Links | 400, counted before the graph is loaded; `links` must be a list |
 | Graph JSON size | 200,000 bytes |
 | Input keys | 32 |
-| One input value | 20,000 characters |
-| All input values together | 50,000 characters |
+| One text input | 20,000 characters |
+| All text inputs together | 50,000 characters |
+| [Uploaded files](#media-sources) | 20 MiB combined, also subject to per-file limits |
+| MCP HTTP request body | 32 MiB, including base64 and JSON |
+| Custom endpoint steps | 4 per workflow |
 | Deposit | `--near-max-deposit-usd` ($2.00) |
 | Share link | 2 × the graph cap in characters, and its payload is decoded with an output limit of the graph cap however its gzip header is written, so a small link cannot expand to gigabytes |
 | Open (unpaid, unexpired) quotes | 1,000; more are answered "busy, try again in a few minutes" |
@@ -1325,8 +1417,9 @@ deposit applies. A deposit above the server's cap is refused.
 | Quote requests in progress per client | 4 per address (IPv6: per /48), only once 8 are in progress |
 | Quote requests at the refund-funding check | 4 at once; up to 64 more wait in a fair line, one client at a time in turn. When the line is full, the newest waiting request of the client with the most in line gives way to a client with fewer. |
 
-Input values must be strings. Allowed graphs only ever derive text inputs (and `choice`
-selections), so no input is a file path or a URL.
+Input values must be strings. Only keys that match file inputs get the
+separate media limits. Files saved inside the graph count against its
+JSON size. No hosted input accepts a local path.
 
 A graph up to four times over the node, link or input-key cap is still loaded and checked,
 so `price_noodle` can show what it would cost; one further over is refused unread. A node's
@@ -1774,7 +1867,7 @@ and the amount counts toward `charged`.
 | **Rate movement** | The quote locks NEAR/USD, XNO/USD and the swap rate for its whole lifetime (30 minutes by default, `--near-quote-ttl-min`). Settlement uses them even if NEAR or XNO moves, so the operator carries NEAR/XNO price movement for up to the quote lifetime plus the paid run window (60 minutes in all by default), and on a wallet-funded server until the received NEAR is swapped by hand. The swap margin (`--near-swap-spread-bps`) is the operator's cushion for it. |
 | **Stale rate** | Checkout uses the last verified NEAR/USD and XNO/USD observations until fresh rates arrive. A new quote locks NEAR/USD, and XNO/USD where the server pays its provider in XNO, for at most `--near-rate-max-age-min` minutes (30); then new quotes stop until a fresh price arrives. On an API-key server XNO/USD stays informational, and a creator payout uses its last verified value, as the Market's do. Quotes already issued settle at their locked rate. `GET /rates` identifies the fallback and preserves the observation time. |
 | **Swap exposure** | The swap rate is derived from two USD prices, not quoted by a venue, and the server never swaps. The NEAR the operator receives and the XNO it spends are recorded separately in the ledger; a real swap can cost more than the derived rate (fees, slippage, delay). Size the swap margin for that. |
-| **Malicious graph** | Allowlisted nodes only, typed wiring into allowlisted ports only, no caller-supplied media URLs or inline files, no arbitrary provider settings, fragment-only share links decoded offline (damaged ones refused), no node that cannot run as wired, and caps on size (checked before a share link is inflated), nodes and links (checked before the graph is loaded), inputs and deposit. The run is bound to the priced graph: the quote stores the SHA-256 of its arguments and of the bound graph it priced, and a paid call that binds to a different graph is refunded in full without running, whoever pays the provider. A catalog price change alone is honoured at the quoted terms (never charged above the deposit). Everything is checked before a quote exists, so nobody pays for a call that could not run. |
+| **Malicious graph** | Allowlisted nodes only, typed wiring, [validated file inputs](#media-sources), [explicit service consent](hosted-execution.md#custom-endpoints), no arbitrary provider settings, fragment-only share links decoded offline (damaged ones refused), no node that cannot run as wired, and caps on size (checked before a share link is inflated), nodes and links (checked before the graph is loaded), inputs and deposit. The run is bound to the priced graph: the quote stores the SHA-256 of its arguments and of the bound graph it priced, and a paid call that binds to a different graph is refunded in full without running, whoever pays the provider. A catalog price change alone is honoured at the quoted terms (never charged above the deposit). A quote checks the graph. Remote file checks and service consent occur during execution. |
 | **Quote spam** | Quotes are free. At most 1,000 unpaid quotes are open at once; unpaid quotes are pruned an hour after expiry; a stored quote is a few hundred bytes, up to about 5 kB for a graph at the node cap whose binding filled in a setting on every node. Once a quarter of the open quotes or of the deposit amounts is in use, a client that already holds `--near-quotes-per-client` (20) unpaid quotes is refused (a quote counts while its amount stays reserved, up to an hour past expiry), and that share shrinks as the server fills, down to one quote each, so the last quotes go to many clients. Once 8 quote requests are in progress a client may run only 4, and requests reach the refund-funding check (which turns a request away once 16 wait) through a fair line: 4 at a time, up to 64 waiting, one client at a time in turn, the client with the most waiting giving way to a newcomer when the line is full. So one address cannot fill the server-wide cap, every deposit amount at one price, or the quote admission queue, and filling them takes many addresses at once (with the defaults, about 96 to fill the open quotes, and more than 64 sending at once to keep a newcomer out of the line). A quiet server limits nobody, so callers who share an address (a NAT, a hosted MCP client's egress) are not turned away while there is room. The client is the TCP peer, or, behind a reverse proxy on the same host or a private network, the last `X-Forwarded-For` hop (the address the proxy saw, with or without a port; a non-address such as `unknown` is one client); IPv6 counts per /64, and the /64s of one /48 together hold at most 4 clients' share. Behind a proxy that sends no `X-Forwarded-For`, callers cannot be told apart: only the server-wide cap applies, and they share one place in the fair line. Behind a proxy or CDN that connects from a public address, every caller counts as that address; set `--near-quotes-per-client 0` there, which turns every per-client limit off. A flood from many addresses can still make the server answer "busy" for a while (denial of service), but it cannot grow the state file without bound or block payments already quoted. Put a rate limit in front of the server if that matters. |
 | **Lying RPC** | Out of scope. The configured RPC is trusted to report finality honestly. Use a provider you trust, or your own node. |
 
@@ -1782,10 +1875,10 @@ and the amount counts toward `charged`.
 
 These are deliberate cuts for this version.
 
-- **No caller-supplied media.** Use [upstream outputs](#media-sources)
-  or built-in samples. Any Game to edit must come from an earlier Game.
-  The server still refuses uploads, `inpaint`, custom `endpoint` calls
-  and [steps without a bounded price](#which-graphs-a-paid-server-will-run).
+- [File inputs](#media-sources) must match the declared type and size.
+  Game edits still require a Game made earlier in the workflow. A
+  [Custom endpoint](hosted-execution.md#custom-endpoints) needs a fixed
+  public HTTPS URL and service consent. Local addresses are refused.
 - Fragment-less short links, and share links damaged in transit, are refused in NEAR mode.
   Paste the long share link or pass `graph`.
 - Native NEAR and opt-in Circle-issued USDC only. Other tokens and meta-transactions

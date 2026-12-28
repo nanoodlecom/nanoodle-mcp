@@ -16,8 +16,12 @@ The same [Patchling limits](near-payments.md#patchling-steps) and
 can edit an upstream Game's output. A caller cannot upload saved HTML.
 Use `price_noodle` to check the build and possible repair costs for free.
 
-When the Nano rail offers `run_noodle`, a valid [custom media graph](near-payments.md#which-graphs-a-paid-server-will-run)
-with no model steps and no `x402.author` runs free without a deposit.
+When the Nano rail offers `run_noodle`, [eligible custom graphs](near-payments.md#which-graphs-a-paid-server-will-run)
+with no model steps or creator payout run free without a deposit.
+Include a media processor, an [upload](near-payments.md#media-sources),
+Split text, Compare or a [Custom endpoint](hosted-execution.md#custom-endpoints).
+Only call a service you trust with the data. Check `structuredContent.free`
+in `price_noodle` before running.
 Mixed graphs charge for model usage and the usual fee. For example,
 Lip Sync uses a paid video model, while trimming its audio adds no cost.
 
