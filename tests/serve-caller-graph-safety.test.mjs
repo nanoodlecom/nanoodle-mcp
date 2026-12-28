@@ -8,7 +8,7 @@
  *
  * What must hold on a registry built for HTTP (`remote: true`):
  *   - run_noodle and price_noodle refuse caller graphs that fail the
- *     paid-server checks (endpoint, upload, vision...), unless the
+ *     paid-server checks (private endpoints, unsafe uploads...), unless the
  *     operator opted out for a trusted network (`allowUnsafeGraphs`);
  *   - media inputs never name a file on this server, for run_noodle and for
  *     saved tools, whatever the opt-out says;
@@ -44,7 +44,7 @@ const PNG_1 = Buffer.from(
 );
 const FILE_GRAPH = { v: 1, nodes: [{ id: "u1", type: "upload", name: "Photo", fields: {} }], links: [] };
 const PNG_DATA = "data:image/png;base64," + PNG_1.toString("base64");
-// A caller's photo read by a vision model: refused by the paid rules (no output limit, caller media), honest on a free listener.
+// A caller's inline photo read by a vision model.
 const VISION_GRAPH = { v: 1, nodes: [
   { id: "u1", type: "upload", name: "Photo", fields: {} },
   { id: "v1", type: "vision", name: "Look", fields: { model: "z-ai/glm-5.3-flash", q: "What is in this photo?" } }],
@@ -138,7 +138,7 @@ test("HTTP saved tools never read a server path: same refusal for a real and a m
   }
 });
 
-test("HTTP run_noodle refuses an endpoint node: the server never reaches the internal service", async () => {
+test("HTTP run_noodle refuses a private endpoint and never reaches the internal service", async () => {
   const { registry } = await registryFor({ remote: true });
   const before = hits.length;
   await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { graph: endpointGraph() } }), (e) => {
@@ -149,20 +149,18 @@ test("HTTP run_noodle refuses an endpoint node: the server never reaches the int
   assert.deepEqual(hits.slice(before), []);
 });
 
-test("a free listener's own refusals speak for this server, not for a paid server it is not", async () => {
-  // Final verification (2026-12-14): a free --serve caller was told an endpoint node "is not allowed
-  // on a paid server". What a NEAR-paid server would refuse is still listed as such, apart.
+test("a free listener reports the same unsafe destination at price and run time", async () => {
   const { registry } = await registryFor({ remote: true });
   const priced = await registry.callTool({ name: "price_noodle", arguments: { graph: endpointGraph() } });
-  const here = priced.structuredContent.thisServer.refusals.find((r) => r.code === "NODE_NOT_ALLOWED");
-  assert.match(here.message, /node "Hook" \(endpoint\) is not allowed on this server: .* custom endpoints are not offered on this server/);
+  const here = priced.structuredContent.thisServer.refusals.find((r) => r.code === "UNSAFE_ENDPOINT");
+  assert.match(here.message, /public HTTPS/);
   assert.doesNotMatch(priced.structuredContent.thisServer.refusals.map((r) => r.message).join("\n"), /paid server/);
-  const near = (priced.structuredContent.safety || priced.structuredContent.pricing.safety).refusals.find((r) => r.code === "NODE_NOT_ALLOWED");
-  assert.match(near.message, /is not allowed on a paid server/, "the NEAR-paid view keeps its own wording");
+  const near = (priced.structuredContent.safety || priced.structuredContent.pricing.safety).refusals.find((r) => r.code === "UNSAFE_ENDPOINT");
+  assert.equal(near.message, here.message);
   await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { graph: endpointGraph() } }), (e) => {
-    assert.match(e.message, /node "Hook" \(endpoint\) is not allowed on this server/);
+    assert.match(e.message, /public HTTPS/);
     assert.doesNotMatch(e.message, /paid server/);
-    assert.match(e.refusals[0].message, /is not allowed on this server/);
+    assert.equal(e.refusals.find(r => r.code === here.code).message, here.message);
     return true;
   });
 });
@@ -282,8 +280,9 @@ test("no refusal depends on what a caller names a node: a node named after a ref
   }
 });
 
-test("a free listener holds callers' graphs to the same checks as a NEAR-paid server: upload, vision and modelOpts are refused", async () => {
-  const { registry } = await registryFor({ remote: true });
+test("a free listener accepts validated uploads and vision while refusing unpriced modelOpts", async () => {
+  const offline = () => assert.fail("preparing a graph must never download media");
+  const { registry } = await registryFor({ remote: true, hostedTransport: { request: offline, lookup: offline } });
   const snet = JSON.parse(await readFile(join(ROOT, "integrations/singularitynet/nanoodle_snet/workflows.json"), "utf8"));
   const outcome = async (args) => {
     try { await registry.prepareRunNoodle(args); return "accepted"; } catch (e) { return (e.refusals || []).map((r) => `${r.code}:${r.type}`).join(",") || e.message; }
@@ -293,16 +292,17 @@ test("a free listener holds callers' graphs to the same checks as a NEAR-paid se
     if (!/^0[1-4]-/.test(name)) continue;
     const url = typeof entry === "string" ? entry : entry.url;
     const wf = new Workflow((await readGraphArgs({ url }, { allowShortLinks: false })).graph, { quiet: true });
-    const inputs = Object.fromEntries(wf.inputs.map((i) => [i.key, i.kind === "image" ? PNG_DATA : (i.options?.[0] ?? "a lighthouse")]));
-    assert.match(await outcome({ url, inputs }), /NODE_NOT_ALLOWED:[av]?upload/, name);
+    const inputs = Object.fromEntries(wf.inputs.map((i) => [i.key, i.kind === "image" ? PNG_DATA
+      : i.kind === "video" ? "https://fixture.invalid/clip.mp4" : (i.options?.[0] ?? "a lighthouse")]));
+    assert.equal(await outcome({ url, inputs }), "accepted", name);
   }
   const mesh = JSON.parse(await readFile(join(ROOT, "tests/fixtures/hosted/idea-to-3d-model.noodle-graph.json"), "utf8"));
   const meshInputs = Object.fromEntries(new Workflow(mesh, { quiet: true }).inputs.map((i) => [i.key, "a lighthouse"]));
   assert.equal(await outcome({ graph: mesh, inputs: meshInputs }), "UNSAFE_FIELD:model3d");
-  assert.match(await outcome({ graph: VISION_GRAPH, inputs: { Photo: PNG_DATA } }), /NODE_NOT_ALLOWED:upload/);
+  assert.equal(await outcome({ graph: VISION_GRAPH, inputs: { Photo: PNG_DATA } }), "accepted");
   const priced = await registry.callTool({ name: "price_noodle", arguments: { graph: VISION_GRAPH, inputs: { Photo: PNG_DATA } } });
-  assert.equal(priced.structuredContent.thisServer.ok, false);
-  assert.doesNotMatch(registry.listTools().find((t) => t.name === "run_noodle").description, /vision nodes|upload nodes/);
+  assert.equal(priced.structuredContent.thisServer.ok, true);
+  assert.match(await outcome({ graph: VISION_GRAPH, inputs: { Photo: secret } }), /UNSAFE_FIELD:upload/);
 });
 
 test("stdio is unchanged: a local media path is read and a run is not filtered", async () => {
@@ -347,7 +347,7 @@ test("bin: a free --serve listener refuses the audit's file-read and internal-PO
   const { child, rpc, stderr } = await startBin([]);
   try {
     const before = hits.length;
-    // The default free listener applies the paid-server check: upload nodes are refused before any input is read.
+    // The default free listener refuses a file path before reading any bytes.
     const file = await rpc("tools/call", { name: "run_noodle", arguments: { graph: FILE_GRAPH, inputs: { Photo: secret } } });
     assert.equal(file.result && file.result.isError, true, JSON.stringify(file));
     assert.match(JSON.stringify(file), /upload/);
@@ -364,7 +364,8 @@ test("bin: a free --serve listener refuses the audit's file-read and internal-PO
       assert.equal(priced.result.structuredContent.thisServer.ok, false, name);
     }
     const seen = await rpc("tools/call", { name: "run_noodle", arguments: { graph: VISION_GRAPH, inputs: { Photo: PNG_DATA } } });
-    assert.equal(seen.result && seen.result.isError, true, JSON.stringify(seen).slice(0, 400));
+    assert.ok(!seen.result.isError, JSON.stringify(seen).slice(0, 400));
+    assert.match(text(seen.result), /lighthouse/);
     assert.deepEqual(hits.slice(before), [], "the internal probe saw no request");
     const ok = await rpc("tools/call", { name: "run_noodle", arguments: { graph: WORKED_GRAPH, inputs: { Idea: "an otter" } } });
     assert.ok(!ok.result.isError, JSON.stringify(ok));

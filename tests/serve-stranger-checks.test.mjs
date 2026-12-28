@@ -245,18 +245,27 @@ test("free price_noodle says who pays here and what stops a run here, apart from
   const ran = await remote.callTool({ name: "run_noodle", arguments: { graph: pricey, inputs: { Idea: "x" } } });
   assert.ok(!ran.isError, text(ran));
 
-  // An endpoint node stops a run here; on stdio it does not (the operator's own trust).
-  const endpoint = { v: 1, nodes: [{ id: "e", type: "endpoint", name: "Hook", fields: { url: "", mode: "chat", model: "x" } }], links: [] };
+  // An HTTP endpoint on the operator's machine is allowed only on stdio.
+  const endpoint = { v: 1, nodes: [{ id: "e", type: "endpoint", name: "Hook", fields: {
+    url: probeUrl + "/hook", mode: "chat", model: "x", prompt: "hello",
+  } }], links: [] };
+  const before = hits.length;
   const e1 = await remote.callTool({ name: "price_noodle", arguments: { graph: endpoint } });
   assert.equal(e1.structuredContent.thisServer.ok, false);
-  assert.ok(e1.structuredContent.thisServer.refusals.some((r) => r.code === "NODE_NOT_ALLOWED"));
-  assert.match(text(e1), /These stop a run on this server:\n- node "Hook" \(endpoint\) is not allowed/);
+  assert.deepEqual(e1.structuredContent.thisServer.refusals.map(r => r.code), ["UNSAFE_ENDPOINT"]);
+  assert.match(text(e1), /These stop a run on this server:\n- .*public HTTPS/);
   // No NEAR figures offered as if that server would take it: it would refuse it.
   assert.doesNotMatch(text(e1), /you would most likely pay/);
   assert.match(e1.structuredContent.thisServer.summary, /A NEAR-paid nanoodle-mcp server would refuse this workflow as written/);
   assert.match(e1.structuredContent.pricing.summary, /would refuse this workflow as written/);
   const e2 = await local.callTool({ name: "price_noodle", arguments: { graph: endpoint } });
-  assert.ok(!e2.structuredContent.thisServer.refusals.some((r) => r.code === "NODE_NOT_ALLOWED"));
+  assert.deepEqual(e2.structuredContent.thisServer.refusals, []);
+  assert.equal(e2.structuredContent.thisServer.ok, true);
+  endpoint.nodes[0].fields.url = "https://media.example/hook";
+  const allowed = await remote.callTool({ name: "price_noodle", arguments: { graph: endpoint } });
+  assert.equal(allowed.structuredContent.thisServer.ok, true);
+  assert.equal(allowed.structuredContent.pricing.deposit.usd, "0");
+  assert.equal(hits.length, before);
 });
 
 test("a free HTTP listener applies the node rules, not the deposit-only limits on node count and input length", async () => {
@@ -269,9 +278,12 @@ test("a free HTTP listener applies the node rules, not the deposit-only limits o
   const many = { v: 1, nodes: Array.from({ length: 41 }, (_, i) => ({ id: "t" + i, type: "text", fields: { text: "a" } })), links: [] };
   const r = await registry.callTool({ name: "run_noodle", arguments: { graph: many } });
   assert.ok(!r.isError, text(r));
-  // Deny by default stays: a refused node type's wiring is not checked, so it must stay refused.
+  // Vision takes a typed image. A text wire carrying a URL cannot supply it.
+  const before = hits.length, runs = nano.runs();
   await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { graph: { v: 1, nodes: [
     { id: "t", type: "text", name: "Photo URL", fields: { text: "" } }, { id: "v", type: "vision", fields: { model: "z-ai/glm-5.3-flash" } }],
   links: [{ id: "a", from: { node: "t", port: "text" }, to: { node: "v", port: "image" } }] }, inputs: { "Photo URL": `${probeUrl}/meta` } } }),
-  /vision\) is not allowed/);
+  /vision\).*media port "image" is fed by the text output/);
+  assert.equal(hits.length, before);
+  assert.equal(nano.runs(), runs);
 });

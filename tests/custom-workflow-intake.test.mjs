@@ -295,6 +295,10 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 const DECIDED_TEXT_PORTS = {
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], motiondirector: ["prompt", "plan"],
   text: [], choice: [], comment: [], join: ["a", "b"], llm: ["prompt", "system"], decide: ["text", "question", "options", "levels"],
+  split: ["text"], compare: ["text", "value"], endpoint: ["text", "prompt"],
+  upload: [], aupload: [], vupload: [], mupload: [], dupload: [],
+  vision: ["q"], inpaint: ["prompt", "negativePrompt"], vedit: ["prompt"], videosound: ["prompt"],
+  splitsong: [], remix: ["prompt", "lyrics"], transcribe: [], cleanvoice: [],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
   music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
   animate2d: ["path", "size", "travel", "duration", "aspect", "backdrop", "color", "effect", "density", "cycles", "seed", "plan", "layout", "clip"],
@@ -319,14 +323,19 @@ const DECIDED_TEXT_PORTS = {
 const DECIDED_MEDIA_PORTS = {
   image: {
     game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/,
+    vision: /^image$/, inpaint: /^(?:image|mask)$/,
     llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^image$/,
     animate2d: /^(?:image|background)$/, composite: /^image\d*$/, depthshift: /^(?:image|depth)$/,
     lettering: /^(?:material|background)$/, lipsync: /^image$/, mask: /^image$/, particles: /^background$/,
     qr: /^(?:image|material|background)$/, resize: /^image$/, "slice-3d": /^paletteImage$/,
     "sprite-stack-render": /^sheet$/, transitionimage: /^image2?$/, vlettering: /^(?:material|background)$/,
   },
-  audio: { game: /^audio$/, lipsync: /^audio2?$/, mixaudio: /^audio\d*$/, soundtrack: /^audio$/, trim: /^audio$/, vlettering: /^audio$/ },
+  audio: {
+    game: /^audio$/, lipsync: /^audio2?$/, mixaudio: /^audio\d*$/, soundtrack: /^audio$/, trim: /^audio$/, vlettering: /^audio$/,
+    splitsong: /^audio$/, remix: /^audio$/, transcribe: /^audio$/, cleanvoice: /^audio$/,
+  },
   video: {
+    vedit: /^video$/, videosound: /^video$/, cleanvoice: /^video$/,
     game: /^vid\d*$/, combine: /^(?:vid|clip)\d*$/, extractaudio: /^video$/, overlayvideo: /^(?:video|top)$/,
     soundtrack: /^video$/, transitionvideo: /^video2?$/, trimvideo: /^video$/, vframes: /^video$/, vlettering: /^video$/,
   },
@@ -334,7 +343,13 @@ const DECIDED_MEDIA_PORTS = {
 };
 
 /** A node of `type` that would pass on its own, so only the probed wire decides. */
-const MODEL = { game: "chat", draw2d: "chat", build3d: "chat", motiondirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash", image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d" };
+const MODEL = {
+  game: "chat", draw2d: "chat", build3d: "chat", motiondirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
+  image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d",
+  vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting", vedit: "grok-imagine-video-edit",
+  videosound: "mmaudio-v2", splitsong: "demucs", remix: "yue2-3b/music-to-music",
+  transcribe: "whisper-1", cleanvoice: "elevenlabs/audio-isolation",
+};
 function target(type) {
   const fields = { ...(MODEL[type] ? { model: MODEL[type] } : {}), ...(type === "choice" ? { options: "a\nb" } : {}), ...(type === "decide" ? { mode: "yesno", question: "ok?" } : {}) };
   return { id: "d", type, fields };
@@ -345,6 +360,9 @@ const SOURCES = [{ id: "src", type: "image", fields: { ...IMG, prompt: "a cat" }
 // not mask the result of a probe on another port of the same step.
 const MEDIA_INPUTS = {
   edit: { image: "image" }, ivideo: { image: "image" },
+  vision: { image: "image" }, inpaint: { image: "image", mask: "image" },
+  vedit: { video: "video" }, videosound: { video: "video" }, splitsong: { audio: "audio" },
+  remix: { audio: "audio" }, transcribe: { audio: "audio" }, cleanvoice: { audio: "audio" },
   animate2d: { image: "image", background: "image" }, combine: { clip: "video", vid2: "video" },
   composite: { image: "image", image2: "image" }, depthshift: { image: "image", depth: "image" },
   extractaudio: { video: "video" }, lettering: { material: "image", background: "image" },
@@ -366,12 +384,22 @@ const GENERATED = {
 const SAMPLE_FIELDS = {
   qr: { text: "Nanoodle" }, lettering: { text: "Sky" }, vlettering: { text: "Clouds" },
   resize: { width: 256 }, lipsync: { model: "avatar" },
+  split: { names: "score" }, compare: { op: "contains", value: "score" },
+  vision: { q: "What is shown?" }, inpaint: { prompt: "Blue sky" },
+  endpoint: { url: "https://service.example/process", mode: "json", prompt: "Hello" },
+  upload: { image: "https://media.example/photo.png" }, aupload: { audio: "https://media.example/song.wav" },
+  vupload: { video: "https://media.example/clip.mp4" }, mupload: { model: "https://media.example/shape.glb" },
+  dupload: { document: "data:text/plain;base64,SGVsbG8=" },
 };
 function sampleGraph(type, node = target(type)) {
   const d = { ...node, fields: { ...SAMPLE_FIELDS[type], ...node.fields } };
   const inputs = MEDIA_INPUTS[type] || {};
   const sources = new Set(Object.values(inputs).map(port => GENERATED[port]));
   const links = Object.entries(inputs).map(([port, from]) => link("need-" + port, GENERATED[from].id, from, d.id, port));
+  if (type === "split" || type === "compare") {
+    sources.add({ id: "record", type: "text", fields: { text: '{"score":85}' } });
+    links.push(link("record", "record", "text", d.id, "text"));
+  }
   if (inputs.sheet) {
     sources.add(GENERATED.model);
     links.push(link("slice", GENERATED.model.id, "model", GENERATED.sheet.id, "model"));
@@ -382,15 +410,51 @@ function probeGraph(type, port, source, output = "text") {
   const g = sampleGraph(type);
   if (!g.nodes.includes(source)) g.nodes.unshift(source);
   g.links = g.links.filter(l => l.to.node !== "d" || l.to.port !== port);
+  // Voice cleanup takes exactly one source. A video replaces its sample audio.
+  if (type === "cleanvoice" && port === "video") g.links = g.links.filter(l => l.to.port !== "audio");
   g.links.unshift(link("probe", source.id, output, "d", port));
   return g;
 }
 
-test("each hosted media step accepts generated inputs, including numbered tracks, clips and a Slice 3D sheet", () => {
-  for (const type of Object.keys(MEDIA_INPUTS)) {
+test("all 56 hosted steps have a valid baseline for wire checks, including numbered tracks, clips and a Slice 3D sheet", () => {
+  for (const type of ALLOWED) {
     const check = checkGraphSafety(sampleGraph(type), { paid: true });
     assert.deepEqual(check.refusals, [], type);
   }
+});
+
+test("new hosted steps refuse missing inputs, an absent destination and ambiguous voice cleanup", () => {
+  for (const type of ["upload", "vupload", "aupload", "dupload", "mupload", "endpoint", "inpaint", "vision",
+    "split", "compare", "remix", "transcribe", "cleanvoice", "splitsong", "videosound", "vedit"]) {
+    const r = checkGraphSafety(graph([target(type)]), { paid: true });
+    const expected = type === "endpoint" ? ["UNSAFE_ENDPOINT"] : type === "inpaint" ? ["UNSAFE_FIELD", "UNSAFE_FIELD"]
+      : type.endsWith("upload") ? ["UNSAFE_FIELD"] : ["CANNOT_RUN"];
+    assertCodes(r, expected, type);
+    for (const issue of r.refusals) assert.equal(issue.nodeId, "d");
+  }
+  const both = sampleGraph("cleanvoice");
+  both.nodes.unshift(GENERATED.video);
+  both.links.push(link("second", GENERATED.video.id, "video", "d", "video"));
+  const r = checkGraphSafety(both, { paid: true });
+  assertCodes(r, ["CANNOT_RUN"]);
+  assert.match(r.refusals[0].message, /one audio or video source/);
+});
+
+test("endpoint modes accept only their matching uploaded media, and a document can supply text", () => {
+  const modes = { chat: ["image", "audio"], json: ["image", "audio", "video"], audio: ["audio"], image: ["image"], video: ["image", "video"] };
+  const upload = type => ({ id: "up", type, fields: SAMPLE_FIELDS[type] });
+  for (const [mode, allowed] of Object.entries(modes)) {
+    for (const [kind, type] of [["image", "upload"], ["audio", "aupload"], ["video", "vupload"]]) {
+      const g = probeGraph("endpoint", kind, upload(type), kind);
+      g.nodes.find(n => n.id === "d").fields.mode = mode;
+      const r = checkGraphSafety(g, { paid: true });
+      assertCodes(r, allowed.includes(kind) ? [] : ["UNSAFE_ENDPOINT"], `${type} -> ${mode}.${kind}`);
+    }
+  }
+  const text = probeGraph("llm", "prompt", upload("dupload"), "text");
+  const file = probeGraph("llm", "document", upload("dupload"), "document");
+  assertCodes(checkGraphSafety(text, { paid: true }), []);
+  assertCodes(checkGraphSafety(file, { paid: true }), ["UNSAFE_WIRING"]);
 });
 
 // Scan the SDK once, then reuse each loader probe across the text and media tests.
@@ -424,7 +488,8 @@ const family = (type, p) => type === "lipsync" || type === "transitionimage" ? p
 test("only the approved prose and local controls accept text wires on a paid server (critic-5)", () => {
   for (const type of ALLOWED) {
     for (const port of engineWireablePorts(type)) {
-      const text = type === "motiondirector" && port === "plan" ? '{"path":"orbit"}' : '{"model":"pricey","duration":600}';
+      const text = type === "motiondirector" && port === "plan" ? '{"path":"orbit"}'
+        : type === "split" && port === "text" ? '{"score":94}' : '{"model":"pricey","duration":600}';
       // Leave individual render controls unresolved so local value validation
       // (e.g. a number vs a colour) does not obscure the wiring decision.
       const source = MEDIA_INPUTS[type] && DECIDED_TEXT_PORTS[type].includes(port)
@@ -444,6 +509,64 @@ test("only the approved prose and local controls accept text wires on a paid ser
   }
 });
 
+test("runIf accepts only Compare and branching Decide answers on steps that can be gated", async () => {
+  const { takesRunIf, isAnswer } = await import(new URL("./branches.mjs", import.meta.resolve("nanoodle")));
+  const controls = [
+    { id: "gate", type: "compare", fields: { op: "contains", value: "ok" } },
+    { id: "gate", type: "decide", fields: { question: "Ready?", mode: "yesno", model: MODEL.decide, branch: true } },
+  ];
+  for (const type of ALLOWED) {
+    assert.equal(engineWireablePorts(type).includes("runIf"), takesRunIf(type), type);
+    for (const gate of controls) for (const port of ["yes", "no"]) {
+      const g = probeGraph(type, "runIf", gate, port);
+      assert.equal(isAnswer(g.links[0], gate), true);
+      if (gate.type === "compare") {
+        g.nodes.unshift({ id: "status", type: "text", fields: { text: "ok" } });
+        g.links.push(link("status", "status", "text", "gate", "text"));
+      }
+      const r = checkGraphSafety(g, { paid: true });
+      const label = `${gate.type}.${port} -> ${type}.runIf`;
+      if (takesRunIf(type)) assert.deepEqual(r.refusals, [], label);
+      else {
+        assert.ok(r.refusals.length && r.refusals.every(issue => issue.code === "UNSAFE_WIRING"), label);
+        assert.match(r.refusals[0].message, /runIf/);
+      }
+    }
+  }
+  // A Split field called "yes" remains text. Decide needs branching enabled.
+  for (const gate of [
+    { id: "gate", type: "split", fields: { names: "yes\nno" } },
+    { ...controls[1], fields: { ...controls[1].fields, branch: false } },
+  ]) for (const port of ["yes", "no"]) {
+    const g = probeGraph("image", "runIf", gate, port);
+    assert.equal(isAnswer(g.links[0], gate), false);
+    g.nodes.unshift({ id: "status", type: "text", fields: { text: '{"yes":"ok","no":"wait"}' } });
+    g.links.push(link("status", "status", "text", "gate", "text"));
+    const r = checkGraphSafety(g, { paid: true });
+    assert.ok(r.refusals.some(issue => issue.code === "UNSAFE_WIRING" && issue.nodeId === "d" && /runIf/.test(issue.message)));
+  }
+});
+
+test("branch pricing covers both arms and permits multiple runIf answers at a join", () => {
+  const g = graph([
+    { id: "input", type: "text", fields: { text: "go" } },
+    { id: "gate", type: "compare", fields: { op: "equals", value: "go" } },
+    ...["a", "b"].map(id => ({ ...SOURCES[0], id })),
+    { id: "join", type: "join", fields: {} },
+  ], [
+    link("input", "input", "text", "gate", "text"),
+    link("a", "gate", "yes", "a", "runIf"), link("b", "gate", "no", "b", "runIf"),
+    link("yes", "gate", "yes", "join", "runIf"), link("no", "gate", "no", "join", "runIf"),
+  ]);
+  const check = checkGraphSafety(g, { paid: true });
+  assert.deepEqual(check.refusals, []);
+  const price = cw.priceGraph(check.workflowGraph, WORKED_CATALOGS);
+  assert.equal(price.conditional, true);
+  assert.deepEqual(price.items.map(item => [item.nodeId, item.usd]), [["a", 0.009], ["b", 0.009]]);
+  assert.equal(price.estimatedCostUsd, 0.018);
+  assert.equal(price.requestLimits.length, 2);
+});
+
 for (const [output, allowed] of Object.entries(DECIDED_MEDIA_PORTS)) {
   test(`generated ${output} output feeds only the approved media ports`, () => {
     for (const type of ALLOWED) {
@@ -451,7 +574,11 @@ for (const [output, allowed] of Object.entries(DECIDED_MEDIA_PORTS)) {
         const g = probeGraph(type, port, GENERATED[output], output);
         const r = checkGraphSafety(g, { paid: true });
         const label = `${output} -> ${type}.${port}: ${JSON.stringify(r.refusals)}`;
-        if (allowed[type]?.test(port)) assert.deepEqual(r.refusals, [], label);
+        if (type === "endpoint" && output === port && ["image", "audio", "video"].includes(port)) {
+          // A file generated by a paid step cannot be sent to a caller's server.
+          assertCodes(r, ["UNSAFE_ENDPOINT"], label);
+          assert.equal(r.refusals[0].nodeId, "d");
+        } else if (allowed[type]?.test(port)) assert.deepEqual(r.refusals, [], label);
         else assert.ok(r.refusals.some(x => x.code === "UNSAFE_WIRING" && x.nodeId === "d"), label);
       }
     }
@@ -484,10 +611,23 @@ test("a hosted 3D quote permits a single image and refuses additional views", ()
 });
 
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {
-  // nanoodle 0.27.0. A difference means the engine changed: decide whether a wire may feed the new
+  // nanoodle 0.28.0. A difference means the engine changed: decide whether a wire may feed the new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
   const KNOWN = {
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "runIf", "sep", "timeoutMs"], comment: [],
+    split: ["missing", "runIf", "text", "timeoutMs"], compare: ["runIf", "text", "timeoutMs", "value"],
+    upload: ["image", "optional", "timeoutMs"], aupload: ["audio", "optional", "timeoutMs"],
+    vupload: ["optional", "timeoutMs", "video"], mupload: ["model", "optional", "timeoutMs"],
+    dupload: ["document", "optional", "timeoutMs"],
+    endpoint: ["audio", "auth", "image", "mode", "model", "prompt", "runIf", "size", "system", "text", "timeoutMs", "url", "video"],
+    vision: ["image", "model", "q", "runIf", "timeoutMs"],
+    inpaint: ["aspect", "customCivitaiAir", "image", "loraStrength", "loraUrl", "loras", "mask", "model", "modelOpts", "negativePrompt", "prompt", "runIf", "seed", "size", "timeoutMs", "variations"],
+    vedit: ["aspect", "audio", "background", "background_music", "duration", "endframe", "fps", "guest_audio", "guest_image", "image", "keyframe", "look", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "num_samples", "presenter_audio", "presenter_image", "prompt", "ref", "ref<n>", "refaudio", "refvideo", "resolution", "runIf", "size", "timeoutMs", "video"],
+    videosound: ["model", "prompt", "runIf", "timeoutMs", "video"],
+    splitsong: ["audio", "model", "runIf", "timeoutMs"],
+    remix: ["audio", "duration", "extraJson", "lyrics", "model", "music_mode", "prompt", "repainting_end", "repainting_start", "response_format", "runIf", "strength", "timeoutMs"],
+    transcribe: ["audio", "language", "model", "output", "runIf", "timeoutMs", "url"],
+    cleanvoice: ["audio", "model", "runIf", "timeoutMs", "url", "video"],
     llm: ["audio", "document", "format", "img", "img<n>", "maxTokens", "model", "prompt", "reasoningEffort", "runIf", "showThinking", "system", "temperature", "timeoutMs", "video"],
     decide: ["gate", "img", "img<n>", "levels", "mode", "model", "options", "question", "runIf", "text", "timeoutMs"],
     game: ["audio", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs", "vid", "vid<n>"],
@@ -525,9 +665,11 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     vframes: ["dir", "endSec", "frames", "gap", "runIf", "startSec", "stride", "timeoutMs", "video"],
     vlettering: ["aspect", "audio", "background", "backgroundColor", "color", "duration", "ending", "finish", "font", "material", "place", "runIf", "size", "start", "text", "timeoutMs", "video", "x", "y"],
   };
+  assert.equal(ALLOWED.length, 56);
+  assert.deepEqual(ALLOWED.slice().sort(), Object.keys(NODE_TYPES).sort());
   assert.deepEqual(ALLOWED.slice().sort(), Object.keys(KNOWN).sort());
   for (const type of ALLOWED) assert.deepEqual([...new Set(engineWireablePorts(type).map(p => family(type, p)))].sort(), KNOWN[type], type);
-  if (cw.TEXT_WIRE_PORTS) for (const type of ALLOWED) assert.deepEqual([...cw.TEXT_WIRE_PORTS[type]], DECIDED_TEXT_PORTS[type], type);
+  for (const type of ALLOWED) assert.deepEqual([...cw.TEXT_WIRE_PORTS[type]], DECIDED_TEXT_PORTS[type], type);
 });
 
 test("the audited money wires are refused: extraJson, response_format, decide.mode, timeoutMs and the knobs the price never saw", () => {
@@ -553,9 +695,11 @@ test("the audited money wires are refused: extraJson, response_format, decide.mo
     const src = from === "caller" ? caller : from === "llm" ? essay : { id: "t", type: "text", fields: { text: '{"model":"elevenlabs/music/v2","duration":600}' } };
     const g = probeGraph(type, port, src);
     const r = checkGraphSafety(g, from === "caller" ? { inputs: { Caller: '{"model":"x"}' } } : {});
-    assert.deepEqual(codes(r), ["UNSAFE_WIRING"], `${from} -> ${type}.${port}`);
-    assert.equal(r.refusals[0].nodeId, "d");
-    assert.match(r.refusals[0].message, new RegExp(`targets "${port}", which a wire may not set on a paid server`));
+    // Endpoint admission also refuses a wire that changes its fixed settings.
+    const expected = type === "endpoint" ? ["UNSAFE_ENDPOINT", "UNSAFE_WIRING"] : ["UNSAFE_WIRING"];
+    assert.deepEqual(codes(r), expected, `${from} -> ${type}.${port}`);
+    for (const issue of r.refusals) assert.equal(issue.nodeId, "d");
+    assert.match(r.refusals.at(-1).message, new RegExp(`targets "${port}", which a wire may not set on a paid server`));
   }
 });
 
@@ -699,7 +843,8 @@ test("a graph a little over the node or link cap is still loaded and priced, so 
   assert.equal(priced.pricing.items.length, 41, "itemized");
   // Other problems in it are still listed with the cap.
   const mixed = checkGraphSafety(graph([...nodes41, { id: "e", type: "endpoint", fields: {} }]));
-  assertCodes(mixed, ["TOO_MANY_NODES", "NODE_NOT_ALLOWED"]);
+  assertCodes(mixed, ["TOO_MANY_NODES", "UNSAFE_ENDPOINT"]);
+  assert.equal(mixed.refusals[1].nodeId, "e");
   // Links: the same. 401 links, ten into each llm's system prompt (competing wires, refused on their own).
   const links = Array.from({ length: 401 }, (_, i) => link("l" + i, "n0", "text", "n" + (1 + (i % 40)), "system"));
   const overLinks = checkGraphSafety(graph(nodes41, links), { limits: { maxNodes: 41 } });

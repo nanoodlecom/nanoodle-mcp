@@ -1083,14 +1083,14 @@ export function createNearGate({
    * creator-hosted workflow's price_workflow), which says what its failed run
    * returns and when it is charged, as its quote will (sinksOnlySource).
    */
-  async function priceNear(args, { sinksOnly = false } = {}) {
+  async function priceNear(args, { sinksOnly = false, mediaBase } = {}) {
     const { _pay_with = "near", ...priceArgs } = args;
     if (!["near", "usdc"].includes(_pay_with)) throw new GraphArgsError("_pay_with must be near or usdc");
     if (_pay_with === "usdc" && !usdcEnabled) throw new GraphArgsError("USDC payments are not enabled on this server");
     // computePrice also reports what stops a quote: live-priced or unpriced models, a deposit over the cap.
     // Exact-1 holds the cap to the limit instead, and applies its paid intake, as its quote does.
     const exact = saleTerms === TERMS.EXACT;
-    const computed = await computePrice(priceArgs, { baseUrl, fetch, log, allowShortLinks: false, requireFreshCatalogs: true,
+    const computed = await computePrice(priceArgs, { baseUrl, publicBase: mediaBase, fetch, log, allowShortLinks: false, requireFreshCatalogs: true,
       ...(exact ? { limits: { ...L, maxDepositUsd: Infinity }, paid: true } : { limits: L }) });
     const free = !sinksOnly && freeMediaPrice(computed);
     if (free) return free;
@@ -2016,7 +2016,7 @@ export function createNearGate({
     if (out.inputs) {
       out.inputs = {
         ...out.inputs,
-        description: 'Text inputs keyed by input name, e.g. { "Idea": "a lighthouse at dawn" }; this paid server accepts no media inputs. Omit to use the graph\'s saved text.',
+        description: 'Workflow inputs keyed by input name, e.g. { "Idea": "a lighthouse at dawn" }. Media inputs take a public HTTPS URL or an inline base64 data: URL. Documents require an inline base64 data: URL (PDF, TXT, Markdown or CSV). Omit to use the saved defaults.',
       };
     }
     return out;
@@ -2072,7 +2072,7 @@ export function createNearGate({
         let props = { ...(t.inputSchema.properties || {}) };
         if (t.name === RUN_NOODLE) {
           description = description.replace(/ Direct share links decode locally;.*$/, "").replace(", or a da.gd/TinyURL short link to one", "") +
-            " This paid server refuses short links, media inputs and node types it cannot price (see noodle_guide).";
+            " This server refuses short links and node types it cannot price (see noodle_guide).";
           props = nearGraphProps(props);
         }
         return {
@@ -2108,7 +2108,7 @@ export function createNearGate({
       if (typeof rawArgs !== "object" || Array.isArray(rawArgs)) throw new ParamsError("tools/call arguments must be an object");
       try {
         // A creator-hosted workflow's price_workflow (hosted-workflows.mjs names it as ctx.paymentTool) prices a recipe that is not the caller's.
-        if (name === PRICE_NOODLE_NAME) return await priceNear(rawArgs, { sinksOnly: !!creatorTool(ctx) });
+        if (name === PRICE_NOODLE_NAME) return await priceNear(rawArgs, { sinksOnly: !!creatorTool(ctx), mediaBase: registry.publicBase });
         if (!paidNames.has(name)) {
           throw new ParamsError(`unknown tool "${name}" — available: ${[...offeredNames].filter((n) => !unpriced.has(n)).join(", ")}`);
         }

@@ -29,6 +29,7 @@
  *                        (paid/expired/…) closes with done:true + next instructions
  *                        telling the agent how to open the result stream (tools/call
  *                        with _payment_id). Pay page subscribes; falls back to /x402/status
+ *   GET  /stage/:file    temporary model inputs, only during their owning run (also HEAD)
  *   GET  /out/:file      generated media (unguessable filenames), when an outDir is given
  *   POST /near/pay/:id  confirm a wallet's native transfer without executing the workflow
  *   GET  /near/status/:id|/near/watch/:id  NEAR payment JSON / SSE, same three-phase flow
@@ -44,6 +45,7 @@
  * clients without Origin still work; payment authorizes paid calls.
  */
 import http from "node:http";
+import { serveHostedStage } from "./hosted-staging.mjs";
 import { MaintenanceError } from "./maintenance.mjs";
 import { WORKFLOW_META_KEY, workflowMessage } from "./workflow-progress.mjs";
 import { nearShowcase } from "./near-showcase.mjs";
@@ -915,6 +917,7 @@ export async function serveHttp({
 
     try {
       const url = new URL(req.url, "http://localhost");
+      if (url.pathname.startsWith("/stage/")) return serveHostedStage(req, res, publicOrigin);
       // The Nano edge tags requests to the shared MCP origin. This marker
       // only selects public landing metadata and never authorizes an origin.
       const nanoLanding = officialNano && (publicOrigin === NANO_ORIGIN ||
@@ -999,7 +1002,9 @@ export async function serveHttp({
           const args = JSON.parse(body);
           if (url.pathname.endsWith("/check")) {
             const result = await creators.check(args, { client });
-            return send(200, JSON.stringify({ name: result.name, author: result.author, schema: result.schema, estimatedCostUsd: result.estimatedCostUsd, recommendedPriceUsd: result.recommendedPriceUsd }));
+            return send(200, JSON.stringify({ name: result.name, author: result.author, schema: result.schema,
+              ...(result.endpointOrigins?.length ? { endpointOrigins: result.endpointOrigins } : {}),
+              estimatedCostUsd: result.estimatedCostUsd, recommendedPriceUsd: result.recommendedPriceUsd }));
           }
           return send(201, JSON.stringify(await creators.submit(args, { client })));
         } catch (e) {
@@ -1413,7 +1418,8 @@ export async function serveHttp({
 
       return send(404, JSON.stringify({ error: "not found" }));
     } catch (e) {
-      log(`nanoodle-mcp: http error on ${req.method} ${req.url}: ${(e && e.stack) || e}`);
+      if (req.url.includes("/stage/")) log("nanoodle-mcp: temporary media request failed");
+      else log(`nanoodle-mcp: http error on ${req.method} ${req.url}: ${(e && e.stack) || e}`);
       if (!res.headersSent) send(500, JSON.stringify({ error: "internal error" }));
       else res.destroy();
     }

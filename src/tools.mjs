@@ -30,6 +30,9 @@ import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, h
 import { assertMakerHost, makerRefusals, withMakerSlot } from "./maker-host.mjs";
 import { freeMediaPrice, isFreeMediaGraph } from "./free-media.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
+import { callerMediaType, hydrateHostedInputs, isHostedSource } from "./hosted-inputs.mjs";
+import { endpointPreflight, hostedEndpointProblems, withHostedEndpoints } from "./hosted-endpoint.mjs";
+import { createHostedStaging, hostedStagingProblems, needsHostedStaging } from "./hosted-staging.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
 import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSidecar, workflowCostKey } from "./cost-sidecar.mjs";
 import { createWorkflowProgress } from "./workflow-progress.mjs";
@@ -52,19 +55,6 @@ import { fetchPublicBytes, requestOnce } from "./subnano.mjs";
  */
 export function editorShareUrl(rawText) {
   return `https://nanoodle.com/#g=${gzipSync(rawText).toString("base64url")}`;
-}
-
-// These steps stay local even in saved tools and when general HTTP checks are disabled.
-const LOCAL_ONLY = new Set(["split", "compare", "dupload", "videosound", "splitsong"]);
-function remoteStepRefusal(graph) {
-  const step = graph.nodes.find(n => LOCAL_ONLY.has(n.type));
-  if (step) return { code: "NODE_NOT_ALLOWED", nodeId: step.id, type: step.type,
-    message: `${NODE_TYPES[step.type].title} is available in a local executor or the Nanoodle editor.` };
-}
-
-function refuseNewRemoteSteps(graph) {
-  const issue = directorTargetRefusal(graph) || remoteStepRefusal(graph);
-  if (issue) throw new ParamsError(issue.message);
 }
 
 /** Public NanoGPT catalog endpoints by pricing kind — no API key, `{ data: [...] }`. */
@@ -528,6 +518,7 @@ const MULTI_PORT_RESULTS = new Map([
   ["dupload", "a document and its text when available"],
   ["split", "split text"],
   ["compare", "text and the comparison decision"],
+  ["vedit", "edited video and any matte and cutout videos"],
   ["splitsong", "separate audio tracks"],
   ["videosound", "video and audio when available"],
   ["vframes", "video frames"],
@@ -731,7 +722,7 @@ const graphArgProperties = ({ remote = false } = {}) => ({
     type: "object",
     description:
       'Workflow inputs keyed by their friendly names — the same keys the graph would take, ' +
-      `e.g. { "Idea": "a lighthouse at dawn" }. Media inputs take ${remote ? "an https URL or a data: URL" : "a file path or https URL"}. ` +
+      `e.g. { "Idea": "a lighthouse at dawn" }. Media inputs take ${remote ? "a public https URL or an inline base64 data: URL. Documents require a base64 data: URL (PDF, TXT, Markdown or CSV)" : "a file path or https URL"}. ` +
       (remote ? "To change a game, wire in another Game step. " : "Game_to_change accepts saved HTML as a file path, HTML text, https URL or data: URL. ") +
       "Omit to run the graph with its saved defaults.",
     additionalProperties: { type: "string" },
@@ -771,7 +762,8 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
     (local
       ? `Each NanoGPT model call spends real credit from ${spendSource}. Local steps alone use no model credit. `
-      : `Model calls use NanoGPT — every call spends real credit from ${spendSource}. Eligible media-only workflows run free. `) +
+      : `Model calls use NanoGPT — every call spends real credit from ${spendSource}. Eligible workflows without models run immediately for free. `) +
+    (remote && checked ? "Custom endpoints send data only to opted-in public HTTPS services. " : "") +
     "Direct share links decode locally; " +
     (remote
       ? "this server follows no short link and reads no file on its own disk" +
@@ -794,7 +786,9 @@ const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
     (local
       ? "graph from running. For local workflows, check thisServer.ok. The separate pricing.safety verdict applies to paid hosting. "
       : "graph from running; iterate until pricing.safety.ok is true. ") +
-    "It never runs anything and creates no payment. Workflow: design with noodle_guide → price_noodle → run_noodle.",
+    "It never runs anything and creates no payment. " +
+    (remote ? "Pricing never downloads uploads or contacts custom endpoints. The run checks remote files and endpoint availability. " : "") +
+    "Workflow: design with noodle_guide → price_noodle → run_noodle.",
   inputSchema: { type: "object", properties: graphArgProperties({ remote }) },
 });
 
@@ -808,7 +802,8 @@ const noodleGuideTool = () => ({
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
     "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Motion Director, " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
-    "Eligible workflows that render media without a model run free. Lip sync uses a paid model. Filter with " +
+    "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
+    "Eligible workflows without model calls run free. Lip sync uses a paid model. Filter with " +
     "`kind`, `node_type`, `search` (model ID substring) and `limit`. Use `format_only` to skip catalog reads. " +
     "Then check the estimated cost with price_noodle before calling run_noodle.",
   inputSchema: {
@@ -840,50 +835,6 @@ function hrefOf(input) {
 function noteCallerMedia(value, kind) {
   const href = hrefOf(value);
   if (href) callerMediaUrls.getStore()?.set(href, kind);
-}
-
-/**
- * What a caller's media is, read from its first bytes, or null. Only real
- * image, audio and video containers are recognised (and, for a 3D model
- * input, a binary glTF): never a playlist, SVG, HTML, text or anything else
- * ffmpeg would read as a script or a list of other files. The library hands
- * a caller's media to ffmpeg on this machine for some steps, and ffmpeg picks
- * how to read a file from its content and its name, so bytes that are not one
- * of these containers could make it open other files on this server (an HLS
- * playlist naming them). The type returned is the bytes', never one a far end
- * or a data: URL claimed. ID3 tags are skipped as ffmpeg skips them, so a
- * playlist behind one is not taken for an MP3.
- */
-function callerMediaType(bytes, kind) {
-  const b = bytes;
-  const at = (off, s) => {
-    if (b.length < off + s.length) return false;
-    for (let i = 0; i < s.length; i++) if (b[off + i] !== s.charCodeAt(i)) return false;
-    return true;
-  };
-  if (kind === "model3d") return at(0, "glTF") && b.length >= 12 ? "model/gltf-binary" : null;
-  if (at(0, "\x89PNG\r\n\x1a\n")) return "image/png";
-  if (at(0, "\xff\xd8\xff")) return "image/jpeg";
-  if (at(0, "GIF87a") || at(0, "GIF89a")) return "image/gif";
-  if (at(0, "RIFF") && at(8, "WEBP")) return "image/webp";
-  if (at(0, "RIFF") && at(8, "WAVE")) return "audio/wav";
-  if (at(0, "OggS")) return "audio/ogg";
-  if (at(0, "fLaC")) return "audio/flac";
-  if (at(0, "\x1a\x45\xdf\xa3")) return "video/webm";
-  if (at(4, "ftyp") && b.length >= 12) {
-    const brand = String.fromCharCode(b[8], b[9], b[10], b[11]);
-    if (["M4A ", "M4B ", "M4P ", "F4A "].includes(brand)) return "audio/mp4";
-    if (["avif", "avis"].includes(brand)) return "image/avif";
-    if (["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1"].includes(brand)) return "image/heic";
-    return brand === "qt  " ? "video/quicktime" : "video/mp4";
-  }
-  let i = 0;
-  while (at(i, "ID3") && b.length >= i + 10) {
-    i += 10 + ((b[i + 6] & 0x7f) << 21 | (b[i + 7] & 0x7f) << 14 | (b[i + 8] & 0x7f) << 7 | (b[i + 9] & 0x7f)) + (b[i + 5] & 0x10 ? 10 : 0);
-  }
-  // An MPEG audio frame (MP3) or an ADTS frame (AAC) must follow.
-  if (b.length >= i + 2 && b[i] === 0xff && (b[i + 1] & 0xe0) === 0xe0) return (b[i + 1] & 0xf6) === 0xf0 ? "audio/aac" : "audio/mpeg";
-  return null;
 }
 
 /** Recognised types, for refusal texts. */
@@ -1078,7 +1029,7 @@ function remoteMediaRefusal(graph, inp, key, value) {
  * gives ffmpeg after a URL's extension (an https URL ending .m3u8 is read as a
  * playlist), and after the bytes' own type only for inline data.
  */
-async function resolveInputs(wf, args, label, { remote = false, hosted = false } = {}) {
+async function resolveInputs(wf, args, label, { remote = false, hosted = false, checkedUploads = false } = {}) {
   const targetProblem = directorTargetRefusal(wf.graph);
   if (targetProblem) throw new ParamsError(targetProblem.message);
   const blockedGame = (remote || hosted) && remoteGameRefusal(wf.graph);
@@ -1098,6 +1049,12 @@ async function resolveInputs(wf, args, label, { remote = false, hosted = false }
   for (const [{ inp }, { key, value }] of assignments) {
     if (typeof value !== "string") {
       throw new ParamsError(`input "${key}" must be a string`);
+    }
+    // A checked graph has already passed hostedInputRefusals. A public
+    // upload is converted to verified inline bytes only at execution time.
+    if (checkedUploads && isHostedSource(wf.graph.nodes.find(n => n.id === inp.nodeId)?.type, inp.field)) {
+      inputs.push([inp.key, value]);
+      continue;
     }
     // Refused before any stat, so a missing path and a real one get the same answer.
     const refusal = remote || (hosted && inp.field === "game") ? remoteMediaRefusal(wf.graph, inp, key, value) : null;
@@ -1423,6 +1380,17 @@ function* extraPorts({ key, nodeId, type, ports }, out, fetch) {
   // A wire into the frame count can change it after the graph was loaded.
   if (type === "vframes") ports = Object.keys(out).filter((name) => /^frame[1-9]\d*$/.test(name)).map((name) => ({ name, type: "image" }));
   if (type === "compare") ports = [{ name: "decision", type: "text" }];
+  // The provider's assets manifest may include signed or temporary links.
+  // Publish only the actual alternate videos, once per distinct file.
+  if (type === "vedit") {
+    const seen = new Set([out[main?.name]]);
+    ports = ports.filter(p => {
+      const value = out[p.name];
+      if (!["matte", "cutout"].includes(p.name) || typeof value !== "string" || seen.has(value)) return false;
+      seen.add(value);
+      return true;
+    });
+  }
   for (const port of ports) {
     if (port.name === main?.name || !Object.hasOwn(out, port.name)) continue;
     const raw = out[port.name];
@@ -1785,6 +1753,50 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
   return { content, delivered, failed, files };
 }
 
+/** The SDK and request guard must see the same short-lived file registry.
+ * Open one only for a run that may require a provider-facing media link.
+ * Never include it in a quote, checkpoint or returned tool result. */
+export async function withHostedMedia({ publicBase, hostedTransport }, execute) {
+  let files;
+  const openStaging = (graph, options) => {
+    if (!needsHostedStaging(graph, options)) return null;
+    files ??= createHostedStaging({ graph, publicBase, hostedTransport, signal: hostedRunOptions().signal });
+    return files;
+  };
+  const resolveMedia = url => files?.resolveMedia(url) ?? null;
+  try { return await execute({ openStaging, resolveMedia }); }
+  finally { files?.close(); }
+}
+
+// A detached catalog estimate has no serving configuration. A registry
+// always supplies its actual media origin (null when it has none), which
+// may differ from the payment page's origin on a secondary listener.
+export function stagingRefusals(graph, catalog, publicBase) {
+  if (publicBase === undefined) return [];
+  return hostedStagingProblems(graph, { catalog, publicBase })
+    .map(message => ({ code: "MEDIA_STAGING_UNAVAILABLE", message }));
+}
+
+/** Only for graphs that passed the hosted policy. Do not rewrite operator
+ * workflows, and never materialize a remote input during a quote. */
+async function checkedRun(graph, inputs, { label, client, catalog, executionFetch, hostedTransport, openStaging }) {
+  const { signal } = hostedRunOptions();
+  const hydrated = await hydrateHostedInputs(graph, { inputs, signal, hostedTransport });
+  const staging = openStaging?.(hydrated.graph, { catalog });
+  const { baseUrl } = client;
+  const preflight = await endpointPreflight(hydrated.graph, { ...hostedTransport, baseUrl, signal });
+  // Endpoints use a separate credential-free transport. The provider
+  // fetch and its billing guards still see every actual model request.
+  const guarded = staging ? staging.wrapFetch(executionFetch) : executionFetch;
+  const routed = withHostedEndpoints(hydrated.graph, guarded, { ...hostedTransport, baseUrl, preflight });
+  const wf = new Workflow(hydrated.graph, { ...client, fetch: workflowFetch(baseUrl, routed),
+    ...(staging && { hostMedia: staging.hostMedia }) });
+  if (wf.warnings.length) throw new GraphRefusedError(warningRefusals(wf.warnings));
+  const resolved = await resolveInputs(wf, hydrated.inputs, label, { remote: true, hosted: true, checkedUploads: true });
+  wf.catalog = catalog;
+  return { wf, inputs: resolved };
+}
+
 /**
  * Everything run_noodle does before it runs: read `url` or `graph` and
  * `inputs`, decode, load the catalogs, build the Workflow and resolve the
@@ -1799,8 +1811,9 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
  * No share link is resolved over the network (whatever allowShortLinks
  * says), a link's graph is size-checked before it is inflated, and media
  * inputs must be URLs, never paths on this server. `checkGraph` also applies
- * the paid-server safety check (custom-workflow.mjs): no endpoint node that
- * POSTs to internal addresses, no uploads or arbitrary media sources. Its size limits
+ * the paid-server safety check (custom-workflow.mjs). Uploads and endpoint
+ * targets are checked without a request. Only `executing` opens public
+ * media or verifies an endpoint's consent to receive a POST. The size limits
  * are RUN_CHECK_LIMITS. Free and paid listeners apply the same check.
  * `hosted`: require a sandboxed maker browser even on a worker that takes
  * already-priced graphs instead of handling an HTTP request itself.
@@ -1817,7 +1830,8 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
  */
 export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGPT_API_ORIGIN, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
   allowShortLinks = true, read = null, requireFreshCatalogs = false, executionFetch = hostedRunFetch(fetch),
-  remote = false, hosted = false, checkGraph = false, boundRun = false } = {}) {
+  remote = false, hosted = false, checkGraph = remote || hosted, boundRun = false,
+  executing = false, hostedTransport, openStaging, publicBase } = {}) {
   if (args == null) args = {};
   if (typeof args !== "object" || Array.isArray(args)) {
     throw new ParamsError("tools/call arguments must be an object");
@@ -1828,10 +1842,12 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
   // short-link test lets through still meets a fetch that refuses.
   // A gate that decoded the link itself (`read`) is held to the same intact-gzip
   // rule its price_noodle applies, so the two never disagree about a damaged link.
-  if (remote && read) assertIntactShareLink(args, DEFAULT_LIMITS.maxGraphBytes);
+  const server = remote || hosted;
+  const checked = server && checkGraph;
+  if (server && read) assertIntactShareLink(args, DEFAULT_LIMITS.maxGraphBytes);
   // A free listener holds no count of input names against its callers (RUN_CHECK_LIMITS); the
   // read still refuses more than custom-workflow.mjs MAX_LOAD_INPUTS before it reads any.
-  const r = read || await (remote ? readRemoteGraphArgs(args, { maxInputKeys: RUN_CHECK_LIMITS.maxInputKeys }) : readGraphArgs(args, { allowShortLinks, fetch }));
+  const r = read || await (server ? readRemoteGraphArgs(args, { maxInputKeys: RUN_CHECK_LIMITS.maxInputKeys }) : readGraphArgs(args, { allowShortLinks, fetch }));
   if (checkGraph) {
     try {
       assertGraphSafe(r.graph, { inputs: r.inputs, limits: boundRun ? BOUND_RUN_CHECK_LIMITS : RUN_CHECK_LIMITS });
@@ -1842,16 +1858,21 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
       throw e;
     }
   } else if (remote) assertLoadable(r);
-  const wf = new Workflow(r.graph, { apiKey, payment, baseUrl, quiet: true, fetch: workflowFetch(baseUrl, executionFetch) });
-  if (remote || hosted) refuseNewRemoteSteps(wf.graph);
+  const client = { apiKey, payment, baseUrl, quiet: true };
+  let wf = new Workflow(r.graph, { ...client, fetch: workflowFetch(baseUrl, executionFetch) });
   // Older SDKs silently drop null nodes. Reject them before running any sibling.
   const nullNode = r.graph.nodes.indexOf(null);
   if (nullNode !== -1) throw new Error(`node at position ${nullNode + 1} must be an object`);
   if (wf.warnings.length) {
     throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${warningRefusals(wf.warnings).map((w) => w.message).join("; ")}`);
   }
-  const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`, { remote, hosted });
-  if (remote || hosted) await assertMakerHost(wf.graph);
+  const label = `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`;
+  let inputs = await resolveInputs(wf, r.inputs, label, { remote: server, hosted, checkedUploads: checked });
+  if (checked) {
+    const problems = hostedEndpointProblems(wf.graph, { baseUrl });
+    if (problems.length) throw new GraphRefusedError(problems);
+  }
+  if (server) await assertMakerHost(wf.graph);
   // The graph is a stranger's, so the catalog matters MOST here: it's what
   // clamps variations to the model's real max_output_images and refs to
   // max_input_images before anything is billed. Cached, timeout-bounded and
@@ -1867,7 +1888,15 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
     ...(catalogTimeoutMs ? { timeoutMs: catalogTimeoutMs } : {}),
     consequence: requireFreshCatalogs ? ", so graphs using it cannot be quoted" : ", so this link runs with whatever payload it asked for",
   });
-  wf.catalog = catalogs;
+  // A quote uses this same entry point. No remote file, endpoint or public
+  // staging link is opened until an actual run has been requested.
+  if (checked) {
+    const problems = stagingRefusals(wf.graph, catalogs, publicBase);
+    if (problems.length) throw new GraphRefusedError(problems);
+  }
+  if (checked && executing) {
+    ({ wf, inputs } = await checkedRun(wf.graph, r.inputs, { label, client, catalog: catalogs, executionFetch, hostedTransport, openStaging }));
+  } else wf.catalog = catalogs;
   return { graph: r.graph, workflowGraph: wf.graph, inputs, callerInputs: r.inputs, wf, catalogs, source: r.source, url: r.url, ...(r.recovered ? { recovered: true } : {}) };
 }
 
@@ -1982,13 +2011,13 @@ export async function readRemoteGraphArgs(args, limits = DEFAULT_LIMITS) {
 }
 
 async function refuseMediaFetch() {
-  throw new ParamsError("A free media workflow cannot make network requests.");
+  throw new ParamsError("A free media workflow cannot call a model or make an unguarded network request.");
 }
 
 // The sale has already decoded the link and selected a model-free graph. Check
 // the actual call again, even on an operator's trusted listener. Bypass the
 // registry's configured client, including its wallet, backup key and transport.
-async function prepareFreeMediaRun(args, legacyMedia) {
+async function prepareFreeMediaRun(args, legacyMedia, { baseUrl, hostedTransport }) {
   if (!args?.graph || typeof args.graph !== "object" || Object.hasOwn(args, "url")) {
     throw new ParamsError("A free media run requires a workflow graph and its inputs.");
   }
@@ -1999,7 +2028,7 @@ async function prepareFreeMediaRun(args, legacyMedia) {
     throw new ParamsError("Only a media workflow without model calls or an author payment can run for free.");
   }
   const prepared = await prepareRunNoodle(args, {
-    read, remote: true, hosted: true, allowShortLinks: false,
+    read, remote: true, hosted: true, allowShortLinks: false, executing: true, baseUrl, hostedTransport,
     apiKey: null, payment: null, fetch: refuseMediaFetch, executionFetch: refuseMediaFetch,
   });
   if (!isFreeMediaGraph(prepared.wf.graph)) throw new ParamsError("This workflow cannot run as free media.");
@@ -2010,7 +2039,7 @@ async function prepareFreeMediaRun(args, legacyMedia) {
  * Report bad runtime inputs as refusals so price_noodle can show every problem
  * in one answer.
  */
-function inputRefusals(workflowGraph, given, { remote = false, hosted = false } = {}) {
+function inputRefusals(workflowGraph, given, { remote = false, hosted = false, checkedUploads = false } = {}) {
   let wf;
   try { wf = new Workflow(workflowGraph, { quiet: true }); } catch { return []; }
   const keyed = keyedInputs(wf);
@@ -2021,6 +2050,7 @@ function inputRefusals(workflowGraph, given, { remote = false, hosted = false } 
   // Mirror resolveInputs, including saved game pages on non-HTTP workers.
   for (const [{ inp }, { key, value }] of assignments) {
     if (!remote && !(hosted && inp.field === "game")) continue;
+    if (checkedUploads && isHostedSource(wf.graph.nodes.find(n => n.id === inp.nodeId)?.type, inp.field)) continue;
     const refusal = remoteMediaRefusal(wf.graph, inp, key, value);
     if (refusal) out.push({ code: "BAD_INPUTS", message: refusal });
   }
@@ -2064,7 +2094,7 @@ export async function priceSavedWorkflow(graph, { inputs, baseUrl, fetch, log, c
  * price check leaves the machine's runtime requirements to the SDK.
  * @returns {Promise<{ read: object|null, safety: {ok, refusals}, pricing: object|null, catalogs: object }>}
  */
-export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
+export async function computePrice(args, { baseUrl, publicBase, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
   allowShortLinks = true, limits = DEFAULT_LIMITS, requireFreshCatalogs = false, catalogMaxAgeMs, linkFetch = fetch, paid = false, hosted = true } = {}) {
   let read;
   try {
@@ -2081,7 +2111,8 @@ export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, lo
   const repaired = read.recovered ? [{ code: "BAD_GRAPH", message: "the share link is damaged or cut short and was repaired as best it could be, so check that this is the workflow you meant; a paid server does not repair damaged links, so copy the whole link again or pass the graph itself as \"graph\"" }] : [];
   const refusals = [...repaired, ...check.refusals];
   if (!check.workflowGraph) return { read, safety: { ok: false, refusals }, pricing: null, catalogs: {} };
-  refusals.push(...inputRefusals(check.workflowGraph, read.inputs));
+  refusals.push(...inputRefusals(check.workflowGraph, read.inputs, { remote: hosted, hosted, checkedUploads: hosted }));
+  if (hosted && !refusals.length) refusals.push(...hostedEndpointProblems(check.workflowGraph, { baseUrl }));
   if (hosted && !refusals.length) refusals.push(...await makerRefusals(check.workflowGraph));
   const catalogs = await fetchCatalogs(graphModelKinds(check.workflowGraph), {
     baseUrl: baseUrl || undefined,
@@ -2093,6 +2124,7 @@ export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, lo
     consequence: ", so price_noodle cannot price those nodes",
   });
   const pricing = priceGraph(check.workflowGraph, catalogs, { inputs: read.inputs });
+  if (hosted && !refusals.length) refusals.push(...stagingRefusals(check.workflowGraph, catalogs, publicBase));
   // What would stop a quote: live-priced models, unpriced nodes, a deposit over the cap.
   refusals.push(...refusalsForQuote(pricing, { maxDepositUsd: { ...DEFAULT_LIMITS, ...(limits || {}) }.maxDepositUsd }));
   return { read, safety: { ok: refusals.length === 0, refusals }, pricing, catalogs, workflowGraph: check.workflowGraph };
@@ -2149,10 +2181,12 @@ const UNCHECKED_NOTE = " This operator turned the graph safety checks off for a 
  * (RUN_CHECK_LIMITS); without it, only what the engine cannot load. Missing
  * or unknown inputs stop a run either way.
  */
-function runStoppers(read, { checked, remote, hosted }) {
+function runStoppers(read, { checked, remote, hosted, baseUrl }) {
   if (checked) {
     const c = checkGraphSafety(read.graph, { inputs: read.inputs, limits: RUN_CHECK_LIMITS });
-    return [...c.refusals.map(onThisServer), ...(c.workflowGraph ? inputRefusals(c.workflowGraph, read.inputs, { remote, hosted }) : [])];
+    const issues = [...c.refusals.map(onThisServer), ...(c.workflowGraph ? inputRefusals(c.workflowGraph, read.inputs, { remote, hosted, checkedUploads: true }) : [])];
+    if (c.workflowGraph && !issues.length) issues.push(...hostedEndpointProblems(c.workflowGraph, { baseUrl }));
+    return issues;
   }
   // As prepareRunNoodle: a stranger's graph far over the load cap is refused unloaded.
   const tooLarge = remote ? loadableRefusals(read) : [];
@@ -2164,7 +2198,7 @@ function runStoppers(read, { checked, remote, hosted }) {
   // The loader stops a run before input validation. In particular, a broken
   // wire can make a new required input appear, which goes away once repaired.
   if (wf.warnings.length) return warningRefusals(wf.warnings);
-  const issue = directorTargetRefusal(wf.graph) || ((hosted || remote) && remoteStepRefusal(wf.graph));
+  const issue = directorTargetRefusal(wf.graph);
   if (issue) return [issue];
   return inputRefusals(wf.graph, read.inputs, { remote, hosted });
 }
@@ -2186,10 +2220,11 @@ function warningRefusals(warnings) {
  * run costs here and who pays it; the NEAR figures follow, labelled as such,
  * then the NEAR server's refusals and, apart, what stops a run here.
  */
-async function freePriceResult(computed, { remote, checked, hosted }) {
+async function freePriceResult(computed, { remote, checked, hosted, baseUrl, publicBase }) {
   const note = (remote ? FREE_PRICE_NOTE : LOCAL_PRICE_NOTE) + (remote && !checked ? UNCHECKED_NOTE : "");
   const { pricing, safety, read } = computed;
-  const stoppers = read ? runStoppers(read, { checked, remote, hosted }) : safety.refusals;
+  const stoppers = read ? runStoppers(read, { checked, remote, hosted, baseUrl }) : safety.refusals;
+  if (checked && read && !stoppers.length) stoppers.push(...stagingRefusals(computed.workflowGraph ?? read.graph, computed.catalogs, publicBase));
   if (hosted && read && !stoppers.length) stoppers.push(...await makerRefusals(computed.workflowGraph ?? read.graph));
   const mediaPrice = !stoppers.length && freeMediaPrice(computed);
   if (mediaPrice) {
@@ -2267,11 +2302,11 @@ function withSavedGraph(params, byName) {
   throw new ParamsError(`"graph" is not valid JSON${saved.length ? ` or the name of a saved workflow on this server (${saved.slice(0, 20).join(", ")}${saved.length > 20 ? ", …" : ""})` : ""}; pass the graph object itself${saved.length ? " or one of those names" : ""}`);
 }
 
-async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote = false, checked = remote, hosted = remote }) {
+async function priceNoodle(params, { baseUrl, publicBase, log, catalogTimeoutMs, remote = false, checked = remote, hosted = remote }) {
   // Over HTTP no share link is resolved over the network (see prepareRunNoodle).
-  const computed = await computePrice(params.arguments, { baseUrl, log, catalogTimeoutMs, allowShortLinks: !remote, hosted,
+  const computed = await computePrice(params.arguments, { baseUrl, publicBase, log, catalogTimeoutMs, allowShortLinks: !remote, hosted,
     ...(remote && { linkFetch: refuseLinkFetch }) });
-  return freePriceResult(computed, { remote, checked, hosted });
+  return freePriceResult(computed, { remote, checked, hosted, baseUrl, publicBase });
 }
 
 /**
@@ -2370,12 +2405,13 @@ export class HumanizeUnpriceableError extends Error {
   constructor(m) { super(m); this.name = "HumanizeUnpriceableError"; this.refuse = true; }
 }
 
-export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBackup, baseUrl = NANOGPT_API_ORIGIN, outDir, publicBase = null, log = (line) => console.error("nanoodle-mcp: " + line), catalogTimeoutMs, hosted = false, remote = false, runTimeoutMs = null, humanizeFallbacks = null, allowUnsafeGraphs = false, callerMediaOptions = {} }) {
+export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBackup, baseUrl = NANOGPT_API_ORIGIN, outDir, publicBase = null, log = (line) => console.error("nanoodle-mcp: " + line), catalogTimeoutMs, hosted = false, remote = false, runTimeoutMs = null, humanizeFallbacks = null, allowUnsafeGraphs = false, callerMediaOptions = {}, hostedTransport }) {
   const executionLimit = hosted || remote ? hostedRunTimeout(runTimeoutMs ?? undefined) : null;
   // An HTTP caller is a stranger: its run_noodle graphs get the paid-server
   // safety check, on a free listener as on a paid one, unless the operator
   // turned it off for a trusted network (--allow-unsafe-graphs). Local paths
   // and short links stay refused either way.
+  remote ||= hosted;
   const checkCallerGraphs = remote && !allowUnsafeGraphs;
   if (backupKey && (apiKey || !payment)) throw new TypeError("NanoGPT backup requires x402 as the primary funding method");
   if (backupKey) apiKey = null; // Keep the executor from loading a primary key from its own environment.
@@ -2422,7 +2458,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       try {
         text = await readFile(path, "utf8");
         wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: savedFetch });
-        if (!local) refuseNewRemoteSteps(wf.graph);
+        const issue = !local && directorTargetRefusal(wf.graph);
+        if (issue) throw new ParamsError(issue.message);
         // The library normalizes graphs and drops unknown keys — the hand-added
         // "x402" block (per-graph price / author payout address) rides the raw file.
         const parsed = JSON.parse(text);
@@ -2507,10 +2544,13 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
     const graph = tool.wf.graph;
     const check = checkGraphSafety(graph, { inputs });
     if (check.refusals.length) throw new ParamsError(check.refusals[0].message);
+    const endpoint = hostedEndpointProblems(graph, { baseUrl });
+    if (endpoint.length) throw new ParamsError(endpoint[0].message);
     const priced = await priceSavedWorkflow(graph, {
       inputs, baseUrl, fetch: runtimeFetch, log, catalogTimeoutMs, ...(fresh && { catalogMaxAgeMs: 0 }),
     });
     const refusals = refusalsForQuote(priced.pricing);
+    refusals.push(...stagingRefusals(graph, priced.catalogs, publicBase));
     if (refusals.length) throw new ParamsError(refusals[0].message);
     return priced;
   }
@@ -2602,6 +2642,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
   const registry = {
     tools,
     failures,
+    /** Primary media origin, shared by all payment listeners. */
+    publicBase,
     /** Live last-observed-cost records by tool name — the --charge gate reads these to sanity-check deposits. */
     costs,
     refreshCosts,
@@ -2700,7 +2742,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
     prepareRunNoodle(args, opts = {}) {
       return prepareRunNoodle(args, { apiKey, payment, baseUrl, log, catalogTimeoutMs,
         ...((backupKey || remote) && { executionFetch: runtimeFetch }), ...opts, hosted: !local || !!opts.hosted,
-        ...(remote && { remote: true, checkGraph: checkCallerGraphs }) });
+        hostedTransport, publicBase, checkGraph: checkCallerGraphs, ...(remote && { remote: true }) });
     },
 
     /**
@@ -2760,7 +2802,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           });
         } catch { /* an error object that refuses new properties is thrown as it is */ }
       };
-      const runWorkflow = async (wf, inputs, { sinks = wf, prefix, spend = ctx?.spend ?? null }) => {
+      const runWorkflow = async (wf, inputs, { sinks = wf, prefix, spend = ctx?.spend ?? null, savedLimits = null }) => {
         ran = { wf, sinks, prefix };
         try {
           // A negative or non-finite per-call price cannot lower the total that settles a paid run.
@@ -2770,7 +2812,9 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           const options = hostedRunOptions({ onProgress: progress.onProgress,
             ...(!remote && ctx?.signal instanceof AbortSignal && { signal: ctx.signal }) });
           const guarded = !local || freeMedia || !!ctx?.pricedRequests || ctx?.savedPatchlingMaxUsd != null;
-          const run = opts => guardCostReports(wf, { spend, singleSpeech: guarded }).run(inputs, opts);
+          const checkedHosted = savedLimits !== null || (params.name === RUN_NOODLE_NAME && (freeMedia || checkCallerGraphs));
+          const pricedRequests = savedLimits ?? (!freeMedia && Array.isArray(ctx?.pricedRequests) ? ctx.pricedRequests : null);
+          const run = opts => guardCostReports(wf, { spend, singleSpeech: guarded, checkedHosted, pricedRequests }).run(inputs, opts);
           runResult = await (guarded ? withMakerSlot(wf.graph, run, options) : run(options));
           return runResult;
         } catch (error) {
@@ -2779,7 +2823,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           throw describeRunFailure(error);
         }
       };
-      const execute = async () => {
+      const execute = async ({ openStaging, resolveMedia }) => {
         if (params != null && typeof params === "object" && !Array.isArray(params)) {
           if (params.name === RUN_NOODLE_NAME) {
             // A paid run (the NEAR gate passes the limits its quote priced) holds each provider
@@ -2790,10 +2834,10 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             // An exact-1 sale also has it count the provider requests that left (ctx.requestsSent).
             const limits = !freeMedia && Array.isArray(ctx?.pricedRequests) ? ctx.pricedRequests : null;
             // A free listener's sale core hands over the graph it bound (ctx.boundRun; see prepareRunNoodle).
-            const { wf, inputs, recovered } = freeMedia ? await prepareFreeMediaRun(params.arguments, ctx.legacyMedia === true)
-              : await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true,
+            const { wf, inputs, recovered } = freeMedia ? await prepareFreeMediaRun(params.arguments, ctx.legacyMedia === true, { baseUrl, hostedTransport })
+              : await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true, executing: true, openStaging,
                 ...(ctx?.boundRun === true && { boundRun: true }),
-                ...(limits && { executionFetch: guardPricedRequests(backupKey || remote ? runtimeFetch : hostedRunFetch(), limits, { sent: ctx?.requestsSent ?? null }) }) });
+                ...(limits && { executionFetch: guardPricedRequests(backupKey || remote ? runtimeFetch : hostedRunFetch(), limits, { sent: ctx?.requestsSent ?? null, resolveMedia }) }) });
             if (limits) wf.catalog = withPricedPromptCaps(wf.catalog, limits);
             progress = runNotices(wf, ctx);
             // Only a server that repairs damaged links (stdio) runs one; it says so, as its price_noodle does.
@@ -2807,7 +2851,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             return output;
           }
           if (params.name === PRICE_NOODLE_NAME) {
-            return priceNoodle(remote ? params : withSavedGraph(params, byName), { baseUrl, log, catalogTimeoutMs, remote, hosted: !local, checked: checkCallerGraphs });
+            return priceNoodle(remote ? params : withSavedGraph(params, byName), { baseUrl, publicBase, log, catalogTimeoutMs, remote, hosted: !local, checked: checkCallerGraphs });
           }
           if (params.name === NOODLE_GUIDE_NAME) return noodleGuide(params.arguments, { baseUrl, log, catalogTimeoutMs });
         }
@@ -2832,7 +2876,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         const { notices } = progress;
         // humanize-comment: a per-run Workflow whose fetch adds the writer fallback,
         // dash fix and near-copy re-ask (src/humanize.mjs); everything else is unchanged.
-        let runWf = tool.wf, hf = null, savedSpend;
+        let runWf = tool.wf, runInputs = inputs, hf = null, savedSpend, savedLimits;
         if (savedPatchling(tool) && (hosted || ctx?.savedPatchlingMaxUsd != null || ctx?.fundedMaxUsd != null)) {
           const deposit = ctx?.savedPatchlingMaxUsd == null ? null : parseUsdNano(ctx.savedPatchlingMaxUsd);
           const funding = ctx?.fundedMaxUsd == null ? null : parseUsdNano(ctx.fundedMaxUsd);
@@ -2846,10 +2890,13 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             throw new FundingError("QUOTE_BUDGET_EXCEEDED", "The current model estimate exceeds this quote's budget. No model work started.");
           }
           if (apiKey && !ctx?.spend) savedSpend = createSpendMeter(estimateNano);
-          const limits = pricing.requestLimits;
-          const catalog = withPricedPromptCaps(catalogs, limits);
-          const fetch = workflowFetch(baseUrl, guardPricedRequests(runtimeFetch, limits, { sent: ctx?.requestsSent ?? null }));
-          runWf = new Workflow(pricing.boundGraph, { apiKey: apiKey ?? null, payment, baseUrl, quiet: true, catalog, fetch });
+          savedLimits = pricing.requestLimits;
+          const catalog = withPricedPromptCaps(catalogs, savedLimits);
+          const executionFetch = guardPricedRequests(runtimeFetch, savedLimits, { sent: ctx?.requestsSent ?? null, resolveMedia });
+          ({ wf: runWf, inputs: runInputs } = await checkedRun(pricing.boundGraph, inputs, {
+            label: `tool "${tool.name}"`, client: { apiKey: apiKey ?? null, payment, baseUrl, quiet: true },
+            catalog, executionFetch, hostedTransport, openStaging,
+          }));
         } else if (ctx?.fundedMaxUsd && !tool.humanize) {
           const { pricing, catalogs: fresh } = await priceSavedWorkflow(tool.wf.graph, {
             inputs, baseUrl, fetch: runtimeFetch, log, catalogTimeoutMs, catalogMaxAgeMs: 0,
@@ -2931,7 +2978,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           hf.state.onLate = (c) => log(`humanize-comment: late x402 settlement for writer ${c.letter} (${c.kind}), invoice ${c.paymentId}, $${c.amountUsd}; result not used`);
           runWf = Workflow.fromJSON(tool.rawText, { apiKey, payment, baseUrl, quiet: true, catalog: tool.wf.catalog, fetch: workflowFetch(baseUrl, hf.fetch) });
         }
-        const result = await runWorkflow(runWf, inputs, { sinks: tool.wf, prefix: tool.name, spend: savedSpend });
+        const result = await runWorkflow(runWf, runInputs, { sinks: tool.wf, prefix: tool.name, spend: savedSpend, savedLimits });
         if (tool.humanize) {
           notices.push(...humanizeRunNotes(hf.state));
           const note = rebuildHumanizeResult(runWf, result, tool.humanize, hf.state.answered, hf.state);
@@ -2955,7 +3002,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       };
       try {
         // Over HTTP, the media URLs this call's caller passes are collected here (resolveInputs).
-        const call = remote ? () => callerMediaUrls.run(mediaUrls, execute) : execute;
+        const invoke = () => withHostedMedia({ publicBase, hostedTransport }, execute);
+        const call = remote ? () => callerMediaUrls.run(mediaUrls, invoke) : invoke;
         const timeout = executionLimit ?? (freeMedia ? hostedRunTimeout(runTimeoutMs ?? undefined) : null);
         const output = await (timeout === null ? call() : withHostedRun(call, timeout));
         if (progress) {

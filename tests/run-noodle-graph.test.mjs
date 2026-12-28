@@ -115,7 +115,10 @@ test("price_noodle reports problems instead of failing: unsafe nodes, unknown in
   assert.ok(!unsafe.isError);
   const s = unsafe.structuredContent.pricing;
   assert.equal(s.safety.ok, false);
-  assert.ok(s.safety.refusals.some((x) => x.code === "NODE_NOT_ALLOWED"));
+  const problem = s.safety.refusals.find(x => x.nodeId === "e");
+  assert.equal(problem.code, "UNSAFE_ENDPOINT");
+  assert.match(problem.message, /public HTTPS .*443/);
+  assert.ok(text(unsafe).includes(problem.message));
   assert.deepEqual(s.unpriced.map((u) => u.model), ["nope/model"]);
 
   const badInput = await registry.callTool({ name: "price_noodle", arguments: { graph: WORKED_GRAPH, inputs: { Nope: "x" } } });
@@ -131,12 +134,13 @@ test("noodle_guide lists the allowed node types, the wiring rules, an example an
   const r = await registry.callTool({ name: "noodle_guide", arguments: { kind: "chat" } });
   const g = r.structuredContent;
   const allowed = g.nodeTypes.filter((t) => t.allowed).map((t) => t.type);
-  assert.equal(allowed.length, 40);
-  for (const t of ["text", "llm", "image", "tvideo", "tts", "resize", "lipsync"]) assert.ok(allowed.includes(t), t);
-  assert.deepEqual(g.nodeTypes.filter(t => !t.allowed).map(t => t.type).sort(), [
+  assert.equal(allowed.length, 56);
+  for (const t of [
+    "text", "llm", "image", "tvideo", "tts", "resize", "lipsync",
     "upload", "aupload", "mupload", "vupload", "dupload", "split", "compare", "endpoint",
     "vision", "inpaint", "vedit", "videosound", "splitsong", "remix", "transcribe", "cleanvoice",
-  ].sort());
+  ]) assert.ok(allowed.includes(t), t);
+  assert.deepEqual(g.nodeTypes.filter(t => !t.allowed), []);
   assert.ok(g.wiringRules.length >= 5);
   assert.deepEqual(g.example.nodes.map((n) => n.type), ["text", "llm", "image"]);
   assert.deepEqual(g.models.map((m) => m.id), ["z-ai/glm-5.3-flash"]);
@@ -159,7 +163,10 @@ test("noodle_guide format-only reads no model catalog; node type fetches only it
   const chat = await noodleGuide({ node_type: "llm", limit: 1 }, options);
   assert.deepEqual(requests, ["https://guide-fixture.example/api/v1/models?detailed=true"]);
   assert.deepEqual(chat.structuredContent.models.map(m => m.nodeTypes), [["llm"]]);
-  await assert.rejects(noodleGuide({ node_type: "endpoint" }, options), (e) => e.mcpCode === -32602);
+  const endpoint = await noodleGuide({ node_type: "endpoint" }, options);
+  assert.deepEqual(endpoint.structuredContent.models, []);
+  assert.equal(requests.length, 1);
+  await assert.rejects(noodleGuide({ node_type: "unknown-node" }, options), (e) => e.mcpCode === -32602);
   await assert.rejects(noodleGuide({ node_type: "llm", kind: "image" }, options), (e) => e.mcpCode === -32602);
   await assert.rejects(noodleGuide({ format_only: "true" }, options), (e) => e.mcpCode === -32602);
 });

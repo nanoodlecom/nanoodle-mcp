@@ -138,9 +138,10 @@ Serve mode (host your noodles over HTTP instead of stdio):
   --allow-unsafe-graphs  DANGEROUS — free --serve only (refused with --charge-usd, NEAR
                    payments or --nanusd-serve), and only on a network where you trust
                    every caller. By default, HTTP listeners apply the same run_noodle
-                   safety checks as a NEAR-paid server. Supported media nodes can process
-                   files made in the graph. Upload, vision and endpoint nodes are blocked.
-                   Use price_noodle to check a graph. This flag disables those checks.
+                   safety checks as a NEAR-paid server. All 56 node types are supported
+                   with validated media, bounded model requests and opt-in HTTPS
+                   endpoints. Use price_noodle to check a graph. This flag disables
+                   those checks.
                    Any caller can then run endpoint nodes that POST to any address this
                    machine can reach (loopback services, your LAN, cloud metadata) and
                    read the reply, or run upload nodes that fetch arbitrary URLs at your
@@ -1082,6 +1083,7 @@ async function main() {
       ]);
       creatorPayments = createMarketCreatorPayments({ rates: near.rates, payouts: near.gate.authorPayouts });
       creators = createHostedWorkflows({ dir: join(resolvedOut, "hosted-workflows"), callTool: near.wrapped.callTool,
+        mediaBase: registry.publicBase,
         publicBase: (nearServePort ? nearPublicUrl : publicBase).replace(/\/+$/, ""), merchant: nearInfo.merchant,
         network: nearInfo.network, usdc: near.usdc, maxDepositUsd: nearMaxDeposit ?? 2, baseUrl: process.env.NANOGPT_BASE_URL || NANOGPT_API_ORIGIN,
         log: (line) => console.error("nanoodle-mcp: " + line) });

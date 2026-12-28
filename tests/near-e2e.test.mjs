@@ -48,7 +48,7 @@ async function fixtureDirs() {
   return { graphsDir, outDir };
 }
 
-test("the paid server refuses malformed saved and composed graphs before model dispatch", { timeout: 60_000 }, async t => {
+test("the paid server refuses malformed graphs and accepts typed documents without dispatching a model", { timeout: 60_000 }, async t => {
   const { graphsDir, outDir } = await fixtureDirs();
   const badTarget = structuredClone(WORKED_GRAPH);
   badTarget.links[0].to.port = "promtp";
@@ -91,6 +91,13 @@ test("the paid server refuses malformed saved and composed graphs before model d
     assert.equal(composed.structuredContent.payment, undefined, name);
     assert.ok(composed.structuredContent.refusals.some(r => r.code === code && detail.test(r.message)), name);
   }
+  const document = await mcp.call("run_noodle", {
+    graph: { nodes: [{ id: "doc", type: "dupload", name: "Notes", fields: {} }], links: [] },
+    inputs: { Notes: "data:text/plain;base64," + Buffer.from("A testing brief").toString("base64") },
+  });
+  assert.equal(document.structuredContent?.free, true);
+  assert.equal(document.structuredContent.payment, undefined);
+  assert.ok(document.content.some(c => c.text?.includes("A testing brief")));
   assert.ok((await mcp.call("idea-poster", { Idea: "a testing brief" })).structuredContent?.payment);
   assert.equal(nano.runs(), 0);
 });

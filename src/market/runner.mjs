@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import { MediaRef } from "nanoodle";
-import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, resultPorts, otherFiles, extForMedia, ParamsError } from "../tools.mjs";
+import { computePrice, prepareRunNoodle, withHostedMedia, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, resultPorts, otherFiles, extForMedia, ParamsError } from "../tools.mjs";
 import { guardCostReports } from "../provider-costs.mjs";
 import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd, guardPricedRequests, withPricedPromptCaps } from "../custom-workflow.mjs";
 import { runFundingBudget } from "../run-funding.mjs";
@@ -81,7 +81,7 @@ export async function checkNanoGptKey({ apiKey, baseUrl = NANOGPT_API_ORIGIN, fe
  * @param {object} [o.limits]      custom-workflow caps (maxDepositUsd is replaced by budgetUsd)
  * @param {(line: string) => void} [o.log]
  */
-export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetch = globalThis.fetch, limits = DEFAULT_LIMITS, log = () => {}, fundRun = null, fundingPair = null, runTimeoutMs = undefined }) {
+export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetch = globalThis.fetch, limits = DEFAULT_LIMITS, log = () => {}, fundRun = null, fundingPair = null, runTimeoutMs = undefined, publicBase = null, hostedTransport }) {
   const executionLimit = hostedRunTimeout(runTimeoutMs);
   const keyed = typeof apiKey === "string" && !!apiKey;
   if (!keyed && typeof payment !== "function") throw new TypeError("createWorkflowRunner needs the operator's NanoGPT API key or an x402 payment callback");
@@ -113,7 +113,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
       const limits = { ...L, maxDepositUsd: Number.MAX_SAFE_INTEGER };
       let computed;
       try {
-        computed = await computePrice(args, { baseUrl, fetch, log, allowShortLinks: false, limits, requireFreshCatalogs: true,
+        computed = await computePrice(args, { baseUrl, publicBase, fetch, log, allowShortLinks: false, limits, requireFreshCatalogs: true,
           ...(refreshCatalogs && { catalogMaxAgeMs: 0 }) });
       } catch (e) {
         if (e instanceof GraphArgsError || e instanceof ParamsError) {
@@ -156,14 +156,15 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
       if (remaining < 1) {
         throw Object.assign(Error("The Market execution deadline passed before the work began"), { code: "MARKET_SLA_TOO_CLOSE" });
       }
-      return withHostedRun(async () => {
+      return withHostedRun(() => withHostedMedia({ publicBase, hostedTransport }, async ({ openStaging, resolveMedia }) => {
         if (beforeInference !== null && typeof beforeInference !== "function") throw new TypeError("beforeInference must be a function or null");
         if (onRunComplete !== null && typeof onRunComplete !== "function") throw new TypeError("onRunComplete must be a function or null");
         // Each provider request must fit what this job was priced for (guardPricedRequests).
         const limits = Array.isArray(pricing.requestLimits) ? pricing.requestLimits : [];
         const { wf, inputs: resolved } = await prepareRunNoodle(
           { graph: pricing.boundGraph, inputs },
-          { ...funding, baseUrl, fetch, log, hosted: true, allowShortLinks: false, executionFetch: guardPricedRequests(hostedRunFetch(fetch), limits) },
+          { ...funding, baseUrl, publicBase, fetch, log, hosted: true, executing: true, hostedTransport, openStaging,
+            allowShortLinks: false, executionFetch: guardPricedRequests(hostedRunFetch(fetch), limits, { resolveMedia }) },
         );
         wf.catalog = withPricedPromptCaps(wf.catalog, limits);
         const { onProgress, notices } = runNotices(wf, { pricedRequests: limits });
@@ -174,7 +175,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
           }
           let result;
           try {
-            result = await guardCostReports(wf, { singleSpeech: true }).run(resolved, hostedRunOptions(options));
+            result = await guardCostReports(wf, { singleSpeech: true, checkedHosted: true, pricedRequests: limits }).run(resolved, hostedRunOptions(options));
           } catch (e) {
             const d = describeRunFailure(e);
             // describeRunFailure returns a new error only when the engine reported per-step
@@ -241,7 +242,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
           return fundRun ? await fundRun(runFundingBudget({ id: fundingId, budgetUsd: pricing.depositUsd,
             pair: await fundingPair(), creator }), start) : await start();
         }, hostedRunOptions({ onProgress }));
-      }, Math.min(executionLimit, remaining));
+      }), Math.min(executionLimit, remaining));
     },
   };
 }

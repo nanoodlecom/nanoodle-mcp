@@ -369,7 +369,7 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
   /** price_noodle on exact-1 terms (src/sale/price.mjs) with this door's NANUSD figures. */
   async function price(rawArgs, ctx) {
     const { _pay_with, ...priceArgs } = rawArgs == null || typeof rawArgs !== "object" || Array.isArray(rawArgs) ? {} : rawArgs;
-    const computed = await computePrice(priceArgs, { baseUrl, fetch, log, allowShortLinks: false, linkFetch: refuseLinks,
+    const computed = await computePrice(priceArgs, { baseUrl, publicBase: registry.publicBase, fetch, log, allowShortLinks: false, linkFetch: refuseLinks,
       requireFreshCatalogs: true, limits: { ...L, maxDepositUsd: Infinity }, paid: true });
     const free = !ctx?.paymentTool && freeMediaPrice(computed);
     if (free) return free;

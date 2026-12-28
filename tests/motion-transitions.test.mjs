@@ -365,22 +365,32 @@ test("servers accept saved and inline transitions, including older image workflo
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("local-only steps still block saved and inline tools even with general checks off", async t => {
+test("saved and inline Document, Split and Compare run offline while servers still reject caller paths", async t => {
   const dir = await scratch(t);
-  const types = ["split", "compare", "dupload"];
-  for (const type of types) await writeFile(join(dir, type + ".json"), JSON.stringify(film(type)));
+  const workflow = { v: 1, nodes: [
+    { id: "file", type: "dupload", name: "Notes", fields: {} },
+    { id: "parts", type: "split", fields: { names: "title\nother" } },
+    { id: "check", type: "compare", fields: { op: "equals", value: "Open day" } },
+  ], links: [
+    { from: { node: "file", port: "text" }, to: { node: "parts", port: "text" } },
+    { from: { node: "parts", port: "title" }, to: { node: "check", port: "text" } },
+  ] };
+  const file = join(dir, "route.json");
+  await writeFile(file, JSON.stringify(workflow));
+  const inputs = { Notes: "data:text/plain;base64," + Buffer.from('{"title":"Open day","other":"Guest pass"}').toString("base64") };
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw Error("unexpected request"); });
-  const local = await loadTools({ dirs: [dir], outDir: dir, apiKey: null, log() {} });
-  for (const type of types) assert.ok(local.listTools().some(t => t.name === type));
-  for (const mode of serverModes) {
+  for (const mode of [{}, ...serverModes]) {
     const registry = await loadTools({ dirs: [dir], outDir: dir, apiKey: null, log() {}, ...mode });
-    for (const type of types) {
-      assert.ok(!registry.listTools().some(tool => tool.name === type));
-      const args = { graph: film(type) };
-      const { structuredContent } = await registry.callTool({ name: "price_noodle", arguments: args });
-      assert.equal(structuredContent.thisServer.ok, false);
-      assert.equal(structuredContent.thisServer.refusals[0].code, "NODE_NOT_ALLOWED");
-      await assert.rejects(registry.callTool({ name: "run_noodle", arguments: args }), /local|not allowed/i);
+    assert.ok(registry.listTools().some(tool => tool.name === "route"));
+    const { structuredContent } = await registry.callTool({ name: "price_noodle", arguments: { graph: workflow, inputs } });
+    assert.equal(structuredContent.thisServer.ok, true);
+    assert.equal(structuredContent.pricing.deposit.usd, "0");
+    for (const name of ["route", "run_noodle"]) {
+      const call = args => registry.callTool({ name, arguments: name === "route" ? args : { graph: workflow, inputs: args } });
+      const result = await call(inputs);
+      assert.ok(!result.isError);
+      assert.match(result.content.map(c => c.text).join("\n"), /Open day/);
+      if (mode.remote || mode.hosted) await assert.rejects(call({ Notes: file }), /data:|file path/i);
     }
   }
   assert.equal(fetch.mock.callCount(), 0);

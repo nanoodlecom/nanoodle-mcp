@@ -14,29 +14,41 @@
  * individual attempts that the engine aggregates into a step's total.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { fitPromptText } from "nanoodle";
+import { fitPromptText, NODE_TYPES } from "nanoodle";
 
 const GUARDED = Symbol("provider cost reports guarded");
 const request = new AsyncLocalStorage();
 const attempts = new WeakMap();
+const dispatches = new WeakMap();
 const MAKERS = new Set(["game", "draw2d", "build3d", "motiondirector"]);
+export const DEFAULT_CHAT_OUTPUT_TOKENS = 2000;
 
 /** Non-serialised evidence kept with the engine's node record for settlement. */
 export const providerAttempts = (record) => attempts.get(record) ?? null;
+/** Like the transport counter, count both a challenge and its replay. */
+export const providerDispatches = record => dispatches.get(record)
+  ?? providerAttempts(record)?.reduce((sum, a) => sum + (a.dispatches ?? 0), 0);
 
-/** Which step is making this provider call, when its run tracks individual requests. */
+/** Which SDK step is making this call. An endpoint uses fetch directly. */
 export const currentProviderStep = () => request.getStore()?.nodeId ?? null;
+export const currentProviderType = () => request.getStore()?.type ?? null;
 
 /** A redirect or payment replay is still the same call, with a single quoted allowance. */
 export function recordPricedRequest(limit) {
-  const call = request.getStore()?.call;
-  if (!call) return;
-  call.sent = true;
-  call.boundNano ??= reportedNano(limit?.usd);
+  const { call, step } = request.getStore() ?? {};
+  if (!step) return;
   // The transport counter includes a 402 challenge and its replay. A
   // method-preserving redirect gives back that dispatch before following it.
-  call.dispatches = (call.dispatches ?? 0) + 1;
-  return () => { call.dispatches--; };
+  step.dispatches = (step.dispatches ?? 0) + 1;
+  if (call) {
+    call.sent = true;
+    call.boundNano ??= reportedNano(limit?.usd);
+    call.dispatches = (call.dispatches ?? 0) + 1;
+  }
+  return () => {
+    step.dispatches--;
+    if (call) call.dispatches--;
+  };
 }
 
 /** Only a finite, non-negative number is a price; anything else is reported as none. */
@@ -45,7 +57,7 @@ function checkedCost(c) {
   return typeof c.usd === "number" && Number.isFinite(c.usd) && c.usd >= 0 ? c : { ...c, usd: null };
 }
 
-function checkedArg(arg, spend, call) {
+function checkedArg(arg, spend, call, step) {
   if (!arg || typeof arg !== "object" || typeof arg.onCost !== "function") return arg;
   const { onCost, onPrice, onSend, trackPayment } = arg;
   const io = { ...arg, onCost(c) {
@@ -54,10 +66,21 @@ function checkedArg(arg, spend, call) {
       call.usd = checked?.usd ?? null;
       call.pending = false;
     }
-    if (!call?.closed) spend?.add(checked);
+    if (!step?.closed && !call?.closed) spend?.add(checked);
     return onCost(checked);
   } };
-  if (!call) return io;
+  if (!call) {
+    // Ordinary jobs report their total through the SDK. Keep only outstanding
+    // header prices for the spend limit, as the SDK does when a step ends
+    // before the body arrives. A final report withdraws its header first.
+    if (onPrice && step?.pending) io.onPrice = c => {
+      const checked = checkedCost(c);
+      if (!step.closed) step.pending.add(checked);
+      const forget = onPrice(checked);
+      return () => { step.pending.delete(checked); return forget?.(); };
+    };
+    return io;
+  }
   // A header price still counts if we stop waiting for the body. The SDK
   // withdraws it just before reporting the final price.
   if (onPrice) io.onPrice = c => {
@@ -99,6 +122,30 @@ export function singleSpeechModels(catalog, nodes) {
   return caps.size ? { caps, catalog: { ...catalog, audio } } : null;
 }
 
+// Vision's SDK runner passes empty chat options. On a checked listener without
+// a priced request guard, honour the bound graph (or apply the usual default)
+// and keep the answer within the model's own limits when known.
+function visionLimit(wf, nodeId, model) {
+  const node = wf.graph.nodes.find(n => String(n.id) === nodeId);
+  const row = wf.catalog?.chat?.find(m => m.id === model);
+  const positive = (v, fallback) => Number.isSafeInteger(Number(v)) && Number(v) > 0 ? Number(v) : fallback;
+  return Math.min(positive(node?.fields?.maxTokens, DEFAULT_CHAT_OUTPUT_TOKENS),
+    positive(row?.max_output_tokens, Infinity), positive(row?.context_length, Infinity));
+}
+
+// A long recording can become several individually billable calls. Reject
+// the SDK's plan before it starts the first one. It can still convert a file
+// into a supported format when the result needs just one request.
+function singleTranscription(io) {
+  return { ...io, link: false, run(job) {
+    if (job.count !== 1) {
+      throw Object.assign(new Error("This recording needs more than one transcription request. Trim the audio first. No part was sent."),
+        { code: "REQUEST_EXCEEDS_QUOTE" });
+    }
+    return io.run(job);
+  } };
+}
+
 // Freeze prices when this step ends, even if another step runs longer. The
 // SDK takes a pending header price at this point and ignores any later body.
 function finishAttempts(calls, spend) {
@@ -117,21 +164,33 @@ function finishAttempts(calls, spend) {
 // must not share the current id or the evidence they collect.
 function guardRun(wf, singleSpeech, spend) {
   const nodes = wf.graph?.nodes ?? [];
-  const makers = new Set(nodes.filter(n => MAKERS.has(n.type)).map(n => String(n.id)));
+  // Use the SDK's provider marker for every paid step, including those using
+  // the same model or URL as a sibling. An endpoint is a separate, unpaid
+  // request and still needs its own identity on a direct run.
+  if (typeof wf.run !== "function" || !nodes.some(n => n.type === "endpoint" || NODE_TYPES[n.type]?.network)) return;
+  const types = new Map(nodes.map(n => [String(n.id), n.type]));
   const speech = singleSpeech && singleSpeechModels(wf.catalog, nodes);
-  // Two avatars can share a model but have different quoted voice lengths.
-  // Keep each submit and any unbilled duration correction on its own node.
-  if ((!makers.size && !speech && !nodes.some(n => n.type === "lipsync")) || typeof wf.run !== "function") return;
   const run = wf.run;
   wf.run = async function (inputs, options = {}) {
     const byStep = new Map(), trims = [];
     const receiver = speech ? Object.assign(Object.create(this), { catalog: speech.catalog }) : this;
+    const finish = step => {
+      if (step.closed) return;
+      step.closed = true;
+      if (step.calls) step.calls = finishAttempts(step.calls, spend);
+      if (step.pending) {
+        for (const price of step.pending) spend.add(price);
+        step.pending.clear();
+      }
+    };
     const onProgress = evt => {
       const nodeId = String(evt.nodeId);
       if (evt.type === "node-start") {
-        const calls = makers.has(nodeId) ? [] : null;
-        if (calls) byStep.set(nodeId, calls);
-        request.enterWith({ client: wf.client, nodeId, calls, fit(model, text) {
+        const type = types.get(nodeId);
+        const calls = MAKERS.has(type) ? [] : null;
+        const step = { calls, pending: spend && !calls && NODE_TYPES[type]?.network ? new Set() : null };
+        if (NODE_TYPES[type]?.network) byStep.set(nodeId, step);
+        request.enterWith({ client: wf.client, nodeId, type, calls, step, fit(model, text) {
           const cap = speech?.caps?.get(model);
           if (!cap || typeof text !== "string" || text.length <= cap) return text;
           const fitted = fitPromptText(text, cap);
@@ -143,7 +202,7 @@ function guardRun(wf, singleSpeech, spend) {
           return fitted;
         } });
       } else if (byStep.has(nodeId) && ["node-done", "node-error", "node-gated", "node-skipped"].includes(evt.type)) {
-        byStep.set(nodeId, finishAttempts(byStep.get(nodeId), spend));
+        finish(byStep.get(nodeId));
       }
       return options.onProgress?.(evt);
     };
@@ -156,9 +215,11 @@ function guardRun(wf, singleSpeech, spend) {
       throw err;
     } finally {
       // No prompt, response, callback or payment credentials are retained.
-      for (const [id, calls] of byStep) {
+      for (const [id, step] of byStep) {
+        finish(step);
         const record = result?.nodes?.[id];
-        if (record) attempts.set(record, finishAttempts(calls, spend));
+        if (record && step.calls) attempts.set(record, step.calls);
+        if (record && step.dispatches != null) dispatches.set(record, step.dispatches);
       }
       if (trims.length && Array.isArray(result?.promptTrims)) result.promptTrims.push(...trims);
     }
@@ -230,9 +291,12 @@ export function createSpendMeter(limitNano) {
  * than once (the first guard stays). `spend` (createSpendMeter) also counts
  * them and refuses new provider calls once its limit is reached.
  * `singleSpeech` preserves a hosted quote's single paid speech request.
+ * A checked hosted transcription uploads the recording. The request guard
+ * can then measure the bytes sent instead of trusting a link to a file.
  */
-export function guardCostReports(wf, { spend = null, singleSpeech = false } = {}) {
+export function guardCostReports(wf, { spend = null, singleSpeech = false, checkedHosted = false, pricedRequests = null } = {}) {
   if (!wf || !wf.client || wf.client[GUARDED]) return wf;
+  const fileOnly = new Set((pricedRequests ?? []).filter(l => l?.endpoint === "transcribe").map(l => String(l.nodeId)));
   const client = wf.client;
   const wrapped = new WeakMap();
   const guarded = new Proxy(client, {
@@ -243,14 +307,21 @@ export function guardCostReports(wf, { spend = null, singleSpeech = false } = {}
       if (!wrapped.has(value)) {
         const unbilled = UNBILLED_METHODS.has(prop);
         wrapped.set(value, function (...args) {
-          const scope = request.getStore();
+          const current = request.getStore();
+          const scope = current?.client === guarded ? current : null;
           const invoke = call => {
             if (!unbilled && spend?.reached()) throw spend.refuse();
-            if (scope?.client === guarded && prop === "audio") args[1] = scope.fit(args[0], args[1]);
+            if (scope?.type === "tts" && prop === "audio") args[1] = scope.fit(args[0], args[1]);
+            if (scope?.type === "transcribe" && prop === "transcription" && (checkedHosted || fileOnly.has(scope.nodeId))) {
+              args[3] = singleTranscription(args[3]);
+            }
+            if (scope?.type === "vision" && prop === "chat" && checkedHosted && pricedRequests == null) {
+              args[2] = { ...args[2], max_tokens: visionLimit(wf, scope.nodeId, args[1]) };
+            }
             // Called as client.method(): run on the real client. Called detached: keep the caller's `this`.
-            return value.apply(this === guarded ? target : this, args.map(a => checkedArg(a, spend, call)));
+            return value.apply(this === guarded ? target : this, args.map(a => checkedArg(a, spend, call, scope?.step)));
           };
-          return prop === "chat" && scope?.client === guarded && scope.calls ? trackAttempt(scope, invoke) : invoke();
+          return prop === "chat" && scope?.calls ? trackAttempt(scope, invoke) : invoke();
         });
       }
       return wrapped.get(value);

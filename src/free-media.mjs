@@ -3,27 +3,30 @@ import { NODE_POLICY, pricingVocabulary } from "./custom-workflow.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
 const HELPERS = new Set(["text", "choice", "join", "comment"]);
+const INPUTS_AND_LOGIC = new Set(["upload", "aupload", "vupload", "mupload", "dupload", "split", "compare"]);
 
 /**
- * Only a checked workflow made entirely of local media steps and their
- * helpers may run without a sale. Never infer this from a zero price. For
- * example a missing model price, or a provider that currently charges $0,
- * must still take the ordinary quote path. Lip Sync calls a provider.
+ * Only a checked workflow of known unmetered operations can skip a sale.
+ * Endpoint uses its own restricted transport, never provider credentials.
+ * A missing model price or a model currently priced at $0 still needs a
+ * quote. A graph of just text helpers keeps its existing sale terms.
  */
 export function isFreeMediaGraph(graph, metadata = graph?.x402) {
   // As in wallet.authorAddress, a blank optional author field names nobody.
   const author = metadata?.author;
   if (author != null && (typeof author !== "string" || author.trim() !== "")) return false;
   if (!Array.isArray(graph?.nodes)) return false;
-  let media = false;
+  let operation = false;
   for (const node of graph.nodes) {
     const type = node?.type;
-    if (typeof type !== "string" || !NODE_TYPES[type]?.local || !NODE_POLICY[type]?.allowed) return false;
+    if (typeof type !== "string" || !NODE_POLICY[type]?.allowed) return false;
+    const spec = NODE_TYPES[type];
+    if (!spec || spec.network || (!spec.local && type !== "endpoint")) return false;
     if (HELPERS.has(type)) continue;
-    if (!isHostedMediaType(type)) return false;
-    media = true;
+    if (type !== "endpoint" && !INPUTS_AND_LOGIC.has(type) && !isHostedMediaType(type)) return false;
+    operation = true;
   }
-  return media;
+  return operation;
 }
 
 /** Check both the normalized graph and the actual bound call. Creator
@@ -38,7 +41,10 @@ export function canRenderFree(graph, pricing, metadata) {
  * instructions. The caller can run this graph immediately on any rail. */
 export function freeMediaPrice({ workflowGraph, read, safety, pricing }) {
   if (!safety.ok || !canRenderFree(workflowGraph, pricing, read?.graph?.x402)) return null;
-  const summary = "This workflow uses only media processing and local logic. It runs for free. Call run_noodle with the same graph and inputs. No deposit or payment is needed.";
+  const summary = (workflowGraph.nodes.some(n => n.type === "endpoint")
+    ? "This workflow runs for free on this server. It sends data to the configured endpoint, which may have its own charges."
+    : "This workflow uses no paid models. It runs for free.")
+    + " Call run_noodle with the same graph and inputs. No deposit or payment is needed here.";
   const { structured } = pricingVocabulary(pricing, { safety });
   const p = structured.pricing;
   p.summary = summary;

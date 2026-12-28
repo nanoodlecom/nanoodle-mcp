@@ -239,10 +239,14 @@ export async function runSimulation({ print = console.log } = {}) {
     agentSees(reuse);
     expect(reuse.isError && /already used/.test(reuse.content[0].text), "a consumed transaction is refused");
 
-    step("10. Refusals before any quote: an endpoint node, and a model the catalog cannot price");
-    const unsafe = await mcp.call("run_noodle", { graph: { nodes: [{ id: "n1", type: "endpoint", name: "Internal", fields: { url: "" } }], links: [] } });
+    step("10. Refuse a private endpoint and an unpriced model before quoting");
+    const unsafe = await mcp.call("run_noodle", { graph: { nodes: [
+      { id: "n1", type: "endpoint", name: "Internal", fields: { url: "https://127.0.0.1/private", prompt: "Hello" } },
+    ], links: [] } });
     agentSees(unsafe);
-    expect(unsafe.isError && unsafe.structuredContent.refusals[0].code === "NODE_NOT_ALLOWED", "an endpoint node is refused, nothing quoted");
+    expect(unsafe.isError && unsafe.structuredContent?.payment === undefined
+      && unsafe.structuredContent?.refusals?.some(r => r.nodeId === "n1" && r.code === "UNSAFE_ENDPOINT"),
+      "a private endpoint is refused before a quote");
     const unpriced = await mcp.call("run_noodle", { graph: { nodes: [{ id: "n1", type: "llm", name: "Writer", fields: { model: "someone/unlisted-model", prompt: "hi" } }], links: [] } });
     agentSees(unpriced);
     expect(unpriced.isError && /someone\/unlisted-model/.test(unpriced.content[0].text), "an unpriceable model is refused and named");

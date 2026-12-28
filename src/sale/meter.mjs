@@ -68,7 +68,7 @@
 
 import { NODE_TYPES } from "nanoodle";
 // A reported cost in nano-USD, rounded up, the way the api_key spend meter counts it; null when none.
-import { providerAttempts, reportedNano } from "../provider-costs.mjs";
+import { providerAttempts, providerDispatches, reportedNano } from "../provider-costs.mjs";
 
 export const BASIS = Object.freeze({
   not_run: "n", reported: "r", bound: "b", provider_refunded: "p", provider_refused: "h",
@@ -166,6 +166,12 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
   // A node id as the engine's record keys it: a graph may give an id as a number, and object keys are strings.
   const key = (id) => String(id);
   const typeOf = new Map((graph?.nodes || []).filter(Boolean).map((n) => [key(n.id), n.type]));
+  // These steps never use the provider transport. Neither list them on a
+  // receipt nor count them as evidence of another step's provider request.
+  const unmetered = id => {
+    const type = typeOf.get(id), spec = NODE_TYPES[type];
+    return type === "endpoint" || spec?.local || spec?.note;
+  };
   const quotedLine = new Map((quoted || []).map((l) => [key(l.nodeId), BigInt(l.usdNano)]));
   const freshLine = new Map((fresh || []).map((l) => [key(l.nodeId), BigInt(l.usdNano)]));
   const lineOf = (id) => {
@@ -201,8 +207,9 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
   // Steps that certainly sent a provider request: a reported price, a provider job id, an invoice.
   const senders = new Map();
   for (const [id, rec] of Object.entries(records)) {
-    if (!rec?.started) continue;
-    const dispatched = providerAttempts(rec)?.reduce((sum, a) => sum + (a.dispatches ?? 0), 0);
+    if (!rec?.started || unmetered(id)) continue;
+    // A challenge and its replay account for two requests on one line.
+    const dispatched = providerDispatches(rec);
     if (dispatched) senders.set(id, dispatched);
     else if (reportedNano(rec.costUsd) != null || rec.runId != null || paymentsOf(id).length) senders.set(id, 1);
   }
@@ -223,9 +230,8 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
   // Every node the engine kept a record for, and every priced line (a node the engine never reached is not_run).
   const ids = [...new Set([...Object.keys(records), ...quotedLine.keys()])];
   for (const nodeId of ids) {
+    if (unmetered(nodeId)) continue;
     const rec = records[nodeId] || null;
-    const type = typeOf.get(nodeId) ?? null;
-    const spec = type ? NODE_TYPES[type] : null;
     const code = rec ? codeOf(nodeId) : null;
     const status = rec ? serverErrorStatus(errorOf(nodeId)) : null;
     const refusedOverBudget = overBudget instanceof Set && paymentsOf(nodeId).some((p) => overBudget.has(p.paymentId));
@@ -241,8 +247,6 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
       return invoiced != null ? { usdNano: invoiced, invoice: true } : { usdNano: lineOf(nodeId), invoice: false };
     };
     const chargeEstimate = ({ usdNano, invoice } = estimate()) => charge(BASIS.bound, usdNano, invoice);
-    // A local step or a note calls no provider: never billed, so not listed.
-    if (spec?.local || spec?.note) continue;
     if (!rec || !rec.started || (rec.status === "skipped" && !rec.skippedOnError)) {
       // Listed when the quote priced it, so the receipt can say it cost nothing.
       if (quotedLine.has(nodeId)) charge(BASIS.not_run);

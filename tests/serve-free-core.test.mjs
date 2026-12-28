@@ -47,6 +47,9 @@ const FILE_GRAPH = { v: 1, nodes: [{ id: "u1", type: "upload", name: "Photo", fi
 
 const llm = (id, name, fields) => ({ id, type: "llm", name, fields: { model: FLASH, ...fields } });
 const graphOf = (nodes, links = []) => ({ v: 1, nodes, links });
+const VISION_GRAPH = graphOf([...FILE_GRAPH.nodes,
+  { id: "v1", type: "vision", name: "Look", fields: { model: FLASH, q: "What?" } }],
+  [{ id: "l1", from: { node: "u1", port: "image" }, to: { node: "v1", port: "image" } }]);
 /** Two independent steps: the first finishes, the second fails at the provider. */
 const ONE_FAILS = () => graphOf([llm("a", "Good", { prompt: "hello" }), llm("b", "Bad", { prompt: "FAIL now" })]);
 /** A failing step and one fed by it: the error names the step that never ran. */
@@ -115,7 +118,7 @@ async function outcome(call) {
 }
 const texts = (r) => (r?.content || []).filter((c) => c.type === "text").map((c) => c.text);
 
-test("a free listener refuses exactly what it refused before, with the same error, code and words, and reaches no internal service", async () => {
+test("a free listener and the registry refuse unsafe inputs with the same error, code and words, and reach no internal service", async () => {
   const { now, before: old } = await listener();
   const secret = join(work, "operator.env");
   const cases = {
@@ -128,14 +131,12 @@ test("a free listener refuses exactly what it refused before, with the same erro
     "graph not an object": { graph: [1, 2] },
     "a null node": { graph: graphOf([null, llm("a", "A", { prompt: "hi", maxTokens: 10 })]) },
     "unknown node type": { graph: graphOf([{ id: "x", type: "no-such-type", fields: {} }]) },
-    "vision on a caller's photo": { graph: graphOf([{ id: "u1", type: "upload", name: "Photo", fields: {} },
-      { id: "v1", type: "vision", name: "Look", fields: { model: FLASH, q: "What?" } }],
-    [{ id: "l1", from: { node: "u1", port: "image" }, to: { node: "v1", port: "image" } }]), inputs: { Photo: "data:image/png;base64," + PNG_1.toString("base64") } },
+    "vision on an invalid image": { graph: VISION_GRAPH, inputs: { Photo: "data:image/png;base64," + Buffer.from("only text").toString("base64") } },
     "modelOpts": { graph: graphOf([llm("a", "A", { prompt: "hi", maxTokens: 10, modelOpts: { x: 1 } })]) },
     "graph over the byte limit": { graph: JSON.stringify(graphOf([llm("a", "A", { prompt: "x".repeat(230_000), maxTokens: 10 })])) },
     "too many nodes to load": { graph: graphOf(Array.from({ length: 401 }, (_, i) => ({ id: `t${i}`, type: "text", fields: { text: "" } }))) },
   };
-  const before = hits.length;
+  const before = hits.length, runs = nano.runs();
   for (const [label, args] of Object.entries(cases)) {
     const was = await outcome(() => old({ name: "run_noodle", arguments: args }));
     const is = await outcome(() => now({ name: "run_noodle", arguments: args }));
@@ -147,6 +148,20 @@ test("a free listener refuses exactly what it refused before, with the same erro
     assert.deepEqual(await outcome(() => now(params)), await outcome(() => old(params)), JSON.stringify(params));
   }
   assert.deepEqual(hits.slice(before), [], "the internal service and the short-link host saw no request");
+  assert.equal(nano.runs(), runs, "no model call for a refused graph");
+});
+
+test("a free listener sends a verified inline photo to Vision and returns the model answer", async () => {
+  const { now } = await listener();
+  const Photo = "data:image/png;base64," + PNG_1.toString("base64");
+  const count = nano.chatBodies().length;
+  const result = await now({ name: "run_noodle", arguments: { graph: VISION_GRAPH, inputs: { Photo } } });
+  assert.ok(!result.isError, texts(result).join("\n"));
+  assert.ok(texts(result).includes(nano.REPLY));
+  assert.equal(nano.chatBodies().length, count + 1);
+  const body = nano.chatBodies().at(-1);
+  assert.equal(body.model, FLASH);
+  assert.ok(body.messages.some(m => Array.isArray(m.content) && m.content.some(part => part.image_url?.url === Photo)));
 });
 
 test("--allow-unsafe-graphs keeps its meaning through the core: any node type runs, but no server path is read and no short link followed", async () => {

@@ -4,8 +4,8 @@
 
 [See a saved run](https://mcp.nanoodle.com/#workflow) or choose a hosted server.
 Select Claude Code, Grok or the plain URL on its setup page. Connecting is free.
-A paid run starts after payment. [Custom media workflows](#what-a-paid-server-will-run)
-can run free with no deposit.
+A paid run starts after payment. [Try a free workflow](#check-a-score-without-a-model)
+to test the connection without a deposit.
 
 | Pay with | Setup | MCP endpoint |
 | --- | --- | --- |
@@ -32,8 +32,8 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.15.0**
-uses [`nanoodle` 0.27.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.0**
+uses [`nanoodle` 0.28.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D and Motion Director](#game-draw-2d-build-3d-and-motion-director),
 [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
@@ -198,8 +198,9 @@ small playable arena with heavy gravity and impactful combat.”
 
 Ask `noodle_guide` for `transitionimage` or `transitionvideo`. Both make
 MP4s on the server that runs the workflow. Hosted `run_noodle` can use
-clips and pictures made in the graph or the image effect’s built-in
-samples. For files on your computer, use local stdio. Rendering is free.
+[uploaded clips or pictures](docs/near-payments.md#media-sources),
+media made in the graph or the image effect’s built-in samples.
+Use local stdio for a file path on your computer. Rendering is free.
 [Model steps](#what-a-paid-server-will-run) in the graph still cost money.
 
 | Node | Inputs | Effect options |
@@ -477,19 +478,19 @@ Draw 2D and Build 3D, pictures judged by `decide` and local media transforms.
 Using inline bytes keeps ffmpeg from treating a URL ending in `.m3u8` as a
 playlist of files on the server. A saved tool with a document input (`dupload`)
 accepts PDF, TXT, Markdown or CSV only as a base64 `data:` URL over HTTP.
-Stdio can also read a local document path. Share
-links decode only when they carry their `#g=`, `#j=` or `#a=` fragment and
+Stdio can also read a local document path.
+
+**Custom workflows** use [separate upload limits](docs/near-payments.md#media-sources).
+Both free and paid HTTP servers check the nodes, fields and wires of a
+caller’s `run_noodle` graph. Use the matching upload node for each file.
+The server can fetch approved public HTTPS media links and POST to
+[services that opt in](docs/hosted-execution.md#custom-endpoints).
+It refuses server paths, private addresses and arbitrary model settings.
+Share links decode only when they carry their `#g=`, `#j=` or `#a=` fragment and
 their gzip data is intact; short links are refused rather than fetched, and a
-link's graph is size-checked before it is inflated. `run_noodle` holds a
-caller's graph to the same node, wiring and field checks as a NEAR-paid
-server ([What a paid server will run](#what-a-paid-server-will-run)), on a
-free listener exactly as on a paid one. Use text inputs and wire media
-from allowed steps in the graph. Custom graphs cannot use uploads,
-`endpoint`, `vision` or arbitrary provider settings. This machine never
-POSTs to an address a caller picked, fetches a URL written into a caller's
-graph, or reads its own disk for them. The graph-size limit applies
-everywhere. Paid listeners also apply their graph and input caps to
-free media runs. A free listener still loads at most 400
+link's graph is size-checked before it is inflated. The graph-size limit
+applies everywhere. Paid listeners also apply their graph and input caps
+to free runs. A free listener still loads at most 400
 nodes of a caller's graph (also with `--allow-unsafe-graphs`): loading takes
 time that grows with the square of the node count, and one graph of thousands
 of tiny nodes held every caller's requests for seconds. For the same reason
@@ -603,11 +604,16 @@ can point at a file that's already been swept.
 Run with the defaults and the same promise the hosted server makes holds on
 your box, every line checkable in this repo:
 
-- **No accounts, no API keys, no sign-ins.** In charge mode, paying is the only
-  thing that authorizes a call.
-- **Prompts and inputs are never written to disk or logs.** Input media rides
-  in memory only — it is never stored. In charge mode the gate keeps only
-  SHA-256 digests binding a payment to its call (`hashArgs`), never the arguments.
+- **No accounts, no API keys, no sign-ins.** Paid calls require payment.
+  Eligible [model-free workflows](#what-a-paid-server-will-run) can run directly.
+- **Check where the graph sends data.** The host receives the graph and
+  input files. Models receive their inputs. A Custom endpoint receives
+  its request body. Some models fetch a file through a temporary public
+  HTTPS link. Anyone with the link can read that file during the run.
+  See [temporary media links](docs/hosted-execution.md#temporary-media-links).
+- **Payment records** bind a call to its arguments with a SHA-256 digest
+  (`hashArgs`). Keep prompts and secrets out of share links. An upload
+  returned as an output can have the same retention as generated media.
 - **Generated media auto-deletes after `--out-ttl` hours** (default 24h in
   `--serve`, off for local stdio), served at unguessable `/out/…` URLs until
   then. Set `--out-ttl 0` to keep everything.
@@ -799,16 +805,25 @@ deposit-1 terms (quotes issued before 0.11, or a server that sets
 failure details still carry the provider's error message, which can quote the
 request it refused.
 
-Connected, named Text and Choice nodes become customer inputs automatically.
-Multiple inputs are mapped independently; no primary input selection is needed.
+Connected, named Text, Choice and file input nodes become customer inputs
+automatically. Each input has its own name. The customer can supply an
+image, audio clip, video, GLB model or document using the
+[hosted file formats and limits](docs/near-payments.md#media-sources).
 Locked nodes, unnamed defaults, and saved optional prompts stay in the recipe.
 A saved text feeding only an optional field port (such as Image→Video's motion
 prompt) also stays in the recipe. The Day to Night example exposes its Day
 keyframe prompt and Night keyframe instruction while preserving its motion
-default. Names do not turn text into image inputs: upload nodes remain
-unsupported by the paid hosted runner. Model configuration stays in the stored
-recipe; callers cannot replace the graph or payout address.
-Uploads are immutable and deduplicated: a revision gets a new link. Public
+default. The creator sets the model, graph and payout address.
+
+A private recipe can include a [Custom endpoint](docs/hosted-execution.md#custom-endpoints).
+Review its listed service origins before sharing customer data. Pricing a
+workflow does not contact these services. If the customer agrees to send
+data there, include `_accept_endpoints: true` in each `run_workflow` call
+for that recipe. The destination also has to accept hosted requests and
+may charge separately. Models that require a URL can read files through a
+temporary link. Anyone who receives that link can read its file during the run.
+
+Each revision gets a new link. Identical uploads share one version. Public
 pages and MCP discovery do not distribute the graph. Hosting the platform
 yourself remains supported by this open-source repository.
 
@@ -1195,17 +1210,15 @@ the example in the editor.
 Pass the copied link as `url` to `price_noodle` for a free estimate. To run
 it, call `run_noodle` with the same `url` and any overrides in `inputs`.
 For model steps, stdio uses your NanoGPT key or Nano wallet and a NEAR-paid
-server answers with a quote first. A [custom media workflow](#what-a-paid-server-will-run)
-without model steps or creator payouts runs without a deposit.
+server answers with a quote first. An [eligible custom workflow](#what-a-paid-server-will-run)
+without model steps or a creator payout runs without a deposit.
 
 For a paid example, the [song workflow](https://nanoodle.com/guide/examples/sing) accepts
 `{"Song idea": "A slow song about a lighthouse at dawn"}`. On a stdio server,
-media inputs can use a local file path or an HTTPS URL. A server reached over
-HTTP never reads a path on its own disk. Every server reached over HTTP, free
-or NEAR-paid, holds `run_noodle` to the NEAR-paid checks, which refuse upload
-nodes, so a custom workflow there takes text inputs only (unless its operator
-turned the checks off for a trusted network). Nano-paid servers sell
-`run_noodle` when the operator enables [custom workflows](docs/nano-custom-workflows.md).
+media inputs can use a local file path or an HTTPS URL. On hosted MCP,
+use [upload nodes](docs/near-payments.md#media-sources) with approved inline
+files or direct public HTTPS media links. Only stdio reads file paths.
+Nano-paid servers sell `run_noodle` when the operator enables [custom workflows](docs/nano-custom-workflows.md).
 
 The server accepts `#g=` and `#j=` workflow links, `#a=` app links and short
 links to them. It decodes a complete link locally. Over stdio, resolving a
@@ -1229,9 +1242,8 @@ Before quoting a run, pass the actual graph, settings and inputs to
 For a rigged model or a sprite animation, call `noodle_guide` with
 `{"node_type":"slice-3d"}` or `{"node_type":"sprite-stack-render"}`. The guide
 includes ports, settings, pose playback and a wired example. On a hosted
-server, connect a generated `model` to `slice-3d`, then wire its `sheet` to
-`sprite-stack-render.sheet`. Use stdio or the editor for a file on your
-computer. [Slice 3D example](https://nanoodle.com/guide/examples/slice-3d)
+server, connect the `model` output from `mupload`, `model3d` or `build3d`
+to `slice-3d.model`, then wire `sheet` to `sprite-stack-render.sheet`. [Slice 3D example](https://nanoodle.com/guide/examples/slice-3d)
 
 ### Game, Draw 2D, Build 3D and Motion Director
 
@@ -1481,8 +1493,10 @@ price it reads "at least $X". An unknown cost stays "unknown", never zero.
    the itemized price and every problem, without a quote. Iterate until
    `pricing.safety.ok` is true (it is false whenever a node cannot be priced or
    the deposit is over the server's cap).
-2. **Quote.** Call `run_noodle { graph, inputs }` (or a saved-graph tool) with no
-   payment arguments. The answer is `structuredContent.payment`: `paymentId`,
+2. **Quote or run.** Call `run_noodle { graph, inputs }` (or a saved-graph tool)
+   with no payment arguments. If `price_noodle` returned `structuredContent.free`
+   as `true` for a custom workflow, this call runs it and you’re done.
+   For a paid workflow, `structuredContent.payment` gives the `paymentId`,
    `payTo`, `network`, `amountYocto`, `amountNear`, `expiresAt` (30 minutes by default) and
    the `pricing`. Nothing is charged.
 3. **Pay.** Send **one** native transfer of exactly `amountNear` to `payTo`, for example with
@@ -1704,22 +1718,27 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.15.0 accepts **40 of 56 node types**
+Hosted `run_noodle` in nanoodle-mcp 0.16.0 supports **all 56 executor node types**
 for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
 | What runs | Node types |
 | --- | --- |
-| Text and notes | `text`, `choice`, `join`, `comment` |
-| Models | `llm`, `decide`, `image`, `edit`, `tvideo`, `ivideo`, `music`, `tts`, `model3d`, `lipsync` |
+| Text and logic | `text`, `choice`, `join`, `comment`, `split`, `compare` |
+| File inputs | `upload`, `aupload`, `vupload`, `mupload`, `dupload` |
+| Custom service | `endpoint` |
+| Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
+| Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
 | Patchling models | `game`, `draw2d`, `build3d`, `motiondirector` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
 | Pictures and lettering | `qr`, `lettering`, `mask`, `resize`, `composite` |
 | Depth and 3D | `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
 | Audio and video | `extractaudio`, `mixaudio`, `soundtrack`, `trim`, `trimvideo`, `overlayvideo`, `vframes`, `vlettering`, `combine` |
 
-**Media processing is free.** A valid custom media graph with no model
-steps or creator payout runs without a deposit. Send this object to
+**When a run is free.** A valid custom graph with no model steps or
+creator payout can run without a deposit if it includes media processing,
+an upload, `split`, `compare` or `endpoint`. Text, Choice, Join and Comment
+alone still cannot start an exact-1 sale. Send this object to
 `price_noodle` and then `run_noodle` to get a QR code.
 
 ```json
@@ -1736,22 +1755,63 @@ Check that `structuredContent.free` is `true` in the price result. The QR
 step encodes the URL as text. The server never visits it.
 
 In a mixed graph you pay for model steps and normal fees. For example, `lipsync`
-calls a paid model. [Trimming the audio](docs/near-payments.md#media-sources)
+calls a paid model. [Trimming the audio](docs/near-payments.md#pricing-media-inputs)
 adds no charge. Saved tools keep their own terms. The server still checks
 [dependencies and capacity](docs/hosted-execution.md#media-processing).
 
-**Use text inputs.** Wire media from matching outputs of allowed steps
-in the same graph, or use built-in samples where available. Custom graphs
-cannot load files, uploads, inline media or arbitrary URLs. For your own
-files use stdio. The server also refuses `endpoint`, `inpaint` and steps
-whose cost it cannot bound. For a picture question, use `llm` with an
-image on `img1` instead of `vision`.
+**Bring a file.** Use a matching [upload node](docs/near-payments.md#media-sources)
+and put the file in the node’s named `inputs` entry. Images, audio,
+video and self-contained GLB models can use a base64 `data:` URL or
+a direct public HTTPS link. Documents must use a base64 `data:` URL.
+Hosted calls cannot read a local path. Some model inputs require a
+[temporary public HTTPS link](docs/hosted-execution.md#temporary-media-links).
+
+**Check the destination.** A [Custom endpoint](docs/hosted-execution.md#custom-endpoints)
+can send its input to an outside service that explicitly accepts the
+request. Use a fixed public HTTPS address. The server sends no cookies,
+API keys or authorization headers. The service may have its own charges.
+
+**Check the price.** Vision requires a picture. Inpaint requires a
+picture and a mask. For audio and video jobs billed by the second, the
+server must know a [source duration limit](docs/near-payments.md#pricing-media-inputs).
+Ask `noodle_guide` for a compatible model. A node type can be supported
+even when a model, setting or wire makes a particular graph unusable.
 
 Use approved `modelOpts` only and omit `extraJson`. Paid models need
 numeric `maxTokens` and `duration` values when set. The server refuses
 invalid wires, media or image lists in text fields and nodes that cannot
 run as wired, such as an `edit` or `ivideo` without an image. It also
 rejects graphs with more than 400 links and short or damaged share links.
+
+#### Check a score without a model
+
+Pass this object to `price_noodle`. When `structuredContent.free` is
+`true`, call `run_noodle` with the same arguments and no payment fields.
+
+```json
+{
+  "graph": {
+    "v": 1,
+    "nodes": [
+      {"id":"ticket","type":"text","name":"Ticket","fields":{"text":""}},
+      {"id":"read","type":"split","fields":{"names":"score"}},
+      {"id":"pass","type":"compare","fields":{"op":"at least","value":"80"}}
+    ],
+    "links": [
+      {"from":{"node":"ticket","port":"text"},"to":{"node":"read","port":"text"}},
+      {"from":{"node":"read","port":"score"},"to":{"node":"pass","port":"text"}}
+    ]
+  },
+  "inputs": {"Ticket":"{\"score\":85}"}
+}
+```
+
+Split text reads the `score` field from the ticket. Compare passes `85`
+through its `yes` output. Set the score to `79` and try again to get
+`no`. Connect `yes` to the `text` input of a QR code step to encode a
+passing score. For a score of `79`, the QR code step is skipped.
+
+#### Price a 3D model
 
 **Meshy T3 Preview** accepts a limited set of `modelOpts` on a `model3d` node.
 The [clockwork beetle](https://nanoodle.com/examples/field-notes/quad-beetle.json)
@@ -1803,9 +1863,10 @@ for it. Every paid
 node must be priced by the catalog: models whose catalog price is set by a live
 quote at run time, priced at $0 (routers), or carrying price terms the server does
 not know are refused (the refusal names the node and model). See
-[Pricing assumptions](docs/near-payments.md#pricing-assumptions). Caps: 40 nodes,
-200 kB of graph JSON (checked before a share link is inflated), 32 inputs of at
-most 20,000 characters (50,000 in total), the deposit cap, and 1,000 open quotes
+[Pricing assumptions](docs/near-payments.md#pricing-assumptions). The [caps](docs/near-payments.md#caps)
+include 40 nodes, 200 kB of graph JSON and 32 inputs. Text inputs are limited
+to 20,000 characters each and 50,000 total. Uploads have separate byte limits.
+The server also limits the deposit and allows at most 1,000 open quotes
 (20 per client once the server is busy, fewer as it fills). A paid call runs only the bound
 graph its quote priced; a call that binds to a different graph is refunded in full and the
 caller is asked for a new quote. A catalog price change since the quote is honoured at the
@@ -1814,14 +1875,15 @@ deposit, and the operator absorbs the rest (`--near-max-deposit-usd` limits new 
 paid ones; a server that pays the provider from its Nano wallet funds the run up to
 today's deposit for it, if its wallet can). A paid run that uses a model the catalog no
 longer prices is refunded in full before any model work.
-Everything is checked before a quote exists, so nobody pays for a call that could
-not run. Saved graphs that fail these checks are not offered in NEAR mode, and
-neither are the built-in tools.
+A quote does not contact caller-supplied URLs. A media fetch or custom
+service can still fail at run time, after an earlier model step incurred
+a charge. Saved graphs that fail the checks are unavailable in NEAR mode,
+as are the built-in tools.
 
 ### Limitations
 
-- No caller-supplied media (image/audio/video inputs); media must be generated by
-  an upstream NanoGPT node.
+- [Upload and endpoint rules](docs/near-payments.md#media-sources) apply even
+  to free runs. The service cannot access your local files or private network.
 - Native NEAR and opt-in Circle-issued USDC only; no other NEP-141 tokens or meta-transactions.
 - The configured RPC is trusted for finality; there is no light-client proof.
 - Deposits are bounds, not guarantees. Text steps are bounded by `maxTokens`, but
@@ -1899,12 +1961,13 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows `nanoodle` 0.27.0.** Stdio supports all 56 SDK
+- **Local coverage follows `nanoodle` 0.28.0.** Stdio supports all 56 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).
-- **Media rides inline.** NanoGPT has no upload endpoint, so media inputs are
-  sent as base64 in the request body (~4 MB max, checked before spending).
+- **Model input formats vary.** Some providers need inline data and others
+  need a link. Check [temporary media links](docs/hosted-execution.md#temporary-media-links)
+  and the model’s own limits before sending a large file.
 - **No cost cap in key mode.** The server won't stop a client from calling an
   expensive graph repeatedly. Your NanoGPT balance is the only brake. (Wallet
   mode is better here: `--max-usd` caps each call, and the wallet's balance

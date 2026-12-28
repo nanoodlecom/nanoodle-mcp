@@ -8,11 +8,15 @@ import { authorAddress } from "./wallet.mjs";
 import { buildInputSchema, keyedInputs, ParamsError } from "./tools.mjs";
 import { createWorkflowRunner } from "./market/runner.mjs";
 import { assertCreatorGraph, creatorPayoutAddress } from "./creator-format.mjs";
-import { recommendPrice, PROBE_BRIEF } from "./market/catalog.mjs";
+import { recommendPrice } from "./market/catalog.mjs";
 import { preloadCheck } from "./custom-workflow.mjs";
+import { creatorProbe, isCreatorUpload } from "./creator-probe.mjs";
+import { hostedInputRefusals } from "./hosted-inputs.mjs";
+import { hostedUrl } from "./hosted-https.mjs";
 
 export const WORKFLOW_ID = /^wf_[a-f0-9]{24}$/;
 const paymentKeys = new Set(["_pay_with", "_payment_id", "_payment_tx", "_payment_sender"]);
+const acceptEndpoints = "_accept_endpoints";
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 
@@ -23,7 +27,7 @@ function detectInputNodes(wf) {
   const byId = new Map(wf.graph.nodes.map(n => [n.id, n]));
   return keyedInputs(wf).filter(({ inp, optional, hasDef }) => {
     const n = byId.get(inp.nodeId);
-    if (!["text", "choice"].includes(n.type) || !n.name?.trim()) return false;
+    if ((!["text", "choice"].includes(n.type) && !isCreatorUpload(n.type)) || !n.name?.trim()) return false;
     const links = wf.graph.links.filter(l => l.from.node === n.id);
     if (!links.length) return false;
     if (hasDef && (optional || links.every(l => optionalPorts.has(`${byId.get(l.to.node).type}.${l.to.port}`)))) return false;
@@ -37,8 +41,34 @@ function inputShape(graph, inputNodeIds) {
   const visible = new Set(inputNodeIds || graph.nodes.filter(n => ["text", "choice"].includes(n.type) && n.name).map(n => String(n.id)));
   const inputs = keyedInputs(wf, { exactAliases: true }).filter(({ inp }) => visible.has(String(inp.nodeId)));
   if (inputs.some(({ inp, safe }) => safe.startsWith("_") || ["__proto__", "constructor", "prototype"].includes(safe) || (inputNodeIds && (inp.key.startsWith("_") || ["__proto__", "constructor", "prototype"].includes(inp.key))))) throw new ParamsError("Customer input names must not begin with an underscore or use a reserved object key");
-  const schema = buildInputSchema(wf, inputs);
+  const schema = buildInputSchema(wf, inputs, { hosted: true, remote: true });
+  for (const { inp, safe, optional, hasDef } of inputs) {
+    if (!isCreatorUpload(wf.graph.nodes.find(n => n.id === inp.nodeId)?.type)) continue;
+    // A file field may have a private saved URL, file name or inline data.
+    // Only its public label, type and optionality belong in the form.
+    const format = inp.kind === "document" ? "UTF-8 TXT, Markdown or CSV in a base64 data: URL"
+      : (inp.kind === "model3d" ? "Self-contained GLB" : inp.label) + " as a public HTTPS URL or a base64 data: URL";
+    schema.properties[safe] = { type: "string", "x-nanoodle-kind": inp.kind,
+      description: (optional || hasDef ? "Optional. " : "Required. ") + format + "." };
+  }
   return { inputs, schema: { ...schema, required: schema.required || [], additionalProperties: false } };
+}
+
+// Derive this from the same immutable graph as the payment call, including
+// after a restart. No request, path or other endpoint configuration is public.
+function endpointDisclosure(graph) {
+  const origins = new Set();
+  for (const node of graph.nodes) {
+    if (node.type !== "endpoint") continue;
+    try { origins.add(hostedUrl(node.fields?.url).origin); }
+    catch { throw new ParamsError("This workflow needs a valid public HTTPS endpoint."); }
+  }
+  return origins.size ? { endpointOrigins: [...origins] } : {};
+}
+
+function consentNote(origins) {
+  if (!origins) return "";
+  return ` This workflow can send your inputs and workflow data to ${origins.join(", ")}. These services may charge separately. Get the user's consent before calling run_workflow and include ${acceptEndpoints}: true on each call. price_workflow does not contact these services.`;
 }
 
 /**
@@ -164,7 +194,7 @@ const waitText = (s) => s < 90 ? `${Math.ceil(s)} seconds` : s < 5400 ? `${Math.
  *     minFreeBytes free, so a flood never fills the disk the payment ledgers
  *     live on.
  */
-export function createHostedWorkflows({ dir, callTool, publicBase, merchant, network, usdc, baseUrl, fetch = globalThis.fetch, maxWorkflows = 250, maxDepositUsd = 2,
+export function createHostedWorkflows({ dir, callTool, publicBase, mediaBase = publicBase, merchant, network, usdc, baseUrl, fetch = globalThis.fetch, maxWorkflows = 250, maxDepositUsd = 2,
   capacityWindowMs = DAY_MS, maxPerClient = 20, maxPerNetwork = 40, clientWindowMs = DAY_MS, maxChecksPerClient = 120, checkWindowMs = 3600_000,
   minNetworkShare = 1, reserveWorkflows = maxWorkflows, stateFileWorkflows = 250, minFreeBytes = 512 * 1024 * 1024, freeBytes = null, now = Date.now, log = () => {} }) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -187,7 +217,7 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
       persisted = text;
     } catch (e) { state = JSON.parse(persisted); throw e; }
   }
-  const runner = createWorkflowRunner({ apiKey: "pricing-only", budgetUsd: maxDepositUsd, baseUrl, fetch });
+  const runner = createWorkflowRunner({ apiKey: "pricing-only", budgetUsd: maxDepositUsd, baseUrl, publicBase: mediaBase, fetch });
   /** An archived record, read from its own file; null when there is none. */
   function archived(id) {
     let record;
@@ -223,7 +253,7 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
     if (!record) return null;
     const { schema } = inputShape(record.graph, record.inputNodeIds);
     return { id: record.id, status: "live", name: record.name, description: record.description, author: record.author, inputName: record.inputName,
-      schema, url: `${publicBase}/workflows/${record.id}`, mcpUrl: `${publicBase}/workflows/${record.id}/mcp`,
+      schema, ...endpointDisclosure(record.graph), url: `${publicBase}/workflows/${record.id}`, mcpUrl: `${publicBase}/workflows/${record.id}/mcp`,
       estimatedCostUsd: record.estimatedCostUsd, recommendedPriceUsd: record.recommendedPriceUsd };
   }
   const checks = clientLimiter({ max: maxChecksPerClient, windowMs: checkWindowMs, now });
@@ -261,27 +291,37 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
     // the automatic browser flow omits inputName and uses inferred inputs.
     const legacy = !!body.inputName;
     if (legacy && !graph.nodes.some(n => n.type === "text" && typeof n.name === "string" && n.name && n.name === body.inputName)) throw new ParamsError("Choose the named text input for the user’s request");
+    // In the SDK a disconnected file would become a downloadable result.
+    // Reject it at publication, even if the author locked the field.
+    if (wf.outputs.some(o => isCreatorUpload(o.type))) throw new ParamsError("Connect each upload to a workflow step. An unconnected upload would return the original file to customers.");
     const inputNodeIds = legacy ? undefined : detectInputNodes(wf), shape = inputShape(graph, inputNodeIds);
-    if (!shape.inputs.length) throw new ParamsError("No customer inputs were detected. Connect named Text or Choice nodes to the workflow. Keep internal prompts locked; leave a saved default on optional prompts. Image upload nodes are not supported by hosted workflows.");
+    if (!shape.inputs.length) throw new ParamsError("No customer inputs were detected. Connect named Text, Choice or file upload nodes to the workflow. Keep private fields locked.");
+    if (legacy && !shape.inputs.some(({ inp }) => inp.key === body.inputName)) throw new ParamsError("Choose an unlocked named text input for the user’s request");
     const inputName = body.inputName || (shape.inputs.length === 1 ? shape.inputs[0].inp.key : null);
     let author; try { creatorPayoutAddress(graph); author = authorAddress(graph.x402); } catch (e) { throw new ParamsError(e.message); }
     const name = String(body.name || graph.name || "").trim();
     if (!name || name.length > 80) throw new ParamsError("Give this workflow a name of 1–80 characters");
     const description = String(body.description || "").trim();
     if (description.length > 2000) throw new ParamsError("Keep the description under 2,000 characters");
-    const probeInputs = legacy ? { [inputName]: PROBE_BRIEF }
-      : Object.fromEntries(shape.inputs.map(({ inp }) => [inp.key, inp.options?.[0] ?? PROBE_BRIEF]));
+    const probeInputs = creatorProbe(wf.graph, shape.inputs, legacy ? inputName : null, runner.limits);
     const priced = await runner.price({ graph, inputs: probeInputs });
     if (!priced.ok) { const e = new ParamsError(priced.refusals.map(r => r.message).join("\n")); e.refusals = priced.refusals; throw e; }
     // Keep only the executable graph and the explicit payout field. Unknown
     // top-level editor/provider settings must not become hosted credentials.
     graph = author ? { ...wf.graph, x402: { author } } : { ...wf.graph };
-    return { name, description, author, graph, inputName, inputNodeIds, schema: shape.schema, estimatedCostUsd: priced.pricing.estimatedCostUsd,
+    return { name, description, author, graph, inputName, inputNodeIds, schema: shape.schema, ...endpointDisclosure(graph), estimatedCostUsd: priced.pricing.estimatedCostUsd,
       recommendedPriceUsd: recommendPrice({ depositUsd: priced.pricing.depositUsd }) };
   }
   function tools(id) {
     const record = get(id); if (!record) return [];
     const { schema } = inputShape(record.graph, record.inputNodeIds);
+    const { endpointOrigins } = endpointDisclosure(record.graph);
+    const consent = consentNote(endpointOrigins);
+    const executionSchema = !consent ? schema : {
+      ...schema, required: [...schema.required, acceptEndpoints],
+      properties: { ...schema.properties, [acceptEndpoints]: { type: "boolean", const: true,
+        description: `Only set to true with permission to send data to ${endpointOrigins.join(", ")}.` } },
+    };
     return ["run_workflow", "price_workflow"].map(name => ({ name,
       // Directory reviewers (Claude Connectors, OpenAI) require a title and
       // readOnlyHint/destructiveHint on every tool — classified honestly:
@@ -290,9 +330,11 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
       annotations: name === "price_workflow"
         ? { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
         : { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      description: name === "price_workflow" ? "Check the cost of this hosted workflow for free; no models run."
-        : `${record.description || record.name} Hosted by Nanoodle. Quote first; pay NEAR or USDC; unused funds return automatically. ${record.author ? "Creator earnings go to the graph's embedded Nano address." : "No creator payout is configured for this workflow."}`,
-      inputSchema: { ...schema, properties: { ...schema.properties,
+      description: name === "price_workflow" ? "Check the cost of this hosted workflow for free. No models run."
+        + (consent ? ` This check does not contact ${endpointOrigins.join(", ")}. A run can send workflow data to these services.` : "")
+        : `${record.description || record.name} Hosted by Nanoodle. Quote first, then pay NEAR or USDC. Unused funds return automatically. ${record.author ? "Creator earnings go to the graph's embedded Nano address." : "No creator payout is configured for this workflow."}${consent}`,
+      inputSchema: { ...schema, required: name === "run_workflow" ? executionSchema.required : schema.required,
+        properties: { ...(name === "run_workflow" ? executionSchema.properties : schema.properties),
         _pay_with: { type: "string", enum: ["near", ...(usdc?.enabled ? ["usdc"] : [])] },
         ...(name === "run_workflow" ? Object.fromEntries(["_payment_id", "_payment_tx", "_payment_sender"].map(key => [key, { type: "string" }])) : {}) } } }));
   }
@@ -353,13 +395,22 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
       return publicView(get(id));
     },
     listTools: tools,
-    instructions(id) { const record = get(id); return `Run ${record?.name || "this workflow"} with run_workflow. price_workflow is free. A run first returns a payment quote; pay its exact NEAR or USDC amount, monitor the private pay link, then call run_workflow again with identical inputs and _payment_id. Continue automatically when paid. Never pay or create a replacement quote as a retry. The graph is hosted by Nanoodle; callers supply inputs, not graph JSON. Hosting requires no Nanoodle approval. Connect your agent to this workflow’s MCP endpoint and pay its execution quote from an authorized NEAR/USDC wallet. ${record?.author ? "Successful runs pay the embedded x402.author Nano address." : "No creator payout is configured for this workflow; execution still requires payment."}`; },
+    instructions(id) {
+      const record = get(id);
+      const disclosure = record ? consentNote(endpointDisclosure(record.graph).endpointOrigins) : "";
+      return `Run ${record?.name || "this workflow"} with run_workflow. price_workflow is free.${disclosure} A run first returns a payment quote; pay its exact NEAR or USDC amount, monitor the private pay link, then call run_workflow again with identical inputs and _payment_id. Continue automatically when paid. Never pay or create a replacement quote as a retry. The graph is hosted by Nanoodle; callers supply inputs, not graph JSON. Hosting requires no Nanoodle approval. Connect your agent to this workflow’s MCP endpoint and pay its execution quote from an authorized NEAR/USDC wallet. ${record?.author ? "Successful runs pay the embedded x402.author Nano address." : "No creator payout is configured for this workflow; execution still requires payment."}`;
+    },
     async callTool(id, params, ctx) {
       const record = get(id); if (!record) throw new ParamsError("Unknown hosted workflow");
       if (!["run_workflow", "price_workflow"].includes(params?.name)) throw new ParamsError("Use run_workflow or price_workflow");
       const args = params.arguments || {}, { inputs, schema } = inputShape(record.graph, record.inputNodeIds), values = {}, payment = {};
       if (typeof args !== "object" || Array.isArray(args)) throw new ParamsError("Arguments must be an object");
+      const { endpointOrigins } = endpointDisclosure(record.graph);
+      const consentRequired = params.name === "run_workflow" && !!endpointOrigins;
+      if (consentRequired && (!Object.hasOwn(args, acceptEndpoints) || args[acceptEndpoints] !== true))
+        throw new ParamsError(`Get permission to send workflow data to ${endpointOrigins.join(", ")} and pass ${acceptEndpoints}: true.`);
       for (const [key, value] of Object.entries(args)) {
+        if (consentRequired && key === acceptEndpoints) continue;
         if (paymentKeys.has(key)) { payment[key] = value; continue; }
         const input = inputs.find(i => i.safe === key);
         if (!input || typeof value !== "string") throw new ParamsError(`Unexpected workflow input: ${key}`);
@@ -367,11 +418,14 @@ export function createHostedWorkflows({ dir, callTool, publicBase, merchant, net
         if (choices && !choices.includes(value)) throw new ParamsError(`Choose one of the listed values for ${key}`);
         values[input.inp.key] = value;
       }
-      for (const key of schema.required) if (!(key in args)) throw new ParamsError(`Missing workflow input: ${key}`);
+      for (const key of schema.required) if (!Object.hasOwn(args, key)) throw new ParamsError(`Missing workflow input: ${key}`);
+      const refusals = hostedInputRefusals(record.graph, { inputs: values });
+      if (refusals.length) throw new ParamsError(refusals[0].message);
       const result = await callTool({ ...params, name: params.name === "price_workflow" ? "price_noodle" : "run_noodle",
         arguments: { graph: record.graph, inputs: values, ...payment } }, { ...ctx, paymentTool: params.name });
       if (result.structuredContent?.payment) {
-        result.structuredContent.payment.next = "After payment is confirmed, call run_workflow with these identical inputs and _payment_id. Continue automatically; do not pay again.";
+        result.structuredContent.payment.next = "After payment is confirmed, call run_workflow with these identical inputs and _payment_id."
+          + (consentRequired ? ` Include ${acceptEndpoints}: true again.` : "") + " Continue automatically without paying again.";
       }
       if (params.name === "price_workflow" || result.structuredContent?.payment || result.isError) {
         result.content = (result.content || []).map(item => item.type === "text" ? { ...item,

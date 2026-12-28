@@ -7,7 +7,7 @@ import { gzipSync } from "node:zlib";
 import { NODE_TYPES, Workflow } from "nanoodle";
 import {
   NODE_POLICY, DEFAULT_LIMITS, GraphArgsError, GraphRefusedError,
-  readGraphArgs, checkGraphSafety, assertGraphSafe, applyInputs,
+  readGraphArgs, checkGraphSafety, assertGraphSafe, applyInputs, bindPaidGraph,
 } from "../src/custom-workflow.mjs";
 
 const link = (id, from, fromPort, to, toPort) => ({ id, from: { node: from, port: fromPort }, to: { node: to, port: toPort } });
@@ -24,36 +24,38 @@ test("NODE_POLICY covers every engine node type, and nothing else", () => {
   }
 });
 
-const REFUSED = [
-  "aupload", "cleanvoice", "compare", "dupload", "endpoint", "inpaint", "mupload", "remix",
-  "split", "splitsong", "transcribe", "upload", "vedit", "videosound", "vision", "vupload",
-];
+const NEW_METERED = ["cleanvoice", "inpaint", "remix", "splitsong", "transcribe", "vedit", "videosound", "vision"];
+const NEW_FREE = ["aupload", "compare", "dupload", "endpoint", "mupload", "split", "upload", "vupload"];
 
-test("the hosted policy allows 40 node types and refuses the other 16", () => {
+test("the hosted policy supports all 56 executor types", () => {
   const types = Object.keys(NODE_POLICY).sort();
-  assert.deepEqual(types.filter(t => NODE_POLICY[t].allowed), [
-    "animate2d", "build3d", "choice", "combine", "comment", "composite", "decide", "depthshift", "draw2d", "edit",
-    "extractaudio", "game", "image", "ivideo", "join", "lettering", "lipsync", "llm", "mask", "mixaudio",
-    "model3d", "motiondirector", "music", "overlayvideo", "particles", "qr", "render3d", "resize", "slice-3d", "soundtrack",
-    "sprite-stack-render", "text", "transitionimage", "transitionvideo", "trim", "trimvideo", "tts", "tvideo", "vframes", "vlettering",
-  ]);
-  assert.deepEqual(types.filter(t => !NODE_POLICY[t].allowed), REFUSED);
+  assert.equal(types.length, 56);
+  assert.deepEqual(types.filter(t => NODE_POLICY[t].allowed), types);
 });
 
-for (const type of REFUSED) {
-  test(`a ${type} node is refused with NODE_NOT_ALLOWED, naming the node and why`, () => {
-    const r = checkGraphSafety(graph([{ id: "a", type, name: "My " + type, fields: {} }]));
+for (const type of [...NEW_FREE, ...NEW_METERED]) {
+  test(`a ${type} node missing required inputs reports the actual problem`, () => {
+    const r = checkGraphSafety(graph([{ id: "a", type, name: "My " + type, fields: {} }]), { paid: true });
     assert.equal(r.ok, false);
-    const hit = r.refusals.find((x) => x.code === "NODE_NOT_ALLOWED");
-    assert.ok(hit, JSON.stringify(r.refusals));
-    assert.equal(hit.nodeId, "a");
-    assert.equal(hit.type, type);
-    assert.match(hit.message, new RegExp(`node "My ${type}" \\(${type}\\) is not allowed on a paid server`));
-    assert.ok(hit.message.includes(NODE_POLICY[type].why.replace(/\.$/, "")), hit.message);
+    const expected = type === "endpoint" ? "UNSAFE_ENDPOINT" :
+      type.endsWith("upload") || type === "inpaint" ? "UNSAFE_FIELD" : "CANNOT_RUN";
+    assert.ok(!codes(r).includes("NODE_NOT_ALLOWED"));
+    assert.ok(r.refusals.some(x => x.code === expected && x.nodeId === "a" && x.type === type && x.message.length > 8),
+      JSON.stringify(r.refusals));
   });
 }
 
-test("legacy image transitions migrate to a hosted renderer without admitting caller uploads", () => {
+test("a malformed model ID cannot silently select a default on a media step", () => {
+  for (const type of NEW_METERED) for (const model of [true, 0, ["a"], {}]) {
+    const g = graph([{ id: "a", type, fields: { model } }]);
+    for (const r of [checkGraphSafety(g, { paid: true }), bindPaidGraph(g, {})]) {
+      assert.ok(r.refusals.some(x => x.code === "BAD_FIELD" && x.nodeId === "a" && /fields\.model/.test(x.message)),
+        type + " " + JSON.stringify(r.refusals));
+    }
+  }
+});
+
+test("legacy image transitions migrate and still require a valid uploaded image", () => {
   for (const type of ["particlemorph", "inktransition"]) {
     const old = { id: "old", type, fields: {} };
     const wire = link("1", "source", "image", "old", "image");
@@ -63,16 +65,17 @@ test("legacy image transitions migrate to a hosted renderer without admitting ca
     assert.equal(renderer.type, "transitionimage");
     assert.equal(renderer.fields.effect, type);
 
-    const forbidden = checkGraphSafety(graph([{ id: "source", type: "upload", fields: {} }, old], [wire]), { paid: true });
-    const refused = forbidden.refusals.filter(r => r.code === "NODE_NOT_ALLOWED");
-    assert.deepEqual(refused.map(r => r.type), ["upload"]);
-    assert.match(refused[0].message, /generate the image with an image node instead/);
+    const missing = checkGraphSafety(graph([{ id: "source", type: "upload", fields: {} }, old], [wire]), { paid: true });
+    assert.ok(missing.refusals.some(r => r.code === "UNSAFE_FIELD" && r.nodeId === "source"));
+    const image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const uploaded = checkGraphSafety(graph([{ id: "source", type: "upload", fields: { image } }, old], [wire]), { paid: true });
+    assert.deepEqual(uploaded.refusals, []);
   }
 });
 
-test("an upload node's message says what to do instead", () => {
+test("a missing upload explains how to supply the file", () => {
   const r = checkGraphSafety(graph([{ id: "u", type: "upload", fields: {} }]));
-  assert.match(r.refusals[0].message, /^node "Image input" \(upload\) is not allowed on a paid server: Caller-supplied media.* — generate the image with an image node instead$/);
+  assert.match(r.refusals[0].message, /image input.*typed base64 data URL or a public HTTPS link/);
 });
 
 test("an unknown node type is refused as UNKNOWN_NODE (and not double-reported)", () => {
@@ -108,7 +111,7 @@ test("text -> edit.image is UNSAFE_WIRING", () => {
     [link("1", "t", "text", "e", "image")]));
   assert.deepEqual(codes(r), ["UNSAFE_WIRING"]);
   assert.equal(r.refusals[0].nodeId, "e");
-  assert.match(r.refusals[0].message, /media port "image".*only media generated by an upstream workflow step/);
+  assert.match(r.refusals[0].message, /media port "image".*only media from an upstream workflow step/);
 });
 
 test("text -> edit.image2 (numbered edit source) is UNSAFE_WIRING too", () => {
@@ -278,11 +281,11 @@ test("several problems are all reported at once", () => {
   const r = checkGraphSafety(graph(nodes, [link("1", "t", "text", "e", "image"), link("2", "t", "text", "l", "maxTokens")]),
     { inputs: { a: 1 } });
   const got = new Set(codes(r));
-  for (const c of ["NODE_NOT_ALLOWED", "UNKNOWN_NODE", "UNSAFE_WIRING", "UNSAFE_FIELD", "INPUTS_TOO_LARGE"]) assert.ok(got.has(c), c);
-  assert.equal(r.refusals.filter((x) => x.code === "NODE_NOT_ALLOWED").length, 2);
+  for (const c of ["UNSAFE_ENDPOINT", "UNKNOWN_NODE", "UNSAFE_WIRING", "UNSAFE_FIELD", "INPUTS_TOO_LARGE"]) assert.ok(got.has(c), c);
+  assert.equal(got.has("NODE_NOT_ALLOWED"), false);
   assert.equal(r.refusals.filter((x) => x.code === "UNSAFE_WIRING").length, 2);
-  // the endpoint's URL field is reported too
-  assert.ok(r.refusals.some((x) => x.code === "UNSAFE_FIELD" && x.nodeId === "ep"));
+  assert.ok(r.refusals.some(x => x.code === "UNSAFE_ENDPOINT" && x.nodeId === "ep"));
+  for (const id of ["u", "l"]) assert.ok(r.refusals.some(x => x.code === "UNSAFE_FIELD" && x.nodeId === id));
   assert.throws(() => assertGraphSafe(graph(nodes)), (e) => {
     assert.ok(e instanceof GraphRefusedError);
     assert.equal(e.name, "GraphRefusedError");

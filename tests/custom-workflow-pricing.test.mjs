@@ -488,7 +488,7 @@ test("an unpriceable model is listed, refused by refusalsForQuote naming node an
   const r = refusalsForQuote(p);
   assert.deepEqual(r.map((x) => x.code), ["UNPRICED_NODE", "UNPRICED_NODE", "UNPRICED_NODE"]);
   assert.match(r[0].message, /node "Omni" \(llm\) uses model "qwen\/qwen3\.5-omni-flash", which this server cannot price/);
-  assert.match(r[2].message, /node "Blank" \(image\) has no model set; set fields\.model to a image model/);
+  assert.match(r[2].message, /node "Blank" \(image\) has no model set; set fields\.model to an image model/);
   assert.equal(r[1].nodeId, "g");
   assert.equal(r[1].model, "no/such-model");
 });

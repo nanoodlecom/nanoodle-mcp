@@ -2424,7 +2424,7 @@ export function createChargeGate({
       const customTool = (t) => {
         if (t.name !== runNoodleName) return t;
         const description = "Run a workflow graph you composed as `graph` (or a nanoodle.com share link as `url`), plus any workflow " +
-          "inputs as `inputs`. Eligible media-only graphs run free, with no deposit. Workflows with model calls are paid in Nano (XNO). " +
+          "inputs as `inputs`. Eligible workflows without models run immediately for free, with no deposit. Endpoints send data to opted-in public HTTPS services, which may charge separately. Workflows with model calls are paid in Nano (XNO). " +
           "No account needed. Design with noodle_guide and check the price with price_noodle " +
           "(free) first. You pay the model cost the run actually uses plus a 20% service fee, never more than the quote's most; the " +
           "rest comes back to the paying wallet right after the run. If the run fails after some steps ran, you pay only those " +
@@ -2567,7 +2567,7 @@ export function createChargeGate({
       async function priceSale(rawArgs, ctx) {
         const { _pay_with, ...priceArgs } = rawArgs;
         if (_pay_with != null && _pay_with !== "nano") throw new GraphArgsError("_pay_with must be nano on this rail");
-        const computed = await computePrice(priceArgs, { baseUrl: catalogBase || undefined, fetch, log, allowShortLinks: false,
+        const computed = await computePrice(priceArgs, { baseUrl: catalogBase || undefined, publicBase: registry.publicBase, fetch, log, allowShortLinks: false,
           requireFreshCatalogs: true, limits: { ...SALE_LIMITS, maxDepositUsd: Infinity }, paid: true });
         const free = !ctx?.paymentTool && freeMediaPrice(computed);
         if (free) return free;

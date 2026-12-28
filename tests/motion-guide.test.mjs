@@ -98,7 +98,7 @@ test("noodle_guide exposes local film settings without reading a catalog", async
     assert.equal(structuredContent.pricing.deposit.usd, "0");
     await assert.rejects(noodleGuide({ node_type: type, kind: "video" }, options), e => e.mcpCode === -32602);
   }
-  await assert.rejects(noodleGuide({ node_type: "endpoint" }, options), e => e.mcpCode === -32602);
+  await assert.rejects(noodleGuide({ node_type: "unknown-node" }, options), e => e.mcpCode === -32602);
   assert.equal(fetch.mock.callCount(), 0);
 });
 
