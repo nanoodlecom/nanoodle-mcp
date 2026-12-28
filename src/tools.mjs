@@ -22,10 +22,12 @@ import { workflowExample } from "./workflow-examples.mjs";
 import { HUMANIZE_TOOL, HUMANIZE_FALLBACKS, HUMANIZE_INPUT_CAPS, ONE_THREAD_PREFIX, humanizeWriterRecord, checkHumanizeInputs, rebuildHumanizeResult, humanizeFetch, humanizeRunNotes, humanizeExtraProperties, humanizeGraphArgs, humanizeCallOpts, collectSpans, applyHumanizeFallback } from "./humanize.mjs";
 import { humanizeCeilingDepositUsd, humanizeDeciderReserveUsd, humanizeDepositUsd, humanizePriceTable } from "./humanize-deposit.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
-import { guardCostReports } from "./provider-costs.mjs";
+import { capNanoOf, saleEstimate } from "./sale/terms.mjs";
+import { guardCostReports, createSpendMeter } from "./provider-costs.mjs";
 import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
 import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
+import { assertMakerHost, makerRefusals, withMakerSlot } from "./maker-host.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
 import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSidecar, workflowCostKey } from "./cost-sidecar.mjs";
 import { createWorkflowProgress } from "./workflow-progress.mjs";
@@ -33,7 +35,7 @@ import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, guardBilledErrors, withPricedPromptCaps } from "./custom-workflow.mjs";
-import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, directorTargetRefusal } from "./custom-workflow.mjs";
+import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, hasSavedGame, savedGameRefusal, directorTargetRefusal, patchlingChat, pricedLines } from "./custom-workflow.mjs";
 import { estUsd, exactUsd } from "./custom-workflow.mjs";
 import { gunzipSync } from "node:zlib";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -50,11 +52,9 @@ export function editorShareUrl(rawText) {
   return `https://nanoodle.com/#g=${gzipSync(rawText).toString("base64url")}`;
 }
 
-/** Public NanoGPT catalog endpoints by pricing kind — no API key, `{ data: [...] }`. */
-// The SDK upgrade adds local workflows. It grants no new permissions to
-// saved tools or to caller graphs on a server with general checks turned off.
+// These steps stay local even in saved tools and when general HTTP checks are disabled.
 const LOCAL_ONLY = new Set([
-  "split", "compare", "dupload", "game", "draw2d", "build3d", "motiondirector",
+  "split", "compare", "dupload",
   "mask", "qr", "lettering", "vlettering", "particles", "animate2d", "transitionimage",
   "transitionvideo", "trimvideo", "overlayvideo", "mixaudio", "videosound", "splitsong",
 ]);
@@ -69,6 +69,7 @@ function refuseNewRemoteSteps(graph) {
   if (issue) throw new ParamsError(issue.message);
 }
 
+/** Public NanoGPT catalog endpoints by pricing kind — no API key, `{ data: [...] }`. */
 const CATALOG_PATH = {
   chat: "/api/v1/models?detailed=true",
   decision: "/api/v1/decision-models",
@@ -363,8 +364,8 @@ export async function attachEstimates(registry, { baseUrl = NANOGPT_API_ORIGIN, 
   return estimates;
 }
 
-/** Input kinds whose values are media (file path or URL), mirroring the library's MEDIA_KINDS. */
-const MEDIA_KINDS = new Set(["image", "audio", "video", "model3d", "inpaint"]);
+/** Input kinds accepted by the library's mediaFromFile. A saved Game is HTML text instead. */
+const MEDIA_KINDS = new Set(["image", "audio", "video", "model3d", "document", "inpaint"]);
 
 /** Best-effort file extension for a media MIME type (the library doesn't export its own map). */
 const MIME_EXT = {
@@ -374,14 +375,20 @@ const MIME_EXT = {
   "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
   "model/gltf-binary": "glb",
 };
-function extForMime(mime) {
-  return MIME_EXT[String(mime || "").split(";")[0].trim().toLowerCase()] || "bin";
-}
 
-/** Extension from mime, falling back to magic bytes — hosted media often arrives as octet-stream. */
-export function extForMedia(bytes, mime) {
-  const byMime = extForMime(mime);
-  if (byMime !== "bin") return byMime;
+/** Extension from mime, falling back to magic bytes — hosted media often arrives as octet-stream.
+ * A server's HTML error response is never a game. Only the engine's Game
+ * port and Document input get the new downloadable file extensions. */
+export function extForMedia(bytes, mime, output = null) {
+  const type = String(mime || "").split(";")[0].trim().toLowerCase();
+  if (output?.type === "game" && output.port === "game" && type === "text/html") return "html";
+  if (output?.type === "dupload" && output.port === "document") {
+    if (type === "application/pdf") return "pdf";
+    if (type === "text/plain") return "txt";
+    if (type === "text/markdown") return "md";
+    if (type === "text/csv") return "csv";
+  }
+  if (Object.hasOwn(MIME_EXT, type)) return MIME_EXT[type];
   const b = bytes || [];
   const ascii = (o, n) => String.fromCharCode(...Array.from(b.slice(o, o + n)));
   if (b.length >= 12 && ascii(0, 4) === "glTF") return "glb";
@@ -648,18 +655,21 @@ function withObservedCost(description, rec) {
 
 export { keyedInputs };
 
-export function buildInputSchema(wf, inputs = keyedInputs(wf), { remote = false } = {}) {
+export function buildInputSchema(wf, inputs = keyedInputs(wf), { remote = false, hosted = false } = {}) {
   const properties = {};
   const required = [];
   for (const { inp, safe, optional, hasDef } of inputs) {
+    if ((remote || hosted) && inp.field === "game") continue;
     const prop = { type: "string" };
     const bits = [];
     // Over HTTP a path would name a file on the server, so it is refused (see resolveInputs).
-    if (MEDIA_KINDS.has(inp.kind)) bits.push(`${inp.kind === "inpaint" ? "image" : inp.kind} — ${remote ? "https URL or data: URL" : "file path or https URL"}`);
+    if (inp.field === "game") bits.push("Game to change — saved HTML file path, HTML text, https URL or data: URL");
+    else if (inp.kind === "document") bits.push(`PDF, TXT, Markdown or CSV — ${remote ? "data: URL" : "file path or data: URL"}`);
+    else if (MEDIA_KINDS.has(inp.kind)) bits.push(`${inp.kind === "inpaint" ? "image" : inp.kind} — ${remote ? "https URL or data: URL" : "file path or https URL"}`);
     else if (inp.label && inp.label !== safe) bits.push(inp.label);
     else if (safe !== inp.key) bits.push(inp.key);
-    if (inp.options) prop.enum = inp.options.map(String);
-    if (hasDef && !MEDIA_KINDS.has(inp.kind)) {
+    if (inp.options?.length) prop.enum = inp.options.map(String);
+    if (hasDef && !MEDIA_KINDS.has(inp.kind) && inp.field !== "game") {
       const d = String(inp.def);
       bits.push(`default: ${JSON.stringify(d.length > 120 ? d.slice(0, 117) + "..." : d)}`);
     }
@@ -724,6 +734,7 @@ const graphArgProperties = ({ remote = false } = {}) => ({
     description:
       'Workflow inputs keyed by their friendly names — the same keys the graph would take, ' +
       `e.g. { "Idea": "a lighthouse at dawn" }. Media inputs take ${remote ? "an https URL or a data: URL" : "a file path or https URL"}. ` +
+      (remote ? "To change a game, wire in another Game step. " : "Game_to_change accepts saved HTML as a file path, HTML text, https URL or data: URL. ") +
       "Omit to run the graph with its saved defaults.",
     additionalProperties: { type: "string" },
   },
@@ -797,7 +808,7 @@ const noodleGuideTool = () => ({
   description:
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
-    "graph, hosted NanoGPT model candidates with their unit prices, Motion director, " +
+    "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Motion Director, " +
     "and wiring for local steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. Filter with " +
     "`kind`, `node_type`, `search` (model ID substring) and `limit`. Use `format_only` to skip catalog reads. " +
     "Then check the estimated cost with price_noodle before calling run_noodle.",
@@ -1000,12 +1011,43 @@ export function callerMediaFetch(fetch = globalThis.fetch, opts = {}) {
   };
 }
 
+/** A saved page can contain executable code. Even operator-saved tools and
+ * trusted-network listeners only accept a Game produced within the same run. */
+function remoteGameRefusal(graph) {
+  const games = new Map(graph.nodes.filter(n => n.type === "game").map(n => [n.id, n]));
+  if (!games.size) return null;
+  for (const game of games.values()) {
+    if (hasSavedGame(game.fields?.game)) return savedGameRefusal(game);
+  }
+  for (const { from, to } of graph.links) {
+    if (to.port === "game" && games.has(to.node) && !(from.port === "game" && games.has(from.node))) {
+      return savedGameRefusal(games.get(to.node));
+    }
+  }
+  return null;
+}
+
 /**
  * Why a media input a caller over HTTP gave is refused (see resolveInputs), or
  * null. `graph` is the Workflow's graph and `inp` one of its inputs.
  */
 function remoteMediaRefusal(graph, inp, key, value) {
+  if (inp.field === "game" && hasSavedGame(value)) {
+    return savedGameRefusal(graph.nodes.find(n => n.id === inp.nodeId)).message;
+  }
   if (!MEDIA_KINDS.has(inp.kind) || typeof value !== "string") return null;
+  if (inp.kind === "document") {
+    // A Document input only accepts an inline document. The SDK checks its size
+    // and any downstream restrictions before dispatching a model request.
+    const match = /^data:(application\/pdf|text\/(?:plain|markdown|csv))(?:;name=[^;,]*)?;base64,([a-z0-9+/]+={0,2})$/i.exec(value);
+    if (match) {
+      const bytes = Buffer.from(match[2], "base64");
+      if (bytes.length && bytes.toString("base64") === match[2]) {
+        if (match[1].toLowerCase() === "application/pdf" ? bytes.toString("ascii", 0, 5) === "%PDF-" : !bytes.includes(0)) return null;
+      }
+    }
+    return `input "${key}" must be a PDF, TXT, Markdown or CSV document in a base64 data: URL.`;
+  }
   if (!/^(data:|https:)/i.test(value)) {
     return `input "${key}" must be an https URL or a data: URL. A server reached over HTTP does not read local files, and it fetches a caller's media only over https, from a public address.`;
   }
@@ -1037,9 +1079,11 @@ function remoteMediaRefusal(graph, inp, key, value) {
  * gives ffmpeg after a URL's extension (an https URL ending .m3u8 is read as a
  * playlist), and after the bytes' own type only for inline data.
  */
-async function resolveInputs(wf, args, label, { remote = false } = {}) {
+async function resolveInputs(wf, args, label, { remote = false, hosted = false } = {}) {
   const targetProblem = directorTargetRefusal(wf.graph);
   if (targetProblem) throw new ParamsError(targetProblem.message);
+  const blockedGame = (remote || hosted) && remoteGameRefusal(wf.graph);
+  if (blockedGame) throw new ParamsError(blockedGame.message);
   const keyed = keyedInputs(wf);
   const { assignments, unknown, duplicates, missing } = matchInputs(keyed, args);
   if (unknown.length) {
@@ -1057,8 +1101,23 @@ async function resolveInputs(wf, args, label, { remote = false } = {}) {
       throw new ParamsError(`input "${key}" must be a string`);
     }
     // Refused before any stat, so a missing path and a real one get the same answer.
-    const refusal = remote ? remoteMediaRefusal(wf.graph, inp, key, value) : null;
+    const refusal = remote || (hosted && inp.field === "game") ? remoteMediaRefusal(wf.graph, inp, key, value) : null;
     if (refusal) throw new ParamsError(refusal);
+    if (inp.field === "game") {
+      // The SDK takes a page as text. Resolve a path only when explicitly
+      // supplied as an argument by a local client, never from graph defaults.
+      let page = value.trim();
+      if (!remote && !hosted && page && !/^(?:<|data:|https?:)/i.test(page)) {
+        const path = await localMediaPath(page, key);
+        page = await readFile(path, "utf8");
+        if (!/^\s*</.test(page)) throw new ParamsError(`input "${key}" must be a saved HTML game.`);
+      }
+      inputs.push([inp.key, page]);
+      continue;
+    }
+    if (inp.kind === "document" && /^https?:/i.test(value)) {
+      throw new ParamsError(`input "${key}" must be a local document file or a data: URL.`);
+    }
     if (remote && MEDIA_KINDS.has(inp.kind) && /^https:/i.test(value)) noteCallerMedia(value, inp.kind);
     const localPath = !remote && MEDIA_KINDS.has(inp.kind) && value !== "" && !/^(data:|https?:)/i.test(value)
       ? await localMediaPath(value, key) : null;
@@ -1426,7 +1485,7 @@ async function saveArtifact({ value, key, type, port, variation }, prefix, outDi
   // bytes() before naming: for hosted media the mime is only known after the fetch
   const bytes = await value.bytes(hostedRunOptions());
   const safeKey = key.replace(/[^\w.-]+/g, "_");
-  const ext = extForMedia(bytes, value.mime);
+  const ext = extForMedia(bytes, value.mime, { type, port });
   const stamp = `${Date.now()}-${++saveSeq}` + (publicBase ? `-${randomBytes(6).toString("hex")}` : "");
   const suffix = `-${stamp}.${ext}`;
   // Both stem parts are ASCII. Leave space for the full collision suffix and extension.
@@ -1742,6 +1801,8 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
  * the paid-server safety check (custom-workflow.mjs): no endpoint node that
  * POSTs to internal addresses, no upload or local-media node. Its size limits
  * are RUN_CHECK_LIMITS. Free and paid listeners apply the same check.
+ * `hosted`: require a sandboxed maker browser even on a worker that takes
+ * already-priced graphs instead of handling an HTTP request itself.
  * `boundRun`: the graph is one the sale core bound for a free listener's run
  * (src/sale/workflow-sale.mjs, stage S10) after this same check passed the
  * caller's graph. Binding writes a few fields into each paid step (a
@@ -1788,7 +1849,8 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
   if (wf.warnings.length) {
     throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${warningRefusals(wf.warnings).map((w) => w.message).join("; ")}`);
   }
-  const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`, { remote });
+  const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`, { remote, hosted });
+  if (remote || hosted) await assertMakerHost(wf.graph);
   // The graph is a stranger's, so the catalog matters MOST here: it's what
   // clamps variations to the model's real max_output_images and refs to
   // max_input_images before anything is billed. Cached, timeout-bounded and
@@ -1922,14 +1984,17 @@ export async function readRemoteGraphArgs(args, limits = DEFAULT_LIMITS) {
  * Report bad runtime inputs as refusals so price_noodle can show every problem
  * in one answer.
  */
-function inputRefusals(workflowGraph, given, { remote = false } = {}) {
+function inputRefusals(workflowGraph, given, { remote = false, hosted = false } = {}) {
   let wf;
   try { wf = new Workflow(workflowGraph, { quiet: true }); } catch { return []; }
   const keyed = keyedInputs(wf);
   const { assignments, unknown, duplicates, missing } = matchInputs(keyed, given);
   const out = [];
-  // Over HTTP, the media inputs resolveInputs would refuse.
-  for (const [{ inp }, { key, value }] of remote ? assignments : []) {
+  const blockedGame = (remote || hosted) && remoteGameRefusal(wf.graph);
+  if (blockedGame) out.push(blockedGame);
+  // Mirror resolveInputs, including saved game pages on non-HTTP workers.
+  for (const [{ inp }, { key, value }] of assignments) {
+    if (!remote && !(hosted && inp.field === "game")) continue;
     const refusal = remoteMediaRefusal(wf.graph, inp, key, value);
     if (refusal) out.push({ code: "BAD_INPUTS", message: refusal });
   }
@@ -1949,6 +2014,9 @@ function inputRefusals(workflowGraph, given, { remote = false } = {}) {
   return limitRefusals(out, unknown.length - shown.length);
 }
 
+/** Saved workflows that need the per-call pricing and repair allowances. */
+export const savedPatchling = tool => tool?.wf?.graph?.nodes?.some(n => patchlingChat(n?.type)) ?? false;
+
 /** Price an operator-installed graph from public catalogs without running it. */
 export async function priceSavedWorkflow(graph, { inputs, baseUrl, fetch, log, catalogTimeoutMs, catalogMaxAgeMs } = {}) {
   const workflow = new Workflow(graph, { quiet: true });
@@ -1966,10 +2034,12 @@ export async function priceSavedWorkflow(graph, { inputs, baseUrl, fetch, log, c
  * needs and price it node by node. Never runs anything. Argument-shape errors
  * throw GraphArgsError (-32602); everything else is reported, not thrown.
  * `linkFetch` resolves share links (default `fetch`, which also loads the catalogs).
+ * A hosted quote requires the maker browser to be ready. A local stdio
+ * price check leaves the machine's runtime requirements to the SDK.
  * @returns {Promise<{ read: object|null, safety: {ok, refusals}, pricing: object|null, catalogs: object }>}
  */
 export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
-  allowShortLinks = true, limits = DEFAULT_LIMITS, requireFreshCatalogs = false, catalogMaxAgeMs, linkFetch = fetch, paid = false } = {}) {
+  allowShortLinks = true, limits = DEFAULT_LIMITS, requireFreshCatalogs = false, catalogMaxAgeMs, linkFetch = fetch, paid = false, hosted = true } = {}) {
   let read;
   try {
     // A server that follows no short link answers strangers: their gzip links must be intact too.
@@ -1986,6 +2056,7 @@ export async function computePrice(args, { baseUrl, fetch = globalThis.fetch, lo
   const refusals = [...repaired, ...check.refusals];
   if (!check.workflowGraph) return { read, safety: { ok: false, refusals }, pricing: null, catalogs: {} };
   refusals.push(...inputRefusals(check.workflowGraph, read.inputs));
+  if (hosted && !refusals.length) refusals.push(...await makerRefusals(check.workflowGraph));
   const catalogs = await fetchCatalogs(graphModelKinds(check.workflowGraph), {
     baseUrl: baseUrl || undefined,
     fetch,
@@ -2055,7 +2126,7 @@ const UNCHECKED_NOTE = " This operator turned the graph safety checks off for a 
 function runStoppers(read, { checked, remote, hosted }) {
   if (checked) {
     const c = checkGraphSafety(read.graph, { inputs: read.inputs, limits: RUN_CHECK_LIMITS });
-    return [...c.refusals.map(onThisServer), ...(c.workflowGraph ? inputRefusals(c.workflowGraph, read.inputs, { remote }) : [])];
+    return [...c.refusals.map(onThisServer), ...(c.workflowGraph ? inputRefusals(c.workflowGraph, read.inputs, { remote, hosted }) : [])];
   }
   // As prepareRunNoodle: a stranger's graph far over the load cap is refused unloaded.
   const tooLarge = remote ? loadableRefusals(read) : [];
@@ -2069,7 +2140,7 @@ function runStoppers(read, { checked, remote, hosted }) {
   if (wf.warnings.length) return warningRefusals(wf.warnings);
   const issue = directorTargetRefusal(wf.graph) || ((hosted || remote) && remoteStepRefusal(wf.graph));
   if (issue) return [issue];
-  return inputRefusals(wf.graph, read.inputs, { remote });
+  return inputRefusals(wf.graph, read.inputs, { remote, hosted });
 }
 
 /**
@@ -2089,10 +2160,11 @@ function warningRefusals(warnings) {
  * run costs here and who pays it; the NEAR figures follow, labelled as such,
  * then the NEAR server's refusals and, apart, what stops a run here.
  */
-function freePriceResult(computed, { remote, checked, hosted }) {
+async function freePriceResult(computed, { remote, checked, hosted }) {
   const note = (remote ? FREE_PRICE_NOTE : LOCAL_PRICE_NOTE) + (remote && !checked ? UNCHECKED_NOTE : "");
   const { pricing, safety, read } = computed;
   const stoppers = read ? runStoppers(read, { checked, remote, hosted }) : safety.refusals;
+  if (hosted && read && !stoppers.length) stoppers.push(...await makerRefusals(computed.workflowGraph ?? read.graph));
   const list = (rs) => rs.map((r) => `- ${r.message}`);
   const hereLines = stoppers.length
     ? ["", "These stop a run on this server:", ...list(stoppers)]
@@ -2164,9 +2236,9 @@ function withSavedGraph(params, byName) {
   throw new ParamsError(`"graph" is not valid JSON${saved.length ? ` or the name of a saved workflow on this server (${saved.slice(0, 20).join(", ")}${saved.length > 20 ? ", …" : ""})` : ""}; pass the graph object itself${saved.length ? " or one of those names" : ""}`);
 }
 
-async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote = false, hosted = false, checked = remote }) {
+async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote = false, checked = remote, hosted = remote }) {
   // Over HTTP no share link is resolved over the network (see prepareRunNoodle).
-  const computed = await computePrice(params.arguments, { baseUrl, log, catalogTimeoutMs, allowShortLinks: !remote,
+  const computed = await computePrice(params.arguments, { baseUrl, log, catalogTimeoutMs, allowShortLinks: !remote, hosted,
     ...(remote && { linkFetch: refuseLinkFetch }) });
   return freePriceResult(computed, { remote, checked, hosted });
 }
@@ -2282,9 +2354,9 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
   const runtimeFetch = backupKey ? nanoGptBackupFetch({ baseUrl, key: backupKey, authorize: authorizeBackup, fetch: scopedFetch }) : scopedFetch;
   // A saved tool's run may be paid for: a failed step costs what the provider says it billed.
   const savedFetch = workflowFetch(baseUrl, guardBilledErrors(runtimeFetch));
-  const local = !remote && !hosted && !publicBase;
   // Wallet mode (payment callback, no key) changes only where money comes from.
   const spendSource = apiKey || !payment ? "your API key's balance" : "your x402 Nano wallet";
+  const local = !remote && !hosted && !publicBase;
   // Observed costs inform quotes and descriptions. A missing sidecar must not block startup.
   const costsPath = join(outDir, "costs.json");
   const providerKey = costProviderKey(baseUrl);
@@ -2333,6 +2405,11 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         failures.push({ file, dir, reason: wf.warnings.join("; ") });
         continue;
       }
+      const blockedGame = !local && remoteGameRefusal(wf.graph);
+      if (blockedGame) {
+        failures.push({ file, dir, reason: blockedGame.message });
+        continue;
+      }
       const stem = sanitizeName(file);
       let name = stem, count = usedNames.get(stem) || 1;
       while (usedNames.has(name)) name = `${stem}-${++count}`;
@@ -2357,7 +2434,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         // instead of re-parsing the one-line description.
         card: { intent: graphIntent(wf.graph), steps: chainSteps(wf.graph), sample: savedSample(wf) },
         description: buildDescription(wf, spendSource, { cost: renderCost(costs[name]), name, local: !remote }),
-        inputSchema: buildInputSchema(wf, undefined, { remote }),
+        inputSchema: buildInputSchema(wf, undefined, { remote, hosted: !local }),
         // humanize-comment: input caps + writer record + exact ranked texts (src/humanize.mjs)
         humanize,
         // Quoted per request from length and maxChars. The gate reads quoteDeposit.
@@ -2390,6 +2467,22 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
     tools.push(tool);
   }
   const byName = new Map(tools.map((t) => [t.name, t]));
+
+  // Legacy saved-tool checkouts do not go through the custom workflow sale.
+  // A maker can call its main and repair models several times, so price the
+  // actual inputs and apply the same bounds as a custom graph on both paths.
+  async function priceSavedPatchling(tool, inputs, fresh = false) {
+    if (tool.humanize) throw new ParamsError("The specialized writing tool cannot run Patchling steps.");
+    const graph = tool.wf.graph;
+    const check = checkGraphSafety(graph, { inputs });
+    if (check.refusals.length) throw new ParamsError(check.refusals[0].message);
+    const priced = await priceSavedWorkflow(graph, {
+      inputs, baseUrl, fetch: runtimeFetch, log, catalogTimeoutMs, ...(fresh && { catalogMaxAgeMs: 0 }),
+    });
+    const refusals = refusalsForQuote(priced.pricing);
+    if (refusals.length) throw new ParamsError(refusals[0].message);
+    return priced;
+  }
   const byCostKey = Map.groupBy(tools, tool => tool.costKey);
 
   function refreshCostDescriptions(changedTools) {
@@ -2534,7 +2627,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
      * rejected before the caller is ever asked to pay. run_noodle is excluded
      * (its validation is inseparable from decoding the link).
      */
-    async prepareCall(params) {
+    async prepareCall(params, { asHosted = false } = {}) {
       if (params == null || typeof params !== "object" || Array.isArray(params)) {
         throw new ParamsError("tools/call expects a params object with { name, arguments }");
       }
@@ -2555,8 +2648,16 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         return { tool, inputs: null };
       }
       if (tool.humanize) checkHumanizeInputs(args);
-      const inputs = await resolveInputs(tool.wf, tool.humanize ? humanizeGraphArgs(args) : args, `tool "${tool.name}"`, { remote });
+      const inputs = await resolveInputs(tool.wf, tool.humanize ? humanizeGraphArgs(args) : args, `tool "${tool.name}"`, { remote: remote || asHosted, hosted: !local });
+      if (!local || asHosted) await assertMakerHost(tool.wf.graph);
       return { tool, inputs };
+    },
+
+    /** A per-call quote for a saved Patchling workflow on the direct payment rails. */
+    async priceSavedCall(params) {
+      if (!savedPatchling(byName.get(params?.name))) return null;
+      const { tool, inputs } = await registry.prepareCall(params, { asHosted: true });
+      return priceSavedPatchling(tool, inputs);
     },
 
     /**
@@ -2567,7 +2668,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
      */
     prepareRunNoodle(args, opts = {}) {
       return prepareRunNoodle(args, { apiKey, payment, baseUrl, log, catalogTimeoutMs,
-        ...((backupKey || remote) && { executionFetch: runtimeFetch }), ...opts, hosted: !local,
+        ...((backupKey || remote) && { executionFetch: runtimeFetch }), ...opts, hosted: !local || !!opts.hosted,
         ...(remote && { remote: true, checkGraph: checkCallerGraphs }) });
     },
 
@@ -2625,15 +2726,18 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           });
         } catch { /* an error object that refuses new properties is thrown as it is */ }
       };
-      const runWorkflow = async (wf, inputs, { sinks = wf, prefix }) => {
+      const runWorkflow = async (wf, inputs, { sinks = wf, prefix, spend = ctx?.spend ?? null }) => {
         ran = { wf, sinks, prefix };
         try {
           // A negative or non-finite per-call price cannot lower the total that settles a paid run.
           // An exact-1 sale paid through an API key also passes its spend meter (ctx.spend).
           // A local client's cancel (src/server.mjs) arrives as ctx.signal: the running step stops and the rest never run.
           // Only a local server honours it: over HTTP a run may already be paid for, and a paid run finishes.
-          runResult = await guardCostReports(wf, { spend: ctx?.spend ?? null, singleSpeech: !!(remote || hosted || ctx?.pricedRequests) }).run(inputs, hostedRunOptions({ onProgress: progress.onProgress,
-            ...(!remote && ctx?.signal instanceof AbortSignal && { signal: ctx.signal }) }));
+          const options = hostedRunOptions({ onProgress: progress.onProgress,
+            ...(!remote && ctx?.signal instanceof AbortSignal && { signal: ctx.signal }) });
+          const guarded = !local || !!ctx?.pricedRequests || ctx?.savedPatchlingMaxUsd != null;
+          const run = opts => guardCostReports(wf, { spend, singleSpeech: guarded }).run(inputs, opts);
+          runResult = await (guarded ? withMakerSlot(wf.graph, run, options) : run(options));
           return runResult;
         } catch (error) {
           runResult = error?.result;
@@ -2672,7 +2776,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           }
           if (params.name === NOODLE_GUIDE_NAME) return noodleGuide(params.arguments, { baseUrl, log, catalogTimeoutMs });
         }
-        const { tool, inputs } = await registry.prepareCall(params);
+        const { tool, inputs } = await registry.prepareCall(params, { asHosted: ctx?.savedPatchlingMaxUsd != null });
         if (tool.builtin) {
           // A built-in (sfw_check) calls NanoGPT itself: with no key and no wallet its request
           // would leave unauthenticated and come back as a provider error.
@@ -2693,8 +2797,25 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         const { notices } = progress;
         // humanize-comment: a per-run Workflow whose fetch adds the writer fallback,
         // dash fix and near-copy re-ask (src/humanize.mjs); everything else is unchanged.
-        let runWf = tool.wf, hf = null;
-        if (ctx?.fundedMaxUsd && !tool.humanize) {
+        let runWf = tool.wf, hf = null, savedSpend;
+        if (savedPatchling(tool) && (hosted || ctx?.savedPatchlingMaxUsd != null || ctx?.fundedMaxUsd != null)) {
+          const deposit = ctx?.savedPatchlingMaxUsd == null ? null : parseUsdNano(ctx.savedPatchlingMaxUsd);
+          const funding = ctx?.fundedMaxUsd == null ? null : parseUsdNano(ctx.fundedMaxUsd);
+          const { pricing, catalogs } = await priceSavedPatchling(tool, inputs, true);
+          // Use the same rounded lines as the quote. Re-rounding the float
+          // total can reject a deposit that covers the exact price.
+          const { estimateNano } = saleEstimate(pricedLines(pricing));
+          if ((deposit == null && funding == null) || estimateNano <= 0n
+            || (deposit != null && capNanoOf(estimateNano) > deposit)
+            || (funding != null && estimateNano > funding)) {
+            throw new FundingError("QUOTE_BUDGET_EXCEEDED", "The current model estimate exceeds this quote's budget. No model work started.");
+          }
+          if (apiKey && !ctx?.spend) savedSpend = createSpendMeter(estimateNano);
+          const limits = pricing.requestLimits;
+          const catalog = withPricedPromptCaps(catalogs, limits);
+          const fetch = workflowFetch(baseUrl, guardPricedRequests(runtimeFetch, limits, { sent: ctx?.requestsSent ?? null }));
+          runWf = new Workflow(pricing.boundGraph, { apiKey: apiKey ?? null, payment, baseUrl, quiet: true, catalog, fetch });
+        } else if (ctx?.fundedMaxUsd && !tool.humanize) {
           const { pricing, catalogs: fresh } = await priceSavedWorkflow(tool.wf.graph, {
             inputs, baseUrl, fetch: runtimeFetch, log, catalogTimeoutMs, catalogMaxAgeMs: 0,
           });
@@ -2775,7 +2896,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           hf.state.onLate = (c) => log(`humanize-comment: late x402 settlement for writer ${c.letter} (${c.kind}), invoice ${c.paymentId}, $${c.amountUsd}; result not used`);
           runWf = Workflow.fromJSON(tool.rawText, { apiKey, payment, baseUrl, quiet: true, catalog: tool.wf.catalog, fetch: workflowFetch(baseUrl, hf.fetch) });
         }
-        const result = await runWorkflow(runWf, inputs, { sinks: tool.wf, prefix: tool.name });
+        const result = await runWorkflow(runWf, inputs, { sinks: tool.wf, prefix: tool.name, spend: savedSpend });
         if (tool.humanize) {
           notices.push(...humanizeRunNotes(hf.state));
           const note = rebuildHumanizeResult(runWf, result, tool.humanize, hf.state.answered, hf.state);

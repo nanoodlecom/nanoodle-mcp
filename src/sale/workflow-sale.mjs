@@ -118,6 +118,7 @@ import {
 } from "../custom-workflow.mjs";
 import { providerPaymentFailure } from "../tools.mjs";
 import { withHostedRun } from "../hosted-run.mjs";
+import { assertMakerHost } from "../maker-host.mjs";
 import { salvageOutputs, timedOut, release, unpaidFailure, withUnpaidSalvage } from "./salvage.mjs";
 import {
   TERMS, legacyCapAtomic, legacyQuoteMoney, settleLegacy, saleEstimate, exactRefusals, capNanoOf, usdOfNano, compactItems,
@@ -570,6 +571,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       catalogs = await catalogsFor(graph);
       metadata = tool.x402;
     }
+    await assertMakerHost(graph);
     graph = withCatalogDefaults(graph, defaults);
     const pricing = priceGraph(graph, catalogs, { inputs });
     // Exact-1 holds its cap, not the deposit-1 deposit, to the server's limit (below).

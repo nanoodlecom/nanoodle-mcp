@@ -64,6 +64,14 @@ export function withFreshHostedRun(execute, timeoutMs) {
 /** Run something shared, which must outlive the run that started it, outside that run's scope. */
 export const outsideHostedRun = (execute) => context.exit(execute);
 
+/** A read-only probe can outlive the first caller. Every waiter still
+ * observes its own deadline, without cancelling the check for the others. */
+export function sharedHostedCheck(check) {
+  const { signal } = hostedRunOptions();
+  const work = outsideHostedRun(check);
+  return signal ? abortable(work, signal) : work;
+}
+
 // A nested tool can hand back a prepared result before the enclosing scope
 // finishes. Its artifacts and terminal progress commit at that scope's deadline check.
 export function deferHostedResult(commit, rollback) {
@@ -82,9 +90,10 @@ export function hostedRunOptions(options = {}) {
   return { ...options, signal };
 }
 
-// Bound the I/O await even for an adapter that ignores AbortSignal. Its eventual
-// completion cannot resume the cancelled engine or start another HTTP request.
-function abortable(work, signal) {
+// Bound a read or readiness probe even for an adapter that ignores AbortSignal.
+// The operation can outlive its waiter. Workflow and settlement code must still
+// await all work that can affect money or the caller's results.
+export function abortable(work, signal) {
   return new Promise((resolve, reject) => {
     let done = false;
     const finish = (fn, value) => { if (done) return; done = true; signal.removeEventListener("abort", abort); fn(value); };

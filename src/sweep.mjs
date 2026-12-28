@@ -1,7 +1,7 @@
 /**
  * Out-dir artifact sweeper — the privacy backstop for hosted servers.
  *
- * emitResult() writes generated images, video, audio and models into the out dir and
+ * emitResult() writes generated media, games and documents into the out dir and
  * (in --serve mode) hands callers a /out/<file> URL to fetch it; nothing else
  * ever removes those files, so a paid public server accumulates every customer's
  * generations on disk forever. The product's promise is that the hosted server
@@ -20,6 +20,9 @@
 import { readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
+// These can include active content. Only serve generated files, as downloads.
+export const DOWNLOAD_EXTS = new Set(["html", "pdf", "txt", "md", "csv"]);
+
 /**
  * Extensions the server itself writes as media, and the ONLY files the sweep may
  * delete. Mirrors MIME_EXT/extForMedia in tools.mjs and OUT_MIME in http.mjs,
@@ -29,7 +32,7 @@ import { join } from "node:path";
 export const MEDIA_EXTS = new Set([
   "png", "jpg", "gif", "webp",
   "mp3", "wav", "ogg", "aac", "flac", "m4a",
-  "mp4", "webm", "mov", "glb", "bin",
+  "mp4", "webm", "mov", "glb", "bin", ...DOWNLOAD_EXTS,
 ]);
 
 /** Lower-cased extension after the final dot, or "" for a dotless / dotfile name. */
@@ -44,12 +47,17 @@ function extOf(name) {
  * often a folder the user keeps other pictures and sounds in (~/Pictures),
  * so there the sweep deletes only names of this shape (`generatedOnly`).
  */
-export const GENERATED_NAME = /-\d{10,}-\d+(?:-[0-9a-f]{12})?\.[a-z0-9]+$/i;
+export const GENERATED_NAME = /-\d{10,}-\d+(-[0-9a-f]{12})?\.[a-z0-9]+$/i;
 
-/** Old generated media can have legacy names. GLB support is new, so never
- * serve or expire unrelated models already present in an output folder. */
-export function isMediaArtifact(name) {
+/** Old generated media can have legacy names. Never serve or expire unrelated
+ * models, documents or HTML pages already present in an output folder.
+ * Local downloads have no random suffix and stay private over HTTP. */
+export function isMediaArtifact(name, { hosted = false } = {}) {
   const ext = extOf(name);
+  if (DOWNLOAD_EXTS.has(ext)) {
+    const generated = GENERATED_NAME.exec(name);
+    return /^[\w.-]+$/.test(name) && !!generated && (!hosted || !!generated[1]);
+  }
   return MEDIA_EXTS.has(ext) && (ext !== "glb" || GENERATED_NAME.test(name));
 }
 

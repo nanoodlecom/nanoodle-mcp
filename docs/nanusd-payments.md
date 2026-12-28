@@ -115,7 +115,9 @@ gates, its own route throughout:
    composed workflow is sold by the shared sale core
    (`src/sale/workflow-sale.mjs`) on **exact-1** terms, as on the NEAR
    and Nano rails: the core checks the graph (no short links, only the
-   allowed node types, text inputs), binds it (the model limits the
+   [allowed node types](near-payments.md#which-graphs-a-paid-server-will-run),
+   text inputs and [browser checks](hosted-execution.md#browser-checks)
+   for Game, Draw 2D and Build 3D), binds it (the model limits the
    catalog sets are written into the graph the quote prices) and prices
    it; the amount asked is the most the bound graph's models can cost
    plus 20% (E + 20%), in raw at the 1:1 peg, rounded up to the
@@ -124,8 +126,10 @@ gates, its own route throughout:
    quotes and always comes back. Two open quotes' amounts are always at
    least two micro-NANUSD apart (tags 1, 3, 5, …), so a transfer one
    micro-NANUSD off pays no other caller's quote. A most above $2 is
-   refused, and nothing is quoted. Saved tools keep **deposit** terms:
-   their deposit is the forecast with headroom, plus a tag.
+   refused, and nothing is quoted. Saved tools keep **deposit** terms.
+   For [Patchling steps](near-payments.md#patchling-steps) the server
+   checks the deposit against the actual inputs. The tag identifies
+   the quote and never increases what the run may spend.
 3. The payer sends that exact amount in one transfer (NanChat deep link
    or QR on the pay page for humans). Every quote says that only that
    amount, in one transfer, pays it: a different amount, a second

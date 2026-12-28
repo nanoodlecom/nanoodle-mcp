@@ -13,9 +13,9 @@
 // deposit is the most the caller can be charged, and it is what comes back
 // when nothing ran.
 
-import { PROVIDER_ERROR_CODES, BASIS, INVOICED } from "./meter.mjs";
+import { PROVIDER_ERROR_CODES, BASIS, INVOICED, PARTIAL } from "./meter.mjs";
 import { usdOfNano } from "./terms.mjs";
-import { FEE_WAIVED_WORDS, LOST_FILE_TERMS, feeWaivedWords, noFeeBecause, failedStepsWords, boundStepsWords, OUR_ESTIMATE, OUR_INVOICE } from "../custom-workflow.mjs";
+import { FEE_WAIVED_WORDS, LOST_FILE_TERMS, feeWaivedWords, noFeeBecause, failedStepsWords, boundStepsWords, boundBasis } from "../custom-workflow.mjs";
 
 export { FEE_WAIVED_WORDS, LOST_FILE_TERMS, feeWaivedWords, noFeeBecause, failedStepsWords };
 
@@ -322,7 +322,7 @@ export const unpaidFailedWords = ({ timedOut = false, sinksOnly = false } = {}) 
  */
 export function finishedStepsWords(steps) {
   const view = (st) => ({ nodeId: st.nodeId, usd: st.usd, ...(st.name && st.name !== st.type && { name: st.name }),
-    ...(st.invoiced && { invoiced: true }), ...(st.code && { failed: true }) });
+    ...(st.invoiced && { invoiced: true }), ...(st.partial && { partial: true }), ...(st.code && { failed: true }) });
   const charged = steps.filter((st) => st.usd !== "0"), bound = charged.filter((st) => st.basis === "b").map(view);
   return failedStepsWords({ failed: charged.filter((st) => st.basis === "r" && st.code).map(view) })
     + (bound.length ? boundStepsWords({ billedAs: "metered", exact: false, bound }) : "");
@@ -419,6 +419,7 @@ export function partialStepsOf(nodes, { names = new Map(), limitNodeId = null, l
       const step = { nodeId, name: names.get(nodeId)?.name ?? null, type: names.get(nodeId)?.type ?? null };
       return { ...step, label: stepLabel(step), usd: usdOfNano(BigInt(nano)), basis, code: typeof code === "string" && code ? code : null,
         status: typeof code === "string" ? serverStatusOf(n) : null, limit: nodeId === limitNodeId, ...(n[5] === INVOICED && { invoiced: true }),
+        ...(n[6] === PARTIAL && { partial: true }),
         ...(nodeId === limitNodeId && limitRate === true && { rateMoved: true }) };
     });
 }
@@ -429,7 +430,7 @@ const BASIS_NAME = Object.fromEntries(Object.entries(BASIS).map(([name, code]) =
 /** One step of partialStepsOf as a structured receipt lists it. */
 export const partialStepView = (st) => ({ nodeId: st.nodeId, ...(st.name && st.name !== st.type && { name: st.name }), usd: st.usd,
   basis: BASIS_NAME[st.basis] ?? st.basis, ...(st.code && { code: st.code }), ...(st.status && { httpStatus: st.status }),
-  ...(st.invoiced && { chargedAt: "provider_invoice" }), ...(st.limit && { limitHit: true }) });
+  ...(st.invoiced && { chargedAt: "provider_invoice" }), ...(st.partial && { partial: true }), ...(st.limit && { limitHit: true }) });
 
 /**
  * What each step of a failed_partial run costs the caller, in one sentence
@@ -463,10 +464,10 @@ export function partialStepsWords(steps, { capped = null } = {}) {
       // (wallet mode: its invoice had left the wallet), or the run stopped after the request was sent.
       // The provider stated no price, so the figure is ours, and says so.
       case "b": if (st.usd === "0") { free.push(`the provider reported no price for ${st.label}, so it costs you nothing`); break; }
-        paid.push((!st.code ? `the provider reported no price for ${st.label}`
+        paid.push((!st.code ? `the provider reported ${st.partial ? "no full price" : "no price"} for ${st.label}`
         : PROVIDER_ERROR_CODES.has(st.code) ? `${st.label} failed at the provider after the request was paid for or accepted, without stating its full price`
           : `${st.label} stopped after the provider accepted it, before its full price was stated`) +
-        `, so it is charged at ${st.invoiced ? OUR_INVOICE : OUR_ESTIMATE}, $${st.usd}`); break;
+        `, so it is charged at ${boundBasis(st)}, $${st.usd}`); break;
       case "p": free.push(`${st.label} failed at the provider, which refunds failed jobs, so it costs you nothing`); break;
       case "h": free.push(st.limit && st.rateMoved ? `${st.label} was not run, because the XNO this server pays its models with fell in price after your quote, so it costs you nothing`
         : st.limit ? `${st.label} was stopped at this quote's limit before it was paid for, so it costs you nothing`

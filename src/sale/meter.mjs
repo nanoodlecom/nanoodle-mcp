@@ -38,6 +38,10 @@
 //     such a step errored, its reported price covers only the calls that came
 //     back in time: unless the failing call was itself refused and the rest are
 //     accounted for, the step is charged at least its line.
+//   - maker steps try optional repairs in sequence. A step can even finish
+//     after a failed repair, with a price for only part of what it sent. The
+//     client guard keeps these calls separately: an unused allowance costs
+//     nothing, and each missing price is bounded by its own allowance.
 //
 // Basis codes, as records keep them:
 //   n not_run             never started; a local step; a note; skipped by a gate or branch
@@ -64,7 +68,7 @@
 
 import { NODE_TYPES } from "nanoodle";
 // A reported cost in nano-USD, rounded up, the way the api_key spend meter counts it; null when none.
-import { reportedNano } from "../provider-costs.mjs";
+import { providerAttempts, reportedNano } from "../provider-costs.mjs";
 
 export const BASIS = Object.freeze({
   not_run: "n", reported: "r", bound: "b", provider_refunded: "p", provider_refused: "h",
@@ -93,6 +97,41 @@ const SEND_FAILED = "callback-failed";
 /** Codes this server gives a call it refused before sending (custom-workflow.mjs guardPricedRequests, provider-costs.mjs). */
 export const NOT_SENT_CODES = new Set(["REQUEST_EXCEEDS_QUOTE", "SPEND_LIMIT_REACHED"]);
 
+/** Charge only attempts that can have cost something, including a zero price when stated. */
+function meterAttempts(attempts, { payments, left, allAttributed, debited, line }) {
+  const paid = new Set(payments.filter(left).map(p => p.paymentId));
+  const recovered = new Set();
+  let known = null, allowance = null, prepaid = 0n;
+  for (const call of attempts) {
+    const price = reportedNano(call.usd);
+    if (!paid.has(call.paymentId)) {
+      if (PROVIDER_REFUSED.has(call.code) && (price == null || allAttributed)) continue;
+      if (price == null && (!call.sent || NOT_SENT_CODES.has(call.code) || allAttributed)) continue;
+    }
+    if (price != null) known = (known ?? 0n) + price;
+    else {
+      // A step can mix wallet and API-key calls. Only this request's
+      // invoice can replace its missing price.
+      const invoice = paid.has(call.paymentId) && debited instanceof Map && debited.get(call.paymentId);
+      if (invoice > 0n) {
+        if (!recovered.has(call.paymentId)) prepaid += invoice;
+        recovered.add(call.paymentId);
+      } else allowance = (allowance ?? 0n) + (call.boundNano ?? line);
+    }
+  }
+  if (allowance == null && !prepaid) return known == null ? null : { basis: BASIS.reported, usdNano: known };
+  // The wallet's own invoices give the actual prepayment. Otherwise only the
+  // unpriced requests need their allowance. Honor a lower line at quote time,
+  // while preserving a reported overrun for the sale's existing cap.
+  const incurred = (known ?? 0n) + prepaid;
+  const estimate = incurred + (allowance ?? 0n);
+  const bound = estimate > line ? line : estimate;
+  return {
+    basis: BASIS.bound, usdNano: bound > incurred ? bound : incurred,
+    invoice: allowance == null, partial: known != null,
+  };
+}
+
 /**
  * Meter a run.
  * @param {object} o
@@ -112,8 +151,9 @@ export const NOT_SENT_CODES = new Set(["REQUEST_EXCEEDS_QUOTE", "SPEND_LIMIT_REA
  * @param {object} [o.graph]  the run's graph, for node types ({ nodes: [{ id, type }] })
  * @param {Set<string>|null} [o.overBudget]  wallet mode: provider invoice ids the run's budget refused because
  *   they would have passed it (run-funding.mjs overBudget()); the run stopped at its quote's limit
- * @returns {{ meteredNano: bigint, nodes: Array<{ nodeId, usdNano: bigint, basis: string, code?: string, status?: number, invoice?: true }>, limitHit: { nodeId } | null }}
- *   invoice: a "bound" step charged the amount of its own paid invoices, not its line
+ * @returns {{ meteredNano: bigint, nodes: Array<{ nodeId, usdNano: bigint, basis: string, code?: string, status?: number, invoice?: true, partial?: true }>, limitHit: { nodeId } | null }}
+ *   invoice: a "bound" step whose missing prices came from its own paid invoices
+ *   partial: a "bound" step for which some calls had prices
  *   status: the HTTP status of a provider server error (5xx) the step failed with
  *   limitHit: the step the run was stopped before because its model costs reached the quote's limit (the
  *   api_key spend meter's SPEND_LIMIT_REACHED, or a wallet invoice the budget refused). Its nodeId is null
@@ -159,11 +199,17 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
   const unpaidHere = (id) => wallet && !invoicePaid(id)
     && paymentsOf(id).some((p) => p.status === SEND_FAILED && debited.has(p.paymentId));
   // Steps that certainly sent a provider request: a reported price, a provider job id, an invoice.
-  const sender = (id, rec) => reportedNano(rec?.costUsd) != null || rec?.runId != null || paymentsOf(id).length > 0;
-  const senders = new Set(Object.entries(records).filter(([id, rec]) => rec?.started && sender(id, rec)).map(([id]) => id));
+  const senders = new Map();
+  for (const [id, rec] of Object.entries(records)) {
+    if (!rec?.started) continue;
+    const dispatched = providerAttempts(rec)?.reduce((sum, a) => sum + (a.dispatches ?? 0), 0);
+    if (dispatched) senders.set(id, dispatched);
+    else if (reportedNano(rec.costUsd) != null || rec.runId != null || paymentsOf(id).length) senders.set(id, 1);
+  }
+  const accounted = [...senders.values()].reduce((a, b) => a + b, 0);
   // Each such step sent at least one request, so when they account for every request that left, a step
   // without that evidence sent none.
-  const sentNone = (id) => Number.isSafeInteger(requestsSent) && requestsSent >= 0 && !senders.has(id) && requestsSent <= senders.size;
+  const sentNone = (id) => Number.isSafeInteger(requestsSent) && requestsSent >= 0 && !senders.has(id) && requestsSent <= accounted;
   // Calls of an errored step its reported price may not cover: all but the failing one and at least one
   // that reported, less the failing one too when the provider refused it before any payment left.
   const callCount = new Map(calls instanceof Map ? [...calls].map(([id, n]) => [key(id), n]) : []);
@@ -183,9 +229,10 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
     const code = rec ? codeOf(nodeId) : null;
     const status = rec ? serverErrorStatus(errorOf(nodeId)) : null;
     const refusedOverBudget = overBudget instanceof Set && paymentsOf(nodeId).some((p) => overBudget.has(p.paymentId));
-    if ((code === "SPEND_LIMIT_REACHED" || refusedOverBudget) && !limitHit) limitHit = { nodeId };
-    const charge = (basis, usdNano = 0n, invoice = false) => {
-      nodes.push({ nodeId, usdNano, basis, ...(code ? { code } : {}), ...(status ? { status } : {}), ...(invoice ? { invoice } : {}) });
+    const attempts = providerAttempts(rec);
+    if ((code === "SPEND_LIMIT_REACHED" || refusedOverBudget || attempts?.some(a => a.code === "SPEND_LIMIT_REACHED")) && !limitHit) limitHit = { nodeId };
+    const charge = (basis, usdNano = 0n, invoice = false, partial = false) => {
+      nodes.push({ nodeId, usdNano, basis, ...(code ? { code } : {}), ...(status ? { status } : {}), ...(invoice ? { invoice } : {}), ...(partial ? { partial } : {}) });
       meteredNano += usdNano;
     };
     // Billed with no reported price: what the step's invoices took, when known, else its line.
@@ -203,9 +250,21 @@ export function meterRun({ runResult, quoted, fresh = null, debited = null, requ
     }
     const reported = reportedNano(rec.costUsd);
     const finished = rec.status === "done" || rec.status === "gated";
+    if (finished && undelivered instanceof Set && undelivered.has(nodeId)) {
+      charge(BASIS.not_delivered);
+      continue;
+    }
+    if (attempts) {
+      const bill = meterAttempts(attempts, { payments: paymentsOf(nodeId), left, allAttributed, debited, line: lineOf(nodeId) });
+      if (bill) charge(bill.basis, bill.usdNano, bill.invoice, bill.partial);
+      else if (unpaidHere(nodeId)) charge(BASIS.not_billed);
+      else if (PROVIDER_REFUSED.has(code) || attempts.some(a => PROVIDER_REFUSED.has(a.code))) charge(BASIS.provider_refused);
+      else if (walletUnbilled(nodeId) && attempts.some(a => a.sent)) charge(BASIS.not_billed);
+      else charge(BASIS.not_sent);
+      continue;
+    }
     if (finished) {
-      if (undelivered instanceof Set && undelivered.has(nodeId)) charge(BASIS.not_delivered);
-      else if (reported != null) charge(BASIS.reported, reported);
+      if (reported != null) charge(BASIS.reported, reported);
       else if (walletUnbilled(nodeId)) charge(BASIS.not_billed);
       else if (sentNone(nodeId)) charge(BASIS.not_sent);
       else chargeEstimate();
@@ -250,10 +309,13 @@ export function callsPerStep(requestLimits) {
 /**
  * A meter's nodes as a record keeps them: [[nodeId, usdNano as a decimal string, basis code]], then
  * the engine's error code when the step failed, then a provider server error's HTTP status (a number).
- * A "b" step charged its paid invoices ends with INVOICED in sixth place ("" and 0 stand for no code and
- * no status). Readers take the elements they know by position, so an older binary reads these as before.
+ * A "b" step charged its paid invoices has INVOICED in sixth place. A partial price has PARTIAL in seventh.
+ * "" and 0 stand for absent fields. Readers take the elements they know by position.
  */
 export const compactNodes = (nodes) => nodes.map((n) => [n.nodeId, n.usdNano.toString(), n.basis,
-  ...(n.invoice ? [n.code ?? "", n.status ?? 0, INVOICED] : [...(n.code ? [n.code] : []), ...(n.code && n.status ? [n.status] : [])])]);
+  ...(n.invoice || n.partial ? [n.code ?? "", n.status ?? 0, n.invoice ? INVOICED : "", ...(n.partial ? [PARTIAL] : [])]
+    : [...(n.code ? [n.code] : []), ...(n.code && n.status ? [n.status] : [])])]);
 /** A compact node charged what its own invoices took from the wallet, not its line. */
 export const INVOICED = "invoice";
+/** A compact node whose aggregate price covered only some of its calls. */
+export const PARTIAL = "partial";

@@ -46,7 +46,8 @@ import { createNanusdGate } from "./gate.mjs";
 import { createNanusdRpc, createHttpTransport } from "./rpc.mjs";
 import { createNanusdWallet, resolveWalletKey, nanusdAddressForSecret, readLegacyJournalText } from "./wallet.mjs";
 import { parseNanusdAddress } from "./address.mjs";
-import { providerPaymentFailure } from "../tools.mjs";
+import { providerPaymentFailure, savedPatchling } from "../tools.mjs";
+import { savedPatchlingDeposit } from "../sale/saved-patchling.mjs";
 import { LOST_FILE_TERMS } from "../custom-workflow.mjs";
 import { failedToolCharge, failTermsFor, invoicedCost } from "../sale/tool-failure.mjs";
 import { TOOL_FAILURE_INSTRUCTIONS } from "../sale/failure-terms.mjs";
@@ -124,7 +125,8 @@ export function nanusdConfig({ serveSpec = null, publicUrl = null, env = process
 export function createNanusdEstimator({ registry, openingDepositUsd = "0.50", log = () => {} }) {
   const opening = Number(openingDepositUsd);
   const pins = new Map((registry.tools || []).map((t) => [t.name, t.x402 && Number(t.x402.usd) > 0 ? Number(t.x402.usd) : null]));
-  return async (name, args) => {
+  const patchling = new Set((registry.tools || []).filter(savedPatchling).map(t => t.name));
+  const forecast = (name, args) => {
     if (name === "run_noodle") throw new TypeError("run_noodle is quoted by the sale core on this door, not by the deposit estimator");
     try {
       const quoted = typeof registry.quoteDeposit === "function" ? registry.quoteDeposit(name, args) : null;
@@ -145,6 +147,12 @@ export function createNanusdEstimator({ registry, openingDepositUsd = "0.50", lo
     let dep = Math.max(0.01, Math.ceil(basis * 1.2 * (exact ? 1.25 : 2) * 100) / 100);
     if (est && est.unpriced > 0 && dep < opening) dep = opening;
     return dep.toFixed(2);
+  };
+  return async (name, args) => {
+    const usd = forecast(name, args);
+    if (!patchling.has(name)) return usd;
+    const deposit = await savedPatchlingDeposit(registry, name, args, { forecast: Number(usd), pin: pins.get(name) });
+    return String(deposit);
   };
 }
 
@@ -287,8 +295,16 @@ export async function createNanusdDoor({ registry, config, stateDir = null, tran
   const invoices = new Map(); // a failed run's wallet invoices, by payment id, until it is charged
   const execute = async (name, args, ctx, { record = null } = {}) => {
     try {
+      // The record's estimate is the pre-tag deposit. A routing tag grants
+      // no extra authority to spend, even on a server using an API key.
+      const patchling = savedPatchling(toolOf(name));
+      const limit = patchling ? record?.estimateUsd : record?.depositUsd;
+      if (patchling) {
+        if (limit == null) throw new Error("The saved workflow's quoted budget is missing. No model work started.");
+        ctx = { ...ctx, savedPatchlingMaxUsd: limit };
+      }
       if (!funding) return await registry.callTool({ name, arguments: args }, ctx);
-      const budget = record && await sale.walletBudget(record.id, record.depositUsd);
+      const budget = record && await sale.walletBudget(record.id, limit);
       if (!budget) throw new Error("this server cannot read the XNO/USD rate it budgets model calls with right now, so nothing was run");
       return await funding.run(budget, async () => {
         try {

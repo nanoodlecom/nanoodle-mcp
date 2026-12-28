@@ -85,3 +85,51 @@ Offline failure tests exercise stalled headers/bodies, indefinite video polling,
 late callbacks, nested tools and an in-flight payment at cancellation. Actual
 server fixtures test full refunds and replay without a second invoice for
 Nano, NEAR and USDC. No real inference or funds are used in these tests.
+
+## Browser checks
+
+Game, Draw 2D and Build 3D run model-written code in a fresh, offline
+Chromium profile. Install a browser whose sandbox works for the service
+user. Run it as a regular user and set `NANOODLE_CHROME` in the service
+environment if the SDK would otherwise select a different browser.
+On Debian, the `chromium` package on `PATH` works with the sandbox enabled
+when the service user can create unprivileged user namespaces.
+
+On a Linux host with Google Chrome and FFmpeg installed, run this from
+a checkout as the service user to test with simulated model replies.
+For Debian Chromium, replace the first line with
+`export NANOODLE_CHROME="$(command -v chromium)"` to select it even if
+the Playwright cache holds another browser.
+
+```sh
+export NANOODLE_CHROME=/opt/google/chrome/chrome
+ffmpeg -version
+ffprobe -version
+NANOODLE_OFFLINE=1 node --test tests/maker-host.test.mjs tests/sdk-chromium.test.mjs tests/patchling.test.mjs
+```
+
+HTTP and Agent Market check the browser before quoting or running a graph,
+even for steps on a conditional branch. The probe uses the SDK host and a
+fixed test page. It checks Canvas and, for Build 3D or a mesh wired to Game,
+WebGL 2. The probe has a 12-second deadline. Concurrent checks share results
+for 30 seconds. Stdio uses the SDK's own preflight.
+
+Motion Director edits JSON without a browser. Use `animate2d` as the target
+for Animate 2D. For Transition image, use the effect name `particlemorph`
+or `inktransition`. A hosted custom workflow can return this plan for
+[local rendering](../README.md#local-animation-and-transitions). The browser
+checks for Game, Draw 2D and Build 3D do not enable general video rendering
+on a shared server. Run `animate2d`, `particles`, `transitionimage` and
+`transitionvideo` over stdio or in the editor.
+
+| Refusal | What to check |
+| --- | --- |
+| `MAKER_HOST_UNAVAILABLE` | Check the executable, sandbox and required graphics support. Hosted runs refuse `NANOODLE_CHROME_NO_SANDBOX=1` even on a trusted listener. |
+| `MAKER_VIDEO_UNAVAILABLE` | A video is wired to Game. Put both `ffmpeg` and `ffprobe` on the service user's `PATH`. |
+| `MAKER_HOST_BUSY` | Retry later. Each process runs one such workflow at a time, one step at a time, with room for four waiting workflows. Queue time counts against the original deadline. |
+
+HTTP serves Game HTML under `/out/` as an attachment with a sandbox policy
+and content sniffing disabled. Download it to play locally. The normal
+`--out-ttl` applies. [Agent Market](near-agent-market.md#the-deliverable)
+delivers a compressed file. See [the pricing rules](near-payments.md#patchling-steps)
+for model calls and repair limits.

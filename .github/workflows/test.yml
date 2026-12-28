@@ -213,8 +213,10 @@ jobs:
           path: /tmp/ffmpeg.tar.xz
           key: ffmpeg-7.0.2-linux-amd64-abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67
       - run: npm ci
-      - name: Test local image and video rendering with Chrome
+      - name: Run tests including sandboxed Patchling workflows
         env:
+          # Use the runner's system installation with its Chrome sandbox. Missing
+          # Chrome must fail this job, even if local-only tests allow a skip.
           NANOODLE_CHROME: /opt/google/chrome/chrome
         run: |
           test -x "$NANOODLE_CHROME"
@@ -279,9 +281,18 @@ jobs:
           assert.ok(resolved && integrity, "the installed SDK has locked provenance");
           assert.equal(require(manifest).version, version);
           assert.deepEqual([version, resolved, integrity], JSON.parse(process.env.SDK_IDENTITY));
-          for (const type of ["slice-3d", "sprite-stack-render", "transitionimage", "transitionvideo"]) {
-            const guide = await noodleGuide({ node_type: type });
-            assert.ok(guide.structuredContent.nodeTypes.find(n => n.type === type)?.settings.length);
+          const targets = ["animate2d", "particlemorph", "inktransition"];
+          for (const type of ["slice-3d", "sprite-stack-render", "particles", "animate2d",
+                              "transitionimage", "transitionvideo",
+                              "game", "draw2d", "build3d", "motiondirector"]) {
+            const guide = await noodleGuide({ node_type: type, format_only: true });
+            const settings = guide.structuredContent.nodeTypes.find(n => n.type === type)?.settings;
+            assert.ok(settings?.length, type);
+            if (type === "motiondirector") {
+              const target = settings.find(s => s.field === "target");
+              assert.equal(target?.def, "animate2d");
+              for (const name of targets) assert.ok(target.options.includes(name), name);
+            }
           }
           JS
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"

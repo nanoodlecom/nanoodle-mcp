@@ -26,8 +26,8 @@ test("NODE_POLICY covers every engine node type, and nothing else", () => {
 
 test("the allowlist matches the documented table", () => {
   const allowed = Object.keys(NODE_POLICY).filter((t) => NODE_POLICY[t].allowed).sort();
-  assert.deepEqual(allowed, ["choice", "comment", "decide", "edit", "image", "ivideo", "join", "llm",
-    "model3d", "music", "text", "tts", "tvideo"]);
+  assert.deepEqual(allowed, ["build3d", "choice", "comment", "decide", "draw2d", "edit", "game", "image", "ivideo", "join", "llm",
+    "model3d", "motiondirector", "music", "text", "tts", "tvideo"]);
 });
 
 // vision sends no output limit; vedit/remix/transcribe/cleanvoice bill by input media length.
