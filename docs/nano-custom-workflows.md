@@ -11,6 +11,11 @@ meter, and the same exact-1 terms (`src/sale/terms.mjs`), whatever
 (`src/gate.mjs`): the amount tag, payment matching, `gate-state.json`, and the
 owed-send journal every refund, change and author payout goes through.
 
+The same [Patchling limits](near-payments.md#patchling-steps) and
+[browser checks](hosted-execution.md#browser-checks) apply here. A Game
+can edit an upstream Game's output. A caller cannot upload saved HTML.
+Use `price_noodle` to check the build and possible repair costs for free.
+
 Unset (the default), nothing about the Nano rail changes: its tool list,
 answers, files and sends are what they were. Saved tools keep their deposit
 terms with the setting on too, and their quotes read as before; in wallet mode

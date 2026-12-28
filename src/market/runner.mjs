@@ -19,12 +19,17 @@
 import { NANOGPT_API_ORIGIN } from "../nanogpt-origin.mjs";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { MediaRef } from "nanoodle";
 import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, resultPorts, otherFiles, extForMedia, ParamsError } from "../tools.mjs";
 import { guardCostReports } from "../provider-costs.mjs";
 import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd, guardPricedRequests, withPricedPromptCaps } from "../custom-workflow.mjs";
 import { runFundingBudget } from "../run-funding.mjs";
 import { withHostedRun, hostedRunTimeout, hostedRunOptions, hostedRunFetch } from "../hosted-run.mjs";
+import { withMakerSlot } from "../maker-host.mjs";
+
+const compressGame = promisify(gzip);
 
 /** The operator's margin on a market job, on top of the estimated model cost. */
 export const MARKET_MARGIN_RATE = 0.2;
@@ -158,18 +163,18 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
         const limits = Array.isArray(pricing.requestLimits) ? pricing.requestLimits : [];
         const { wf, inputs: resolved } = await prepareRunNoodle(
           { graph: pricing.boundGraph, inputs },
-          { ...funding, baseUrl, fetch, log, allowShortLinks: false, executionFetch: guardPricedRequests(hostedRunFetch(fetch), limits) },
+          { ...funding, baseUrl, fetch, log, hosted: true, allowShortLinks: false, executionFetch: guardPricedRequests(hostedRunFetch(fetch), limits) },
         );
         wf.catalog = withPricedPromptCaps(wf.catalog, limits);
         const { onProgress, notices } = runNotices(wf, { pricedRequests: limits });
-        const execute = async () => {
+        const execute = async options => {
           if (beforeInference) {
             hostedRunOptions(); // A slow funding reservation can outlast the execution window.
             await beforeInference();
           }
           let result;
           try {
-            result = await guardCostReports(wf, { singleSpeech: true }).run(resolved, hostedRunOptions({ onProgress }));
+            result = await guardCostReports(wf, { singleSpeech: true }).run(resolved, hostedRunOptions(options));
           } catch (e) {
             const d = describeRunFailure(e);
             // describeRunFailure returns a new error only when the engine reported per-step
@@ -180,22 +185,31 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
             throw d;
           }
           const outputs = [], unsaved = [];
-          let n = 0;
-          const saveFile = async (key, media) => {
-            const bytes = Buffer.from(await media.bytes(hostedRunOptions()));
-            const ext = extForMedia(bytes, media.mime);
+          let n = 0, hasGame = false;
+          const saveFile = async (key, media, output) => {
+            let bytes = Buffer.from(await media.bytes(hostedRunOptions()));
+            let mime = media.mime || null, ext = extForMedia(bytes, mime, output);
+            if (ext === "html") {
+              // Market controls the download headers on its own origin. Send a
+              // compressed file so a game cannot be rendered there as a web page.
+              bytes = await compressGame(bytes, { level: 1 });
+              hostedRunOptions();
+              ext = "html.gz";
+              mime = "application/gzip";
+              hasGame = true;
+            }
             const safe = String(key).replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60) || "output";
             const filename = `${String(++n).padStart(2, "0")}-${safe}.${ext}`;
             const path = join(outDir, filename);
             writeFileSync(path, bytes, { mode: 0o600 });
-            outputs.push({ key, kind: "file", path, filename, byteSize: bytes.length, mime: media.mime || null });
+            outputs.push({ key, kind: "file", path, filename, byteSize: bytes.length, mime });
           };
           for (const o of resultPorts(wf, result)) {
             const { value } = o;
             if (value === undefined) continue;
             if (value instanceof MediaRef) {
               try {
-                await saveFile(o.key, value);
+                await saveFile(o.key, value, o);
               } catch (e) {
                 if (!o.variation) throw e;
                 hostedRunOptions();
@@ -215,13 +229,18 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
               outputs.push({ key: o.key, kind: "text", text: String(value) });
             }
           }
+          if (hasGame) notices.push("To play, decompress the .html.gz download and open the resulting .html file in a browser.");
           const costUsd = typeof result.costUsd === "number" && Number.isFinite(result.costUsd) ? result.costUsd : null;
-          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices, ...leftOutNotices(wf, result), ...unsaved], outputs, ...(lostPaidFile(result, wf) && { fileLost: true }) };
+          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices, ...leftOutNotices(wf, result), ...unsaved], outputs, ...((unsaved.length || lostPaidFile(result, wf)) && { fileLost: true }) };
           if (onRunComplete) await onRunComplete(run);
           return run;
         };
-        return fundRun ? await fundRun(runFundingBudget({ id: fundingId, budgetUsd: pricing.depositUsd,
-          pair: await fundingPair(), creator }), execute) : await execute();
+        // A queued job must not reserve funds or mark inference as started.
+        return withMakerSlot(wf.graph, async options => {
+          const start = () => execute(options);
+          return fundRun ? await fundRun(runFundingBudget({ id: fundingId, budgetUsd: pricing.depositUsd,
+            pair: await fundingPair(), creator }), start) : await start();
+        }, hostedRunOptions({ onProgress }));
       }, Math.min(executionLimit, remaining));
     },
   };

@@ -31,11 +31,12 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). Two runtime dependencies:
-[`nanoodle` 0.27.0](https://github.com/nanoodlecom/nanoodle-js) (MIT), the
-workflow executor, and
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.14.0**
+uses [`nanoodle` 0.27.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
+[Game, Draw 2D, Build 3D and Motion Director](#game-draw-2d-build-3d-and-motion-director),
+[transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
-signing Nano blocks — loaded only on the x402 paths, see
+signing Nano blocks only on the x402 paths. See
 [Licensing](#licensing). Your NanoGPT API key goes straight from your
 machine to [nano-gpt.com](https://nano-gpt.com); it is never logged and never
 appears on stdout.
@@ -205,10 +206,10 @@ how to run them locally.
 | Transition video (`transitionvideo`) | `video` and `video2` | `crossfade` (default), `wipeleft`, `wiperight`, `wipeup` or `wipedown` |
 
 Set `fields.effect` to an option from the table. Older `particlemorph` and
-`inktransition` nodes keep their effect, connections and output names.
-For an optional Motion director step, set `fields.target` to the same image
-effect and connect its `text` output to `plan`. That edit uses a chat model
-and can cost money.
+`inktransition` nodes load as `transitionimage` with their original effect,
+connections and output names. To [direct an image transition](#game-draw-2d-build-3d-and-motion-director),
+set Motion Director’s `fields.target` to the image effect and connect
+its `text` output to `plan`. That optional edit uses one paid chat request.
 
 For video, `fields.duration` sets the overlap in seconds from 0.1 to 10.
 The overlap shortens for brief clips and sound fades over the join.
@@ -225,7 +226,7 @@ applies to paid hosting. [Try the same workflow in the editor](https://nanoodle.
 Use **Node 22.23.5+, 24.22.3+, or 26.13.1+**. Run
 `npx -y nanoodle-mcp --version` to check the installed version.
 
-Starting with 0.9.0, your MCP client can launch `npx -y nanoodle-mcp`
+Your MCP client can launch `npx -y nanoodle-mcp`
 without a saved workflow or API key. It speaks stdio and waits for the
 client to send requests. You can call `noodle_guide` immediately.
 Add `--graphs ~/noodles` to turn [saved graphs](#making-graphs) into tools
@@ -235,15 +236,24 @@ To run paid model steps, set `NANOGPT_API_KEY` to your
 [NanoGPT](https://nano-gpt.com) API key or configure
 [wallet mode](#wallet-mode--no-account-no-api-key-x402).
 
-**Local video tools.** Install FFmpeg and ffprobe on your `PATH`. Transition
-image also uses Chromium and an H.264 encoder. Transition video needs the
-`xfade` and `acrossfade` filters. Other tools with a local-media node
-(resize, video frames, combine, audio trim/extract) use a pure-JS path for the
-common case but fall back to `ffmpeg`/`ffprobe` for formats it can't handle —
-JPEG/WebP resize, reading video frames, compressed audio. Without ffmpeg those
-runs fail (in charge mode the caller then pays only what earlier steps cost); the server prints a warning at
-startup naming the affected tools. Pure image/LLM/vision tools don't need it.
-Install with `apt install ffmpeg` (Debian/Ubuntu) / `brew install ffmpeg`.
+**Browser and media tools.** Game, Draw 2D and Build 3D need Chrome or
+Chromium with its sandbox enabled. Run as a regular user. Set `NANOODLE_CHROME`
+to the executable if the SDK picks the wrong browser. It checks that variable
+or `CHROME_PATH`, then the Playwright cache, then `PATH`. Build 3D and Game
+with a mesh need WebGL 2. Motion Director edits a plan without a browser.
+See the [hosted browser checks](docs/hosted-execution.md#browser-checks)
+for HTTP and Agent Market.
+
+Install FFmpeg and ffprobe on `PATH` with `apt install ffmpeg` on Debian or
+Ubuntu, or `brew install ffmpeg` on macOS.
+
+- Animate 2D, Particle backdrop and both Transition image effects need
+  Chromium and an H.264 encoder in FFmpeg to write MP4s.
+- Transition video needs the `xfade` and `acrossfade` filters in FFmpeg.
+- Video inputs to Game, video frames, compressed audio and some image
+  formats also use FFmpeg. The server warns at startup if saved tools
+  may need a missing executable. Earlier model steps can still cost money
+  if a later media step fails.
 
 ### Claude Code
 
@@ -346,11 +356,12 @@ in the connector settings. The local stdio command runs on your computer.
 
 The server runs on **your** money — either a nano-gpt.com API key (BYOK) or,
 keyless, your own Nano wallet via
-[x402](#wallet-mode--no-account-no-api-key-x402). **Every `tools/call`
-executes a workflow against the NanoGPT API and spends from that balance** —
-and the caller is usually an AI agent deciding on its own when to call. Point
-it only at graphs you're happy to have run, and keep an eye on your balance.
-Each result ends with a `cost: $X.XXXX` line so the agent (and you) can see
+[x402](#wallet-mode--no-account-no-api-key-x402). **Calling a model spends
+from that balance.** The guide, price checks and workflows made entirely of
+local steps use no model credit. The caller is usually an AI agent deciding
+on its own when to call. Point it only at graphs you're happy to have run,
+and keep an eye on your balance. Each workflow result ends with a
+`cost: $X.XXXX` line so the agent (and you) can see
 what a call cost.
 
 ## Wallet mode — no account, no API key (x402)
@@ -455,13 +466,13 @@ a caller's media URL, this machine downloads it only from a public address:
 each redirect is checked again, the connection goes to the address that was
 checked, and a URL that is, or redirects to, loopback, the LAN, link-local or
 cloud metadata fails the run without being fetched. Such downloads stop at
-200 MB and 5 minutes. A saved tool whose graph processes a media input on
-this machine (`decide` judging an image, `lipsync` trimming audio a model
-refused as too long, resize, video frames, combine, soundtrack, trim,
-extract-audio, inpaint, the 3D and sprite nodes) takes that input only as a
-`data:` URL: the executor names the file it hands ffmpeg after
-a URL's extension, so a URL ending `.m3u8` could make ffmpeg read it as a
-playlist of other files on the server. Share
+200 MB and 5 minutes. A saved tool that processes a media input on the
+server takes it only as a `data:` URL. This includes references for Game,
+Draw 2D and Build 3D, pictures judged by `decide` and local media transforms.
+Using inline bytes keeps ffmpeg from treating a URL ending in `.m3u8` as a
+playlist of files on the server. A saved tool with a document input (`dupload`)
+accepts PDF, TXT, Markdown or CSV only as a base64 `data:` URL over HTTP.
+Stdio can also read a local document path. Share
 links decode only when they carry their `#g=`, `#j=` or `#a=` fragment and
 their gzip data is intact; short links are refused rather than fetched, and a
 link's graph is size-checked before it is inflated. `run_noodle` holds a
@@ -492,8 +503,9 @@ POST to any address it can reach (loopback services, your LAN, cloud metadata)
 and return the reply, and upload nodes, which fetch any URL written into
 them. Use it only on a network where you trust every caller, such as a
 listener on `127.0.0.1` that only your own service calls; the server prints a
-warning at startup. Local paths and short links stay refused, and media
-inputs are checked as above, either way.
+warning at startup. Local paths, short links and caller-supplied games
+stay refused. Media and [browser checks](docs/hosted-execution.md#browser-checks)
+still apply.
 
 A free listener's `run_noodle` goes through the same sale core a paid server
 uses, with nothing to pay: the checks above decide what runs, as before, and
@@ -646,10 +658,11 @@ On each **PAYMENT REQUIRED** quote the tools/call **hangs up** with `payUrl`,
    returns the result with a receipt. Do not open it while still watching for
    payment. Re-calls with the same `_payment_id` replay the cached result free.
 
-**What they paid is a deposit, not the price**: the call settles at the run's
-*actual* metered model cost + 20%, and everything above that is sent back to the
-paying wallet as change — the same deposit→meter→refund model NanoGPT itself
-uses, one layer up. Nobody ever pays off an estimate.
+**The payment is a deposit.** A successful call settles at metered model
+cost plus 20%, with the rest returned to the paying wallet. For a saved
+tool with [Patchling steps](docs/near-payments.md#patchling-steps), the
+server checks the deposit with the actual inputs before issuing a quote.
+An `x402.usd` pin must cover the model cost bound plus 20%.
 
 Nano has no payment memo, so each quote's amount carries a few raw of random
 dust — **the amount is the memo**. Quotes expire after 15 minutes; a payment
@@ -1014,6 +1027,11 @@ Every readable `*.json` graph in `--graphs` becomes one MCP tool:
 | media inputs | image / audio / video inputs take a **file path or https URL** over stdio — local files ride inline as base64. Over HTTP (`--serve`) they take an **https or data: URL** holding a real image, audio or video file; a path is refused, never read from the server's disk, and a tool that processes the media on the server (ffmpeg) takes it only as a data: URL |
 | result | text outputs as text blocks; media outputs saved into `--out` (default `./nanoodle-out`) with the absolute path returned; a final text block reports the run's cost; a leading `note:` block whenever the run changed something the caller asked for (see below) |
 
+For `image`, `edit` and `inpaint`, the selected image is the primary
+result. Distinct variations such as `image2` and `image3` also get file
+paths or download links. The [Patchling steps](#game-draw-2d-build-3d-and-motion-director)
+can return several files and a report together.
+
 **When the run does not use your prompt verbatim, the result says so.** Many
 image and video models reject an over-long prompt outright, and in a graph the
 prompt is usually written by an upstream LLM — nobody typed it, so nobody can
@@ -1031,8 +1049,7 @@ It matters most in charge mode, where that run is already paid for. The library
 also emits a `process` warning, but stderr belongs to whoever started the server,
 not to the agent that paid.
 
-**A ⚖️ Decide gate that answers no is a result, not an error.** `nanoodle`
-0.9.0 runs the Decide node. A yes/no gate that says no settles as status
+**A ⚖️ Decide gate can stop a branch.** A yes/no gate that says no settles as status
 `gated` and stops its branch. The tool result is normal (not `isError`), the
 decision's tiny cost is billed, and nothing behind the gate runs or bills. The
 result leads with:
@@ -1179,15 +1196,15 @@ media inputs can use a local file path or an HTTPS URL. A server reached over
 HTTP never reads a path on its own disk. Every server reached over HTTP, free
 or NEAR-paid, holds `run_noodle` to the NEAR-paid checks, which refuse upload
 nodes, so a custom workflow there takes text inputs only (unless its operator
-turned the checks off for a trusted network). Nano-paid servers do not sell
-`run_noodle`.
+turned the checks off for a trusted network). Nano-paid servers sell
+`run_noodle` when the operator enables [custom workflows](docs/nano-custom-workflows.md).
 
 The server accepts `#g=` and `#j=` workflow links, `#a=` app links and short
 links to them. It decodes a complete link locally. Over stdio, resolving a
 short link requires a network request without credentials; a server reached
 over HTTP refuses short links, so pass the complete link there.
 
-From version 0.7.0, `run_noodle` also takes a workflow you composed yourself: pass the graph JSON as
+To run a workflow you composed yourself, pass `run_noodle` the graph JSON as
 `graph` instead of `url`. Two free helpers sit next to it: `noodle_guide` explains
 the graph format, node types and priced models, and `price_noodle` returns the
 itemized estimated cost of a `graph` or `url` without running it.
@@ -1195,16 +1212,131 @@ itemized estimated cost of a `graph` or `url` without running it.
 For agent-authored graphs, call `noodle_guide` first. For example,
 `{"node_type":"ivideo","limit":5}` returns model candidates for an
 image-to-video node, and `{"format_only":true}` returns the graph contract and
-a minimal example without looking up model catalogs. The guide filters for
-the hosted node policy, provider-advertised capabilities and a priceable
-baseline. It does not create a quote, run inference or list the editor's full
-inventory. Before quoting a run, pass the actual graph, settings and inputs to
+a minimal example without looking up model catalogs. The guide lists SDK
+types with their hosted policy and filters models for advertised capabilities
+and a priceable baseline. It does not create a quote or run inference.
+Before quoting a run, pass the actual graph, settings and inputs to
 `price_noodle`.
 
 For a rigged model or a sprite animation, call `noodle_guide` with
 `{"node_type":"slice-3d"}` or `{"node_type":"sprite-stack-render"}`. The guide
 includes ports, settings, pose playback and a wired example. Use the editor
 or a local executor to run these media transforms. [Slice 3D example](https://nanoodle.com/guide/examples/slice-3d)
+
+### Game, Draw 2D, Build 3D and Motion Director
+
+Use these Patchling steps in a saved workflow or in `run_noodle`. Ask
+`noodle_guide` for `{"node_type":"game"}` and copy a chat model ID into
+`model` below. Pass this object to **`price_noodle`** to check the graph
+without calling a model or creating a payment. `rounds: 0` asks for a first
+build only.
+
+```json
+{
+  "graph": {
+    "v": 1,
+    "nodes": [{
+      "id": "result", "name": "Result", "type": "game",
+      "fields": {"model": "MODEL_ID", "prompt": "Steer a sailboat through three gates.", "rounds": 0}
+    }],
+    "links": []
+  }
+}
+```
+
+Check `pricing.safety` for the paid-server verdict and `thisServer` where
+present for restrictions on the current server. Sending the same object to `run_noodle`
+can spend your configured model balance. The final step determines the result.
+
+| Step | Primary output | Other outputs when present |
+| --- | --- | --- |
+| `game` | `game`, playable HTML | `image`, `map` and `cast` screenshots, playtest `report` |
+| `draw2d` | `image`, PNG drawing | `sheet` PNG, `layout` JSON text, `report` |
+| `build3d` | `model`, GLB | `image` preview, `sheet` of poses, `report` |
+| `motiondirector` | `text`, edited motion plan as JSON | |
+
+Stdio returns paths under `--out` for files and text blocks for reports
+and plans. To edit a saved game locally, save the inner `graph` above as
+`regatta.json` in `--graphs`. Call `regatta` with
+`{"Game_to_change":"~/games/regatta.html","Result":"Add a finish timer."}`.
+The local input also accepts HTML text, an HTTPS URL or a `data:` URL.
+Editing skips the initial build and uses at least one round.
+
+HTTP serves the HTML as a download. To edit over HTTP, wire one Game's
+`game` output to the next Game's `game` port. Leave `fields.game` empty
+and omit `Game_to_change`. See [rounds and pricing](docs/near-payments.md#patchling-steps).
+
+Motion Director makes one chat call and returns a complete JSON plan.
+For a local render, wire `motiondirector.text` to the renderer’s `plan` input.
+Choose the director’s `fields.target` to match the animation.
+
+| Motion Director target | Local renderer | Renderer’s `fields.effect` |
+| --- | --- | --- |
+| `animate2d` (or omit `target`) | `animate2d` | Optional particle backdrop |
+| `particlemorph` | `transitionimage` | `particlemorph` (default) |
+| `inktransition` | `transitionimage` | `inktransition` |
+
+A blank, `null` or unknown target stops the workflow before any model call.
+Transition video takes a clip effect and overlap directly. It has no plan
+input. For a hosted edit, end the graph at Motion Director and copy its
+JSON into the local renderer’s `plan`. Keep pictures and framing on the
+renderer.
+
+### Local animation and transitions
+
+Pass this to `run_noodle` over stdio to turn a butterfly into the word
+GLOW. The graph uses the built-in butterfly and needs no API key or wallet.
+If you check it with `price_noodle`, `thisServer.ok` is the local verdict.
+`pricing.safety` reports the paid server's restrictions.
+
+```json
+{
+  "graph": {
+    "v": 1,
+    "nodes": [{
+      "id": "film", "name": "Film", "type": "transitionimage",
+      "fields": {"effect": "particlemorph", "word": "GLOW", "duration": 3, "playback": "once", "scatter": 55}
+    }],
+    "links": []
+  }
+}
+```
+
+The animation and image effects below write silent MP4s at 24 fps. Set
+`duration` to 1–30 seconds. Ask `noodle_guide` for
+`{"node_type":"transitionimage"}` to see both image effects without reading
+a model catalog. For a fade or wipe between clips with sound, use
+[`transitionvideo`](#make-a-transition).
+
+| Node | What to connect |
+| --- | --- |
+| `animate2d` | Wire Draw 2D's `sheet` to `image` and `layout` to `layout`. Set `clip` to a name in the layout. A single cutout also works. |
+| `particles` | Connect an optional picture to `background` and select a scene with `effect`. |
+| `transitionimage` with `effect: "particlemorph"` | Connect a starting picture to `image`. In `morph` mode a picture on `image2` replaces `word` (one line, up to 64 characters). Leave `image2` empty in `scatter` and `gather` modes. |
+| `transitionimage` with `effect: "inktransition"` | Connect the starting and ending pictures to `image` and `image2`. Empty ports use sample pictures. Choose `fit: "contain"` to keep the edges visible. |
+
+**Animate 2D.** Set `path` (default `drift`), `size` (1–100% of the shorter
+side, default 42) and `travel` (0–45% of each frame dimension, default 18).
+A saved or wired plan overrides only the controls it names. Use numbers
+for `size` and `travel` in JSON plans. With
+`{"path":"orbit","size":39,"travel":12.5,"plan":{"size":65}}` in `fields`,
+the subject orbits at 65% size with 12.5% travel. A path name alone keeps
+the saved size and travel. Motion Director supplies a complete plan.
+Use `plan.cycles` for movement and `fields.cycles` for particle loops.
+
+**Particle morph.** When a picture arrives on `image2`, set `fields.morphFit` to
+`auto` to center each visible subject independently, ignoring transparent
+margins and preserving its proportions. New two-picture cards in the editor
+use this setting. Set `morphFit` to `original` or omit it to keep the
+padding in a saved graph. Keep `morphFit` and the ink effect’s `fit`
+outside the motion plan.
+
+For both image effects, set `playback` to `once` for one pass or `loop`
+to return to the start. The optional JSON `plan` overrides individual
+controls. Both plans accept `duration`, `playback`, `hold` (0–40% of each
+pass at each end) and `seed`. Particle morph also accepts `scatter`.
+Ink transition also accepts `direction` and `detail`. For example,
+`{"direction":"center","detail":40}` spreads ink from the center.
 
 ## Pay with NEAR / run custom workflows
 
@@ -1561,22 +1693,31 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Strangers' graphs run on your server, so NEAR mode accepts only node types whose
-inputs come from the caller as text or from upstream NanoGPT nodes, and whose cost
-can be bounded before the run: text logic (`text`, `choice`, `join`, `comment`) and
-the NanoGPT model nodes `llm`, `decide`, `image`, `edit`, `tvideo`, `ivideo`,
-`music`, `tts` and `model3d`. Refused: `upload`/media-input nodes, local media
-processing (resize, trim, combine…), `lipsync`, `inpaint`, custom `endpoint` nodes,
-`vision` (it sends no output limit; use `llm` with an image on `img1`), and nodes
-billed by the length of an input clip (`vedit`, `remix`, `transcribe`,
-`cleanvoice`). The server also refuses fields that hold URLs or inline data, unapproved
+Hosted custom workflows accept text inputs and media made upstream in the
+graph. The [paid-server policy](docs/near-payments.md#which-graphs-a-paid-server-will-run)
+allows 17 types, subject to preflight and pricing.
+
+- `text`, `choice`, `join` and `comment`
+- `llm`, `decide`, `image`, `edit`, `tvideo`, `ivideo`, `music`, `tts` and `model3d`
+- `game`, `draw2d`, `build3d` and `motiondirector`
+
+Shared servers limit custom graphs to work they can price and run within
+their resource limits. Rendering frames in Chromium and encoding clips
+with FFmpeg consume the host’s CPU and memory even when the model cost
+is zero. Run `animate2d`, `particles`, `transitionimage` and `transitionvideo`
+over stdio to use your own machine’s browser and media tools. Game, Draw 2D
+and Build 3D have separate [browser checks and a bounded queue](docs/hosted-execution.md#browser-checks).
+Motion Director edits the plan without launching a browser.
+
+Uploads, local media transforms, `endpoint`, `vision` and the other SDK
+types are refused. For a picture question, use `llm` with an image on `img1`.
+The server also refuses fields that hold URLs or inline data, unapproved
 `modelOpts`, `extraJson`, a non-numeric `maxTokens` or
-`duration`, wires into any setting (a wire may feed only a prompt-like text port
-or a media input), media or image lists wired into text fields, nodes that cannot
+`duration`, wires outside the allowed text and media ports, media or image
+lists wired into text fields, nodes that cannot
 run as wired (such as an `edit` or `ivideo` with no image wired in), more than 400
-links, short links, and share links damaged in transit. No caller-chosen file, URL or local-media node runs;
-`ffmpeg` may still run on images NanoGPT generated (to shrink one that is too
-large to send to the next model, or to fit an image into a `decide` request).
+links, short links, and share links damaged in transit. The server can run
+`ffmpeg` on generated media, including a video wired into Game.
 
 **Meshy T3 Preview** accepts a limited set of `modelOpts` on a `model3d` node.
 The [clockwork beetle](https://nanoodle.com/examples/field-notes/quad-beetle.json)
@@ -1722,21 +1863,12 @@ Honest list — most of these are inherited from the executor:
   of at most 1,000 characters or a number; over HTTP, with `Accept:
   text/event-stream`) to receive `notifications/progress` while it runs;
   clients reset their tool timeout on these.
-- **Graphs load once at startup.** Adding or editing files in `--graphs`
-  needs a restart; the set of tools doesn't change mid-session. The server
-  advertises `tools.listChanged`, and over stdio sends
-  `notifications/tools/list_changed` only when a run's observed cost changes a
-  tool's description.
-- **Headless coverage follows `nanoodle` 0.9.0** (this package's dependency).
-  Local-media graphs (resize, combine, trim, extract-audio, video-frames,
-  soundtrack) run on your machine — pure JS where possible, ffmpeg on `PATH`
-  for the rest. Decide, Clean voice (`cleanvoice`), 3D model (`model3d`),
-  3D input (`mupload`), and custom endpoint nodes also load and run; they are
-  not skipped at startup. A closed Decide gate is a normal `gated` result.
-  See the [supported-nodes
-  table](https://github.com/nanoodlecom/nanoodle-js#supported-nodes). A
-  graph with a node type the library doesn't know is still skipped at
-  startup with a stderr note.
+- **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
+  server to reload its saved tools.
+- **Local coverage follows `nanoodle` 0.27.0.** Stdio supports all 56 SDK
+  types, including `comment` as an annotation. A graph with an unknown
+  node type is skipped at startup with a stderr note. Hosted custom graphs
+  use the [paid-server policy](#what-a-paid-server-will-run).
 - **Media rides inline.** NanoGPT has no upload endpoint, so media inputs are
   sent as base64 in the request body (~4 MB max, checked before spending).
 - **No cost cap in key mode.** The server won't stop a client from calling an

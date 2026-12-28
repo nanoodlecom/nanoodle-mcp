@@ -69,7 +69,7 @@ import { createWorkflowSale, RUN_NOODLE, pastRunDeadline, refusedResult } from "
 import {
   TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals,
 } from "./sale/terms.mjs";
-import { compactNodes, BASIS, INVOICED } from "./sale/meter.mjs";
+import { compactNodes, BASIS, INVOICED, PARTIAL } from "./sale/meter.mjs";
 import { FAIL_TERMS } from "./sale/failure-terms.mjs";
 import { checkoutPrice, exactPricingFields, exactPriceFigures as sharedExactPriceFigures, quotedSteps } from "./sale/price.mjs";
 import {
@@ -268,7 +268,8 @@ export function createNearGate({
    * Empty for any other settlement.
    */
   const meteredBound = (q) => meteredSteps(q, (n) => n[2] === BASIS.bound)
-    .map(({ node, view }) => ({ ...view, ...(node[5] === INVOICED && { invoiced: true }), ...(node[3] && { failed: true }) }));
+    .map(({ node, view }) => ({ ...view, ...(node[5] === INVOICED && { invoiced: true }),
+      ...(node[6] === PARTIAL && { partial: true }), ...(node[3] && { failed: true }) }));
   /** Exact-1: the steps the provider billed though they then failed (basis "r" with an error code). */
   const billedFailed = (q) => meteredSteps(q, (n) => n[2] === BASIS.reported && Boolean(n[3]) && n[1] !== "0").map(({ view }) => view);
   function meteredSteps(q, wanted) {

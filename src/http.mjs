@@ -68,7 +68,7 @@ import { createDispatcher, gitShortSha, progressTokenOf } from "./server.mjs";
 import { renderCost } from "./tools.mjs";
 import { canEstimateFeatured, receiptsHtml, RECEIPTS_CSS } from "./receipts.mjs";
 import { workflowExample } from "./workflow-examples.mjs";
-import { isMediaArtifact } from "./sweep.mjs";
+import { DOWNLOAD_EXTS, isMediaArtifact } from "./sweep.mjs";
 
 const MAX_BODY = 32 * 1024 * 1024; // media inputs may ride inline as data: URLs
 const DISCOVERY_BYTES = 8192, DISCOVERY_SLOTS = 32;
@@ -118,6 +118,8 @@ const OUT_MIME = {
   mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", aac: "audio/aac", flac: "audio/flac", m4a: "audio/mp4",
   mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime",
   glb: "model/gltf-binary",
+  html: "text/html; charset=utf-8", pdf: "application/pdf", txt: "text/plain; charset=utf-8",
+  md: "text/markdown; charset=utf-8", csv: "text/csv; charset=utf-8",
 };
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -1373,7 +1375,7 @@ export async function serveHttp({
         const file = decodeURIComponent(outMatch[1]);
         // This directory also contains the gate state, ledger and staging files.
         // Only generated media may cross the public artifact boundary.
-        if (file !== basename(file) || !isMediaArtifact(file)) {
+        if (file !== basename(file) || !isMediaArtifact(file, { hosted: true })) {
           return send(404, JSON.stringify({ error: "not found" }));
         }
         const path = join(outDir, file);
@@ -1394,7 +1396,12 @@ export async function serveHttp({
         const ext = file.split(".").pop().toLowerCase();
         res.writeHead(200, {
           "Content-Type": OUT_MIME[ext] || "application/octet-stream",
-          ...(ext === "glb" && { "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff" }),
+          ...((ext === "glb" || DOWNLOAD_EXTS.has(ext)) && { "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff" }),
+          // A generated page must never run in the payment site's origin,
+          // even in a client that ignores the download disposition.
+          ...(DOWNLOAD_EXTS.has(ext) && {
+            "Content-Security-Policy": "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          }),
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "private, max-age=86400",
         });

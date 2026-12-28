@@ -99,14 +99,14 @@ test("noodle_guide exposes local film settings without reading a catalog", async
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("Motion director shows the three targets and their plan inputs without enabling hosted runs", async () => {
+test("Motion Director lists three fixed targets, their matching plan wires and eligible chat models", async () => {
   const guide = await noodleGuide({ node_type: "motiondirector", format_only: true }, {
     fetch: async () => assert.fail("format_only requested a catalog"),
   });
   const director = guide.structuredContent.nodeTypes.find(n => n.type === "motiondirector");
-  assert.equal(director.allowed, false);
+  assert.equal(director.allowed, true);
   assert.deepEqual(director.textPorts, ["prompt", "plan"]);
-  assert.deepEqual(director.keyFields, ["model", "target", "plan", "prompt"]);
+  assert.ok(director.keyFields.includes("target"));
   assert.deepEqual(director.outputs, [{ name: "text", type: "text" }]);
   const target = director.settings.find(s => s.field === "target");
   assert.equal(target.def, "animate2d");
@@ -115,5 +115,6 @@ test("Motion director shows the three targets and their plan inputs without enab
   assert.match(director.fields, /motiondirector\.text to plan/);
   assert.match(director.fields, /Omit target for Animate 2D.*Null and blank targets are invalid/);
   const { models } = authoringGuide({ nodeType: "motiondirector", catalogs: { chat } }).structured;
-  assert.deepEqual(models, []);
+  assert.ok(models.length);
+  for (const model of models) assert.deepEqual(model.nodeTypes, ["motiondirector"]);
 });

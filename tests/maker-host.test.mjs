@@ -1,0 +1,218 @@
+// No keys, providers or money. The process test uses a deliberately broken
+// launcher. tests/patchling.test.mjs exercises the real sandbox and renderer.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cacheBrowserProbe, makerRefusals, withMakerSlot } from "../src/maker-host.mjs";
+import { withHostedRun } from "../src/hosted-run.mjs";
+import { loadTools, computePrice } from "../src/tools.mjs";
+import { GraphRefusedError } from "../src/custom-workflow.mjs";
+import { createWorkflowRunner } from "../src/market/runner.mjs";
+import { createWorkflowSale, TERMS } from "../src/sale/workflow-sale.mjs";
+import { graph, chat } from "./fixtures/patchling.mjs";
+
+function setEnv(t, changes) {
+  for (const [key, value] of Object.entries(changes)) {
+    const before = process.env[key];
+    t.after(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+}
+async function scratch(t) {
+  const dir = await mkdtemp(join(tmpdir(), "noodle-check-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const unavailable = "MAKER_HOST_UNAVAILABLE";
+const refused = code => e => e instanceof GraphRefusedError && e.refusals.some(r => r.code === code);
+const args = { graph: graph("game") };
+const custom = { name: "run_noodle", arguments: args };
+const baseUrl = "http://127.0.0.1:9";
+
+test("no hosted maker can opt out of its sandbox, including on trusted HTTP listeners", async t => {
+  setEnv(t, { NANOODLE_CHROME_NO_SANDBOX: "1" });
+  for (const type of ["game", "draw2d", "build3d"]) {
+    const [r] = await makerRefusals(graph(type));
+    assert.equal(r.code, unavailable);
+    assert.match(r.message, /sandboxed Chromium/);
+  }
+  assert.deepEqual(await makerRefusals(graph("motiondirector")), []);
+
+  const dir = await scratch(t);
+  await writeFile(join(dir, "craft.json"), JSON.stringify(graph("draw2d")));
+  const saved = { name: "craft", arguments: {} };
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => { requests++; throw Error("unexpected request"); });
+  const opts = { dirs: [dir], baseUrl, apiKey: "test-key", log() {}, outDir: dir };
+  for (const settings of [{ remote: true }, { remote: true, allowUnsafeGraphs: true }, { hosted: true }]) {
+    const reg = await loadTools({ ...opts, ...settings });
+    await assert.rejects(reg.prepareCall(saved), refused(unavailable));
+    await assert.rejects(reg.callTool(saved), refused(unavailable));
+    await assert.rejects(reg.prepareRunNoodle(args, { remote: false, hosted: false }), refused(unavailable));
+    await assert.rejects(reg.callTool(custom), refused(unavailable));
+  }
+  assert.equal(requests, 0);
+  // Stdio keeps the SDK's own policy. Checking a saved tool does not run it.
+  const local = await loadTools(opts);
+  assert.equal((await local.prepareCall(saved)).tool.name, "craft");
+});
+
+test("a hosted price check and a sale refuse before any payment when the sandbox is disabled", async t => {
+  setEnv(t, { NANOODLE_CHROME_NO_SANDBOX: "1" });
+  let sent = 0;
+  const fetch = async (_url, init) => {
+    if (init?.method === "POST") { sent++; throw Error("unexpected provider call"); }
+    return Response.json({ data: chat });
+  };
+  t.mock.method(globalThis, "fetch", fetch);
+  const hasRefusal = r => r.some(x => x.code === unavailable);
+  const dir = await scratch(t);
+  for (const settings of [{ remote: true }, { hosted: true }, {}]) {
+    const registry = await loadTools({ dirs: [dir], baseUrl, ...settings, outDir: dir, log() {} });
+    const free = await registry.callTool({ name: "price_noodle", arguments: args });
+    const local = !settings.remote && !settings.hosted;
+    assert.equal(free.structuredContent.thisServer.ok, local);
+    assert.equal(hasRefusal(free.structuredContent.thisServer.refusals), !local);
+  }
+  const price = await computePrice(args, { baseUrl, fetch, paid: true });
+  assert.equal(price.safety.ok, false);
+  assert.ok(hasRefusal(price.safety.refusals));
+
+  // A paid sale rechecks the host even when given a custom registry.
+  const sale = createWorkflowSale({ catalogsFor: async () => ({ chat }) });
+  const call = { registry: { prepareRunNoodle: async () => ({ workflowGraph: args.graph, catalogs: { chat } }) }, name: custom.name, args };
+  await assert.rejects(sale.prepare(call, { terms: TERMS.EXACT }), refused(unavailable));
+  const market = createWorkflowRunner({ apiKey: "test-key", baseUrl, fetch, budgetUsd: 100 });
+  const result = await market.price(args);
+  assert.equal(result.ok, false);
+  assert.ok(hasRefusal(result.refusals));
+  await assert.rejects(market.run({ pricing: { boundGraph: args.graph }, inputs: {}, outDir: dir }), refused(unavailable));
+  assert.equal(sent, 0);
+});
+
+test("video game ports need both ffmpeg and ffprobe, only when wired into Game", async t => {
+  setEnv(t, { PATH: "", HOME: await scratch(t), NANOODLE_CHROME: undefined, CHROME_PATH: undefined, NANOODLE_CHROME_NO_SANDBOX: undefined });
+  const g = graph("game");
+  g.nodes.unshift({ id: "v", type: "tvideo" });
+  const to = { node: "result", port: "vid12" };
+  g.links.push({ from: { node: "v", port: "video" }, to });
+  assert.equal((await makerRefusals(g))[0].code, "MAKER_VIDEO_UNAVAILABLE");
+  to.port = "image2";
+  assert.equal((await makerRefusals(g))[0].code, unavailable);
+});
+
+test("free readiness checks share a launch and never expose its diagnostics", { skip: process.platform === "win32" }, async t => {
+  const dir = await scratch(t), launcher = join(dir, "chrome"), hits = join(dir, "starts");
+  await writeFile(launcher, '#!/bin/sh\necho start >> "$TEST_LAUNCHES"\nsleep 0.15\necho PRIVATE-DIAGNOSTIC >&2\nexit 1\n', { mode: 0o700 });
+  setEnv(t, { NANOODLE_CHROME: launcher, NANOODLE_CHROME_NO_SANDBOX: undefined, TEST_LAUNCHES: hits });
+  // A cancelled caller does not stop the check for others.
+  await assert.rejects(withHostedRun(() => makerRefusals(graph("game")), 10), { code: "HOSTED_RUN_TIMEOUT" });
+  const checks = await Promise.all(Array.from({ length: 12 }, () => makerRefusals(graph("game"))));
+  checks.push(await makerRefusals(graph("draw2d")));
+  assert.ok(checks.every(([r]) => r.code === unavailable && !r.message.includes("PRIVATE-DIAGNOSTIC") && !r.message.includes(dir)));
+  assert.equal(await readFile(hits, "utf8"), "start\n");
+  // A 3D step uses different flags and needs its own check.
+  assert.equal((await makerRefusals(graph("build3d")))[0].code, unavailable);
+  const game3d = graph("game");
+  game3d.links.push({ from: { node: "model", port: "model" }, to: { node: "result", port: "mesh2" } });
+  assert.equal((await makerRefusals(game3d))[0].code, unavailable);
+  assert.equal(await readFile(hits, "utf8"), "start\nstart\n");
+  // An in-place Chromium update must not reuse the old binary's status.
+  await utimes(launcher, 1, 1);
+  assert.equal((await makerRefusals(game3d))[0].code, unavailable);
+  assert.equal(await readFile(hits, "utf8"), "start\nstart\nstart\n");
+});
+
+test("a stuck cleanup cannot hold the shared probe or prevent a later retry", async t => {
+  const cleanup = Promise.withResolvers();
+  // Keep the event loop alive for the abort signal. A broken deadline will
+  // report the late success, which should never escape to a quote.
+  const fallback = setTimeout(cleanup.resolve, 3_000);
+  t.after(() => { clearTimeout(fallback); cleanup.resolve(); });
+  let starts = 0, firstSignal;
+  const check = cacheBrowserProbe(async (_three, signal) => {
+    if (++starts > 1) return true;
+    firstSignal = signal;
+    try { return true; } finally { await cleanup.promise; }
+  }, { timeoutMs: 50, cacheMs: 0 });
+  const run = () => check(false, "browser", 1);
+  assert.deepEqual(await Promise.all([run(), run(), run()]), [false, false, false]);
+  assert.equal(starts, 1);
+  assert.ok(firstSignal.aborted);
+  assert.equal(await run(), true);
+  assert.equal(starts, 2);
+});
+
+test("a browser helper inheriting stderr cannot delay refusal or profile cleanup", { skip: process.platform === "win32" }, async t => {
+  const dir = await scratch(t), launcher = join(dir, "chrome");
+  // A crash reporter can outlive Chromium. Only stderr stays open. Release
+  // the helper explicitly after checking the caller got its answer.
+  await writeFile(launcher, `#!/bin/sh
+echo start >> "$TEST_CONTROL/starts"
+(
+  i=0
+  while [ ! -e "$TEST_CONTROL/release" ] && [ "$i" -lt 200 ]; do
+    sleep 0.05
+    i=$((i+1))
+  done
+  touch "$TEST_CONTROL/done"
+) 3>&- 4>&- &
+exit 1
+`, { mode: 0o700 });
+  const url = new URL("../src/maker-host.mjs", import.meta.url);
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "--eval", `
+      import { makerRefusals } from ${JSON.stringify(url.href)};
+      const run = () => makerRefusals({ nodes: [{ id: "g", type: "game" }], links: [] });
+      console.log(JSON.stringify((await Promise.all([run(), run()])).map(([r]) => r.code)));
+    `], { env: { PATH: process.env.PATH, NANOODLE_CHROME: launcher, TEST_CONTROL: dir, HOME: dir, TMPDIR: dir } });
+    assert.deepEqual(JSON.parse(stdout), [unavailable, unavailable]);
+    assert.equal(await readFile(join(dir, "starts"), "utf8"), "start\n");
+    const files = await readdir(dir);
+    assert.ok(!files.includes("done"), "the answer waited for an inherited pipe");
+    assert.ok(!files.some(name => name.startsWith("nanoodle-game-")), "the temporary profile survived cleanup");
+  } finally {
+    await writeFile(join(dir, "release"), "");
+    for (let i = 0; i < 100 && !(await readdir(dir)).includes("done"); i++) await delay(20);
+  }
+});
+
+test("hosted maker steps and workflows take turns, stop waiting at their deadline and release their slot on error", async t => {
+  setEnv(t, { NANOODLE_CHROME_NO_SANDBOX: undefined });
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const first = withMakerSlot(graph("draw2d"), async options => {
+    assert.equal(options.maxConcurrency, 1);
+    started.resolve();
+    await release.promise;
+    throw Error("model stopped");
+  }, { maxConcurrency: 42 });
+  await started.promise;
+  const controller = new AbortController(), log = [];
+  const queued = n => withMakerSlot(graph("build3d"), options => {
+    assert.equal(options.maxConcurrency, 1);
+    log.push(n);
+  }, { signal: n === 2 ? controller.signal : undefined });
+  const a = queued(1), b = queued(2), c = queued(3), d = queued(4);
+  await assert.rejects(queued(5), refused("MAKER_HOST_BUSY"));
+  assert.equal((await makerRefusals(graph("game")))[0].code, "MAKER_HOST_BUSY");
+  controller.abort(Error("deadline"));
+  await assert.rejects(b, /deadline/);
+  const next = queued(6);
+  // A data-only graph still runs immediately with the normal settings.
+  const original = { maxConcurrency: 12 };
+  await withMakerSlot(graph("motiondirector"), opts => assert.equal(opts, original), original);
+  assert.deepEqual(log, []);
+  release.resolve();
+  await assert.rejects(first, /model stopped/);
+  await Promise.all([a, c, d, next]);
+  assert.deepEqual(log, [1, 3, 4, 6]);
+  await assert.rejects(queued(2), /deadline/);
+  await queued(7);
+  assert.deepEqual(log, [1, 3, 4, 6, 7]);
+});

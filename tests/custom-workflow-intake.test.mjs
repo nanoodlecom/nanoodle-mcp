@@ -293,17 +293,19 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
 const DECIDED_TEXT_PORTS = {
+  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], motiondirector: ["prompt", "plan"],
   text: [], choice: [], comment: [], join: ["a", "b"], llm: ["prompt", "system"], decide: ["text", "question", "options", "levels"],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
   music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
 };
 /** The media ports a generated image (or, for model3d.model, a generated 3D model) may feed. */
 const DECIDED_MEDIA_PORTS = {
+  game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/,
   llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^(?:image|model)$/,
 };
 
 /** A node of `type` that would pass on its own, so only the probed wire decides. */
-const MODEL = { llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash", image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d" };
+const MODEL = { game: "chat", draw2d: "chat", build3d: "chat", motiondirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash", image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d" };
 function target(type) {
   const fields = { ...(MODEL[type] ? { model: MODEL[type] } : {}), ...(type === "choice" ? { options: "a\nb" } : {}), ...(type === "decide" ? { mode: "yesno", question: "ok?" } : {}) };
   return { id: "d", type, fields };
@@ -335,7 +337,8 @@ const family = (p) => p.replace(/^(img|image|ref|vid|clip|frame|mesh)\d+$/, "$1<
 test("a text wire is refused on every port the engine accepts, except the decided prose ports (critic-5)", () => {
   for (const type of ALLOWED) {
     for (const port of engineWireablePorts(type)) {
-      const g = graph([{ id: "t", type: "text", fields: { text: '{"model":"pricey","duration":600}' } }, ...SOURCES, target(type)],
+      const text = type === "motiondirector" && port === "plan" ? '{"path":"orbit"}' : '{"model":"pricey","duration":600}';
+      const g = graph([{ id: "t", type: "text", fields: { text } }, ...SOURCES, target(type)],
         [link("probe", "t", "text", "d", port), ...required(type)]);
       // music/tts migrate a legacy "text" wire to "prompt" on load.
       const landed = materialize(g).links.find((l) => l.id === "probe").to.port;
@@ -391,6 +394,10 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "runIf", "sep", "timeoutMs"], comment: [],
     llm: ["audio", "document", "format", "img", "img<n>", "maxTokens", "model", "prompt", "reasoningEffort", "runIf", "showThinking", "system", "temperature", "timeoutMs", "video"],
     decide: ["gate", "img", "img<n>", "levels", "mode", "model", "options", "question", "runIf", "text", "timeoutMs"],
+    game: ["audio", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs", "vid", "vid<n>"],
+    draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    motiondirector: ["model", "plan", "prompt", "runIf", "timeoutMs"],
     image: ["aspect", "customCivitaiAir", "guidance", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "promptExpansion", "runIf", "seed", "sel", "size", "steps", "timeoutMs", "variations"],
     edit: ["aspect", "customCivitaiAir", "image", "image<n>", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "runIf", "seed", "size", "timeoutMs", "variations"],
     tvideo: ["aspect", "background_music", "duration", "fps", "guest_audio", "guest_image", "keyframes", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "multi_prompt", "num_samples", "presenter_audio", "presenter_image", "prompt", "ref", "ref<n>", "refaudio", "refvideo", "resolution", "runIf", "size", "timeoutMs"],

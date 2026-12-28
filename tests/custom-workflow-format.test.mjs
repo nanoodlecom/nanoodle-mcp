@@ -270,7 +270,7 @@ test("authoringGuide: node types, rules, example, and filtered priced models", (
   assert.deepEqual(llm.textPorts, ["prompt", "system"]);
   // The guide describes the LLM ports that can be wired in a paid graph.
   assert.match(g.text, /^- llm \(LLM\): wire text into \[prompt, system\]; media inputs \[img1, img2/m);
-  assert.match(g.text, /^Model kinds: chat -> llm; decision -> decide, decide-branch; image -> image, edit;/m);
+  assert.match(g.text, /^Model kinds: chat -> llm, game, draw2d, build3d, motiondirector; decision -> decide, decide-branch; image -> image, edit;/m);
   assert.deepEqual(llm.keyFields, ["model", "system", "prompt", "maxTokens"]);
   assert.deepEqual(llm.outputs, [{ name: "text", type: "text" }]);
   const ep = g.structured.nodeTypes.find((t) => t.type === "endpoint");

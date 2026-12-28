@@ -91,6 +91,9 @@ Rules (implemented in `src/market/brief.mjs`):
 4. The graph must pass the [paid-server rules](near-payments.md#which-graphs-a-paid-server-will-run):
    allowed node types only, no caller-supplied media, no URLs in fields, every paid node
    priceable from NanoGPT's public catalog, the caps on size, nodes and inputs.
+   [Game, Draw 2D and Build 3D](near-payments.md#patchling-steps) also require
+   a [sandboxed browser](hosted-execution.md#browser-checks) on the worker.
+   Motion Director can return a JSON plan without a browser.
 
 ### A brief in plain words
 
@@ -190,7 +193,9 @@ The Markdown has three parts:
 1. **Outputs.** Each text output in a code block; each media output as a link to the
    uploaded file (images are also shown inline). The files are listed in `files` on the
    submit, so the buyer sees them on the job result. Text over 180 KiB in total goes into
-   an attached `text-outputs.md` instead.
+   an attached `text-outputs.md` instead. Game is delivered as `.html.gz`
+   because the worker cannot set the Market download's browser policy.
+   Decompress the file and open the resulting `.html` locally.
 2. **What this job consumed**, in the vocabulary of [near-payments.md](near-payments.md#pricing-vocabulary):
 
    ```

@@ -49,8 +49,8 @@ import {
 } from "nanoodle";
 import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
+import { currentProviderStep, recordPricedRequest, singleSpeechModels } from "./provider-costs.mjs";
 import { knownUsd } from "./usd.mjs";
-import { singleSpeechModels } from "./provider-costs.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { T3, bindT3, t3Basis, t3Fields, t3Matches, t3Price, t3Problem } from "./meshy-t3.mjs";
 
@@ -84,12 +84,15 @@ export const DEFAULT_LIMITS = Object.freeze({
 /** Output tokens assumed for a chat node that sets no positive maxTokens. */
 export const DEFAULT_CHAT_OUTPUT_TOKENS = 2000;
 
-// Use the pinned SDK's payload and pricing rules for the model requests
-// this server already supports. Local-only steps stay off the allowlist.
-const sdk = name => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
+// The executor is pinned. Reuse its input validation, variation count and
+// repair rules, which are internal to the SDK and loaded by its runners too.
+const sdk = (name) => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
 const [
-  { SONG_COUNT_RE }, { picturesAsked }, { imageSettings, videoSettings, samplesOf }, { audioSettings }, { fieldValue },
-] = await Promise.all(["model-rules", "picture-sets", "model-settings", "audio-params", "values"].map(sdk));
+  { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
+  { GAME_ROUNDS, CRAFT_ROUNDS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
+  { imageSettings, videoSettings, samplesOf }, { audioSettings }, { knownText },
+  { fieldValue }, { checkMotionTargets },
+] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires"].map(sdk));
 
 // Only an omitted target selects the old Animate 2D default. Keep malformed
 // values through binding so a second pass cannot turn them into a paid edit.
@@ -112,6 +115,16 @@ export function directorTargetRefusal(graph) {
   };
 }
 
+// One optional diff repair on a second chat model per round. A change
+// forces one round even when the requested number is zero.
+const MAKER = Object.freeze({
+  game: { rounds: GAME_ROUNDS, maxRounds: GAME_ROUNDS_MAX, output: 32768, change: "game" },
+  draw2d: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288, change: "drawing" },
+  build3d: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288, change: "mesh" },
+});
+const isMaker = (type) => Object.hasOwn(MAKER, type);
+export const patchlingChat = (type) => isMaker(type) || type === "motiondirector";
+const outputDefault = (type) => isMaker(type) ? MAKER[type].output : type === "motiondirector" ? 4096 : DEFAULT_CHAT_OUTPUT_TOKENS;
 
 // ---------------------------------------------------------------------------
 // Node allowlist. Deny by default: a type absent here (or unknown to the
@@ -122,8 +135,8 @@ const WHY = {
   text: "Pure text logic.",
   comment: "A note; does nothing.",
   chat: "NanoGPT chat models. Any media they read must come from an upstream NanoGPT node (see wiring rules).",
-  maker: "Creating or editing a project requires a local executor.",
-  director: "Motion director can edit a plan in your local executor with one chat request.",
+  maker: "Generates and tests code in a sandboxed browser. Only upstream generated files may be wired in. The quote covers the build and every possible repair.",
+  director: "One bounded chat request returns a plan for Animate 2D, Particle morph or Ink transition as JSON text.",
   branching: "Its dynamic text outputs and branches are not covered by this server’s price calculation.",
   vision: "Its chat call carries no output limit, so its cost has no upper bound.",
   mediaLength: "Bills by the length of its input media, which is not known before the run, so its cost cannot be bounded up front.",
@@ -135,6 +148,8 @@ const WHY = {
   inpaint: "Takes its image and mask straight from fields (any URL or inline data) and composites the mask locally.",
   lipsync: "May trim audio locally with ffmpeg.",
   local: "Local media processing (pure JS or ffmpeg) on the server.",
+  motion: "Renders frames in Chromium and encodes them with FFmpeg. Hosted quotes do not cover this rendering work.",
+  joinVideo: "Reads and joins both clips with FFmpeg. Hosted quotes do not cover that local processing.",
   render3d: "Uses a local browser to render 3D models and may encode video with ffmpeg.",
   endpoint: "POSTs to any URL written in the graph, which would let a caller reach internal addresses.",
 };
@@ -146,7 +161,7 @@ export const NODE_POLICY = Object.freeze({
   text: allow(WHY.text), choice: allow(WHY.text), join: allow(WHY.text),
   comment: allow(WHY.comment),
   llm: allow(WHY.chat), decide: allow(WHY.chat),
-  game: deny(WHY.maker), draw2d: deny(WHY.maker), build3d: deny(WHY.maker), motiondirector: deny(WHY.director),
+  game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker), motiondirector: allow(WHY.director),
   vision: deny(WHY.vision),
   split: deny(WHY.branching), compare: deny(WHY.branching),
   image: allow(WHY.image), edit: allow(WHY.image),
@@ -157,8 +172,8 @@ export const NODE_POLICY = Object.freeze({
   model3d: allow(WHY.model3d),
   upload: deny(WHY.upload), aupload: deny(WHY.upload), vupload: deny(WHY.upload), mupload: deny(WHY.upload),
   dupload: deny(WHY.upload), inpaint: deny(WHY.inpaint),
-  mask: deny(WHY.local), qr: deny(WHY.local), lettering: deny(WHY.local), particles: deny(WHY.local),
-  animate2d: deny(WHY.local), transitionimage: deny(WHY.local), transitionvideo: deny(WHY.local),
+  mask: deny(WHY.local), qr: deny(WHY.local), lettering: deny(WHY.local), particles: deny(WHY.motion),
+  animate2d: deny(WHY.motion), transitionimage: deny(WHY.motion), transitionvideo: deny(WHY.joinVideo),
   vlettering: deny(WHY.local), mixaudio: deny(WHY.local),
   trimvideo: deny(WHY.local), overlayvideo: deny(WHY.local),
   lipsync: deny(WHY.lipsync),
@@ -175,7 +190,9 @@ const INSTEAD = {
   "slice-3d": "run this workflow in the Nanoodle editor or a local executor",
   "sprite-stack-render": "run this workflow in the Nanoodle editor or a local executor",
   render3d: "run this workflow in the Nanoodle editor or a local executor",
-  transitionimage: "render Transition image locally or in the Nanoodle editor",
+  animate2d: "use Motion Director to edit the plan here, then render Animate 2D locally or in the Nanoodle editor",
+  particles: "render the particle backdrop locally or in the Nanoodle editor",
+  transitionimage: "use Motion Director to edit the plan here, then render Transition image locally or in the Nanoodle editor",
   transitionvideo: "join the clips locally or in the Nanoodle editor",
   upload: "generate the image with an image node instead",
   aupload: "generate the audio with a music or tts node instead",
@@ -469,7 +486,7 @@ const MEDIA_OUT_TYPES = new Set(["image", "audio", "video", "model3d", "game"]);
  * wire replaces its target field at run time, after the price was set, so
  * only prose may be wired, and only prose the price either counts or cannot
  * depend on:
- *   - the prompts, a decide's question, and a decide's labels (options) and
+ *   - prompts, Motion Director plans, a decide's question and labels (options) and
  *     scale (levels), all priced at the longest text that can reach them;
  *   - a music node's lyrics and negative_prompt, and an image or edit node's
  *     negativePrompt, which the engine sends as written and no price reads (a
@@ -487,17 +504,21 @@ export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   text: [], choice: [], comment: [],
   join: ["a", "b"],
   llm: ["prompt", "system"],
+  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], motiondirector: ["prompt", "plan"],
   decide: ["text", "question", "options", "levels"],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
   music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
 }).map(([type, ports]) => [type, Object.freeze(ports)])));
 /**
  * The media ports a wire may feed, per allowed node type, and the media each
- * takes. Only numbered image ports are listed (img1, ref1, ...): pricing
- * counts those. An llm's audio is refused (billed by its length) and the
- * engine does not run an llm's video.
+ * takes. The llm and decide prices count numbered img ports. Their media
+ * must be generated upstream. Audio, video and document input lengths are
+ * unknown before the run, so hosted llm steps take only text and images.
  */
 const MEDIA_WIRE_PORTS = {
+  game: [[/^image\d*$/, "image"], [/^mesh\d*$/, "model3d"], [/^vid\d*$/, "video"], [/^audio$/, "audio"], [/^game$/, "game"]],
+  draw2d: [[/^image\d*$/, "image"], [/^drawing$/, "image"]],
+  build3d: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
   llm: [[/^img\d+$/, "image"]],
   decide: [[/^img\d+$/, "image"]],
   edit: [[/^image\d*$/, "image"]],
@@ -513,6 +534,12 @@ const OPAQUE_FIELDS = ["modelOpts", "extraJson"];
 const isEmptyOpaque = (v) => v == null || (typeof v === "string" && !v.trim())
   || (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0);
 const WHOLE_RE = /^\d+$/;
+const wholeSetting = (v, min, max = Infinity) => {
+  if (v == null) return true;
+  if (typeof v !== "string" && typeof v !== "number") return false;
+  const s = String(v).trim();
+  return !s || (WHOLE_RE.test(s) && +s >= min && +s <= max);
+};
 const SECONDS_RE = /^\d+(?:\.\d+)?$/;
 const DURATION_TYPES = new Set(["tvideo", "ivideo", "music"]);
 const LORA_TYPES = new Set(["tvideo", "ivideo", "vedit"]);
@@ -873,7 +900,12 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     const mediaKind = mediaPortKind(D.type, port);
     if (mediaKind) {
       if (srcType !== mediaKind || !isPaidNode(S)) {
-        refusals.push({ ...base, message: `${label(D)}: its media port "${port}" is fed by the ${srcType || "unknown"} output "${l.from.port}" of ${label(S)}; media ports accept only media generated by an upstream NanoGPT node, and "${port}" takes ${mediaKind === "model3d" ? "a 3D model" : "an image"}` });
+        const takes = { model3d: "a 3D model", image: "an image", video: "a video", audio: "audio", game: "a game" }[mediaKind];
+        refusals.push({ ...base, message: `${label(D)}: its media port "${port}" is fed by the ${srcType || "unknown"} output "${l.from.port}" of ${label(S)}; media ports accept only media generated by an upstream NanoGPT node, and "${port}" takes ${takes}` });
+      } else if (D.type === "draw2d" && port === "drawing" && !(S.type === "draw2d" && l.from.port === "image")) {
+        refusals.push({ ...base, message: `${label(D)}: "drawing" requires the editable image output of another Draw 2D step. Wire a reference picture into "image".` });
+      } else if (isMaker(D.type) && mediaKind === "model3d" && l.from.port !== "model") {
+        refusals.push({ ...base, message: `${label(D)}: "${port}" requires a GLB file. Wire the model output of an upstream 3D step.` });
       }
       continue;
     }
@@ -906,6 +938,12 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   // required wire would stop the run partway, after the nodes before it were
   // billed. Refused here, before anyone pays. A decide passes an image on
   // only when an image reaches it, so a wire from an empty one does not count.
+  const makerInputs = isPlainObject(inputs) && g.nodes.some(n => n.type === "game" || n.type === "motiondirector")
+    ? matchInputs(keyedInputs(wf), inputs) : null;
+  const unresolved = new Set(makerInputs?.missing.map(({ inp }) => inp.nodeId));
+  const directorGraph = g.nodes.some(n => n.type === "motiondirector")
+    ? { ...g, nodes: g.nodes.map(n => ({ ...n })) } : null;
+  if (directorGraph && makerInputs) writeInputs(directorGraph, makerInputs.assignments);
   const decideImage = new Map();
   const carries = (l) => {
     const S = byId.get(l.from.node);
@@ -931,7 +969,32 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type,
         message: `${label(n)}: fields.${k} must be text, not ${Array.isArray(f[k]) ? "a list" : "an object"}` });
     }
-    if (n.type === "edit") {
+    if (n.type === "motiondirector") {
+      // Use the same effective inputs as pricing. The SDK can resolve text
+      // and choice wires here. An omitted caller input or generated text
+      // remains unknown until the caller supplies it or the step runs.
+      const direction = { ...directorGraph.nodes.find(node => node.id === n.id).fields };
+      const known = new Set(["target"]);
+      if (direction.model) known.add("model");
+      try {
+        direction.target = directorTarget(n);
+        checkMotionTargets(n.type, direction, port => g.links.filter(l => l.to.node === n.id && l.to.port === port)
+          .map(({ from }) => {
+            const source = byId.get(from.node);
+            return { ...from, type: source?.type, ...(source?.type === "motiondirector" && { target: directorTarget(source) }) };
+          }));
+        for (const port of ["prompt", "plan"]) {
+          if (g.links.some(l => l.to.node === n.id && l.to.port === port
+              && (unresolved.has(l.from.node) || !allowedNode(byId.get(l.from.node))))) continue;
+          const value = knownText(n, directorGraph, port);
+          if (value === undefined || (value === null && port === "prompt" && unresolved.has(n.id))) continue;
+          if (value !== null) direction[port] = value;
+          known.add(port);
+        }
+        checkDirector(direction, field => known.has(field));
+      }
+      catch (error) { cannotRun(error.message); }
+    } else if (n.type === "edit") {
       const model = modelIdOf(f.model);
       // An own-property lookup: the engine's table is a plain object, so a model named "constructor" would find a function.
       const roles = Object.hasOwn(IMG_INPUT_ROLES, model) && Array.isArray(IMG_INPUT_ROLES[model]) ? IMG_INPUT_ROLES[model] : [];
@@ -977,11 +1040,16 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
         });
       }
     }
-    if (n.type === "llm" && f.maxTokens != null && String(f.maxTokens).trim() !== "" && !(WHOLE_RE.test(String(f.maxTokens).trim()) && +f.maxTokens >= 1)) {
+    if (n.type === "game" && hasSavedGame(f.game)) refusals.push(savedGameRefusal(n));
+    if ((n.type === "llm" || patchlingChat(n.type)) && !wholeSetting(f.maxTokens, 1)) {
       refusals.push({
         code: "BAD_FIELD", nodeId: n.id, type: n.type,
-        message: `${label(n)}: fields.maxTokens must be a whole number of tokens of at least 1 (or left out for ${DEFAULT_CHAT_OUTPUT_TOKENS}); got ${JSON.stringify(f.maxTokens)}`,
+        message: `${label(n)}: fields.maxTokens must be a whole number of tokens of at least 1 (or left out for ${outputDefault(n.type)}); got ${JSON.stringify(f.maxTokens)}`,
       });
+    }
+    if (isMaker(n.type) && !wholeSetting(f.rounds, 0, MAKER[n.type].maxRounds)) {
+      refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type,
+        message: `${label(n)}: fields.rounds must be a whole number from 0 to ${MAKER[n.type].maxRounds} or left out for ${MAKER[n.type].rounds}.` });
     }
     if (DURATION_TYPES.has(n.type) && f.duration != null && String(f.duration).trim() !== "" && !SECONDS_RE.test(String(f.duration).trim())) {
       refusals.push({
@@ -1032,6 +1100,17 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   if (!isPlainObject(inp)) {
     refusals.push({ code: "INPUTS_TOO_LARGE", message: "inputs must be an object mapping input names to string values" });
   } else {
+    if (makerInputs) {
+      const { assignments, duplicates } = makerInputs;
+      for (const [{ inp: target }, { value }] of assignments) {
+        const n = byId.get(target.nodeId);
+        if (n?.type === "game" && target.field === "game" && hasSavedGame(value)) refusals.push(savedGameRefusal(n));
+      }
+      for (const { inp: target } of duplicates) {
+        const n = byId.get(target.nodeId);
+        if (n?.type === "game" && target.field === "game") refusals.push(savedGameRefusal(n));
+      }
+    }
     const keys = Object.keys(inp);
     if (keys.length > L.maxInputKeys) refusals.push({ code: "INPUTS_TOO_LARGE", message: `${keys.length} inputs given; this server accepts at most ${L.maxInputKeys}` });
     let total = 0;
@@ -1049,6 +1128,12 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
 
   return done(g);
 }
+
+export const hasSavedGame = (v) => v != null && (typeof v !== "string" || v.trim() !== "");
+export const savedGameRefusal = (n) => ({
+  code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+  message: `${label(n)}: leave fields.game and the saved game input empty. To change a game, wire the game output of an upstream Game step into "game".`,
+});
 
 /** A node timeout that sets no deadline: none, empty, or zero (the engine reads 0 as none). */
 function noDeadline(v) {
@@ -1293,8 +1378,9 @@ function textOnly3d(entry) {
  *   - every model id (MODEL_ID_FIELDS) written as the engine sends it
  *     (modelIdOf), so pricing, the request guard and the engine's own catalog
  *     lookups all see the one id;
- *   - llm: maxTokens set (the model's max output, at most DEFAULT_CHAT_OUTPUT_TOKENS)
- *     when the graph sets none, so the run always sends max_tokens;
+ *   - llm and Patchling steps: maxTokens set to the lesser of the server
+ *     default and the catalog limit when omitted. The guard supplies it on
+ *     requests the SDK sends without this field (director and diff repair);
  *   - tvideo/ivideo: duration set to the catalog default the run would send (a
  *     duration outside a model's min–max range clamped into it), and
  *     resolution set to the model's default resolution when the model takes one, so the
@@ -1321,6 +1407,7 @@ export function bindPaidGraph(workflowGraph, catalogs) {
     const kind = KIND_OF(n);
     const model = modelIdOf(f.model);
     const entry = catalogEntry(catalogs, kind, model);
+    if (n.type === "motiondirector") f.target = directorTarget(n);
     if (n.type === "model3d" && model === T3 && entry && (isEmptyOpaque(f.modelOpts) || isPlainObject(f.modelOpts))) {
       f.modelOpts = bindT3(isEmptyOpaque(f.modelOpts) ? {} : f.modelOpts, entry);
     }
@@ -1333,6 +1420,7 @@ export function bindPaidGraph(workflowGraph, catalogs) {
     }
     // The engine refuses to run a picture wired to a model that takes none. Said here, before anyone pays.
     const noPictures = n.type === "llm" ? wiredInto(g, n.id, /^img\d+$/) > 0 && entry?.capabilities && !entry.capabilities.vision
+      : isMaker(n.type) ? wiredInto(g, n.id, /^image\d*$/) > 0 && entry?.capabilities && !entry.capabilities.vision
       : n.type === "model3d" && wiredInto(g, n.id, /^image\d*$/) > 0 && textOnly3d(entry);
     if (noPictures) {
       refusals.push({
@@ -1340,11 +1428,19 @@ export function bindPaidGraph(workflowGraph, catalogs) {
         message: `${label(n)} uses model "${clipName(model)}", which takes no pictures; remove the image wire, or pick a ${kind} model that takes them`,
       });
     }
-    if (n.type === "llm" && (f.maxTokens == null || String(f.maxTokens).trim() === "")) {
-      const cap = num(entry && entry.max_output_tokens);
-      f.maxTokens = cap && cap > 0 ? Math.min(DEFAULT_CHAT_OUTPUT_TOKENS, cap) : DEFAULT_CHAT_OUTPUT_TOKENS;
-    } else if (n.type === "llm") {
-      f.maxTokens = Number(String(f.maxTokens).trim());
+    if (isMaker(n.type)) {
+      const { rounds, maxRounds } = MAKER[n.type];
+      const raw = f.rounds == null ? "" : asText(f.rounds).trim();
+      if (raw && (!WHOLE_RE.test(raw) || Number(raw) > maxRounds)) {
+        refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
+          message: `${label(n)}: fields.rounds must be a whole number from 0 to ${maxRounds}.` });
+      }
+      f.rounds = raw && WHOLE_RE.test(raw) && Number(raw) <= maxRounds ? Number(raw) : rounds;
+    }
+    if (n.type === "llm" || patchlingChat(n.type)) {
+      const cap = num(entry?.max_output_tokens);
+      const raw = f.maxTokens == null ? "" : asText(f.maxTokens).trim();
+      f.maxTokens = raw ? Number(raw) : Math.min(outputDefault(n.type), cap > 0 ? cap : Infinity);
       // A 400-digit maxTokens parses to Infinity: the run would send no max_tokens
       // and the provider's own limit would apply, far above what was priced.
       if (!Number.isSafeInteger(f.maxTokens) || f.maxTokens < 1) {
@@ -1354,6 +1450,9 @@ export function bindPaidGraph(workflowGraph, catalogs) {
           message: `${label(n)}: fields.maxTokens must be a whole number of tokens from 1 to ${Number.MAX_SAFE_INTEGER}` +
             (f.maxTokens > Number.MAX_SAFE_INTEGER ? "; a larger value cannot be sent as a limit" : ""),
         });
+      } else if (patchlingChat(n.type) && cap > 0 && f.maxTokens > cap) {
+        refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
+          message: `${label(n)}: fields.maxTokens exceeds the model's output limit of ${cap}. Lower it or leave it blank.` });
       }
     }
     if (n.type === "tvideo" || n.type === "ivideo") {
@@ -1397,8 +1496,8 @@ export function bindPaidGraph(workflowGraph, catalogs) {
  * options wired into it); join the sum of its inputs plus the separator (static
  * or wired); llm its maxTokens × 4; decide a short label, its longest option or
  * level (choose and score modes answer with one), or, as a branch, the text it forwards.
- * Anything else that outputs text is unbounded (MAX_TEXT_CHARS); the allowlist
- * refuses those. A forecast passes `otherText: 0` instead (see forecastGraphCost).
+ * Motion Director emits a small canonical plan. Other text such as a maker
+ * report counts at MAX_TEXT_CHARS. A forecast passes `otherText: 0` instead.
  */
 function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
   const out = new Map();
@@ -1416,6 +1515,9 @@ function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
       case "text": b = Math.max(textBytes(f.text), inBound(n.id, "text")); break;
       case "choice": b = Math.max(longestLineBytes(f.options), inBound(n.id, "options")); break;
       case "join": b = inBound(n.id, "a") + inBound(n.id, "b") + Math.max(textBytes(f.sep != null ? f.sep : " "), inBound(n.id, "sep")); break;
+      // Animate 2D allows 16 triples of numbers. Both transitions contain
+      // at most six bounded numbers or short enums in pretty-printed JSON.
+      case "motiondirector": b = directorTarget(n) === "animate2d" ? 4096 : 512; break;
       case "llm": b = (Number(f.maxTokens) > 0 ? Number(f.maxTokens) : DEFAULT_CHAT_OUTPUT_TOKENS) * CHARS_PER_TOKEN; break;
       case "decide": b = Math.max(DECIDE_OUT_CHARS, longestLineBytes(f.options), inBound(n.id, "options"),
         longestLineBytes(f.levels), inBound(n.id, "levels"), f.branch === true ? inBound(n.id, "text") : 0); break;
@@ -1436,6 +1538,9 @@ function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
  * many characters:
  *   - llm: system + prompt (+ LLM_IMAGE_TOKENS per wired image), capped at the
  *     model's context length;
+ *   - Patchling: the brief's byte length. Separate allowances for SDK
+ *     instructions, canonical motion data, generated code and pictures are
+ *     priced per request in patchlingPrice;
  *   - decide: question + the wired text it judges, its options and levels; a
  *     wired mode is priced as pick, the mode that asks twice;
  *   - tts / music: the prompt in characters (a wired prompt at its byte bound,
@@ -1453,7 +1558,11 @@ function pricingCopy(boundGraph, inputs, catalogs) {
     const entry = catalogEntry(catalogs, KIND_OF(n), modelIdOf(f.model));
     const ctx = num(entry && entry.context_length);
     const ctxTokens = ctx && ctx > 0 ? ctx : Infinity;
-    if (n.type === "llm") {
+    if (patchlingChat(n.type)) {
+      // Only the prompt is variable. A motion plan is canonicalized before
+      // sending and is included in the fixed instruction allowance.
+      f.prompt = lenOnly(tokens("prompt"));
+    } else if (n.type === "llm") {
       const imgs = g.links.filter((l) => l.to.node === n.id && /^img\d*$/.test(l.to.port)).length;
       const sys = Math.min(tokens("system"), ctxTokens);
       const prompt = Math.min(tokens("prompt") + imgs * LLM_IMAGE_TOKENS, ctxTokens - sys);
@@ -1479,8 +1588,9 @@ function pricingCopy(boundGraph, inputs, catalogs) {
 /**
  * Nodes on one per-character audio model share one prompt limit at run time:
  * the run's catalog lowers that model's max_chars to the largest prompt priced
- * among them (withPricedPromptCaps), since the engine trims by model, not by
- * node. A wired prompt is generated text, priced at 4 bytes a token, and English
+ * among them (withPricedPromptCaps). The SDK trims music by model and the
+ * hosted speech adapter uses that same cap. A wired prompt is generated text,
+ * priced at 4 bytes a token, and English
  * runs longer than that, so on such a node it is trimmed only at that shared
  * limit and can come out longer than its own price. The send-time guard
  * (guardPricedRequests) knows requests by model, not by node, so it then took a
@@ -1626,6 +1736,79 @@ function chatUsd(p, inTok, outTok) {
     pout = Math.max(pout, (num(p[outKey]) ?? 0) * 1000);
   }
   return (pin * inTok + pout * outTok) / 1e6 + (num(p.request) ?? 0);
+}
+
+// The initial instructions include the SDK's kit contract or motion schema.
+// A later call can also contain a complete program, previous diff and playtest.
+// Text is counted again on the wire, including all SDK-generated text. Pictures
+// have model-dependent token costs, so a request that can include even one is
+// held at the full catalog context length, or refused if that cap is unknown.
+const BUILD_INSTRUCTIONS = 16384;
+// The transition brief, diff instructions, canonical plan (under 512 bytes)
+// and chat framing all fit this smaller envelope. Artwork never enters it.
+const TRANSITION_INSTRUCTIONS = 4096;
+const CODE_INPUT_LIMIT = 131072;
+const REPAIR_OUTPUT_LIMIT = 8192;
+
+function patchlingRequest(entry, stage, input, output, images = false) {
+  const context = num(entry.context_length);
+  const knownContext = Number.isSafeInteger(context) && context > 0;
+  if (images && !knownContext) throw new Unpriced("its chat catalog has no context length to bound pictures or playtest screenshots");
+  // Byte count bounds the text, while a model's context bounds tokens. A
+  // small context can still hold many more UTF-8 bytes than tokens, so keep
+  // those independent. Include the same 200-token framing allowance as llm.
+  const inputBytes = input - 200;
+  const inputTokens = images ? context : Math.min(input, knownContext ? context : Infinity);
+  if (!Number.isSafeInteger(output) || output < 1) throw new Unpriced("it has no usable output limit");
+  const usd = chatUsd(entry.pricing || {}, inputTokens, output);
+  if (!(Number.isFinite(usd) && usd > 0)) throw new Unpriced("its chat request has no positive catalog price");
+  return { endpoint: "chat", model: String(entry.id), measure: "tokens", limit: output, inputTokens, inputBytes, images, stage, usd };
+}
+
+function patchlingPrice(n, entry, g, catalogs) {
+  const f = n.fields;
+  if (n.type === "motiondirector") {
+    const instructions = f.target === "animate2d" ? BUILD_INSTRUCTIONS : TRANSITION_INSTRUCTIONS;
+    const request = patchlingRequest(entry, "motiondirector", instructions + textBytes(f.prompt), f.maxTokens);
+    return { usd: request.usd, request: { ...request, target: f.target },
+      basis: `one ${DIRECTOR_TARGETS.get(f.target)} plan edit, up to ${request.inputTokens} input + ${request.limit} output tokens` };
+  }
+
+  const buildInput = BUILD_INSTRUCTIONS + textBytes(f.prompt);
+  const change = g.links.some(l => l.to.node === n.id && l.to.port === MAKER[n.type].change)
+    || (n.type === "game" && hasSavedGame(f.game));
+  // A wired GLB can contain editable code or be an ordinary base mesh. A
+  // gated source can supply nothing. Cover both a new build + the requested
+  // rounds and an edit (no build, at least one round), without double counting.
+  const rounds = Math.max(f.rounds, change ? 1 : 0);
+  const sees = !entry.capabilities || !!entry.capabilities.vision;
+  const files = wiredInto(g, n.id, /^(?:image|vid|mesh)\d*$/) > 0;
+  const first = patchlingRequest(entry, "maker", change || files ? CODE_INPUT_LIMIT : buildInput,
+    f.maxTokens, sees && (change || files));
+  const requests = [first];
+  const basis = [`one build or edit, up to ${first.inputTokens} input + ${first.limit} output tokens`];
+  if (f.rounds > 0) {
+    const diff = patchlingRequest(entry, "maker", CODE_INPUT_LIMIT, f.maxTokens, sees);
+    requests.push({ ...diff, uses: f.rounds });
+    basis.push(`up to ${f.rounds} further edits of ${diff.inputTokens} input + ${diff.limit} output tokens each`);
+  }
+  if (rounds > 0) {
+    try {
+      const repair = catalogEntry(catalogs, "chat", REPAIR_MODEL);
+      if (!repair) throw new Unpriced("the model is missing from the chat catalog");
+      if (LIVE_QUOTE_RE.test(repair.pricing?.note)) throw new Unpriced("its price needs a live provider quote");
+      const maximum = num(repair.max_output_tokens);
+      const output = Math.min(REPAIR_OUTPUT_LIMIT, maximum > 0 ? maximum : Infinity);
+      const request = patchlingRequest(repair, "repair", CODE_INPUT_LIMIT, output);
+      requests.push({ ...request, uses: rounds });
+      basis.push(`up to ${rounds} optional diff repairs by ${REPAIR_MODEL} of ${request.inputTokens} input + ${output} output tokens each`);
+    } catch (error) {
+      if (!(error instanceof Unpriced)) throw error;
+      throw new Unpriced(`the optional repair model "${REPAIR_MODEL}" cannot be priced because ${error.message}`,
+        "use rounds 0 with no file to change, or run the workflow locally");
+    }
+  }
+  return { usd: requests.reduce((sum, r) => sum + (r.uses ?? 1) * r.usd, 0), requests, basis: basis.join(", ") };
 }
 
 /** An llm on the pricing copy: the input tokens the estimator counts there, output at the bound maxTokens. */
@@ -2087,8 +2270,9 @@ function model3dPrice(n, entry, g, estimate) {
 }
 
 /** The server's price for one paid node of the pricing copy, or { reason } when it is refused as unpriced. */
-function serverPrice(n, kind, entry, g, estimate) {
+function serverPrice(n, kind, entry, g, estimate, catalogs) {
   try {
+    if (patchlingChat(n.type)) return patchlingPrice(n, entry, g, catalogs);
     if (n.type === "llm") return llmPrice(n, entry, g);
     if (n.type === "decide") return decidePrice(n, entry, g);
     if (kind === "image") return imagePrice(n, entry, g);
@@ -2152,7 +2336,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
       else reason = "the catalog lists a pricing shape the estimator does not recognise";
     } else {
       // Node types a paid server refuses keep the estimator's forecast (operator-installed graphs may hold them).
-      priced = NODE_POLICY[n.type] && NODE_POLICY[n.type].allowed ? serverPrice(n, kind, entry || {}, g, e) : { usd: e.usd };
+      priced = NODE_POLICY[n.type] && NODE_POLICY[n.type].allowed ? serverPrice(n, kind, entry || {}, g, e, cats) : { usd: e.usd };
       if (priced.reason) { reason = priced.reason; fix = priced.fix || null; }
       else if (!(Number.isFinite(priced.usd) && priced.usd > 0)) {
         reason = "its catalog price is $0, which for a router means it bills the price of the model it picks, unknown up front";
@@ -2167,7 +2351,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
       continue;
     }
     const usd = priced.usd;
-    const exact = !!e.exact && !priced.variable;
+    const exact = !!e.exact && !patchlingChat(n.type) && !priced.variable;
     items.push({
       ...shown,
       basis: priced.basis || basisFor(n, n, entry || {}, g), usd, fixedPrice: exact,
@@ -2178,8 +2362,8 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     lines.push({ nodeId: n.id, usdNano: ceilNanoUsd(usd), fixed: exact || (kind === "image" && !priced.variable) || n.type === "tvideo" || n.type === "ivideo" });
     estimatedCostUsd += usd;
     // What this node's requests may carry (a node type a paid server refuses has none: its requests are refused).
-    if (priced.request) {
-      const { uses = 1, ...limit } = priced.request;
+    for (const request of priced.requests || (priced.request ? [priced.request] : [])) {
+      const { uses = 1, ...limit } = request;
       for (let i = 0; i < uses; i++) requestLimits.push({ nodeId: n.id, node: shown.node, model: runs, ...limit });
     }
   }
@@ -2249,14 +2433,13 @@ export function refusalsForQuote(pricing, { maxDepositUsd = DEFAULT_LIMITS.maxDe
 // 128 spaces, in one or two tokens, and a model billed per character bills every one
 // of them. So a paid run hands the engine a fetch (guardPricedRequests) that checks
 // each provider request before it leaves the server, against the limits priceGraph
-// priced for the graph that runs (pricing.requestLimits): the model, and the one
-// quantity its price grows with, at the value priced: the characters a per-character
-// model was priced for, max_tokens, the image count, the duration. A request that
+// priced for the graph that runs (pricing.requestLimits). These include the model,
+// character and token allowances, image and sample counts, size and duration. A request that
 // fits none of them is refused before it is sent, so nothing is billed for it, in
 // either funding mode (an x402 invoice is only issued for a request that was sent).
 // The run's catalog also gets the priced characters as each such model's limit
-// (withPricedPromptCaps), so the engine trims an over-long generated prompt to fit,
-// at a sentence boundary and with a notice, instead of the node failing.
+// (withPricedPromptCaps). The engine fits music to that cap. For speech,
+// guardCostReports fits one paid request. Both report any trim.
 
 /** Provider paths a priced request is sent to (the engine's NanoClient), and the endpoint each limit names. */
 const BILLED_PATHS = [
@@ -2291,6 +2474,38 @@ function requestSize(measure, body) {
   }
   return 0;
 }
+
+const PATCHLING_CHAT_FIELDS = new Set([
+  "model", "messages", "temperature", "response_format", "reasoning_effort", "max_tokens", "stream", "stream_options",
+]);
+
+/** The SDK sends one user message to repair a broken hunk and a system +
+ * user pair for every other Patchling call. Only a maker can send images.
+ * A message shape outside that contract has no priced interpretation. */
+function patchlingInputSize(limit, body) {
+  if (Object.keys(body).some(key => !PATCHLING_CHAT_FIELDS.has(key))) return Infinity;
+  const { messages } = body;
+  const roles = limit.stage === "repair" ? ["user"] : ["system", "user"];
+  if (!Array.isArray(messages) || messages.length !== roles.length) return Infinity;
+  let bytes = 0;
+  for (const [i, message] of messages.entries()) {
+    if (message?.role !== roles[i]) return Infinity;
+    const { content } = message;
+    if (typeof content === "string") { bytes += textBytes(content); continue; }
+    if (!Array.isArray(content) || !content.length) return Infinity;
+    for (const part of content) {
+      if (part?.type === "text" && typeof part.text === "string") bytes += textBytes(part.text);
+      else if (!(limit.images && part?.type === "image_url" && typeof part.image_url?.url === "string"
+        && /^data:image\/[\w.+-]+;base64,/i.test(part.image_url.url))) return Infinity;
+      // Vision requests are priced at the model's entire context length.
+    }
+  }
+  return bytes;
+}
+
+// These two calls have no max_tokens in the SDK. Never infer an allowance
+// for an unbounded ordinary llm request, or for an unbound maker build.
+const needsOutputLimit = (l) => l.stage === "repair" || l.stage === "motiondirector";
 
 const PRICE_HEADERS = ["x-cost", "x-nano-cost", "x-nanogpt-pricing"];
 /**
@@ -2349,9 +2564,11 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
   const open = limits.map((l) => ({ ...l }));
   const awaitingReplay = new Map(); // request body → limits held by its 402 answers, in order
   const take = (endpoint, model, body) => {
-    let best = null, over = null, t3Mismatch = false, settingsMismatch = false;
+    let best = null, over = null, t3Mismatch = false, inputMismatch = false, settingsMismatch = false;
+    const nodeId = endpoint === "chat" ? currentProviderStep() : null;
     for (const l of open) {
-      if (l.endpoint !== endpoint || l.model !== model) continue;
+      if (l.endpoint !== endpoint || l.model !== model || (nodeId != null && String(l.nodeId) !== nodeId)) continue;
+      if (l.stage && !(patchlingInputSize(l, body) <= l.inputBytes)) { inputMismatch = true; continue; }
       if ((l.samples && (body[l.samples.key] ?? null) !== l.samples.sent)
         || (l.size != null && String(body.size) !== l.size)
         || (l.resolution != null && String(body.resolution) !== l.resolution)) {
@@ -2359,14 +2576,18 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
         continue;
       }
       if (l.t3Options && !t3Matches(body, l.t3Options)) { t3Mismatch = true; continue; }
-      const size = requestSize(l.measure, body), limit = l.measure ? l.limit : 0;
-      if (size <= limit) { if (!best || limit < best.limit) best = l; }
+      const size = needsOutputLimit(l) && !Object.hasOwn(body, "max_tokens") ? l.limit : requestSize(l.measure, body);
+      const limit = l.measure ? l.limit : 0;
+      if (size <= limit) {
+        if (!best || limit < best.limit || (limit === best.limit && l.inputTokens < best.inputTokens)) best = l;
+      }
       else if (!over || limit > over.limit) over = { ...l, size };
     }
     if (best) { open.splice(open.indexOf(best), 1); return best; }
     if (t3Mismatch) throw overQuote("the Meshy T3 settings differ from the quoted settings");
     if (over) throw overQuote(`this request to "${model}" carries ${over.size} ${MEASURE_UNIT[over.measure]}, more than the ${over.limit} this run was priced for`);
     if (settingsMismatch) throw overQuote(`the sample count, size or resolution for "${model}" differs from its quote`);
+    if (inputMismatch) throw overQuote(`the messages for "${model}" do not fit the quoted input or media limits`);
     const again = limits.some((l) => l && l.endpoint === endpoint && l.model === model);
     throw overQuote(`this run was not priced for ${again ? "another" : "a"} ${endpoint} request to "${model}"`);
   };
@@ -2385,17 +2606,27 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
     const model = typeof body.model === "string" ? body.model : "";
     let replay = false;
     try { replay = new Headers(init.headers || {}).has("x-x402-payment-id"); } catch { /* unreadable headers: not a replay */ }
-    const held = replay && awaitingReplay.get(init.body);
-    const limit = held && held.length ? held.shift() : take(billed[1], model, body);
+    // The SDK repeats its original body, before this wrapper adds max_tokens.
+    // A different step must never receive an earlier step's reserved call.
+    const original = init.body;
+    const held = replay && awaitingReplay.get(original);
+    const nodeId = billed[1] === "chat" ? currentProviderStep() : null;
+    const match = held ? held.findIndex(l => nodeId == null || String(l.nodeId) === nodeId) : -1;
+    const limit = match >= 0 ? held.splice(match, 1)[0] : take(billed[1], model, body);
+    if (needsOutputLimit(limit) && !Object.hasOwn(body, "max_tokens")) {
+      init = { ...init, body: JSON.stringify({ ...body, max_tokens: limit.limit }) };
+    }
     // Counted as it leaves, before any answer: a request that fails in transit may still have arrived.
     if (sent) sent.count = (sent.count || 0) + 1;
+    const uncount = recordPricedRequest(limit);
     const response = await fetch(input, init);
     if (!replay && response && response.status === 402) {
-      if (!awaitingReplay.has(init.body)) awaitingReplay.set(init.body, []);
-      awaitingReplay.get(init.body).push(limit);
+      if (!awaitingReplay.has(original)) awaitingReplay.set(original, []);
+      awaitingReplay.get(original).push(limit);
     } else if (response && (response.status === 307 || response.status === 308)) {
-      if (held) held.unshift(limit); else open.push(limit);
+      if (match >= 0) held.unshift(limit); else open.push(limit);
       if (sent) sent.count--;
+      uncount?.();
     }
     return response?.status >= 400 ? billedError(response) : response;
   };
@@ -2403,8 +2634,8 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
 
 /**
  * The run's catalog with each per-character audio model's max_chars lowered to the
- * characters its prompt was priced for (the largest, when nodes share the model), so the
- * engine trims a longer prompt to fit, at a sentence boundary, and reports it. A model
+ * characters its prompt was priced for (the largest, when nodes share the model).
+ * The SDK or guardCostReports trims a longer prompt to fit and reports it. A model
  * whose catalog entry has no supported_parameters is left alone (adding them would change
  * what the engine sends); guardPricedRequests still refuses its over-long requests. Pure.
  */
@@ -2698,9 +2929,8 @@ export function shortNear(near) {
 
 /** Receipt text + the receipt object, for every outcome. */
 /**
- * Exact-1 (src/sale/meter.mjs basis "b"): the steps a metered run charged at
- * their line, the most each can cost, because the provider reported no price
- * for them. A sentence that follows the charge, or "" when there are none.
+ * Exact-1 (src/sale/meter.mjs basis "b"): steps with at least one missing
+ * price. A sentence that follows the charge, or "" when there are none.
  */
 export function boundStepsWords(cost) {
   if (cost.billedAs !== "metered" || cost.exact !== false) return "";
@@ -2708,19 +2938,21 @@ export function boundStepsWords(cost) {
   if (!steps.length) return " The provider did not report every price, so the run is charged at our estimate, the most its models can cost.";
   const label = (st) => (st.name ? `"${clipName(st.name)}" (step ${clipName(st.nodeId)})` : `step ${clipName(st.nodeId)}`);
   const words = (st) => (st.failed ? ", though the step failed after its request was sent" : "");
-  // Wallet mode, the step's own invoice known (meter `invoice`): what this server paid for it, not our line.
-  const invoiced = steps.filter((st) => st.invoiced), lines = steps.filter((st) => !st.invoiced);
-  // A failed step's requests may have stated some of their prices, never all.
-  const none = (list) => (list.some((st) => st.failed) ? "no full price" : "no price");
+  // A maker may finish even when only some of its requests stated a price.
+  const none = (list) => (list.some((st) => st.failed || st.partial) ? "no full price" : "no price");
   const say = (list, basis) => (!list.length ? "" : list.length === 1
     ? ` The provider reported ${none(list)} for ${label(list[0])}, so it is charged at ${basis}, $${list[0].usd}${words(list[0])}.`
     : ` The provider reported ${none(list)} for ${list.length} steps, so each is charged at ${basis}: ${list.map((st) => `${label(st)}, $${st.usd}${words(st)}`).join("; ")}.`);
-  return say(lines, OUR_ESTIMATE) + say(invoiced, OUR_INVOICE);
+  return [OUR_ESTIMATE, OUR_INVOICE, PARTIAL_ESTIMATE, PARTIAL_INVOICE]
+    .map(basis => say(steps.filter(st => boundBasis(st) === basis), basis)).join("");
 }
 
 /** What a step with no reported price is charged, never said to be the provider's price. */
 export const OUR_ESTIMATE = "our own estimate, the most it can cost";
 export const OUR_INVOICE = "what this server paid the provider for its request in advance";
+const PARTIAL_ESTIMATE = "the reported prices plus our estimate for the remaining requests";
+const PARTIAL_INVOICE = "the reported prices plus what this server paid in advance for the remaining requests";
+export const boundBasis = st => st.partial ? (st.invoiced ? PARTIAL_INVOICE : PARTIAL_ESTIMATE) : (st.invoiced ? OUR_INVOICE : OUR_ESTIMATE);
 
 /**
  * A finished run's steps that the provider billed and that then failed, so the run went on without
@@ -2896,9 +3128,11 @@ function legLines(legs, paymentId) {
 // ---------------------------------------------------------------------------
 
 const KEY_FIELDS = {
+  ...Object.fromEntries(Object.keys(MAKER).map(type => [type, ["model", "prompt", "rounds", "reasoningEffort", "maxTokens"]])),
+  motiondirector: ["model", "prompt", "target", "plan", "maxTokens"],
   llm: ["model", "system", "prompt", "maxTokens"],
   decide: ["model", "mode", "question", "options", "levels"],
-  image: ["model", "prompt", "size", "variations"], edit: ["model", "prompt", "size"],
+  image: ["model", "prompt", "size", "variations"], edit: ["model", "prompt", "size", "variations"],
   tvideo: ["model", "prompt", "duration", "resolution", "aspect"], ivideo: ["model", "prompt", "duration", "resolution", "aspect"],
   music: ["model", "prompt", "duration"], tts: ["model", "prompt", "voice"],
   model3d: ["model", "prompt", "modelOpts"], text: ["text"], choice: ["options", "selected"], join: ["sep"], comment: ["text"],
@@ -2908,7 +3142,19 @@ const KEY_FIELDS = {
  * Per allowed type: the text ports a wire can feed (a wire replaces that
  * field), the media ports, and what to set in fields. One line each in the guide.
  */
+const makerFields = (type) => {
+  const { maxRounds, rounds, output } = MAKER[type];
+  return `model (chat), rounds (0 to ${maxRounds}, default ${rounds}), reasoningEffort, maxTokens (per main call, default ${output})`;
+};
 const GUIDE_PORTS = {
+  game: { text: ["prompt"], media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") },
+  draw2d: { text: ["prompt"], media: "drawing (change the image output of Draw 2D), image, image2, ... (references)", fields: makerFields("draw2d") },
+  build3d: { text: ["prompt"], media: "mesh (GLB to build on), image, image2, ... (references)", fields: makerFields("build3d") },
+  motiondirector: { text: ["prompt", "plan"], fields: [
+    `model (chat), prompt, target, optional plan, maxTokens (default ${outputDefault("motiondirector")}).`,
+    "Set target directly to animate2d, particlemorph or inktransition. Omit target for Animate 2D. Null and blank targets are invalid. Each takes a JSON plan. Only animate2d also accepts a path name.",
+    "Connect motiondirector.text to plan on animate2d, on transitionimage with effect matching the target, or on another Motion Director with the same target. This output is a complete JSON plan. Controls such as path, size, travel and fit each take a single value. A hosted graph can return the JSON for local rendering.",
+  ].join(" ") },
   text: { text: [], fields: "text (leave it empty to make it a caller input named after the node)" },
   choice: { text: [], fields: "options (one per line), selected" },
   join: { text: ["a", "b"], fields: "sep (separator, default a space)" },
@@ -2941,10 +3187,6 @@ const SPRITE_NODE_HELP = {
 const SPRITE_EXAMPLE = "https://nanoodle.com/guide/examples/slice-3d";
 
 const MOTION_NODE_HELP = {
-  motiondirector: [
-    "In the local executor, set target to animate2d, particlemorph or inktransition. Omit target for Animate 2D. Null and blank targets are invalid.",
-    "Choose a chat model and supply a prompt. Wire motiondirector.text to plan on Animate 2D or a Transition image with the matching effect. A model request can cost money.",
-  ].join(" "),
   animate2d: [
     "Connect a picture to image, or leave it empty for a jellyfish. An optional background picture fills the frame.",
     "For a sprite, connect draw2d.sheet to image and draw2d.layout to layout from the same step. Set clip to a clip name or leave it blank for the first row.",
@@ -2998,24 +3240,25 @@ function guideSupports(type, kind, entry) {
   if (type === "image" && Array.isArray(media) && media.length && !media.includes("text")) return false;
   if ((type === "tvideo" || type === "ivideo") && Array.isArray(media) && media.includes("video") && entry.pricing?.input_video_per_second != null) return false;
   const graph = {
-    nodes: [{ id: "model", type, fields: { model: String(entry.id), prompt: "Make a small sample.", ...(type === "llm" ? { maxTokens: 64 } : {}) } }],
+    nodes: [{ id: "model", type, fields: { model: String(entry.id), prompt: "Make a small sample.", ...(type === "llm" ? { maxTokens: 64 } : isMaker(type) ? { rounds: 0 } : {}) } }],
     links: [],
   };
   const safety = checkGraphSafety(graph);
   // The probe asks whether the model can be priced. Alone, an edit or ivideo
   // node has no image wired, so it would not run; that is not the question.
-  if (safety.refusals.some((r) => r.code !== "CANNOT_RUN")) return false;
+  if (!safety.workflowGraph || safety.refusals.some((r) => r.code !== "CANNOT_RUN")) return false;
   const pricing = priceGraph(safety.workflowGraph, { [kind]: [entry] });
   return pricing.items.length === 1 && !pricing.refusals.length && !pricing.unpriced.length &&
     Number.isFinite(pricing.estimatedCostUsd) && pricing.estimatedCostUsd >= 0;
 }
 
-const MODEL_KINDS_LINE = "Model kinds: chat -> llm; decision -> decide, decide-branch; image -> image, edit; video -> tvideo, ivideo; audio -> music, tts; model3d -> model3d.";
+const MODEL_KINDS_LINE = "Model kinds: chat -> llm, game, draw2d, build3d, motiondirector; decision -> decide, decide-branch; image -> image, edit; video -> tvideo, ivideo; audio -> music, tts; model3d -> model3d.";
 
 const WIRING_RULES = [
-  "A wire into a text port (prompt, system, a join's a/b, a decide's text, question, options or levels, an image or edit node's negativePrompt, a music node's lyrics or negative_prompt) replaces that field at run time, and only a text output may feed one (an image node's images list may not). An unwired prompt, or a text node's text, becomes a caller input keyed by the node's name.",
+  "A wire into a text port (prompt, system, a motiondirector's plan, a join's a/b, a decide's text, question, options or levels, an image or edit node's negativePrompt, a music node's lyrics or negative_prompt) replaces that field at run time, and only a text output may feed one (an image node's images list may not). An unwired prompt, or a text node's text, becomes a caller input keyed by the node's name.",
   "To run exactly one branch, use a node of type decide-branch with the same model and question as Decide. Wire its yes and no outputs to branch entry points. The selected port forwards its text input, or the answer when no text was supplied.",
-  "A link may feed a media port (image, endframe, or a numbered img1, image2, ref1 ... port) only from an image generated by an allowed NanoGPT node (a model3d node's model port takes a generated 3D model), and a media output may feed only a media port.",
+  "A media wire must carry the matching output from an allowed upstream step. For a maker, choose a chat model with vision for wired pictures. A quote for pictures or playtest screenshots requires the model’s context length in the catalog. Wire a generated game into game to change it. Leave fields.game and the saved game input empty.",
+  `Game, Draw 2D and Build 3D require a sandboxed browser on the server. Each round can ask the main model for a diff and ${REPAIR_MODEL} for a repair. Both models must have prices. Set rounds to 0 for a build alone. Editing an upstream file can still require one round. The model list tests a build alone. Motion director makes one chat call.`,
   "Set every other option as a literal field, not an edge: a wire into model, size, variations, duration, resolution, maxTokens, mode, extraJson, voice, instructions, timeoutMs or any other setting is refused, because it would change the call after it was priced. Leave media fields empty and wire to a declared media input from an upstream generated output.",
   "A node that cannot run as wired is refused before a quote: an edit or ivideo with no image wired, a decide in pick mode (the default) with fewer than two images or with nothing to judge, a choice with no options.",
   "No node field may hold a value starting with http:, https:, data:, file: or blob:. The exception is a LoRA URL on tvideo or ivideo, which must be https:.",
@@ -3084,16 +3327,16 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     const t = NODE_TYPES[type], pol = NODE_POLICY[type] || { allowed: false, why: "Not on this server's allowlist." };
     const gp = pol.allowed ? GUIDE_PORTS[type] || { text: [] } : null;
     const localHelp = LOCAL_NODE_HELP[type];
-    const settings = localHelp ? SETTING_SPECS[type].map(({ f, ...spec }) => ({ field: f, ...spec })) : null;
+    const settings = localHelp || patchlingChat(type) ? SETTING_SPECS[type].map(({ f, ...spec }) => ({ field: f, ...spec })) : null;
+    if (patchlingChat(type)) settings.push({ field: "maxTokens", label: "Output tokens per main call", kind: "number", def: String(outputDefault(type)) });
     const keyFields = localHelp ? settings.map(s => s.field) : [...(KEY_FIELDS[type] || [])];
     // These three text fields can also be wired, but are absent from the settings menu.
-    if (type === "motiondirector") keyFields.push("prompt");
     if (type === "animate2d") keyFields.push("plan", "layout", "clip");
     return {
       type, title: t.title, allowed: pol.allowed, why: pol.why,
       inputs: [...(t.inputs || [])],
-      textPorts: gp ? [...gp.text] : type === "motiondirector" ? ["prompt", "plan"] : MOTION_NODE_HELP[type] ? [...keyFields] : [],
-      mediaPorts: localHelp && type !== "motiondirector" ? t.inputs.join(", ") : gp?.media || null,
+      textPorts: gp ? [...gp.text] : MOTION_NODE_HELP[type] ? [...keyFields] : [],
+      mediaPorts: localHelp ? t.inputs.join(", ") : gp?.media || null,
       outputs: (t.outputs || []).map((o) => ({ name: o.name, type: o.type })),
       keyFields,
       ...(settings ? { settings } : {}),
@@ -3172,7 +3415,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     "Minimal example (text → llm; use price_noodle before running):",
     JSON.stringify(minimalExample),
     "",
-    ...(nodeType && Object.hasOwn(LOCAL_NODE_HELP, nodeType) ? [nodeType === "motiondirector" ? "Motion director is available in local executors. It makes one chat request." : `${nodeType} runs locally without a model catalog.`] : formatOnly ? ["Models omitted by request. Remove format_only to list models."] : [
+    ...(nodeType && Object.hasOwn(LOCAL_NODE_HELP, nodeType) ? [`${nodeType} runs locally without a model catalog.`] : formatOnly ? ["Models omitted by request. Remove format_only to list models."] : [
       `Priced models${nodeType ? ` for ${nodeType}` : kind ? ` (${kind})` : ""}, cheapest first:`,
       ...(models.length ? models.map((m) => `- ${m.kind} ${m.id} [${m.nodeTypes.join(", ")}]: ${m.unitPrice}`) :
         ["- none matched (the catalog may be unavailable; try another filter)"]),

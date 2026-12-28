@@ -460,8 +460,8 @@ headroom      = 1.25 when every priced node has a fixed price (image-only), else
 The Nano charge mode's `priceFor` (in `src/gate.mjs`) uses the same expression, but for a
 saved tool it also honours the graph's `x402.usd` pin and the highest run cost it has
 observed, which the NEAR and USDC rails ignore. One server with both rails can therefore
-quote a saved tool at different deposits per rail; inline `run_noodle` graphs are not
-sold on the Nano rail. The NEAR side works the expression in exact arithmetic: the
+quote a saved tool at different deposits per rail. Inline `run_noodle` graphs on
+Nano use [separate terms](nano-custom-workflows.md). The NEAR side works the expression in exact arithmetic: the
 estimated cost × 1.2 × headroom is rounded to the nano-dollar before it is rounded up to
 the cent, so a sum such as 3 × $0.05 (0.15000000000000002 in floating point) gives $0.36,
 not $0.37, and less than half a nano-dollar over a cent never adds a cent. The Nano charge
@@ -1106,49 +1106,118 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-A NEAR-mode server runs strangers' graphs, so it accepts only node types that read no
-caller-chosen file or URL, run no local-media node, and whose cost can be bounded before
-the run. Unknown types are refused. Every refusal names the node, the reason and what to
-use instead.
+For custom workflows, a NEAR-mode server accepts 17 of the 56 node types
+in `nanoodle` 0.27.0.
+Inputs must be text or come from allowed upstream steps. The server checks
+wiring, model prices and required browser support before quoting.
 
 | Node type | Allowed | Why |
 |---|---|---|
 | `text`, `choice`, `join` | yes | Pure text logic. |
-| `comment` | yes | A note; does nothing. |
-| `llm`, `decide` | yes | NanoGPT chat models. Any media they read must come from an upstream NanoGPT node (see wiring rules). |
-| `image`, `edit` | yes | NanoGPT image models. `edit` sources must be upstream NanoGPT images. |
-| `tvideo`, `ivideo` | yes | NanoGPT video models. Sources come only from upstream NanoGPT nodes. A LoRA URL is passed to the provider and never fetched by the server. |
+| `comment` | yes | A note with no execution. |
+| `llm`, `decide` | yes | NanoGPT chat and decision models. |
+| `game`, `draw2d`, `build3d` | yes | Generate and test code in a sandboxed browser. The quote covers the build, edits and possible repairs. |
+| `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
+| `image`, `edit` | yes | NanoGPT image models. |
+| `tvideo`, `ivideo` | yes | NanoGPT video models. A LoRA URL goes to the provider. The server never fetches it. |
 | `music`, `tts` | yes | NanoGPT audio models. |
-| `model3d` | yes | NanoGPT 3D models; any image comes from an upstream NanoGPT node. |
+| `model3d` | yes | NanoGPT 3D models. Any image must come from an allowed upstream step. |
 | `vision` | **no** | Its chat call carries no output limit, so its cost has no upper bound. Use `llm` with the image on `img1`. |
-| `vedit`, `videosound`, `splitsong`, `remix`, `transcribe`, `cleanvoice` | **no** | Billed by the length of an input clip, which is not known before the run. |
-| `upload`, `aupload`, `vupload`, `mupload`, `dupload` | **no** | Caller-supplied media. As a file path it reads the server's disk; as a URL the server fetches it; as inline data it can trigger local ffmpeg resizing. |
-| `inpaint` | **no** | Takes its image and mask straight from fields (any URL or inline data) and composites the mask locally. |
+| `split`, `compare` | **no** | The price calculation does not cover their dynamic outputs and branches. |
+| `vedit`, `videosound`, `splitsong`, `remix`, `transcribe`, `cleanvoice` | **no** | Billed by the length of input media, which is unknown before the run. |
+| `upload`, `aupload`, `vupload`, `mupload`, `dupload` | **no** | Caller-supplied media or documents can require the server to read local files, fetch URLs or decode arbitrary data. |
+| `inpaint` | **no** | Takes its image and mask straight from fields and composites the mask locally. |
 | `lipsync` | **no** | May trim audio locally with ffmpeg. |
-| `transitionimage`, `transitionvideo`, `animate2d`, `particles` | **no** | Render the film in a local executor or the editor. Legacy image transitions follow the same rule. |
-| `motiondirector`, `game`, `draw2d`, `build3d` | **no** | These model steps require a local executor. |
-| `split`, `compare` | **no** | Pricing does not cover their dynamic branches. |
-| `resize`, `vframes`, `combine`, `soundtrack`, `trim`, `extractaudio`, `mask`, `qr`, `composite`, `depthshift`, `lettering`, `vlettering`, `mixaudio`, `trimvideo`, `overlayvideo` | **no** | Local media processing on the server. |
-| `render3d`, `slice-3d`, `sprite-stack-render` | **no** | These render locally. |
-| `endpoint` | **no** | POSTs to any URL written in the graph, which would let a caller reach internal addresses. |
+| `particles`, `animate2d`, `transitionimage`, `transitionvideo` | **no** | These render or encode video on the host. Render locally over stdio or in the editor. Older `particlemorph` and `inktransition` graphs follow the same rule. |
+| `mask`, `qr`, `lettering`, `vlettering`, `mixaudio`, `trimvideo`, `overlayvideo` | **no** | Local image, video and audio tools. |
+| `resize`, `vframes`, `combine`, `composite`, `depthshift`, `soundtrack`, `trim`, `extractaudio` | **no** | Local media processing. |
+| `slice-3d`, `sprite-stack-render`, `render3d` | **no** | Local rendering and sprite tools. |
+| `endpoint` | **no** | POSTs to a URL written in the graph, which would let a caller reach internal addresses. |
 | anything else (including the retired `draw`) | **no** | Unknown to the engine. |
 
-No caller-chosen file, URL or local-media node runs. `ffmpeg`/`ffprobe` may still run on
-images NanoGPT generated: to shrink an image that is too large to send to the next model,
-and to fit images wired into `decide`.
+Rendering or encoding an entire film consumes CPU and memory on the shared
+server even when no model call is needed. Use the [local stdio server](../README.md#local-animation-and-transitions)
+or the editor to render it. The host may use `ffmpeg` and `ffprobe` to prepare
+generated images for the next model or read generated video wired to Game.
+
+### Patchling steps
+
+Use `noodle_guide` with `node_type` set to the step ID, then check the
+actual graph with `price_noodle`. Both calls are free. See [browser
+checks](hosted-execution.md#browser-checks) and [example inputs and
+outputs](../README.md#game-draw-2d-build-3d-and-motion-director).
+
+| Step | Allowed `rounds` | Default rounds | Default `maxTokens` per main call |
+| --- | ---: | ---: | ---: |
+| `game` | 0–8 | 3 | 32,768 |
+| `draw2d`, `build3d` | 0–6 | 2 | 12,288 |
+| `motiondirector` | — | — | 4,096 |
+
+Motion Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
+directly to `animate2d`, `particlemorph` or `inktransition`. Omit the field
+for Animate 2D. A null, blank or unknown target prevents a quote.
+Only Animate 2D also accepts a path name for `plan`. If a second director
+edits the first one's plan, their targets must match. A quote covers one
+chat call per director. Use its `text` result as the `plan` for the matching
+[local renderer](../README.md#local-animation-and-transitions).
+For `transitionimage`, set the director’s `target` to the selected image
+effect, `particlemorph` or `inktransition`. The separate `transitionvideo`
+step joins two video clips locally and has no motion plan.
+
+The other three take `prompt` and optional upstream media.
+Use a vision-capable chat model for pictures on `image`, `image2` and so on.
+
+- Game accepts another Game's `game`, GLB models on `mesh`, `mesh2` and so
+  on, `audio` and video on `vid1`, `vid2` and so on. Leave `fields.game`
+  empty and omit `Game_to_change`. The server refuses saved HTML.
+- Draw 2D accepts another Draw 2D's `image` on `drawing` to edit it.
+  Reference pictures go on `image`.
+- Build 3D accepts a GLB on `mesh`. For either step that accepts a mesh,
+  use a 3D step's `model` output.
+
+A new build with zero rounds needs only the main model. Each round can
+request a change from that model and one repair of the proposed diff from
+`tencent/hy4-flash`. Editing an existing program skips the build and uses
+at least one round, even with `rounds: 0`. The quote covers a build or edit,
+up to `rounds` additional main calls and every possible repair. For example,
+one round on a new Game reserves two main calls and one possible repair.
+Both models must be priceable whenever a repair is possible.
+
+The server lowers default output limits to the model's catalog maximum
+and refuses an explicit `maxTokens` above it. Repairs allow up to 8,192
+output tokens, also subject to that maximum. The initial text allowance
+is 16,384 tokens plus prompt bytes for a build or Animate 2D plan. A
+Particle morph or Ink transition plan allows 4,096 tokens plus prompt bytes.
+Code and repair requests allow up to
+131,072 input tokens, capped by the known context length. Calls that can
+include pictures or screenshots reserve the full context and require a
+listed context length. The server checks the actual request before sending.
+
+On exact-1 terms, unused calls cost nothing. A redirect or payment replay
+counts as part of the original attempt. A reported bill still counts if
+the step later fails. For an unreported price the server uses a known
+wallet prepayment or the sent attempt's allowance within the lower of
+the current and quoted line limits. The receipt flags a partial price
+when only some calls reported a cost.
+
+Saved tools sold for Nano or NanoUSD keep deposit terms. For any of
+these four steps the server prices the actual inputs before accepting
+payment. A pinned `x402.usd` deposit must cover the model cost bound
+plus 20%. Without a pin, the larger of the forecast and the input-based
+deposit applies. A deposit above the server's cap is refused.
 
 ### Wiring and field rules
 
-- A link may feed a **media port** only from an image generated by an allowed NanoGPT
-  node: `img1`, `img2`, ... on `llm` and `decide`; `image`, `image2`, ... on `edit`;
-  `ref1`, `ref2`, ... on `tvideo`; `image` and `endframe` on `ivideo`; `image` on
-  `model3d`, whose `model` port takes a generated 3D model instead. Text never flows into
-  a media port, so a caller cannot smuggle a URL into a fetch.
-- A link may feed a **text port** only on this list: `prompt` and `system` on `llm`;
-  `text`, `question`, `options` and `levels` on `decide` (priced at the longest text that
-  can reach them); `a` and `b` on `join`; `prompt` on `image`, `edit`, `tvideo`, `ivideo`,
-  `music`, `tts` and `model3d`; `negativePrompt` on `image` and `edit`, and `lyrics` and
-  `negative_prompt` on `music` (sent as written; no image or song price depends on them).
+- Only an allowed upstream step can feed a **media port**. Besides the
+  [Patchling ports](#patchling-steps), image inputs include `img1`, `img2`, …
+  on `llm` and `decide`, `image`, `image2`, … on `edit`, `ref1`, `ref2`, … on
+  `tvideo`, `image` and `endframe` on `ivideo` and `image` on `model3d`.
+  The `model` port of `model3d` takes a generated 3D model.
+- A **text port** can receive `prompt` on all allowed model steps except
+  `decide`, which takes `text`, `question`, `options` and `levels`. Additional
+  text ports are `system` on `llm`, `plan` on `motiondirector`, `a` and `b` on
+  `join`, `negativePrompt` on `image` and `edit`, and `lyrics` and
+  `negative_prompt` on `music`.
   A wire replaces its field after the price is set, so every other port the engine
   accepts is refused: `model`, `size`, `duration`, `maxTokens`, a decide's `mode`, an
   audio node's `extraJson`, a `seed`, a `tts` node's `voice` and `instructions` (speech is
@@ -1169,7 +1238,7 @@ and to fit images wired into `decide`.
   `meshy/t3-preview` accepts [specific typed settings](../README.md#what-a-paid-server-will-run).
   Use literal booleans for switches. An explicit export list must include GLB.
   External texture references and overrides of the model or input are refused.
-- `fields.maxTokens` on an `llm` must be a whole number of at least 1, or absent.
+- `fields.maxTokens` on an `llm` or Patchling step must be a whole number of at least 1, or absent.
   `fields.duration` on `tvideo`, `ivideo` and `music` must be a number of seconds, or absent.
 - No node field may hold a value starting with `http:`, `https:`, `data:`, `file:` or `blob:`.
   The exception is a LoRA URL on video nodes, which must be `https:`.
@@ -1250,10 +1319,10 @@ before the provider does. An image wired into an `llm` is likewise counted at an
   run sends when it sets none. When the listed sizes cost different amounts, a size the
   catalog does not list is refused; when every listed size costs the same (many models list
   only `auto`), any size is priced at that one price. 1024x1024 is priced alike whether it
-  is written or left empty, and when it is not listed the dearest listed size is held. An
-  `image` node is priced for every image
-  it asks for (`variations`, up to the model's maximum); an `edit` asks for one, and adds the
-  with-references price and each source image past the included ones. Models billed by the
+  is written or left empty, and when it is not listed the dearest listed size is held.
+  Both `image` and `edit` are priced for every image requested (`variations`,
+  up to the model's maximum). An `edit` also counts the with-references
+  price and each source image past the included ones. Models billed by the
   tokens they use are refused.
 - **Video** is priced at the resolution and duration the request carries, raised to the
   model's minimum billed duration, with its minimum price, per-request fee, audio
@@ -1322,17 +1391,15 @@ written into it before it runs (saved graphs too):
 
 ### Requests are held to the price
 
-Some of what a request carries is only known when the run sends it: the text an `llm`
-writes. So the run checks each provider request as it leaves the server, against what the
-graph was priced for, whichever way the run is funded (operator API key or Nano wallet; an
-x402 invoice is only issued for a request that was sent). Each priced node allows one request
-(a `decide` that asks twice, two) to its model, carrying no more than was priced of the one
-quantity its price grows with: characters for a model billed per character (every text field
-of the request but the model, voice and format), `max_tokens` for chat, the image count, the
-duration. A request that fits none of them (more than was priced, a model or a request the
-run was not priced for, a body it cannot read) is refused before it is sent, with
-`REQUEST_EXCEEDS_QUOTE`; the node fails and nothing is billed for it. Downloads, catalog reads
-and the x402 completion call are not checked.
+The server checks each outgoing provider request against the quoted
+model and limits, whether funded by API key or Nano wallet. Most nodes
+allow one request. A `decide` that asks twice allows two. [Patchling
+steps](#patchling-steps) have separate allowances for their main calls
+and repairs. The checks cover character counts, chat output limits,
+Patchling messages and images, image counts and durations as applicable.
+An unreadable or unpriced request fails with `REQUEST_EXCEEDS_QUOTE`
+before dispatch. Earlier calls can still be billed. Downloads, catalog
+reads and the x402 completion call are outside this check.
 
 A per-character `tts` or `music` model's `max_chars` is lowered, for the run, to the characters
 its prompt was priced for, so a longer prompt (an `llm` that wrote more than four bytes a
@@ -1655,9 +1722,8 @@ and the amount counts toward `charged`.
 
 These are deliberate cuts for this version.
 
-- **No caller-supplied media.** Image, audio and video inputs (`upload` and the other input
-  nodes) are refused in NEAR mode. Graphs can use media only when an upstream NanoGPT node
-  generates it.
+- **No caller-supplied media.** The graph must generate media, including
+  any game to edit, in an allowed upstream step.
 - No local-media nodes (resize, trim, combine and the like), no `lipsync`, `inpaint` or
   custom `endpoint` in NEAR mode.
 - Fragment-less short links, and share links damaged in transit, are refused in NEAR mode.

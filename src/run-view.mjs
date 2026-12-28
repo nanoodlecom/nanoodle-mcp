@@ -61,7 +61,9 @@ export function createRunView(prefix, { collapseFinished = true, origin = locati
           let url; try { url = new URL(value); } catch { continue; }
           const media = /^\/out\/[^/]+\.(png|jpe?g|webp|gif|mp4|webm|mp3|wav|ogg)$/i.exec(url.pathname);
           const model = /^\/out\/[^/]+\.(glb|gltf|obj|stl|ply|fbx|zip)$/i.test(url.pathname);
-          const href = media || model ? new URL(url.pathname, origin).href : url.href;
+          // A game contains model-written code. Offer its file without opening a player here.
+          const file = /^\/out\/[^/]+\.(html|pdf|txt|md|csv)$/i.exec(url.pathname);
+          const href = media || model || file ? new URL(url.pathname, origin).href : url.href;
           if (media) {
             const kind = /^(png|jpe?g|webp|gif)$/i.test(media[1]) ? "img" : /^(mp4|webm)$/i.test(media[1]) ? "video" : "audio";
             const preview = document.createElement(kind); preview.src = href;
@@ -70,8 +72,9 @@ export function createRunView(prefix, { collapseFinished = true, origin = locati
             node("media").append(preview);
           }
           const a = document.createElement("a"); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer";
-          a.textContent = model ? "Download 3D model ↗" : media ? "Download result ↗" : "Open result ↗";
-          if (model) a.download = url.pathname.split("/").at(-1);
+          a.textContent = model ? "Download 3D model ↗" : file ? (file[1].toLowerCase() === "html" ? "Download game" : "Download document")
+            : media ? "Download result ↗" : "Open result ↗";
+          if (model || file) a.download = url.pathname.split("/").at(-1);
           node("output-links").append(a);
         }
         outputKey = key;

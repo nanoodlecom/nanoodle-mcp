@@ -234,6 +234,7 @@ test("a malformed target stops local and hosted workflows before even a prompt w
       assert.ok(!registry.listTools().some(t => t.name === "invalid"));
     } else {
       await assert.rejects(registry.prepareCall(saved), /fields\.target/);
+      await assert.rejects(registry.priceSavedCall(saved), /fields\.target/);
       await assert.rejects(registry.callTool(saved), /fields\.target/);
       const price = await call("price_noodle", { graph: "invalid" });
       assert.equal(price.structuredContent.thisServer.ok, false);
@@ -269,8 +270,8 @@ test("an invalid saved Director gets no forecast and leaves other tools and the 
   }
   assert.equal(registry.estimates.invalid, undefined);
   const guide = await registry.callTool({ name: "noodle_guide", arguments: { node_type: "motiondirector" } });
-  assert.deepEqual(guide.structuredContent.models, []);
-  assert.equal(guide.structuredContent.nodeTypes.find(n => n.type === "motiondirector").allowed, false);
+  assert.ok(guide.structuredContent.models.some(m => m.id === BUILDER));
+  assert.equal(guide.structuredContent.nodeTypes.find(n => n.type === "motiondirector").allowed, true);
   assert.ok(fetch.mock.calls.every(({ arguments: [, init] }) => (init?.method ?? "GET") === "GET"));
 });
 
@@ -286,6 +287,7 @@ test("only a string prompt can be supplied via Director inputs, and target stays
     await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { graph: g, inputs } }), issue);
     await assert.rejects(registry.callTool({ name: "orbit", arguments: inputs }), issue);
     await assert.rejects(registry.prepareCall({ name: "orbit", arguments: inputs }), issue);
+    await assert.rejects(registry.priceSavedCall({ name: "orbit", arguments: inputs }), issue);
   }
   assert.equal(fetch.mock.callCount(), 0);
 });
