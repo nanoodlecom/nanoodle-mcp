@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { attachEstimates, loadTools } from "../src/tools.mjs";
-import { BUILDER, chat, diff, graph } from "./fixtures/motion.mjs";
+import { BUILDER, chat, diff, graph, modelFreeFilm } from "./fixtures/motion.mjs";
 import { createWorkflowSale, TERMS } from "../src/sale/workflow-sale.mjs";
 
 const sdk = import.meta.resolve("nanoodle");
@@ -327,14 +327,52 @@ test("run_noodle edits the three Motion Director plan formats with one chat each
   assert.equal(requests, 3);
 });
 
-test("new renderers are local only, including saved tools and older image workflows", async t => {
+const serverModes = [{ remote: true }, { hosted: true }, { remote: true, allowUnsafeGraphs: true }];
+
+test("servers accept saved and inline transitions, including older image workflows, without model calls", async t => {
   const dir = await scratch(t);
   const types = ["particlemorph", "inktransition", "transitionimage", "transitionvideo"];
+  for (const type of types) await writeFile(join(dir, type + ".json"), JSON.stringify(modelFreeFilm(type)));
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw Error("unexpected request"); });
+  const [browser, ffmpeg, probe] = await Promise.all([findChromium(), findProgram("ffmpeg"), findProgram("ffprobe")]);
+  for (const mode of [{}, ...serverModes]) {
+    const registry = await loadTools({ dirs: [dir], outDir: dir, apiKey: null, log() {}, ...mode });
+    for (const type of types) {
+      assert.ok(registry.listTools().some(tool => tool.name === type), type);
+      const args = { graph: modelFreeFilm(type) };
+      const { structuredContent: price } = await registry.callTool({ name: "price_noodle", arguments: args });
+      const missingProgram = !ffmpeg || (type === "transitionvideo" && !probe);
+      if ((mode.remote || mode.hosted) && (missingProgram || !browser)) {
+        assert.equal(price.thisServer.ok, false);
+        assert.notEqual(price.free, true);
+        assert.deepEqual(price.thisServer.refusals.map(r => r.code), [missingProgram ? "MEDIA_FFMPEG_UNAVAILABLE" : "MEDIA_BROWSER_UNAVAILABLE"]);
+        continue;
+      }
+      assert.equal(price.thisServer.ok, true, JSON.stringify(price.thisServer.refusals));
+      assert.equal(price.free, true);
+      assert.equal(price.pricing.safety.ok, true);
+      assert.equal(price.pricing.estimatedCost.usd, "0");
+      assert.equal(price.pricing.deposit.usd, "0");
+      const { tool } = await registry.prepareCall({ name: type, arguments: {} });
+      const { wf } = await registry.prepareRunNoodle(args);
+      for (const workflow of [tool.wf, wf]) {
+        const step = workflow.graph.nodes.find(n => n.id === "film");
+        assert.equal(step.type, type === "transitionvideo" ? type : "transitionimage");
+        if (type === "particlemorph" || type === "inktransition") assert.equal(step.fields.effect, type);
+      }
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("local-only steps still block saved and inline tools even with general checks off", async t => {
+  const dir = await scratch(t);
+  const types = ["split", "compare", "dupload"];
   for (const type of types) await writeFile(join(dir, type + ".json"), JSON.stringify(film(type)));
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw Error("unexpected request"); });
   const local = await loadTools({ dirs: [dir], outDir: dir, apiKey: null, log() {} });
   for (const type of types) assert.ok(local.listTools().some(t => t.name === type));
-  for (const mode of [{ remote: true }, { hosted: true }, { remote: true, allowUnsafeGraphs: true }]) {
+  for (const mode of serverModes) {
     const registry = await loadTools({ dirs: [dir], outDir: dir, apiKey: null, log() {}, ...mode });
     for (const type of types) {
       assert.ok(!registry.listTools().some(tool => tool.name === type));
@@ -342,7 +380,7 @@ test("new renderers are local only, including saved tools and older image workfl
       const { structuredContent } = await registry.callTool({ name: "price_noodle", arguments: args });
       assert.equal(structuredContent.thisServer.ok, false);
       assert.equal(structuredContent.thisServer.refusals[0].code, "NODE_NOT_ALLOWED");
-      await assert.rejects(registry.callTool({ name: "run_noodle", arguments: args }), /local|Transition/i);
+      await assert.rejects(registry.callTool({ name: "run_noodle", arguments: args }), /local|not allowed/i);
     }
   }
   assert.equal(fetch.mock.callCount(), 0);

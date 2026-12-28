@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { NODE_TYPES, SETTING_SPECS } from "nanoodle";
 import { authoringGuide, checkGraphSafety } from "../src/custom-workflow.mjs";
 import { CHIP_KINDS, LOCAL_MEDIA_STEPS, callsNanoGpt, loadTools, noodleGuide } from "../src/tools.mjs";
-import { chat } from "./fixtures/motion.mjs";
+import { chat, modelFreeFilm } from "./fixtures/motion.mjs";
 
 const transitions = ["particlemorph", "inktransition"];
 const types = ["animate2d", "particles", "transitionimage", "transitionvideo"];
@@ -32,7 +32,8 @@ test("noodle_guide exposes local film settings without reading a catalog", async
     const item = guide.structuredContent.nodeTypes.find(node => node.type === type);
     assert.deepEqual(item, all.structuredContent.nodeTypes.find(node => node.type === type));
     assert.deepEqual(guide.structuredContent.models, []);
-    assert.match(guide.content[0].text, new RegExp(type + " runs locally without a model catalog"));
+    assert.match(guide.content[0].text, new RegExp(type + " runs on the server or locally without a model catalog"));
+    assert.equal(guide.content[0].text.split("\n").filter(line => line.startsWith(`- ${type} (`)).length, 1);
     assert.ok(guide.content[0].text.includes(item.fields));
     assert.deepEqual(item.settings, SETTING_SPECS[type].map(({ f, ...rest }) => ({ field: f, ...rest })));
     assert.deepEqual(item.inputs, NODE_TYPES[type].inputs);
@@ -86,13 +87,15 @@ test("noodle_guide exposes local film settings without reading a catalog", async
       assert.equal(item.settings.find(s => s.field === "duration").def, "8");
       assert.deepEqual(item.settings.find(s => s.field === "playback").options, ["loop", "once"]);
     }
-    assert.equal(item.allowed, false);
-    const graph = { v: 1, nodes: [{ id: "film", type, fields: {} }], links: [] };
-    const safety = checkGraphSafety(graph);
-    assert.ok(safety.refusals.some(r => r.code === "NODE_NOT_ALLOWED"));
+    assert.equal(item.allowed, true);
+    const graph = modelFreeFilm(type);
+    assert.deepEqual(checkGraphSafety(graph, { paid: true }).refusals, []);
     const { structuredContent } = await registry.callTool({ name: "price_noodle", arguments: { graph } });
     assert.equal(structuredContent.thisServer.ok, true);
-    assert.equal(structuredContent.pricing.safety.ok, false);
+    assert.equal(structuredContent.free, true);
+    assert.equal(structuredContent.pricing.safety.ok, true);
+    assert.equal(structuredContent.pricing.estimatedCost.usd, "0");
+    assert.equal(structuredContent.pricing.deposit.usd, "0");
     await assert.rejects(noodleGuide({ node_type: type, kind: "video" }, options), e => e.mcpCode === -32602);
   }
   await assert.rejects(noodleGuide({ node_type: "endpoint" }, options), e => e.mcpCode === -32602);

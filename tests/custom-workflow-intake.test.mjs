@@ -288,7 +288,7 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 });
 
 // ---------------------------------------------------------------------------
-// Wires: an allowlist of prose ports (intake-2, pricing-1, pricing-10, intake-9, critic-5)
+// Wires: prose, local render controls and typed upstream media (intake-2, pricing-1, pricing-10, intake-9, critic-5)
 // ---------------------------------------------------------------------------
 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
@@ -297,11 +297,40 @@ const DECIDED_TEXT_PORTS = {
   text: [], choice: [], comment: [], join: ["a", "b"], llm: ["prompt", "system"], decide: ["text", "question", "options", "levels"],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
   music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
+  animate2d: ["path", "size", "travel", "duration", "aspect", "backdrop", "color", "effect", "density", "cycles", "seed", "plan", "layout", "clip"],
+  combine: ["dedup"], composite: ["layout", "scale", "x", "y", "gap", "background"],
+  depthshift: ["shiftX", "shiftY", "frames", "fps"], extractaudio: ["start", "length"],
+  lettering: ["text", "font", "finish", "x", "y", "color", "backing", "backgroundColor", "shape"],
+  lipsync: ["prompt"], mask: ["from", "level", "grow", "invert"], mixaudio: ["mode"],
+  overlayvideo: ["place", "x", "y", "scale", "start", "ending", "sound"],
+  particles: ["effect", "density", "cycles", "seed", "aspect", "duration"],
+  qr: ["text", "look", "codeTexture", "codeColor", "backTexture", "backColor", "place"],
+  render3d: ["mode", "azimuth", "elevation", "distance", "width", "height", "background", "clipAxis", "clipPos", "clipSweep", "explode", "isolate", "animClip", "animTime", "turntable", "duration", "fps"],
+  resize: ["mode", "width", "height"],
+  "slice-3d": ["preset", "clip", "frames", "slices", "resolution", "palette", "outline", "upAxis"],
+  soundtrack: ["loop", "keepSound", "videoVolume", "audioVolume"],
+  "sprite-stack-render": ["yaw", "pitch", "spacing", "scale", "turntable", "duration", "fps", "yawStart", "yawEnd"],
+  transitionimage: ["effect", "mode", "morphFit", "word", "scatter", "backdrop", "direction", "detail", "fit", "color", "playback", "hold", "duration", "aspect", "seed", "plan"],
+  transitionvideo: ["effect", "duration"], trim: ["start", "length"], trimvideo: ["start", "length", "size"],
+  vframes: ["dir", "frames", "gap", "stride", "startSec", "endSec"],
+  vlettering: ["text", "finish", "font", "place", "ending", "size", "start", "x", "y", "aspect", "duration", "color", "backgroundColor"],
 };
-/** The media ports a generated image (or, for model3d.model, a generated 3D model) may feed. */
+/** The ports that accept an upstream generator's output, per media type. */
 const DECIDED_MEDIA_PORTS = {
-  game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/,
-  llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^(?:image|model)$/,
+  image: {
+    game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/,
+    llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^image$/,
+    animate2d: /^(?:image|background)$/, composite: /^image\d*$/, depthshift: /^(?:image|depth)$/,
+    lettering: /^(?:material|background)$/, lipsync: /^image$/, mask: /^image$/, particles: /^background$/,
+    qr: /^(?:image|material|background)$/, resize: /^image$/, "slice-3d": /^paletteImage$/,
+    "sprite-stack-render": /^sheet$/, transitionimage: /^image2?$/, vlettering: /^(?:material|background)$/,
+  },
+  audio: { game: /^audio$/, lipsync: /^audio2?$/, mixaudio: /^audio\d*$/, soundtrack: /^audio$/, trim: /^audio$/, vlettering: /^audio$/ },
+  video: {
+    game: /^vid\d*$/, combine: /^(?:vid|clip)\d*$/, extractaudio: /^video$/, overlayvideo: /^(?:video|top)$/,
+    soundtrack: /^video$/, transitionvideo: /^video2?$/, trimvideo: /^video$/, vframes: /^video$/, vlettering: /^video$/,
+  },
+  model: { game: /^mesh\d*$/, build3d: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
 };
 
 /** A node of `type` that would pass on its own, so only the probed wire decides. */
@@ -310,42 +339,104 @@ function target(type) {
   const fields = { ...(MODEL[type] ? { model: MODEL[type] } : {}), ...(type === "choice" ? { options: "a\nb" } : {}), ...(type === "decide" ? { mode: "yesno", question: "ok?" } : {}) };
   return { id: "d", type, fields };
 }
-/** Media a node of `type` needs to run, wired from a generated image. */
-const required = (type) => (type === "edit" || type === "ivideo" ? [link("need", "src", "image", "d", "image")] : []);
 const SOURCES = [{ id: "src", type: "image", fields: { ...IMG, prompt: "a cat" } }];
 
-/** Every port the engine accepts as a wire target on `type`: string literals in its source, probed with its own loader. */
-function engineWireablePorts(type) {
+// Use generated inputs throughout. A missing first frame, track or model must
+// not mask the result of a probe on another port of the same step.
+const MEDIA_INPUTS = {
+  edit: { image: "image" }, ivideo: { image: "image" },
+  animate2d: { image: "image", background: "image" }, combine: { clip: "video", vid2: "video" },
+  composite: { image: "image", image2: "image" }, depthshift: { image: "image", depth: "image" },
+  extractaudio: { video: "video" }, lettering: { material: "image", background: "image" },
+  lipsync: { image: "image", audio: "audio" }, mask: { image: "image" }, mixaudio: { audio: "audio", audio3: "audio" },
+  overlayvideo: { video: "video", top: "video" }, particles: { background: "image" },
+  qr: { image: "image", material: "image", background: "image" }, render3d: { model: "model" }, resize: { image: "image" },
+  "slice-3d": { model: "model", paletteImage: "image" }, soundtrack: { video: "video", audio: "audio" },
+  "sprite-stack-render": { sheet: "sheet" }, transitionimage: { image: "image", image2: "image" },
+  transitionvideo: { video: "video", video2: "video" }, trim: { audio: "audio" }, trimvideo: { video: "video" },
+  vframes: { video: "video" }, vlettering: { video: "video", audio: "audio", background: "image", material: "image" },
+};
+const GENERATED = {
+  image: SOURCES[0],
+  video: { id: "movie", type: "tvideo", fields: { model: MODEL.tvideo, prompt: "clouds" } },
+  audio: { id: "speech", type: "tts", fields: { model: MODEL.tts, prompt: "hello" } },
+  model: { id: "mesh", type: "model3d", fields: { model: MODEL.model3d, prompt: "a chair" } },
+  sheet: { id: "slices", type: "slice-3d", fields: {} },
+};
+const SAMPLE_FIELDS = {
+  qr: { text: "Nanoodle" }, lettering: { text: "Sky" }, vlettering: { text: "Clouds" },
+  resize: { width: 256 }, lipsync: { model: "avatar" },
+};
+function sampleGraph(type, node = target(type)) {
+  const d = { ...node, fields: { ...SAMPLE_FIELDS[type], ...node.fields } };
+  const inputs = MEDIA_INPUTS[type] || {};
+  const sources = new Set(Object.values(inputs).map(port => GENERATED[port]));
+  const links = Object.entries(inputs).map(([port, from]) => link("need-" + port, GENERATED[from].id, from, d.id, port));
+  if (inputs.sheet) {
+    sources.add(GENERATED.model);
+    links.push(link("slice", GENERATED.model.id, "model", GENERATED.sheet.id, "model"));
+  }
+  return graph([...sources, d], links);
+}
+function probeGraph(type, port, source, output = "text") {
+  const g = sampleGraph(type);
+  if (!g.nodes.includes(source)) g.nodes.unshift(source);
+  g.links = g.links.filter(l => l.to.node !== "d" || l.to.port !== port);
+  g.links.unshift(link("probe", source.id, output, "d", port));
+  return g;
+}
+
+test("each hosted media step accepts generated inputs, including numbered tracks, clips and a Slice 3D sheet", () => {
+  for (const type of Object.keys(MEDIA_INPUTS)) {
+    const check = checkGraphSafety(sampleGraph(type), { paid: true });
+    assert.deepEqual(check.refusals, [], type);
+  }
+});
+
+// Scan the SDK once, then reuse each loader probe across the text and media tests.
+const candidates = (() => {
   const src = dirname(fileURLToPath(import.meta.resolve("nanoodle")));
   const cands = new Set(["timeoutMs"]);
   for (const f of readdirSync(src).filter((f) => f.endsWith(".mjs"))) {
     for (const m of readFileSync(join(src, f), "utf8").matchAll(/["'`]([A-Za-z_][A-Za-z0-9_]*)["'`]/g)) cands.add(m[1]);
   }
-  for (const p of ["img", "image", "ref", "vid", "clip", "frame", "mesh"]) for (const d of ["", "0", "1", "2", "9", "10", "48"]) cands.add(p + d);
-  const ports = [...cands];
+  for (const p of ["img", "image", "ref", "vid", "clip", "frame", "mesh", "audio"]) for (const d of ["", "0", "1", "2", "9", "10", "48"]) cands.add(p + d);
+  return [...cands];
+})();
+const enginePorts = new Map();
+/** Every port the engine accepts as a wire target on `type`: string literals in its source, probed with its own loader. */
+function engineWireablePorts(type) {
+  if (enginePorts.has(type)) return enginePorts.get(type);
   const { warnings } = materialize(graph([{ id: "s", type: "text", fields: { text: "x" } }, { id: "d", type, fields: {} }],
-    ports.map((p, i) => link("l" + i, "s", "text", "d", p))));
+    candidates.map((p, i) => link("l" + i, "s", "text", "d", p))));
   const refused = new Set();
   for (const w of warnings) {
     const m = /(?:has no input|uses unsupported target) port "([^"]+)"/.exec(w);
     if (m) refused.add(m[1]);
   }
-  return ports.filter((p) => !refused.has(p)).sort();
+  const ports = candidates.filter((p) => !refused.has(p)).sort();
+  enginePorts.set(type, ports);
+  return ports;
 }
-const family = (p) => p.replace(/^(img|image|ref|vid|clip|frame|mesh)\d+$/, "$1<n>");
+const family = (type, p) => type === "lipsync" || type === "transitionimage" ? p
+  : p.replace(/^(img|image|ref|vid|clip|frame|mesh|audio)\d+$/, "$1<n>");
 
-test("a text wire is refused on every port the engine accepts, except the decided prose ports (critic-5)", () => {
+test("only the approved prose and local controls accept text wires on a paid server (critic-5)", () => {
   for (const type of ALLOWED) {
     for (const port of engineWireablePorts(type)) {
       const text = type === "motiondirector" && port === "plan" ? '{"path":"orbit"}' : '{"model":"pricey","duration":600}';
-      const g = graph([{ id: "t", type: "text", fields: { text } }, ...SOURCES, target(type)],
-        [link("probe", "t", "text", "d", port), ...required(type)]);
+      // Leave individual render controls unresolved so local value validation
+      // (e.g. a number vs a colour) does not obscure the wiring decision.
+      const source = MEDIA_INPUTS[type] && DECIDED_TEXT_PORTS[type].includes(port)
+        ? { id: "t", type: "llm", fields: { model: MODEL.llm, prompt: "choose a value" } }
+        : { id: "t", type: "text", fields: { text } };
+      const g = probeGraph(type, port, source);
       // music/tts migrate a legacy "text" wire to "prompt" on load.
       const landed = materialize(g).links.find((l) => l.id === "probe").to.port;
-      const r = checkGraphSafety(g);
+      const r = checkGraphSafety(g, { paid: true });
       const wiring = r.refusals.filter((x) => x.code === "UNSAFE_WIRING");
       if (DECIDED_TEXT_PORTS[type].includes(landed)) {
-        assert.deepEqual(r.refusals, [], `${type}.${port} is a decided prose port`);
+        assert.deepEqual(r.refusals, [], `${type}.${port} accepts a text wire`);
       } else {
         assert.ok(wiring.length >= 1, `text -> ${type}.${port} must be refused; got ${JSON.stringify(r.refusals)}`);
       }
@@ -353,16 +444,21 @@ test("a text wire is refused on every port the engine accepts, except the decide
   }
 });
 
-test("a generated image feeds only the decided media ports", () => {
-  for (const type of ALLOWED) {
-    for (const port of engineWireablePorts(type)) {
-      if (port === "model" && type === "model3d") continue; // takes a 3D model, below
-      const g = graph([...SOURCES, target(type)], [link("probe", "src", "image", "d", port), ...required(type).filter((l) => l.to.port !== port)]);
-      const r = checkGraphSafety(g);
-      const accepted = !r.refusals.some((x) => x.code === "UNSAFE_WIRING");
-      assert.equal(accepted, !!DECIDED_MEDIA_PORTS[type] && DECIDED_MEDIA_PORTS[type].test(port), `image -> ${type}.${port}: ${JSON.stringify(r.refusals)}`);
+for (const [output, allowed] of Object.entries(DECIDED_MEDIA_PORTS)) {
+  test(`generated ${output} output feeds only the approved media ports`, () => {
+    for (const type of ALLOWED) {
+      for (const port of engineWireablePorts(type)) {
+        const g = probeGraph(type, port, GENERATED[output], output);
+        const r = checkGraphSafety(g, { paid: true });
+        const label = `${output} -> ${type}.${port}: ${JSON.stringify(r.refusals)}`;
+        if (allowed[type]?.test(port)) assert.deepEqual(r.refusals, [], label);
+        else assert.ok(r.refusals.some(x => x.code === "UNSAFE_WIRING" && x.nodeId === "d"), label);
+      }
     }
-  }
+  });
+}
+
+test("the 3D model port accepts a model and wrong-kind media report what the port needs", () => {
   const mesh = checkGraphSafety(graph([{ id: "a", type: "model3d", fields: { model: "m3d", prompt: "a chair" } }, { id: "b", type: "model3d", fields: { model: "rig" } }],
     [link("1", "a", "model", "b", "model")]));
   assert.deepEqual(mesh.refusals, []);
@@ -405,9 +501,32 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     music: ["duration", "extraJson", "image", "instrumental", "lyrics", "model", "negative_prompt", "num_samples", "prompt", "response_format", "runIf", "seed", "text", "timeoutMs", "video"],
     tts: ["audio", "extraJson", "instructions", "language", "model", "prompt", "response_format", "runIf", "speed", "text", "timeoutMs", "voice"],
     model3d: ["image", "image<n>", "model", "modelOpts", "prompt", "reference", "runIf", "timeoutMs"],
+    animate2d: ["aspect", "backdrop", "background", "clip", "color", "cycles", "density", "duration", "effect", "image", "layout", "path", "plan", "runIf", "seed", "size", "timeoutMs", "travel"],
+    combine: ["clip", "clip<n>", "dedup", "runIf", "timeoutMs", "vid", "vid<n>"],
+    composite: ["background", "gap", "image", "image<n>", "layout", "runIf", "scale", "timeoutMs", "x", "y"],
+    depthshift: ["depth", "fps", "frames", "image", "runIf", "shiftX", "shiftY", "timeoutMs"],
+    extractaudio: ["length", "runIf", "start", "timeoutMs", "video"],
+    lettering: ["background", "backgroundColor", "backing", "color", "finish", "font", "material", "runIf", "shape", "text", "timeoutMs", "x", "y"],
+    lipsync: ["aspect", "audio", "audio2", "duration", "fps", "image", "model", "modelOpts", "num_samples", "prompt", "resolution", "runIf", "size", "timeoutMs"],
+    mask: ["from", "grow", "image", "invert", "level", "runIf", "timeoutMs"],
+    mixaudio: ["audio", "audio<n>", "mode", "runIf", "timeoutMs"],
+    overlayvideo: ["ending", "place", "runIf", "scale", "sound", "start", "timeoutMs", "top", "video", "x", "y"],
+    particles: ["aspect", "background", "cycles", "density", "duration", "effect", "runIf", "seed", "timeoutMs"],
+    qr: ["backColor", "backTexture", "background", "codeColor", "codeTexture", "image", "look", "material", "place", "runIf", "text", "timeoutMs"],
+    render3d: ["animClip", "animTime", "azimuth", "background", "clipAxis", "clipPos", "clipSweep", "distance", "duration", "elevation", "explode", "fps", "height", "isolate", "mode", "model", "runIf", "timeoutMs", "turntable", "width"],
+    resize: ["height", "image", "mode", "runIf", "timeoutMs", "width"],
+    "slice-3d": ["clip", "frames", "model", "outline", "palette", "paletteImage", "preset", "resolution", "runIf", "slices", "timeoutMs", "upAxis"],
+    soundtrack: ["audio", "audioVolume", "keepSound", "loop", "runIf", "timeoutMs", "video", "videoVolume"],
+    "sprite-stack-render": ["duration", "fps", "pitch", "runIf", "scale", "sheet", "spacing", "timeoutMs", "turntable", "yaw", "yawEnd", "yawStart"],
+    transitionimage: ["aspect", "backdrop", "color", "detail", "direction", "duration", "effect", "fit", "hold", "image", "image2", "mode", "morphFit", "plan", "playback", "runIf", "scatter", "seed", "timeoutMs", "word"],
+    transitionvideo: ["duration", "effect", "runIf", "timeoutMs", "video", "video2"],
+    trim: ["audio", "length", "runIf", "start", "timeoutMs"],
+    trimvideo: ["length", "runIf", "size", "start", "timeoutMs", "video"],
+    vframes: ["dir", "endSec", "frames", "gap", "runIf", "startSec", "stride", "timeoutMs", "video"],
+    vlettering: ["aspect", "audio", "background", "backgroundColor", "color", "duration", "ending", "finish", "font", "material", "place", "runIf", "size", "start", "text", "timeoutMs", "video", "x", "y"],
   };
   assert.deepEqual(ALLOWED.slice().sort(), Object.keys(KNOWN).sort());
-  for (const type of ALLOWED) assert.deepEqual([...new Set(engineWireablePorts(type).map(family))].sort(), KNOWN[type], type);
+  for (const type of ALLOWED) assert.deepEqual([...new Set(engineWireablePorts(type).map(p => family(type, p)))].sort(), KNOWN[type], type);
   if (cw.TEXT_WIRE_PORTS) for (const type of ALLOWED) assert.deepEqual([...cw.TEXT_WIRE_PORTS[type]], DECIDED_TEXT_PORTS[type], type);
 });
 
@@ -432,7 +551,7 @@ test("the audited money wires are refused: extraJson, response_format, decide.mo
   ];
   for (const [from, type, port] of cases) {
     const src = from === "caller" ? caller : from === "llm" ? essay : { id: "t", type: "text", fields: { text: '{"model":"elevenlabs/music/v2","duration":600}' } };
-    const g = graph([src, ...SOURCES, target(type)], [link("probe", src.id, "text", "d", port), ...required(type)]);
+    const g = probeGraph(type, port, src);
     const r = checkGraphSafety(g, from === "caller" ? { inputs: { Caller: '{"model":"x"}' } } : {});
     assert.deepEqual(codes(r), ["UNSAFE_WIRING"], `${from} -> ${type}.${port}`);
     assert.equal(r.refusals[0].nodeId, "d");
@@ -469,19 +588,23 @@ test("honest prose wires stay open: an llm writes a decide's labels or scale, or
   }
 });
 
-test("undeclared extra source ports cannot feed a text port (intake-3)", () => {
+test("extra and numbered media outputs cannot feed a text port (intake-3)", () => {
   const sinks = [["llm", "prompt"], ["llm", "system"], ["join", "a"], ["decide", "text"], ["decide", "question"], ["decide", "options"], ["tts", "prompt"],
     ["image", "prompt"], ["image", "negativePrompt"], ["music", "lyrics"], ["music", "negative_prompt"]];
+  const numbered = { image: ["picture2"], edit: ["picture2"], vframes: ["frame2", "frame48"], model3d: ["model2"] };
   for (const S of ALLOWED) {
     const t = NODE_TYPES[S];
-    const ports = [...(t.outputs || []).map((o) => o.name), ...(t.extraSourcePorts || [])];
+    const ports = [...(t.outputs || []).map((o) => o.name), ...(t.extraSourcePorts || []), ...(numbered[S] || [])];
     for (const branch of S === "decide" ? [false, true] : [false]) {
       for (const port of ports) {
         const src = { id: "s", type: S, fields: { ...(MODEL[S] ? { model: MODEL[S] } : {}), ...(S === "choice" ? { options: "a" } : {}),
           ...(S === "decide" ? { mode: "yesno", question: "ok?", ...(branch ? { branch: true } : {}) } : { prompt: "p", text: "t" }) } };
         const isText = (t.outputs || []).some((o) => o.name === port && o.type === "text") || (branch && (port === "yes" || port === "no"));
         for (const [D, dport] of sinks) {
-          const r = checkGraphSafety(graph([...SOURCES, src, target(D)], [link("probe", "s", port, "d", dport), ...required(S === "edit" || S === "ivideo" ? S : "").map((l) => ({ ...l, to: { node: "s", port: "image" } }))]));
+          const g = sampleGraph(S, src);
+          g.nodes.push(target(D));
+          g.links.push(link("probe", src.id, port, "d", dport));
+          const r = checkGraphSafety(g);
           const refused = r.refusals.some((x) => x.code === "UNSAFE_WIRING" && x.nodeId === "d");
           assert.equal(refused, !isText, `${S}${branch ? "(branch)" : ""}.${port} -> ${D}.${dport}: ${JSON.stringify(r.refusals)}`);
         }
@@ -751,7 +874,7 @@ test("checkGraphSafety refuses, and never throws on, a model, type, id or port n
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const readJson = (rel) => JSON.parse(readFileSync(join(ROOT, rel), "utf8"));
-/** Shipped workflows that need an upload, local media or modelOpts are not sold on a paid server; nothing else may refuse them. */
+/** Shipped workflows that need an upload, a restricted node or modelOpts may be refused by hosted policy. */
 const POLICY_ONLY = new Set(["NODE_NOT_ALLOWED", "UNSAFE_FIELD"]);
 
 test("every market listing passes the paid-server checks as shipped, the song workflow's llm -> music.lyrics wire included", () => {

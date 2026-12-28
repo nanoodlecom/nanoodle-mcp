@@ -8,7 +8,7 @@
  *
  * What must hold on a registry built for HTTP (`remote: true`):
  *   - run_noodle and price_noodle refuse caller graphs that fail the
- *     paid-server checks (endpoint, upload, local-media nodes...), unless the
+ *     paid-server checks (endpoint, upload, vision...), unless the
  *     operator opted out for a trusted network (`allowUnsafeGraphs`);
  *   - media inputs never name a file on this server, for run_noodle and for
  *     saved tools, whatever the opt-out says;

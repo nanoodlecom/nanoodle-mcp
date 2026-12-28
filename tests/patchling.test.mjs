@@ -3,7 +3,7 @@
 // renders the drawings and models, and checks the patched versions.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -186,9 +186,9 @@ async function checkPricing(server, type) {
   assert.equal(state.sent.length, 0, "noodle_guide and price_noodle sent no chat");
 }
 
-async function execute(server, type, answers) {
+async function execute(server, workflow, answers) {
   const { state, call, chain } = server;
-  const args = { graph: graph(type) };
+  const args = { graph: workflow };
   state.sent = [];
   state.answers = [...answers];
   if (chain) {
@@ -206,7 +206,7 @@ async function execute(server, type, answers) {
 
 async function run(server, type) {
   const { state, call, chain } = server;
-  const { args, result } = await execute(server, type, replies[type]);
+  const { args, result } = await execute(server, graph(type), replies[type]);
   await assertOutput(server, type, result);
   assert.deepEqual(state.sent.map(r => r.model), type === "game" ? [BUILDER, BUILDER, REPAIR]
     : type === "motiondirector" ? [BUILDER] : [BUILDER, BUILDER]);
@@ -276,6 +276,33 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
       });
     }
     if (server.chain) {
+      await t.test("a paid Director edit sets the rendered transition length with one chat", browserTest, async t => {
+        const { findProgram } = await import(new URL("./ffmpeg.mjs", import.meta.resolve("nanoodle")));
+        if (!await findProgram("ffmpeg") || !await findProgram("ffprobe")) return t.skip("requires ffmpeg and ffprobe");
+        const workflow = graph("motiondirector", {
+          target: "inktransition", plan: '{"duration":2}', prompt: "Shorten the transition to one second",
+        });
+        workflow.nodes.push({ id: "movie", type: "transitionimage", name: "Film",
+          fields: { effect: "inktransition", duration: 3, aspect: "1:1" } });
+        workflow.links.push({ from: { node: "result", port: "text" }, to: { node: "movie", port: "plan" } });
+        const answer = diff("motion.json", '  "duration": 2,', '  "duration": 1,');
+        const { args, result } = await execute(server, workflow, [answer]);
+        assert.ok(!result.isError && !result.rpcError, text(result));
+        assert.deepEqual(state.sent.map(r => r.model), [BUILDER]);
+        const receipt = result.structuredContent.receipt;
+        assert.equal(receipt.outcome, "succeeded");
+        assert.equal(Number(receipt.actualCost.usd), 0.0001);
+        const clip = join(dirname(server.out), "transition.mp4");
+        await writeFile(clip, await readArtifact(server, result, "Film", "mp4"));
+        const probe = execFileSync("ffprobe",
+          ["-v", "error", "-show_entries", "stream=codec_name,width,height,nb_frames", "-of", "json", clip],
+          { encoding: "utf8", timeout: 15000 });
+        // 24 fps. The saved plan would yield 48 frames, the fallback would yield 72.
+        assert.deepEqual(JSON.parse(probe).streams, [{ codec_name: "h264", width: 960, height: 960, nb_frames: "24" }]);
+        const replay = await call("run_noodle", args);
+        assert.deepEqual(replay.structuredContent.receipt, receipt);
+        assert.equal(state.sent.length, 1);
+      });
       await t.test("unbounded rounds cannot obtain a quote", async () => {
         state.sent = [];
         const args = { graph: graph("game", { rounds: 999 }) };
@@ -290,7 +317,7 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
     }
     await t.test("a malformed motion edit is never retried", async () => {
       const badDiff = diff("other.json", "hello", "world");
-      const { args, result } = await execute(server, "motiondirector", [badDiff]);
+      const { args, result } = await execute(server, graph("motiondirector"), [badDiff]);
       assert.equal(result.isError, true, text(result));
       assert.match(text(result), /motion.json/);
       if (server.chain) {

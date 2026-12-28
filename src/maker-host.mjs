@@ -1,37 +1,39 @@
 /**
- * Game, Draw 2D and Build 3D run model-written code. Check the actual SDK
- * sandbox before quoting a hosted run, even for steps behind a branch. A
- * local stdio caller keeps the SDK's own preflight. Motion director edits
- * data and needs no browser.
+ * Check the pinned SDK's renderers before quoting a hosted run, even for
+ * steps behind a branch. Model-written code and the SDK's own drawing
+ * pages use separate hosts. Local stdio keeps the SDK's own preflight.
  */
 import { stat } from "node:fs/promises";
 import { GraphRefusedError } from "./custom-workflow.mjs";
+import { missingMediaFeature, probeMediaProgram } from "./ffmpeg-check.mjs";
 import { abortable, sharedHostedCheck } from "./hosted-run.mjs";
+import { isHostedMediaType } from "./media-policy.mjs";
 
 const MAKERS = new Set(["game", "draw2d", "build3d"]);
-const needsHost = (graph) => graph.nodes.some(n => MAKERS.has(n?.type));
+const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type));
+const needsHost = graph => hasMaker(graph) || graph.nodes.some(n => isHostedMediaType(n?.type));
+const SDK = import.meta.resolve("nanoodle");
 const unavailable = () => ({
   code: "MAKER_HOST_UNAVAILABLE",
   message: "Game, Draw 2D and Build 3D require a working sandboxed Chromium on this server. Try a local executor or the Nanoodle editor.",
 });
 const busy = () => ({
   code: "MAKER_HOST_BUSY",
-  message: "This server's browser queue is full. Try again later.",
+  message: "This server's media queue is full. Try again later.",
 });
 
 // The pinned executor's host uses the same Chromium discovery, isolated
 // profile, renderer flags and network restrictions as the real step. No
 // caller data enters this page. A successful launch alone does not prove
 // that the renderer can draw (in particular WebGL 2 for a model or mesh).
-const TEST_PAGE = `<!doctype html><script>
-window.__kit = { ready(three) {
+const CAN_DRAW = `(three) => {
   return !!document.createElement("canvas").getContext("2d") &&
     (!three || !!document.createElement("canvas").getContext("webgl2",
       { alpha: true, antialias: true, preserveDrawingBuffer: true }));
-} };
-</script>`;
+}`;
+const TEST_PAGE = `<!doctype html><script>window.__kit = { ready: ${CAN_DRAW} };</script>`;
 async function probe(three, signal) {
-  const { openGameHost } = await import(new URL("./game-host.mjs", import.meta.resolve("nanoodle")));
+  const { openGameHost } = await import(new URL("./game-host.mjs", SDK));
   signal.throwIfAborted();
   const host = await openGameHost({ step: "Browser check", three, signal });
   try {
@@ -40,63 +42,172 @@ async function probe(three, signal) {
   } finally { await host.close(); }
 }
 
+// Only bundled assets, no workflow files, URLs or HTML. This loopback
+// renderer is never a fallback for a failed sandbox check.
+async function probeDrawing(three, signal) {
+  const { withChromium } = await import(new URL("./chromium.mjs", SDK));
+  return withChromium("Drawing check", signal, async ({ open }) => {
+    const evaluate = await open({
+      assets: new URL("./page-assets/", SDK), page: "page.html", api: "__nanoodle", files: new Map(),
+    });
+    return await evaluate(`(${CAN_DRAW})(${three})`) === true;
+  });
+}
+
 // Concurrent free price checks share a single probe per mode. Retain both
-// failures and successes briefly so pricing cannot launch a browser per call.
-export function cacheBrowserProbe(run, { timeoutMs = 12_000, cacheMs = 30_000 } = {}) {
+// failures and successes briefly so pricing cannot start a process per call.
+function cacheProbe(run, { timeoutMs = 12_000, cacheMs = 30_000 } = {}) {
   const checks = new Map();
-  return (three, binary, mtimeMs) => {
-    const last = checks.get(three);
+  return (mode, binary, mtimeMs) => {
+    const last = checks.get(mode);
     if (last?.binary === binary && last.mtimeMs === mtimeMs && performance.now() < last.until) return last.result;
     const check = { binary, mtimeMs, until: Infinity };
     // Bound the result as well as the browser, so later probes can retry
     // while cleanup settles. This check never handles user data or spending.
     const signal = AbortSignal.timeout(timeoutMs);
-    check.result = abortable(run(three, signal), signal).catch(() => false)
+    check.result = abortable(run(mode, signal, binary), signal).catch(() => false)
       .finally(() => { check.until = performance.now() + cacheMs; });
-    checks.set(three, check);
+    checks.set(mode, check);
     return check.result;
   };
 }
+export { cacheProbe as cacheBrowserProbe };
 
-const checkBrowser = cacheBrowserProbe(probe);
+const checkBrowser = cacheProbe(probe), checkDrawing = cacheProbe(probeDrawing);
+const checkProgram = cacheProbe(probeMediaProgram);
 // Recheck the executable and sandbox policy each time, including before a run.
-async function ready(three) {
-  const { findChromium } = await import(new URL("./chromium.mjs", import.meta.resolve("nanoodle")));
+async function ready(three, check = checkBrowser) {
+  const { findChromium } = await import(new URL("./chromium.mjs", SDK));
   const binary = await findChromium();
-  if (!binary || process.env.NANOODLE_CHROME_NO_SANDBOX === "1") return false;
+  if (!binary || (check === checkBrowser && process.env.NANOODLE_CHROME_NO_SANDBOX === "1")) return false;
   const { mtimeMs } = await stat(binary);
-  return checkBrowser(three, binary, mtimeMs);
+  return check(three, binary, mtimeMs);
 }
 
 const MAX_WAITERS = 4, waiting = [];
 let occupied = false;
 
+const QR_LOOK = ["look", "codeTexture", "backTexture", "codeColor", "backColor"];
+const SILENT = new Set(["render3d", "sprite-stack-render", "depthshift", "particles", "animate2d", "transitionimage"]);
+
+// Some formats are only known once an upstream step has run. Follow the
+// formats preserved by plain QR and resize, leaving PNG-only chains free
+// of the external JPEG encoder. A maker's snapshot and sheet can differ.
+function mayNeedJpeg(from, nodes, inbound, drawnQr) {
+  const seen = new Set();
+  while (from && !seen.has(from.node)) {
+    seen.add(from.node);
+    const source = nodes.get(from.node), wires = inbound.get(from.node);
+    if (!source) return false;
+    if (source.type === "build3d") return from.port === "sheet";
+    if (source.type === "lettering") {
+      return wires?.has("background") || wires?.has("backing")
+        || String(source.fields?.backing).trim().toLowerCase() !== "transparent";
+    }
+    if (source.type === "qr" && drawnQr.has(source.id)) return true;
+    if (source.type !== "qr" && source.type !== "resize") {
+      return ["image", "edit", "inpaint", "vframes", "game", "model3d", "decide"].includes(source.type);
+    }
+    from = wires?.get("image");
+  }
+  return false;
+}
+
+// Use the same per-step requirements as the SDK. Wires into settings can
+// change a mode after the quote, so check the more demanding path then.
+async function requirements(graph) {
+  const { neededTools } = await import(new URL("./tools.mjs", SDK));
+  const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+  const inbound = new Map();
+  for (const { from, to } of graph.links ?? []) {
+    if (!to) continue;
+    if (!inbound.has(to.node)) inbound.set(to.node, new Map());
+    inbound.get(to.node).set(to.port, from);
+  }
+  const source = from => nodes.get(from?.node)?.type;
+  const drawnQr = new Set(), pictures = [];
+  const need = { programs: [], sandbox: new Set() };
+  for (const { id, type, fields = {} } of graph.nodes) {
+    if (!MAKERS.has(type) && !isHostedMediaType(type)) continue;
+    const wires = inbound.get(id) ?? new Map();
+    const ports = new Map([...wires.keys()].map(port => [port, true]));
+    if (MAKERS.has(type)) need.sandbox.add(type === "build3d" ||
+      (type === "game" && [...ports.keys()].some(port => /^mesh\d*$/.test(port))));
+    const settings = { ...fields };
+    if (type === "render3d" && ports.has("mode")) settings.mode = "video";
+    if (type === "combine" && ports.has("dedup")) settings.dedup = true;
+    if (type === "qr") {
+      if (QR_LOOK.some(name => ports.has(name))) settings.look = "snow";
+      else settings.look = String(settings.look ?? "").trim().toLowerCase();
+    }
+    // Generated audio may arrive compressed. Trim and the single-voice
+    // lipsync retry can cut PCM WAV themselves. Two voices are never cut.
+    const shrinks = (type === "trim" || (type === "lipsync" && !ports.has("audio2")))
+      && ports.has("audio") && !["trim", "mixaudio", "extractaudio"].includes(source(wires.get("audio")));
+    const tools = neededTools(type, settings, { ports, shrinks });
+    if (type === "qr" && tools.includes("chromium")) drawnQr.add(id);
+    else if ((type === "qr" || type === "resize") && ports.has("image")) pictures.push({ type, from: wires.get("image") });
+    if (tools.includes("chromium")) {
+      need.drawing = true;
+      const finish = String(settings.finish ?? "").toLowerCase().replace(/[^a-z]/g, "") || "patch";
+      if (type === "render3d" || (type === "vlettering" && (ports.has("finish") || !["patch", "thread", "inlay"].includes(finish)))) need.webgl = true;
+    }
+    if (tools.includes("ffmpeg")) {
+      const audio = type === "vlettering" && ports.has("audio") ||
+        ["transitionvideo", "vlettering", "combine", "trimvideo", "overlayvideo"].includes(type)
+        && [...wires].some(([port, from]) => /^(?:video2?|top|(?:vid|clip)\d*)$/.test(port) && !SILENT.has(source(from)));
+      need.programs.push({ type, ports, audio });
+      if (type === "game") need.gameVideo = true;
+      if (tools.includes("ffprobe")) need.ffprobe = true;
+      if (tools.includes("an H.264 encoder")) need.h264 = true;
+    }
+  }
+  for (const { type, from } of pictures) {
+    if (!mayNeedJpeg(from, nodes, inbound, drawnQr)) continue;
+    need.programs.push({ type });
+    if (type === "resize") need.ffprobe = true;
+  }
+  return need;
+}
+
+async function missingProgram(need) {
+  const { findProgram } = await import(new URL("./ffmpeg.mjs", SDK));
+  const binary = await findProgram("ffmpeg");
+  if (!binary) return "ffmpeg";
+  const { mtimeMs } = await stat(binary);
+  const available = await checkProgram("ffmpeg", binary, mtimeMs);
+  if (!available) return "a working ffmpeg";
+  if (need.ffprobe) {
+    const probe = await findProgram("ffprobe");
+    if (!probe || !await checkProgram("ffprobe", probe, (await stat(probe)).mtimeMs)) return "ffprobe";
+  }
+  const feature = missingMediaFeature(need.programs, available);
+  if (feature) return `ffmpeg with ${feature}`;
+  if (need.h264 && !await checkProgram("h264", binary, mtimeMs)) return "ffmpeg with a working H.264 encoder";
+  return null;
+}
+
 export async function makerRefusals(graph) {
   if (!needsHost(graph)) return [];
-  if (process.env.NANOODLE_CHROME_NO_SANDBOX === "1") return [unavailable()];
+  if (hasMaker(graph) && process.env.NANOODLE_CHROME_NO_SANDBOX === "1") return [unavailable()];
   if (waiting.length >= MAX_WAITERS) return [busy()];
-  const games = new Set(graph.nodes.filter(n => n?.type === "game").map(n => n.id));
-  const withMesh = new Set();
-  let video = false;
-  for (const link of graph.links ?? []) {
-    if (!link?.to || !games.has(link.to.node)) continue;
-    if (/^mesh\d*$/.test(link.to.port)) withMesh.add(link.to.node);
-    if (/^vid\d*$/.test(link.to.port)) video = true;
-  }
-  // The SDK sets different GPU flags in each mode. A mixed graph needs both.
-  const two = games.size > withMesh.size || graph.nodes.some(n => n?.type === "draw2d");
-  const three = withMesh.size > 0 || graph.nodes.some(n => n?.type === "build3d");
   return sharedHostedCheck(async () => {
-    try {
-      if (video) {
-        const { findProgram } = await import(new URL("./ffmpeg.mjs", import.meta.resolve("nanoodle")));
-        if (!await findProgram("ffmpeg") || !await findProgram("ffprobe")) {
-          return [{ code: "MAKER_VIDEO_UNAVAILABLE", message: "A video wired into Game needs ffmpeg and ffprobe on this server. Remove the video or run locally." }];
-        }
-      }
-      if ((!two || await ready(false)) && (!three || await ready(true))) return [];
-    } catch { /* Keep local paths and Chromium diagnostics private. */ }
-    return [unavailable()];
+    const need = await requirements(graph);
+    if (need.programs.length) {
+      const missing = await missingProgram(need).catch(() => "working media tools");
+      if (missing) return [{
+        code: need.gameVideo ? "MAKER_VIDEO_UNAVAILABLE" : "MEDIA_FFMPEG_UNAVAILABLE",
+        message: `This workflow needs ${missing} on this server. Try running locally.`,
+      }];
+    }
+    // The SDK sets different GPU flags in each sandbox mode. A mixed
+    // workflow must pass all applicable checks, including trusted drawing.
+    for (const three of need.sandbox) if (!await ready(three).catch(() => false)) return [unavailable()];
+    if (need.drawing && !await ready(!!need.webgl, checkDrawing).catch(() => false)) return [{
+      code: "MEDIA_BROWSER_UNAVAILABLE",
+      message: `This workflow needs Chromium with ${need.webgl ? "WebGL 2" : "Canvas 2D"} on this server. Try running locally.`,
+    }];
+    return [];
   });
 }
 
@@ -120,15 +231,15 @@ function enter(signal) {
   });
 }
 
-/** One browser workflow at a time across all hosted registries and Market
- * workers in this process. Independent maker steps in a graph also take
+/** One media workflow at a time across all hosted registries and Market
+ * workers in this process. Independent render steps in a graph also take
  * turns. Time spent waiting counts against the original hosted deadline. */
 export async function withMakerSlot(graph, run, options) {
   if (!needsHost(graph)) return run(options);
   await enter(options.signal);
   try {
     options.signal?.throwIfAborted();
-    if (process.env.NANOODLE_CHROME_NO_SANDBOX === "1") throw new GraphRefusedError([unavailable()]);
+    if (hasMaker(graph) && process.env.NANOODLE_CHROME_NO_SANDBOX === "1") throw new GraphRefusedError([unavailable()]);
     return await run({ ...options, maxConcurrency: 1 });
   } finally {
     const next = waiting.shift();

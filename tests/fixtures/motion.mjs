@@ -12,3 +12,16 @@ export const graph = (type, fields) => ({
   v: 1, links: [],
   nodes: [{ id: "result", type, name: "Result", fields: { model: BUILDER, prompt: "Move in an orbit", plan: '{"size":18}', ...fields } }],
 });
+
+// Both clips are made inside the graph so even the video transition needs
+// neither a provider request nor an upload from the caller.
+export function modelFreeFilm(type) {
+  const g = { v: 1, nodes: [{ id: "film", name: "Film", type, fields: { duration: 1 } }], links: [] };
+  if (type === "transitionvideo") {
+    for (const port of ["video", "video2"]) {
+      g.nodes.unshift({ id: port, type: "particles", fields: { duration: 2 } });
+      g.links.push({ from: { node: port, port: "video" }, to: { node: "film", port } });
+    }
+  }
+  return g;
+}

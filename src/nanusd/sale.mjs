@@ -41,6 +41,7 @@ import {
 import { quotedSteps, exactPriceFigures } from "../sale/price.mjs";
 import { DEFAULT_LIMITS, pricedLines } from "../custom-workflow.mjs";
 import { computePrice, priceNoodleResult } from "../tools.mjs";
+import { freeMediaPrice } from "../free-media.mjs";
 import { parseUsdNano } from "../usd.mjs";
 import { hostedRunTimeout } from "../hosted-run.mjs";
 import { RAW_PER_NANUSD, MICRO_RAW, rawToUsd, rawToUsdExact } from "./units.mjs";
@@ -310,7 +311,9 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
    * quote's own tag.
    */
   async function quote(name, args, ctx, { callKey }) {
-    const prepared = await sale.prepare({ registry, name: RUN_NOODLE, args, tool: null }, { terms: TERMS.EXACT });
+    const prepared = await sale.prepare({ registry, name: RUN_NOODLE, args, tool: null },
+      { terms: TERMS.EXACT, allowFreeMedia: !ctx?.paymentTool });
+    if (prepared.freeMedia) return sale.runFreeMedia(registry, prepared, ctx);
     if (prepared.author) return errResult(NO_AUTHOR_PAYOUT);
     const v = sale.recordValues(prepared);
     const money = exactQuoteMoney({ estimateNano: v.estimateNano, fixedNano: v.fixedNano, pair: NANUSD_PAIR, grid: MICRO_RAW });
@@ -364,10 +367,12 @@ export function createNanusdSale({ registry, route, baseUrl, fetch = globalThis.
   }
 
   /** price_noodle on exact-1 terms (src/sale/price.mjs) with this door's NANUSD figures. */
-  async function price(rawArgs) {
+  async function price(rawArgs, ctx) {
     const { _pay_with, ...priceArgs } = rawArgs == null || typeof rawArgs !== "object" || Array.isArray(rawArgs) ? {} : rawArgs;
     const computed = await computePrice(priceArgs, { baseUrl, fetch, log, allowShortLinks: false, linkFetch: refuseLinks,
       requireFreshCatalogs: true, limits: { ...L, maxDepositUsd: Infinity }, paid: true });
+    const free = !ctx?.paymentTool && freeMediaPrice(computed);
+    if (free) return free;
     const priced = computed.pricing ? pricedLines(computed.pricing) : null;
     const estimate = priced ? saleEstimate(priced) : null;
     if (estimate) {

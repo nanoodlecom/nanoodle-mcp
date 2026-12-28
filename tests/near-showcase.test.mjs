@@ -35,6 +35,8 @@ test("3D showcase reuses the mounted graph as a safe custom template while retai
 
 test("agent guide makes direct NEAR/USDC payment and automatic continuation discoverable", () => {
   const guide = nearAgentGuide({ publicBase: "https://near.nanoodle.com", usdc: true });
+  assert.match(guide, /structuredContent\.free=true.*executes immediately with no deposit/);
+  assert.match(guide, /Show the result without requesting payment or calling again/);
   for (const term of ["_pay_with", "amountYocto", "amountAtomic", "tokenContract", "ft_transfer", "payment.watchUrl", "payment.statusUrl", "_payment_id", "progressToken", 'status "paid"', "SAME asset"]) assert.ok(guide.includes(term), term);
   assert.match(guide, /do not wait for a follow-up/);
   assert.match(guide, /spending authorization/);

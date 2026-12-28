@@ -66,6 +66,7 @@ import { SETTLED_NEAR_QUOTE_RETENTION_MS } from "./near/ledger.mjs";
 import { createNearResultStore } from "./near/result-store.mjs";
 import { readMerchantDeposit } from "./near/verify.mjs";
 import { createWorkflowSale, RUN_NOODLE, pastRunDeadline, refusedResult } from "./sale/workflow-sale.mjs";
+import { freeMediaPrice } from "./free-media.mjs";
 import {
   TERMS, legacyBaseAtomic, EXACT_MIN_DUST, exactQuoteMoney, usdOfNano, linesOfItems, atomicOfNano, saleEstimate, exactRefusals,
 } from "./sale/terms.mjs";
@@ -101,6 +102,7 @@ export const SALE_TERMS_SEEN = "saleTermsSeen";
  * record ({ tool, resumeTool }) and on a call about to be quoted.
  */
 const sinksOnlySource = ({ tool, resumeTool }) => Boolean(resumeTool) || (tool != null && tool !== RUN_NOODLE);
+const creatorTool = (ctx) => /^[a-zA-Z0-9_-]{1,64}$/.test(ctx?.paymentTool || "") ? ctx.paymentTool : null;
 
 const errResult = (text, structuredContent) => ({
   content: [{ type: "text", text }],
@@ -854,11 +856,13 @@ export function createNearGate({
    */
   const sale = createWorkflowSale({ limits: L, catalogsFor, runLimitMs: executionLimit, now });
 
-  async function quote(registry, name, args, tool, asset = "near", resumeTool = null, client = null) {
+  async function quote(registry, name, args, tool, asset, client, ctx) {
+    const resumeTool = creatorTool(ctx);
     ledger.assertDurable();
     if (asset === "usdc" && !usdcEnabled) throw new GraphArgsError("USDC payments are not enabled on this server.");
     if (clientAtLimit(client, asset)) return errResult(CLIENT_AT_LIMIT);
-    const prepared = await sale.prepare({ registry, name, args, tool }, { terms: saleTerms });
+    const prepared = await sale.prepare({ registry, name, args, tool }, { terms: saleTerms, allowFreeMedia: !resumeTool });
+    if (prepared.freeMedia) return sale.runFreeMedia(registry, prepared, ctx);
     const { pricing, author } = prepared;
     const exact = prepared.terms === TERMS.EXACT;
     if (await canQuote() !== true) {
@@ -1088,6 +1092,8 @@ export function createNearGate({
     const exact = saleTerms === TERMS.EXACT;
     const computed = await computePrice(priceArgs, { baseUrl, fetch, log, allowShortLinks: false, requireFreshCatalogs: true,
       ...(exact ? { limits: { ...L, maxDepositUsd: Infinity }, paid: true } : { limits: L }) });
+    const free = !sinksOnly && freeMediaPrice(computed);
+    if (free) return free;
     const priced = exact && computed.pricing ? pricedLines(computed.pricing) : null;
     const estimate = priced ? saleEstimate(priced) : null;
     if (estimate) {
@@ -2102,7 +2108,7 @@ export function createNearGate({
       if (typeof rawArgs !== "object" || Array.isArray(rawArgs)) throw new ParamsError("tools/call arguments must be an object");
       try {
         // A creator-hosted workflow's price_workflow (hosted-workflows.mjs names it as ctx.paymentTool) prices a recipe that is not the caller's.
-        if (name === PRICE_NOODLE_NAME) return await priceNear(rawArgs, { sinksOnly: /^[a-zA-Z0-9_-]{1,64}$/.test(ctx?.paymentTool || "") });
+        if (name === PRICE_NOODLE_NAME) return await priceNear(rawArgs, { sinksOnly: !!creatorTool(ctx) });
         if (!paidNames.has(name)) {
           throw new ParamsError(`unknown tool "${name}" — available: ${[...offeredNames].filter((n) => !unpriced.has(n)).join(", ")}`);
         }
@@ -2124,7 +2130,7 @@ export function createNearGate({
           quoteRequests++;
           if (scope != null) clientRequests.set(scope, (clientRequests.get(scope) || 0) + 1);
           try {
-            return await quote(registry, name, args, tool, _pay_with || "near", /^[a-zA-Z0-9_-]{1,64}$/.test(ctx?.paymentTool || "") ? ctx.paymentTool : null, client);
+            return await quote(registry, name, args, tool, _pay_with || "near", client, ctx);
           } finally {
             quoteRequests--;
             if (scope != null) {

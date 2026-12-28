@@ -1,5 +1,5 @@
 /**
- * Startup guard for local-media tools.
+ * Startup warnings and hosted readiness checks for local-media tools.
  *
  * Some node types (resize/vframes/combine/soundtrack/trim/extractaudio) try a
  * pure-JS path first but fall back to `ffmpeg`/`ffprobe` on PATH for formats the
@@ -9,11 +9,10 @@
  * per-call surprise; this turns it into a loud, one-time deploy-time signal that
  * names exactly which tools will degrade.
  *
- * The executor shells out with bare names (`spawn("ffprobe", …)`), so a faithful
- * check is a PATH scan for an executable of that name — no process is spawned.
+ * Startup only scans PATH. Before a hosted quote we also check that the
+ * executables run and have the features needed for the requested steps.
  */
-import { access, constants } from "node:fs/promises";
-import { join, delimiter } from "node:path";
+const PROGRAMS = new URL("./ffmpeg.mjs", import.meta.resolve("nanoodle"));
 
 /**
  * Node types whose runner can fall back to ffmpeg/ffprobe. Kept in sync with
@@ -36,22 +35,54 @@ export const LOCAL_MEDIA_TYPES = new Set([
 // resized, and video inputs to Game are decoded for their stills.
 const MAKER_MEDIA = new Set(["game", "draw2d", "build3d"]);
 
-/** True if `name` resolves to an executable somewhere on PATH (mirrors spawn's lookup). */
-async function onPath(name) {
-  const dirs = (process.env.PATH || "").split(delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    try {
-      await access(join(dir, name), constants.X_OK);
-      return true;
-    } catch { /* keep scanning */ }
-  }
-  return false;
-}
-
 /** Resolve which of ffprobe/ffmpeg are present. */
 export async function detectFfmpeg() {
-  const [ffprobe, ffmpeg] = await Promise.all([onPath("ffprobe"), onPath("ffmpeg")]);
-  return { ffprobe, ffmpeg, ok: ffprobe && ffmpeg };
+  const { findProgram } = await import(PROGRAMS);
+  const [ffprobe, ffmpeg] = await Promise.all([findProgram("ffprobe"), findProgram("ffmpeg")]);
+  return { ffprobe: !!ffprobe, ffmpeg: !!ffmpeg, ok: !!ffprobe && !!ffmpeg };
+}
+
+// Only commands and names from the server occur here. The pinned SDK tries a
+// real frame with each candidate H.264 encoder, including hardware encoders
+// that may be listed but unusable on this host.
+export async function probeMediaProgram(mode, signal, binary) {
+  const { runProgram, h264Args } = await import(PROGRAMS);
+  if (mode === "h264") { await h264Args({}, { signal }); return true; }
+  if (mode === "ffprobe") return /^ffprobe version /i.test(await runProgram(binary, ["-version"], { signal }));
+  const list = async flag => {
+    const output = await runProgram(binary, ["-hide_banner", flag], { signal });
+    return new Set([...output.matchAll(/^\s*[A-Z.]+\s+(\w+)\s/gm)].map(m => m[1]));
+  };
+  const filters = await list("-filters"), encoders = await list("-encoders");
+  return filters.size && encoders.size ? { filters, encoders } : false;
+}
+
+// Check features instead of imposing a version floor on every operation.
+// In particular, a build without xfade can still draw or extract frames.
+const FILTERS = {
+  game: ["fps", "scale"], vframes: ["select", "scale"], resize: ["scale"],
+  mixaudio: ["aresample"], soundtrack: ["asettb", "asetpts", "apad"],
+  trimvideo: ["select", "setparams", "scale"],
+  overlayvideo: ["overlay", "setparams", "scale"],
+  transitionvideo: ["xfade", "tpad", "scale", "fps"],
+  combine: ["concat", "scale"],
+  particles: ["scale"], animate2d: ["scale"], transitionimage: ["scale"], vlettering: ["scale"],
+};
+const ENCODERS = {
+  game: "mjpeg", vframes: "mjpeg", qr: "mjpeg", resize: "mjpeg", soundtrack: "aac", mixaudio: "pcm_f32le",
+  trim: "pcm_s16le", lipsync: "pcm_s16le", extractaudio: "pcm_s16le",
+};
+
+/** Report only server-known names, never subprocess output or paths. */
+export function missingMediaFeature(steps, { filters, encoders }) {
+  for (const { type, ports, audio } of steps) {
+    for (const name of FILTERS[type] ?? []) if (!filters.has(name)) return `the ${name} filter`;
+    if (audio && type === "transitionvideo" && !filters.has("acrossfade")) return "the acrossfade filter";
+    if (type === "vlettering" && ports.has("audio") && !encoders.has("pcm_f32le")) return "the pcm_f32le encoder";
+    const name = audio ? "aac" : ENCODERS[type];
+    if (name && !encoders.has(name)) return `the ${name} encoder`;
+  }
+  return null;
 }
 
 /** Names of tools whose graph contains at least one local-media node type. */
@@ -61,7 +92,9 @@ export function toolsNeedingFfmpeg(tools) {
     const { nodes = [], links = [] } = t?.wf?.graph ?? {};
     // sfw_check samples video with ffmpeg. A still image does not.
     if (t?.ffmpegFor === "video" || nodes.some(n => LOCAL_MEDIA_TYPES.has(n.type)
-      || (n.type === "render3d" && n.fields?.mode === "video")
+      || (n.type === "render3d" && (n.fields?.mode === "video" || links.some(l => l.to?.node === n.id && l.to.port === "mode")))
+      || (n.type === "qr" && links.some(l => l.to?.node === n.id && l.to.port === "image"))
+      || (n.type === "lipsync" && links.some(l => l.to?.node === n.id && l.to.port === "audio"))
       || (MAKER_MEDIA.has(n.type) && links.some(l => l.to?.node === n.id && /^(?:image|vid)\d*$/.test(l.to.port))))) names.push(t.name);
   }
   return names;

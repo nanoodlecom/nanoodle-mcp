@@ -119,7 +119,9 @@ function guardRun(wf, singleSpeech, spend) {
   const nodes = wf.graph?.nodes ?? [];
   const makers = new Set(nodes.filter(n => MAKERS.has(n.type)).map(n => String(n.id)));
   const speech = singleSpeech && singleSpeechModels(wf.catalog, nodes);
-  if ((!makers.size && !speech) || typeof wf.run !== "function") return;
+  // Two avatars can share a model but have different quoted voice lengths.
+  // Keep each submit and any unbilled duration correction on its own node.
+  if ((!makers.size && !speech && !nodes.some(n => n.type === "lipsync")) || typeof wf.run !== "function") return;
   const run = wf.run;
   wf.run = async function (inputs, options = {}) {
     const byStep = new Map(), trims = [];

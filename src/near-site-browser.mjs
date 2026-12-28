@@ -5,8 +5,10 @@ export { resultText } from "./run-view.mjs";
 let rpcId = 0;
 export async function callMcp(name, args, { onProgress = () => {}, onWorkflow = () => {}, fetch: request = globalThis.fetch, endpoint = "/mcp" } = {}) {
   const id = ++rpcId;
-  const response = await request(endpoint, { method: "POST", headers: { "Content-Type": "application/json", Accept: args._payment_id ? "text/event-stream" : "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, ...(args._payment_id ? { _meta: { progressToken: `studio:${id}` } } : {}) } }) });
+  // A custom workflow can render a full film on the first request.
+  const stream = name === "run_noodle" || !!args._payment_id;
+  const response = await request(endpoint, { method: "POST", headers: { "Content-Type": "application/json", Accept: stream ? "text/event-stream" : "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, ...(stream ? { _meta: { progressToken: `studio:${id}` } } : {}) } }) });
   if (!response.ok) throw new Error(`The server could not complete this request (${response.status}).`);
   const unwrap = message => { if (message.error) throw new Error(message.error.message); return message.result; };
   if (!response.headers.get("content-type")?.includes("text/event-stream")) return unwrap(await response.json());
@@ -28,7 +30,8 @@ export async function callMcp(name, args, { onProgress = () => {}, onWorkflow = 
     }
     if (done) break;
   }
-  throw new Error("The result connection closed. Your payment is safe; this page will check the same run again.");
+  throw new Error(args._payment_id ? "The result connection closed. Your payment is safe; this page will check the same run again."
+    : "The connection closed before a result or quote arrived. A free run may have started. No payment was sent.");
 }
 
 export function savedInputs(schema) {
@@ -45,7 +48,9 @@ export function startStudio({ config, rpc = callMcp, status, update, storage, pa
   const sessions = [], monitoring = new Set();
   const storageKey = `nanoodle-near-studio:v1${config.hosted ? `:${config.hosted}` : ""}`;
   const request = (name, args, options) => rpc(name, args, { ...options, endpoint: config.mcpPath || "/mcp" });
-  const persist = () => { try { storage?.setItem(storageKey, JSON.stringify(sessions.map(({ result, ...session }) => session))); } catch {} };
+  // Only paid runs have a resumable identifier. Keep free results in this tab's
+  // history without storing the graph or replaying it on reload.
+  const persist = () => { try { storage?.setItem(storageKey, JSON.stringify(sessions.filter(s => s.payment).map(({ result, ...session }) => session))); } catch {} };
   const changed = session => { persist(); update(session, sessions); };
   async function monitor(session) {
     const id = session.payment.paymentId;
@@ -81,6 +86,11 @@ export function startStudio({ config, rpc = callMcp, status, update, storage, pa
       if (sessions.filter(s => s.phase !== "finished").length >= 10) throw new Error("This tab already has ten open quotes. Finish a payment or wait for an earlier quote to expire.");
       const snapshot = JSON.parse(JSON.stringify(args));
       const result = await request(name, snapshot), payment = result.structuredContent?.payment;
+      if (name === "run_noodle" && !config.hosted && result.structuredContent?.free === true) {
+        if (payment || result.structuredContent.receipt) throw new Error("A free result cannot include a payment request or receipt.");
+        const session = { name, result, ...(title ? { title } : {}), phase: "finished" };
+        sessions.push(session); update(session, sessions); return session;
+      }
       if (result.isError || !payment || payment.status !== "payment_required") throw new Error((result.content || []).map(c => c.text || "").join("\n") || "This workflow could not be quoted.");
       if (payment.payTo !== config.merchant || !/^nq_[A-Za-z0-9_-]+$/.test(payment.paymentId)) throw new Error("The server returned an unexpected payment destination.");
       const session = { name, args: snapshot, payment, pricing: result.structuredContent.pricing, ...(title ? { title } : {}), phase: "waiting" };
@@ -115,7 +125,7 @@ if (typeof document !== "undefined") {
 function mount(root) {
   const config = JSON.parse(root.dataset.config), node = id => document.getElementById(id);
   const example = { v: 1, nodes: [
-    { id: "topic", type: "text", name: "Topic", fields: { text: "" } },
+    { id: "topic", type: "text", name: "Topic", fields: { text: "a lighthouse at dawn" } },
     { id: "writer", type: "llm", fields: { model: "meta-llama/llama-3.3-70b-instruct", system: "Reply with one vivid sentence about the topic.", maxTokens: 48 } },
   ], links: [{ id: "topic-writer", from: { node: "topic", port: "text" }, to: { node: "writer", port: "prompt" } }] };
   let mode = "saved", selected = null, quoting = false;
@@ -131,7 +141,7 @@ function mount(root) {
     for (const item of sessions) {
       const button = document.createElement("button"); button.type = "button";
       button.setAttribute("aria-pressed", String(item === selected));
-      button.textContent = `${item.title || item.name.replace(/[-_]/g, " ")} · ${item.payment.asset || "NEAR"} · ${item.phase}`;
+      button.textContent = `${item.title || item.name.replace(/[-_]/g, " ")} · ${item.payment ? item.payment.asset || "NEAR" : "Free"} · ${item.phase}`;
       button.addEventListener("click", () => { selected = item; render(item, sessions); }); node("studio-history").append(button);
     }
     if (session !== selected) return;
@@ -139,6 +149,19 @@ function mount(root) {
     const p = session.payment, receipt = session.receipt || session.result?.structuredContent?.receipt;
     const title = session.title || (session.name === "run_noodle" ? "Your workflow" : config.tools.find(t => t.name === session.name)?.title || session.name.replace(/[-_]/g, " "));
     node("studio-quoted-tool").textContent = title;
+    const waiting = session.phase === "waiting";
+    node("studio-deposit").hidden = node("studio-pay").hidden = node("studio-payment-note").hidden = !waiting;
+    node("studio-receipt").hidden = !p;
+    if (!p) {
+      const failed = session.result.isError;
+      node("studio-stage").textContent = failed ? "Run failed" : "Complete";
+      node("studio-stage").dataset.phase = failed ? "error" : "done";
+      node("studio-amount").textContent = node("studio-breakdown").textContent = "";
+      node("studio-pay").removeAttribute("href");
+      node("studio-status").textContent = failed ? "This free run did not complete. Any available output is below." : "Your result is ready. This run was free.";
+      runView.render(session);
+      return;
+    }
     // Exact-1, failed after some steps ran: charged their model cost, and their outputs are in the result.
     const partial = receipt?.outcome === "failed_partial";
     const stage = receipt ? receipt.outcome === "succeeded" ? "Complete" : partial ? "Run failed (partial result)" : "Run failed"
@@ -146,9 +169,8 @@ function mount(root) {
     node("studio-stage").textContent = stage;
     node("studio-stage").dataset.phase = receipt ? receipt.outcome === "succeeded" ? "done" : "error" : session.phase;
     node("studio-amount").textContent = `${p.amount ?? p.amountNear} ${p.asset || "NEAR"}`;
-    node("studio-deposit").hidden = session.phase !== "waiting";
     node("studio-breakdown").textContent = `Estimated models $${session.pricing?.estimatedCost?.usd ?? "—"} + 20% service fee. Unused funds return automatically.`;
-    node("studio-pay").href = safeUrl(p.payUrl); node("studio-pay").hidden = session.phase !== "waiting";
+    node("studio-pay").href = safeUrl(p.payUrl);
     const refundStatus = receipt?.refund?.status;
     const refundMessage = refundStatus === "sent" ? "Change returned to your wallet." : refundStatus === "pending" ? "Returning your unused deposit…" : refundStatus === "skipped" ? "No change is due." : `Refund status: ${refundStatus}.`;
     node("studio-status").textContent = receipt
@@ -157,7 +179,6 @@ function mount(root) {
         : "This run did not complete."} ${refundMessage}`
       : session.phase === "checking" ? session.view.next || "Checking for your original transfer…"
       : session.message || (session.phase === "waiting" ? "Pay the exact deposit in your wallet to start." : session.phase === "running" ? "Payment confirmed. Preparing your workflow…" : `Quote ${session.view?.status || "finished"}.`);
-    node("studio-payment-note").hidden = session.phase !== "waiting";
     runView.render({ ...session, receipt });
   }
   let tabStorage = null; try { tabStorage = sessionStorage; } catch {}
@@ -168,10 +189,11 @@ function mount(root) {
     if (!response.ok) throw new Error("Payment monitor unavailable. Retrying the same quote—do not pay again.");
     return response.json();
   } });
+  const submitLabel = () => mode === "custom" ? "Run free or get a quote ↗" : "Get a quote ↗";
   function setMode(value) {
     mode = value; node("saved-fields").hidden = mode !== "saved"; node("custom-fields").hidden = mode !== "custom"; node("custom-inputs").hidden = mode !== "custom";
+    node("studio-quote").textContent = submitLabel();
     document.querySelectorAll("[data-mode]").forEach(button => button.setAttribute("aria-selected", String(button.dataset.mode === mode)));
-    node("studio-inputs").value = JSON.stringify({ Topic: "a lighthouse at dawn" }, null, 2);
     if (mode === "saved") {
       const schema = config.tools.find(t => t.name === node("studio-tool").value)?.schema;
       const fields = node("studio-saved-inputs"); fields.replaceChildren();
@@ -191,7 +213,9 @@ function mount(root) {
       if (advanced.children.length > 1) fields.append(advanced);
     }
   }
-  node("studio-graph").value = JSON.stringify(example, null, 2); setMode("saved");
+  node("studio-graph").value = JSON.stringify(example, null, 2);
+  node("studio-inputs").value = "{}";
+  setMode("saved");
   document.querySelectorAll("[data-mode]").forEach(button => button.addEventListener("click", () => setMode(button.dataset.mode)));
   node("studio-tool").addEventListener("change", () => setMode("saved"));
   document.querySelectorAll("[data-choose]").forEach(button => button.addEventListener("click", () => {
@@ -203,16 +227,17 @@ function mount(root) {
   node("studio-form").addEventListener("submit", async event => {
     event.preventDefault(); if (quoting) return; quoting = true; node("studio-quote").disabled = true; node("studio-error").textContent = "";
     try {
-      const inputs = mode === "custom" ? JSON.parse(node("studio-inputs").value) : Object.fromEntries(
+      const inputs = mode === "custom" ? JSON.parse(node("studio-inputs").value.trim() || "{}") : Object.fromEntries(
         [...node("studio-saved-inputs").querySelectorAll("[data-input]")].filter(input => input.value.trim()).map(input => [input.dataset.input,
           ["integer", "number"].includes(input.dataset.type) ? Number(input.value) : input.value]));
       if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)) throw new Error("Inputs must be a JSON object.");
       const template = mode === "saved" ? config.tools.find(t => t.name === node("studio-tool").value) : null;
       const name = mode === "custom" || template?.graph ? "run_noodle" : node("studio-tool").value;
       const args = mode === "custom" ? { graph: JSON.parse(node("studio-graph").value), inputs } : template?.graph ? { graph: template.graph, inputs } : inputs;
+      if (mode === "custom") node("studio-quote").textContent = "Waiting for result or quote…";
       const session = await studio.quote(name, { ...args, _pay_with: node("studio-asset").value }, { title: template?.title }); selected = session; render(session, studio.sessions);
     } catch (error) { node("studio-error").textContent = error.message; }
-    finally { quoting = false; node("studio-quote").disabled = false; }
+    finally { quoting = false; node("studio-quote").disabled = false; node("studio-quote").textContent = submitLabel(); }
   });
   const command = () => node("connect-client").value === "url" ? `${config.publicBase}${config.mcpPath || "/mcp"}` : `${node("connect-client").value} mcp add --transport http nanoodle ${config.publicBase}${config.mcpPath || "/mcp"}`;
   const copy = node("connect-copy"), note = document.querySelector("#connect .copy-note");
