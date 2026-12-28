@@ -6,8 +6,8 @@ description: How nanoodle workflow tools ("noodles") work — what the MCP tools
 # What a noodle is
 
 A **noodle** is a workflow graph built visually in the [nanoodle](https://nanoodle.com)
-editor: a feed-forward DAG of AI nodes (LLM, image, video, audio, edit, ...) that
-runs on the NanoGPT API with the user's own key. Saved graphs are
+editor. It can combine local steps, NanoGPT model calls and approved
+custom endpoints. Saved graphs are
 `noodle-graph.json` files. This plugin's MCP server scans one directory of those
 files at startup and serves **each file as one MCP tool**.
 
@@ -15,7 +15,7 @@ files at startup and serves **each file as one MCP tool**.
 
 - **Model steps spend real money.** Check the estimate first. Avoid
   repeated attempts. Surface the reported cost or receipt to the user.
-  Local media processing and price checks use no model credit.
+  Local text logic, media processing and price checks use no model credit.
 - **On stdio**, workflow inputs are strings. Media inputs accept
   a local file path or an `https://` URL. Local paths are read and sent inline
   (base64) — there is a ~4 MB cap, checked before any money is spent.
@@ -79,9 +79,10 @@ anything it lists before running.
 
 Hosted `run_noodle` on nanoodle-mcp 0.16.0 supports all 56 executor
 node types. Check the actual model, settings, wires and inputs with
-`price_noodle`. A model-free graph with an upload, Split text, Compare,
-a media processor or a Custom endpoint can run free without a creator
-payout. Saved tools keep their own terms.
+`price_noodle`. A caller-supplied graph with at least one executable
+step, no model steps and no creator payout can run free. Since 0.16.1,
+this includes graphs made entirely of Text, Choice or Join. Comments
+are optional notes and cannot run alone. Saved tools keep their own terms.
 
 - Use named file inputs for larger files. A hosted upload takes a
   base64 `data:` URL. Images, audio, video and self-contained GLBs

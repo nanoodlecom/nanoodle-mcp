@@ -2011,7 +2011,7 @@ export async function readRemoteGraphArgs(args, limits = DEFAULT_LIMITS) {
 }
 
 async function refuseMediaFetch() {
-  throw new ParamsError("A free media workflow cannot call a model or make an unguarded network request.");
+  throw new ParamsError("A free workflow cannot call a model or make an unguarded network request.");
 }
 
 // The sale has already decoded the link and selected a model-free graph. Check
@@ -2019,19 +2019,19 @@ async function refuseMediaFetch() {
 // registry's configured client, including its wallet, backup key and transport.
 async function prepareFreeMediaRun(args, legacyMedia, { baseUrl, hostedTransport }) {
   if (!args?.graph || typeof args.graph !== "object" || Object.hasOwn(args, "url")) {
-    throw new ParamsError("A free media run requires a workflow graph and its inputs.");
+    throw new ParamsError("A free run requires a workflow graph and its inputs.");
   }
   const read = await readRemoteGraphArgs(args);
   // Only legacy sales admit the caller's own step timeouts and onError.
   assertGraphSafe(read.graph, { inputs: read.inputs, paid: !legacyMedia });
   if (!isFreeMediaGraph(read.graph)) {
-    throw new ParamsError("Only a media workflow without model calls or an author payment can run for free.");
+    throw new ParamsError("A free run requires a workflow without model calls or an author payment. Include at least one executable step.");
   }
   const prepared = await prepareRunNoodle(args, {
     read, remote: true, hosted: true, allowShortLinks: false, executing: true, baseUrl, hostedTransport,
     apiKey: null, payment: null, fetch: refuseMediaFetch, executionFetch: refuseMediaFetch,
   });
-  if (!isFreeMediaGraph(prepared.wf.graph)) throw new ParamsError("This workflow cannot run as free media.");
+  if (!isFreeMediaGraph(prepared.wf.graph)) throw new ParamsError("This workflow cannot run for free.");
   return prepared;
 }
 
@@ -2769,7 +2769,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
     async callTool(params, ctx = null) {
       // Only the server can select this path. Never take the flag from a tool's arguments.
       const freeMedia = ctx?.freeMedia === true;
-      if (freeMedia && params?.name !== RUN_NOODLE_NAME) throw new ParamsError("Only run_noodle can run a free media graph.");
+      if (freeMedia && params?.name !== RUN_NOODLE_NAME) throw new ParamsError("Only run_noodle can run a caller-supplied workflow for free.");
       let progress, runResult;
       // What ran (runWorkflow): the Workflow, the one emitResult names the sinks from, and the artifact prefix.
       let ran = null;

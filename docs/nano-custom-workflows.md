@@ -18,8 +18,10 @@ Use `price_noodle` to check the build and possible repair costs for free.
 
 When the Nano rail offers `run_noodle`, [eligible custom graphs](near-payments.md#which-graphs-a-paid-server-will-run)
 with no model steps or creator payout run free without a deposit.
-Include a media processor, an [upload](near-payments.md#media-sources),
-Split text, Compare or a [Custom endpoint](hosted-execution.md#custom-endpoints).
+Since 0.16.1, Text, Choice and Join can run on their own or together.
+Comments are optional notes and cannot run alone. Media processing,
+[uploads](near-payments.md#media-sources), Split text, Compare and
+[Custom endpoints](hosted-execution.md#custom-endpoints) also qualify.
 Only call a service you trust with the data. Check `structuredContent.free`
 in `price_noodle` before running.
 Mixed graphs charge for model usage and the usual fee. For example,

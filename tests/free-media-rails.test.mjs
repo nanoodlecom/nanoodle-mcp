@@ -20,16 +20,22 @@ import { recordedDoorState } from "./fixtures/nanusd-door-state.mjs";
 const publicBase = "https://media.example.test";
 const text = (result) => result.content.map((block) => block.text || "").join("\n");
 const link = (node, to, port) => ({ id: "from-" + node, from: { node, port: "text" }, to: { node: to, port } });
-const graph = {
+const hello = { graph: { v: 1, nodes: [{ id: "t", type: "text", fields: { text: "Hello" } }], links: [] } };
+const color = { id: "color", type: "choice", name: "Color", fields: { options: "Blue\nGreen" } };
+const label = {
   v: 1,
   nodes: [
     { id: "note", type: "comment", fields: { text: "An event badge" } },
     { id: "title", type: "text", name: "Title", fields: { text: "" } },
-    { id: "color", type: "choice", name: "Color", fields: { options: "Blue\nGreen" } },
+    color,
     { id: "label", type: "join", fields: { sep: " / " } },
-    { id: "badge", type: "qr", name: "Badge", fields: { look: "plain" } },
   ],
-  links: [link("title", "label", "a"), link("color", "label", "b"), link("label", "badge", "text")],
+  links: [link("title", "label", "a"), link("color", "label", "b")],
+};
+const graph = {
+  v: 1,
+  nodes: [...label.nodes, { id: "badge", type: "qr", name: "Badge", fields: { look: "plain" } }],
+  links: [...label.links, link("label", "badge", "text")],
 };
 const inputs = { Title: "Open day", Color: "Green" };
 const badge = { graph, inputs };
@@ -119,8 +125,19 @@ function free(result) {
   assert.equal(sc?.free, true, text(result));
   assert.equal(sc.payment, undefined);
   assert.equal(sc.x402, undefined);
+  assert.equal(sc.invoice, undefined);
   assert.doesNotMatch(text(result), /payment required|_payment_id/i);
   return sc;
+}
+
+function checkFreePrice(result) {
+  const { pricing, price } = free(result);
+  assert.equal(pricing.safety.ok, true);
+  assert.equal(pricing.deposit.usd, "0");
+  assert.equal(pricing.likelyCharge.usd, "0");
+  assert.equal(pricing.serviceFee.likelyUsd, "0");
+  assert.deepEqual(pricing.estimatedCost.items, []);
+  assert.equal(price.maxUsd, "0");
 }
 
 async function checkImage(h, result, size) {
@@ -161,17 +178,34 @@ for (const asset of ["nano", "near", "usdc", "nanusd"]) {
       const h = await host(t, asset, terms);
       // Legacy calls allow a step deadline. Exact terms refuse that setting below.
       const args = terms === TERMS.LEGACY ? timed : badge;
-      const { pricing, price } = free(await h.price(args));
-      assert.equal(pricing.safety.ok, true);
-      assert.equal(pricing.deposit.usd, "0");
-      assert.equal(pricing.likelyCharge.usd, "0");
-      assert.equal(pricing.serviceFee.likelyUsd, "0");
-      assert.deepEqual(pricing.estimatedCost.items, []);
-      assert.equal(price.maxUsd, "0");
+      checkFreePrice(await h.price(args));
       assert.equal(h.runs(), 0);
       assert.equal(await h.quoteCount(), 0);
 
       await checkImage(h, await h.execute(args), 1024);
+    });
+
+    test(`${asset} ${terms}: Text, Choice and Join return their outputs with no deposit or invoice`, async (t) => {
+      const h = await host(t, asset, terms);
+      const choice = { graph: { v: 1, nodes: [color], links: [] }, inputs: { Color: "Green" } };
+      for (const [args, expected] of [
+        [hello, "Hello"],
+        [choice, "Green"],
+        [{ graph: label, inputs }, "Open day / Green"],
+      ]) {
+        const before = h.runs();
+        checkFreePrice(await h.price(args));
+        assert.equal(h.runs(), before, "pricing must not run the workflow");
+        assert.equal(await h.quoteCount(), 0);
+        const result = await h.execute(args);
+        free(result);
+        assert.deepEqual(result.content[0], { type: "text", text: expected });
+        assert.match(text(result), /^cost: \$0(?:\.0+)?$/m);
+        assert.equal(h.runs(), before + 1);
+        assert.equal(await h.quoteCount(), 0);
+      }
+      h.offline();
+      h.noSpend();
     });
   }
 
@@ -221,19 +255,21 @@ for (const asset of ["nano", "near", "usdc", "nanusd"]) {
       assert.equal(pending.structuredContent.payment.status, "pending");
     }
 
-    const replay = h.execute({ ...badge, _payment_id: id });
-    if (asset === "nanusd") await assert.rejects(replay, /different call/);
-    else {
-      const refused = await replay;
-      assert.equal(refused.isError, true);
-      assert.match(text(refused), /different call/);
+    for (const freeGraph of [badge, hello]) {
+      const replay = h.execute({ ...freeGraph, _payment_id: id });
+      if (asset === "nanusd") await assert.rejects(replay, /different call/);
+      else {
+        const refused = await replay;
+        assert.equal(refused.isError, true);
+        assert.match(text(refused), /different call/);
+      }
     }
     assert.equal(h.runs(), 0);
     assert.equal(await h.quoteCount(), 1);
     h.noSpend();
   });
 
-  test(`${asset}: a QR never exempts unpriced or unknown nodes and a text-only graph has nothing to sell`, async (t) => {
+  test(`${asset}: free execution still excludes empty graphs, comments alone, payouts and unsupported steps`, async (t) => {
     const h = await host(t, asset);
     async function refused(args, code) {
       const price = await h.price(args);
@@ -250,11 +286,13 @@ for (const asset of ["nano", "near", "usdc", "nanusd"]) {
         assert.ok(result.structuredContent.refusals.some((r) => r.code === code), text(result));
       }
     }
-    await refused({ graph: { v: 1, nodes: [{ id: "t", type: "text", fields: { text: "Hello" } }], links: [] } }, "NOTHING_TO_SELL");
+    await refused({ graph: { v: 1, nodes: [], links: [] } }, "NOTHING_TO_SELL");
+    await refused({ graph: { v: 1, nodes: [{ id: "note", type: "comment", fields: { text: "A note" } }], links: [] } }, "NOTHING_TO_SELL");
     await refused(timed, "UNSAFE_FIELD");
     await refused(withNode({ id: "unknown", type: "llm", fields: { prompt: "Caption", model: "unknown/model" } }), "UNPRICED_NODE");
     const author = "nano_3i1aq1cchnmbn9x5rsbap8b15akfh7wj7pwskuzi7ahz8oq6cobd99d4r3b7";
     await refused({ ...badge, graph: { ...graph, x402: { author } } }, "NOTHING_TO_SELL");
+    await refused({ graph: { ...hello.graph, x402: { author } } }, "NOTHING_TO_SELL");
     await refused(withNode({ id: "unknown", type: "future-step", fields: {} }), "UNKNOWN_NODE");
     assert.equal(h.runs(), 0);
     assert.equal(await h.quoteCount(), 0);
