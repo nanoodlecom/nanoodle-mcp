@@ -131,8 +131,12 @@ test("noodle_guide lists the allowed node types, the wiring rules, an example an
   const r = await registry.callTool({ name: "noodle_guide", arguments: { kind: "chat" } });
   const g = r.structuredContent;
   const allowed = g.nodeTypes.filter((t) => t.allowed).map((t) => t.type);
-  for (const t of ["text", "llm", "image", "tvideo", "tts"]) assert.ok(allowed.includes(t), t);
-  for (const t of ["upload", "endpoint", "resize"]) assert.ok(!allowed.includes(t), t);
+  assert.equal(allowed.length, 40);
+  for (const t of ["text", "llm", "image", "tvideo", "tts", "resize", "lipsync"]) assert.ok(allowed.includes(t), t);
+  assert.deepEqual(g.nodeTypes.filter(t => !t.allowed).map(t => t.type).sort(), [
+    "upload", "aupload", "mupload", "vupload", "dupload", "split", "compare", "endpoint",
+    "vision", "inpaint", "vedit", "videosound", "splitsong", "remix", "transcribe", "cleanvoice",
+  ].sort());
   assert.ok(g.wiringRules.length >= 5);
   assert.deepEqual(g.example.nodes.map((n) => n.type), ["text", "llm", "image"]);
   assert.deepEqual(g.models.map((m) => m.id), ["z-ai/glm-5.3-flash"]);
@@ -160,18 +164,18 @@ test("noodle_guide format-only reads no model catalog; node type fetches only it
   await assert.rejects(noodleGuide({ format_only: "true" }, options), (e) => e.mcpCode === -32602);
 });
 
-test("noodle_guide advertises the local sprite workflow and its engine ports and settings", async () => {
+test("noodle_guide advertises hosted sprite workflows and their engine ports and settings", async () => {
   const tool = registry.listTools().find(t => t.name === "noodle_guide");
   const enumTypes = tool.inputSchema.properties.node_type.enum;
   const guide = await registry.callTool({ name: tool.name, arguments: { format_only: true } });
   const byType = Object.fromEntries(guide.structuredContent.nodeTypes.map(t => [t.type, t]));
   for (const type of ["slice-3d", "sprite-stack-render"]) {
     assert.ok(enumTypes.includes(type));
-    assert.equal(byType[type].allowed, false, "paid custom graphs exclude local media processing");
+    assert.equal(byType[type].allowed, true);
     assert.equal(byType[type].exampleUrl, "https://nanoodle.com/guide/examples/slice-3d");
     const detail = await registry.callTool({ name: tool.name, arguments: { node_type: type } });
     assert.deepEqual(detail.structuredContent.models, []);
-    assert.match(text(detail), new RegExp(type + " runs locally"));
+    assert.match(text(detail), new RegExp(type + " runs on the server or locally without a model catalog"));
     assert.ok(text(guide).includes(byType[type].fields));
   }
   const slicer = byType["slice-3d"], render = byType["sprite-stack-render"];

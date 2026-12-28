@@ -40,6 +40,7 @@ import { rawToXno, authorAddress } from "./wallet.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
 import { fmtDur, formatCostUsd, ParamsError, computePrice, priceNoodleResult, NOODLE_GUIDE_NAME, PRICE_NOODLE_NAME, savedPatchling } from "./tools.mjs";
 import { savedPatchlingDeposit } from "./sale/saved-patchling.mjs";
+import { freeMediaPrice } from "./free-media.mjs";
 import { observedQuoteHighWater } from "./cost-sidecar.mjs";
 import { runFundingBudget } from "./run-funding.mjs";
 import { nanoFundingCoverage, nanoFundingLiabilities, nanoQuoteClaim } from "./funding-liabilities.mjs";
@@ -2423,7 +2424,8 @@ export function createChargeGate({
       const customTool = (t) => {
         if (t.name !== runNoodleName) return t;
         const description = "Run a workflow graph you composed as `graph` (or a nanoodle.com share link as `url`), plus any workflow " +
-          "inputs as `inputs`, paid in Nano (XNO); no account needed. Design with noodle_guide and check the price with price_noodle " +
+          "inputs as `inputs`. Eligible media-only graphs run free, with no deposit. Workflows with model calls are paid in Nano (XNO). " +
+          "No account needed. Design with noodle_guide and check the price with price_noodle " +
           "(free) first. You pay the model cost the run actually uses plus a 20% service fee, never more than the quote's most; the " +
           "rest comes back to the paying wallet right after the run. If the run fails after some steps ran, you pay only those " +
           "steps' model cost, with no service fee, and you receive what they produced; if no step cost anything, everything comes back. " +
@@ -2529,10 +2531,12 @@ export function createChargeGate({
       }
 
       /** A custom graph's quote: prepared, bound and priced by the sale core on exact-1 terms, in XNO at the locked rate. */
-      async function quoteSale(name, args) {
+      async function quoteSale(name, args, ctx) {
         let prepared;
         try {
-          prepared = await sale.prepare({ registry, name: RUN_NOODLE, args, tool: null }, { terms: TERMS.EXACT });
+          prepared = await sale.prepare({ registry, name: RUN_NOODLE, args, tool: null },
+            { terms: TERMS.EXACT, allowFreeMedia: !ctx?.paymentTool });
+          if (prepared.freeMedia) return await sale.runFreeMedia(registry, prepared, ctx);
         } catch (e) {
           if (e instanceof GraphRefusedError) return refusedResult(e.refusals);
           throw e;
@@ -2560,11 +2564,13 @@ export function createChargeGate({
       }
 
       /** price_noodle on exact-1 terms (src/sale/price.mjs), with this rail's XNO figures. */
-      async function priceSale(rawArgs) {
+      async function priceSale(rawArgs, ctx) {
         const { _pay_with, ...priceArgs } = rawArgs;
         if (_pay_with != null && _pay_with !== "nano") throw new GraphArgsError("_pay_with must be nano on this rail");
         const computed = await computePrice(priceArgs, { baseUrl: catalogBase || undefined, fetch, log, allowShortLinks: false,
           requireFreshCatalogs: true, limits: { ...SALE_LIMITS, maxDepositUsd: Infinity }, paid: true });
+        const free = !ctx?.paymentTool && freeMediaPrice(computed);
+        if (free) return free;
         const priced = computed.pricing ? pricedLines(computed.pricing) : null;
         const estimate = priced ? saleEstimate(priced) : null;
         if (estimate) {
@@ -2613,7 +2619,7 @@ export function createChargeGate({
           }
           const helperArgs = params.arguments == null ? {} : params.arguments;
           if (params.name === NOODLE_GUIDE_NAME || typeof helperArgs !== "object" || Array.isArray(helperArgs)) return registry.callTool(params);
-          return priceSale(helperArgs);
+          return priceSale(helperArgs, ctx);
         }
         const rawArgs = params.arguments == null ? {} : params.arguments;
         if (typeof rawArgs !== "object" || Array.isArray(rawArgs)) return registry.callTool(params);
@@ -2627,7 +2633,7 @@ export function createChargeGate({
         const argsHash = custom ? null : hashArgs(name, args);
 
         let q;
-        if (_payment_id == null && custom) return admitCustomQuote(ctx, () => quoteSale(name, args));
+        if (_payment_id == null && custom) return admitCustomQuote(ctx, () => quoteSale(name, args, ctx));
         if (_payment_id == null) {
           // Never charge for a call that couldn't run: unknown tool / bad args throw here, pre-quote.
           // validate is registry.prepareCall, whose unknown-tool text always appends

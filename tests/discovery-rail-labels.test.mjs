@@ -17,6 +17,7 @@ test("dual Nano + NEAR without USDC: run_noodle is quoted in NEAR, saved tools i
   const tools = [tool("poster", ["nano", "near"]), tool("run_noodle"), tool("price_noodle"), tool("noodle_guide")];
   const text = endpointDiscovery({ name: "n", tools, publicBase: "http://127.0.0.1:1", charged: true, near: true, usdc: false });
   assert.match(lineFor(text, "run_noodle"), /quotes: NEAR\.$/);
+  assert.match(text, /structuredContent\.free=true.*price_noodle.*run_noodle.*A free result is final/);
   assert.doesNotMatch(lineFor(text, "run_noodle"), /Nano \(XNO\)/);
 });
 

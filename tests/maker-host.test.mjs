@@ -9,6 +9,7 @@ import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cacheBrowserProbe, makerRefusals, withMakerSlot } from "../src/maker-host.mjs";
+import { MEDIA_TEXT_PORTS } from "../src/media-policy.mjs";
 import { withHostedRun } from "../src/hosted-run.mjs";
 import { loadTools, computePrice } from "../src/tools.mjs";
 import { GraphRefusedError } from "../src/custom-workflow.mjs";
@@ -34,6 +35,138 @@ const refused = code => e => e instanceof GraphRefusedError && e.refusals.some(r
 const args = { graph: graph("game") };
 const custom = { name: "run_noodle", arguments: args };
 const baseUrl = "http://127.0.0.1:9";
+const drawing = "MEDIA_BROWSER_UNAVAILABLE", encoder = "MEDIA_FFMPEG_UNAVAILABLE";
+const media = (type, fields = {}, sources = {}) => ({
+  v: 1, nodes: [{ id: "result", type, fields },
+    ...Object.entries(sources).map(([id, type]) => ({ id, type, fields: {} }))],
+  links: Object.keys(sources).map(port => ({ from: { node: port, port }, to: { node: "result", port } })),
+});
+
+test("all hosted media profiles check their own tools, including modes or looks supplied by a wire", async t => {
+  setEnv(t, { PATH: "", HOME: await scratch(t), NANOODLE_CHROME: undefined, CHROME_PATH: undefined, NANOODLE_CHROME_NO_SANDBOX: "1" });
+  const seen = new Set();
+  const check = async (code, type, fields, sources) => {
+    seen.add(type);
+    const refusals = await makerRefusals(media(type, fields, sources));
+    assert.deepEqual(refusals.map(r => r.code), code ? [code] : [], type);
+    return refusals[0]?.message;
+  };
+  for (const type of ["resize", "mask", "composite", "slice-3d", "sprite-stack-render"]) await check(null, type);
+  await check(null, "qr", { look: "plain" });
+  await check(null, "qr", { look: "plain" }, { image: "mask" });
+  await check(null, "resize", {}, { image: "composite" });
+  await check(encoder, "resize", {}, { image: "image" });
+  await check(encoder, "qr", { look: "plain" }, { image: "edit" });
+  // Node order is immaterial. The source can be a PNG, a styled QR
+  // (JPEG), or a plain QR carrying the format of an earlier image.
+  const chain = media("resize", {}, { image: "qr" });
+  chain.nodes[1].fields = { look: "plain" };
+  assert.deepEqual(await makerRefusals(chain), []);
+  chain.nodes[1].fields.look = "marble";
+  assert.equal((await makerRefusals(chain))[0].code, encoder);
+  chain.nodes[1].fields.look = "plain";
+  chain.nodes.push({ id: "art", type: "image" });
+  chain.links.push({ from: { node: "art", port: "image" }, to: { node: "image", port: "image" } });
+  assert.equal((await makerRefusals(chain))[0].code, encoder);
+  await check(null, "combine", { dedup: false });
+  await check(null, "lipsync", {}, { audio: "trim" });
+  await check(null, "lipsync", {}, { audio: "tts", audio2: "tts" });
+  for (const type of ["qr", "lettering"]) await check(drawing, type);
+  await check(drawing, "qr", { look: "plain", codeColor: "#112233" });
+  for (const [port, source] of [["background", "image"], ["material", "image"], ["look", "text"], ["codeTexture", "choice"]]) {
+    await check(drawing, "qr", { look: "plain" }, { [port]: source });
+  }
+  assert.match(await check(drawing, "render3d", { mode: "image" }), /WebGL 2/);
+  await check(encoder, "render3d", { mode: "video" });
+  await check(encoder, "render3d", { mode: "image" }, { mode: "text" });
+  await check(encoder, "combine", { dedup: false }, { dedup: "text" });
+  await check(encoder, "trim", {}, { audio: "music" });
+  await check(encoder, "lipsync", {}, { audio: "tts" });
+  for (const type of ["particles", "animate2d", "transitionimage", "transitionvideo", "vlettering", "mixaudio",
+    "trimvideo", "overlayvideo", "vframes", "combine", "depthshift", "soundtrack", "extractaudio"]) await check(encoder, type);
+  assert.deepEqual(seen, new Set(Object.keys(MEDIA_TEXT_PORTS)));
+});
+
+test("a hosted price and sale refuse a failed local renderer before starting any provider call", async t => {
+  setEnv(t, { PATH: "", HOME: await scratch(t), NANOODLE_CHROME: undefined, CHROME_PATH: undefined });
+  let requests = 0;
+  const fetch = () => { requests++; throw Error("unexpected request"); };
+  for (const [workflowGraph, code] of [[media("lettering", { text: "Hello" }), drawing], [media("particles"), encoder]]) {
+    const args = { graph: workflowGraph };
+    const result = await computePrice(args, { baseUrl, fetch, paid: true });
+    assert.equal(result.safety.ok, false);
+    assert.ok(result.safety.refusals.some(r => r.code === code), JSON.stringify(result.safety));
+    const sale = createWorkflowSale({ catalogsFor: async () => ({}) });
+    const registry = { prepareRunNoodle: async () => ({ workflowGraph, catalogs: {} }) };
+    await assert.rejects(sale.prepare({ registry, name: "run_noodle", args }, { terms: TERMS.EXACT }), refused(code));
+    const local = await computePrice(args, { baseUrl, fetch, hosted: false });
+    assert.equal(local.safety.ok, true);
+  }
+  assert.equal(requests, 0);
+});
+
+test("local drawing uses isolated SDK probes and can never satisfy a maker sandbox check", { skip: process.platform === "win32" }, async t => {
+  const dir = await scratch(t), launcher = join(dir, "chrome"), starts = join(dir, "starts");
+  await writeFile(launcher, '#!/bin/sh\necho "$*" >> "$TEST_LAUNCHES"\nsleep 0.08\necho PRIVATE >&2\nexit 1\n', { mode: 0o700 });
+  setEnv(t, { NANOODLE_CHROME: launcher, NANOODLE_CHROME_NO_SANDBOX: "1", TEST_LAUNCHES: starts, TMPDIR: dir });
+  const card = media("lettering", { text: "UNTRUSTED-BYTES" });
+  await assert.rejects(withHostedRun(() => makerRefusals(card), 10), { code: "HOSTED_RUN_TIMEOUT" });
+  const checks = await Promise.all(Array.from({ length: 5 }, () => makerRefusals(card)));
+  checks.push(await makerRefusals(media("qr")), await makerRefusals(media("render3d")));
+  assert.ok(checks.every(([r]) => r.code === drawing && !r.message.includes("PRIVATE") && !r.message.includes(dir)));
+  assert.equal((await makerRefusals(graph("draw2d")))[0].code, unavailable);
+  delete process.env.NANOODLE_CHROME_NO_SANDBOX;
+  assert.equal((await makerRefusals(graph("draw2d")))[0].code, unavailable);
+  const calls = (await readFile(starts, "utf8")).trim().split("\n");
+  assert.equal(calls.length, 3); // trusted 2D and WebGL, then the sandbox
+  assert.doesNotMatch(calls.join(" "), /UNTRUSTED-BYTES/);
+  assert.doesNotMatch(calls[2], /--no-sandbox/);
+  assert.ok(!(await readdir(dir)).some(name => /^nanoodle-(?:game|page)-/.test(name)));
+});
+
+test("a working ffmpeg, required filters, ffprobe and actual H.264 encoding are checked independently", { skip: process.platform === "win32" }, async t => {
+  const dir = await scratch(t), program = join(dir, "ffmpeg"), starts = join(dir, "starts");
+  setEnv(t, { PATH: dir, HOME: dir, TEST_LAUNCHES: starts, NANOODLE_CHROME: undefined, CHROME_PATH: undefined });
+  await writeFile(program, `#!/bin/sh
+echo "$2" >> "$TEST_LAUNCHES"
+case "$2" in
+  -filters) echo ' ... select V->V
+ ... fps V->V
+ ... aresample A->A
+ ... scale V->V' ;;
+  -encoders) echo ' V..... libx264 H.264
+ V..... mjpeg MJPEG
+ A..... pcm_s16le PCM' ;;
+  *) echo PRIVATE >&2 ; exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const check = (type, fields, sources) => makerRefusals(media(type, fields, sources));
+  const results = await Promise.all(Array.from({ length: 7 }, () => check("extractaudio")));
+  assert.ok(results.every(r => !r.length));
+  assert.deepEqual((await readFile(starts, "utf8")).trim().split("\n"), ["-filters", "-encoders"]);
+  assert.match((await check("vframes"))[0].message, /ffprobe/);
+  const ffprobe = join(dir, "ffprobe");
+  await writeFile(ffprobe, "#!/bin/sh\necho PRIVATE\n", { mode: 0o700 });
+  assert.match((await check("vframes"))[0].message, /ffprobe/);
+  await writeFile(ffprobe, "#!/bin/sh\necho 'ffprobe version 7.0.2'\n");
+  await utimes(ffprobe, 1, 1);
+  assert.deepEqual(await check("vframes"), []);
+  assert.match((await check("transitionvideo"))[0].message, /xfade/);
+  assert.match((await check("mixaudio"))[0].message, /pcm_f32le/);
+  const [refusal] = await check("depthshift");
+  assert.equal(refusal.code, encoder);
+  assert.match(refusal.message, /H\.264/);
+  assert.doesNotMatch(refusal.message, /PRIVATE/);
+  await writeFile(program, (await readFile(program, "utf8")).replace("exit 1", "exit 0")
+    .replace(" ... fps", " ... xfade VV->V\n ... tpad V->V\n ... fps"));
+  await utimes(program, 1, 1);
+  assert.deepEqual(await check("depthshift"), []);
+  assert.match((await check("transitionvideo", {}, { video: "tvideo", video2: "ivideo" }))[0].message, /acrossfade/);
+  assert.deepEqual(await check("transitionvideo", {}, { video: "depthshift", video2: "depthshift" }), []);
+  assert.match((await check("vlettering", { finish: "patch" }))[0].message, /Canvas 2D/);
+  assert.match((await check("vlettering", { finish: "neon" }))[0].message, /WebGL 2/);
+  assert.match((await check("vlettering", {}, { finish: "text" }))[0].message, /WebGL 2/);
+});
 
 test("no hosted maker can opt out of its sandbox, including on trusted HTTP listeners", async t => {
   setEnv(t, { NANOODLE_CHROME_NO_SANDBOX: "1" });
@@ -183,7 +316,7 @@ exit 1
   }
 });
 
-test("hosted maker steps and workflows take turns, stop waiting at their deadline and release their slot on error", async t => {
+test("hosted makers and media share one queue, stop waiting at their deadline and release their slot on error", async t => {
   setEnv(t, { NANOODLE_CHROME_NO_SANDBOX: undefined });
   const started = Promise.withResolvers(), release = Promise.withResolvers();
   const first = withMakerSlot(graph("draw2d"), async options => {
@@ -194,13 +327,14 @@ test("hosted maker steps and workflows take turns, stop waiting at their deadlin
   }, { maxConcurrency: 42 });
   await started.promise;
   const controller = new AbortController(), log = [];
-  const queued = n => withMakerSlot(graph("build3d"), options => {
+  const queued = n => withMakerSlot(n % 2 ? graph("build3d") : media("transitionvideo"), options => {
     assert.equal(options.maxConcurrency, 1);
     log.push(n);
   }, { signal: n === 2 ? controller.signal : undefined });
   const a = queued(1), b = queued(2), c = queued(3), d = queued(4);
   await assert.rejects(queued(5), refused("MAKER_HOST_BUSY"));
   assert.equal((await makerRefusals(graph("game")))[0].code, "MAKER_HOST_BUSY");
+  assert.equal((await makerRefusals(media("particles")))[0].code, "MAKER_HOST_BUSY");
   controller.abort(Error("deadline"));
   await assert.rejects(b, /deadline/);
   const next = queued(6);

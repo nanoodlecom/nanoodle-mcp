@@ -28,6 +28,8 @@ import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
 import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
 import { assertMakerHost, makerRefusals, withMakerSlot } from "./maker-host.mjs";
+import { freeMediaPrice, isFreeMediaGraph } from "./free-media.mjs";
+import { isHostedMediaType } from "./media-policy.mjs";
 import { nanoGptBackupFetch } from "./nanogpt-backup.mjs";
 import { commitCostObservations, costProviderKey, mergeCostRecords, readCostSidecar, workflowCostKey } from "./cost-sidecar.mjs";
 import { createWorkflowProgress } from "./workflow-progress.mjs";
@@ -53,11 +55,7 @@ export function editorShareUrl(rawText) {
 }
 
 // These steps stay local even in saved tools and when general HTTP checks are disabled.
-const LOCAL_ONLY = new Set([
-  "split", "compare", "dupload",
-  "mask", "qr", "lettering", "vlettering", "particles", "animate2d", "transitionimage",
-  "transitionvideo", "trimvideo", "overlayvideo", "mixaudio", "videosound", "splitsong",
-]);
+const LOCAL_ONLY = new Set(["split", "compare", "dupload", "videosound", "splitsong"]);
 function remoteStepRefusal(graph) {
   const step = graph.nodes.find(n => LOCAL_ONLY.has(n.type));
   if (step) return { code: "NODE_NOT_ALLOWED", nodeId: step.id, type: step.type,
@@ -747,8 +745,8 @@ const graphArgProperties = ({ remote = false } = {}) => ({
  * readOnlyHint/destructiveHint, and OpenAI's directory asks for all three
  * hints — so they are classified honestly here, once, at the source:
  * - READ: free lookups that run nothing and change nothing (price/guide).
- * - EXECUTE: runs a workflow on hosted models; every call spends real credit
- *   and produces a new result, so it is neither read-only nor idempotent.
+ * - EXECUTE: runs a workflow. It can spend real model credit and produces
+ *   a new result, so it is neither read-only nor idempotent.
  *   No tool here deletes or overwrites caller data, so destructiveHint stays
  *   false throughout — the spend is disclosed in each description instead.
  */
@@ -773,7 +771,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
     (local
       ? `Each NanoGPT model call spends real credit from ${spendSource}. Local steps alone use no model credit. `
-      : `Runs on NanoGPT — every call spends real credit from ${spendSource}. `) +
+      : `Model calls use NanoGPT — every call spends real credit from ${spendSource}. Eligible media-only workflows run free. `) +
     "Direct share links decode locally; " +
     (remote
       ? "this server follows no short link and reads no file on its own disk" +
@@ -809,7 +807,8 @@ const noodleGuideTool = () => ({
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
     "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Motion Director, " +
-    "and wiring for local steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. Filter with " +
+    "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
+    "Eligible workflows that render media without a model run free. Lip sync uses a paid model. Filter with " +
     "`kind`, `node_type`, `search` (model ID substring) and `limit`. Use `format_only` to skip catalog reads. " +
     "Then check the estimated cost with price_noodle before calling run_noodle.",
   inputSchema: {
@@ -1657,8 +1656,8 @@ export function readOnlyFetch(fetch) {
  * returned) says which nodes finished; this writes them the way emitResult
  * would have:
  *   - every finished sink first, with emitResult's labels;
- *   - with `deliver: "all"`, then the finished paid steps (engine network
- *     nodes that are not sinks), their main output and companion ports, labelled
+ *   - with `deliver: "all"`, then the finished model and media steps that
+ *     feed other steps, their main output and companion ports, labelled
  *     `partial: <node name>` (`partial: <node name> (step <id>)` when another
  *     step has the same name). A hosted recipe keeps its steps private, so a
  *     rail that salvages one should ask for "sinks" only.
@@ -1722,7 +1721,9 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
     const named = new Map();
     for (const n of ran.graph.nodes) if (n) named.set(displayName(n), (named.get(displayName(n)) ?? 0) + 1);
     for (const n of ran.graph.nodes) {
-      if (!n || sinks.has(n.id) || !NODE_TYPES[n.type]?.network) continue;
+      // Include the caller's finished renders, never an input or a text helper.
+      // Only network steps above can authorize another read of a remote file.
+      if (!n || sinks.has(n.id) || !(NODE_TYPES[n.type]?.network || isHostedMediaType(n.type))) continue;
       const rec = result.nodes && result.nodes[n.id];
       if (!rec || !(rec.status === "done" || (rec.status === "gated" && rec.out))) continue;
       if (assetsOnly(n.type, rec.out)) { items.push({ nodeId: n.id, unavailable: true }); continue; }
@@ -1799,7 +1800,7 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
  * says), a link's graph is size-checked before it is inflated, and media
  * inputs must be URLs, never paths on this server. `checkGraph` also applies
  * the paid-server safety check (custom-workflow.mjs): no endpoint node that
- * POSTs to internal addresses, no upload or local-media node. Its size limits
+ * POSTs to internal addresses, no uploads or arbitrary media sources. Its size limits
  * are RUN_CHECK_LIMITS. Free and paid listeners apply the same check.
  * `hosted`: require a sandboxed maker browser even on a worker that takes
  * already-priced graphs instead of handling an HTTP request itself.
@@ -1978,6 +1979,31 @@ function assertIntactShareLink(args, maxGraphBytes) {
 export async function readRemoteGraphArgs(args, limits = DEFAULT_LIMITS) {
   assertIntactShareLink(args, { ...DEFAULT_LIMITS, ...limits }.maxGraphBytes);
   return readGraphArgs(args, { allowShortLinks: false, fetch: refuseLinkFetch, limits });
+}
+
+async function refuseMediaFetch() {
+  throw new ParamsError("A free media workflow cannot make network requests.");
+}
+
+// The sale has already decoded the link and selected a model-free graph. Check
+// the actual call again, even on an operator's trusted listener. Bypass the
+// registry's configured client, including its wallet, backup key and transport.
+async function prepareFreeMediaRun(args, legacyMedia) {
+  if (!args?.graph || typeof args.graph !== "object" || Object.hasOwn(args, "url")) {
+    throw new ParamsError("A free media run requires a workflow graph and its inputs.");
+  }
+  const read = await readRemoteGraphArgs(args);
+  // Only legacy sales admit the caller's own step timeouts and onError.
+  assertGraphSafe(read.graph, { inputs: read.inputs, paid: !legacyMedia });
+  if (!isFreeMediaGraph(read.graph)) {
+    throw new ParamsError("Only a media workflow without model calls or an author payment can run for free.");
+  }
+  const prepared = await prepareRunNoodle(args, {
+    read, remote: true, hosted: true, allowShortLinks: false,
+    apiKey: null, payment: null, fetch: refuseMediaFetch, executionFetch: refuseMediaFetch,
+  });
+  if (!isFreeMediaGraph(prepared.wf.graph)) throw new ParamsError("This workflow cannot run as free media.");
+  return prepared;
 }
 
 /**
@@ -2165,6 +2191,11 @@ async function freePriceResult(computed, { remote, checked, hosted }) {
   const { pricing, safety, read } = computed;
   const stoppers = read ? runStoppers(read, { checked, remote, hosted }) : safety.refusals;
   if (hosted && read && !stoppers.length) stoppers.push(...await makerRefusals(computed.workflowGraph ?? read.graph));
+  const mediaPrice = !stoppers.length && freeMediaPrice(computed);
+  if (mediaPrice) {
+    mediaPrice.structuredContent.thisServer = { summary: mediaPrice.structuredContent.pricing.summary, ok: true, refusals: [] };
+    return mediaPrice;
+  }
   const list = (rs) => rs.map((r) => `- ${r.message}`);
   const hereLines = stoppers.length
     ? ["", "These stop a run on this server:", ...list(stoppers)]
@@ -2589,8 +2620,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       return [
         ...tools.map((t) => ({
           name: t.name,
-          // Every saved-workflow tool runs its graph on hosted models when
-          // called — EXECUTE class. sfw_check's name titles poorly, so it
+          // Every saved-workflow tool executes its graph when called.
+          // sfw_check's name titles poorly, so it
           // gets its intent as the title instead.
           title: t.name === SFW_TOOL ? "Check if media is safe for work" : toolTitle(t.name),
           annotations: EXECUTE_ANNOTATIONS,
@@ -2694,6 +2725,9 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
      * --out-ttl sweep. A failure before the engine ran carries neither.
      */
     async callTool(params, ctx = null) {
+      // Only the server can select this path. Never take the flag from a tool's arguments.
+      const freeMedia = ctx?.freeMedia === true;
+      if (freeMedia && params?.name !== RUN_NOODLE_NAME) throw new ParamsError("Only run_noodle can run a free media graph.");
       let progress, runResult;
       // What ran (runWorkflow): the Workflow, the one emitResult names the sinks from, and the artifact prefix.
       let ran = null;
@@ -2735,7 +2769,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           // Only a local server honours it: over HTTP a run may already be paid for, and a paid run finishes.
           const options = hostedRunOptions({ onProgress: progress.onProgress,
             ...(!remote && ctx?.signal instanceof AbortSignal && { signal: ctx.signal }) });
-          const guarded = !local || !!ctx?.pricedRequests || ctx?.savedPatchlingMaxUsd != null;
+          const guarded = !local || freeMedia || !!ctx?.pricedRequests || ctx?.savedPatchlingMaxUsd != null;
           const run = opts => guardCostReports(wf, { spend, singleSpeech: guarded }).run(inputs, opts);
           runResult = await (guarded ? withMakerSlot(wf.graph, run, options) : run(options));
           return runResult;
@@ -2754,11 +2788,12 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             // The guard wraps the fetch this registry runs with otherwise: over HTTP that is
             // runtimeFetch, which fetches a caller's media URLs from public addresses only.
             // An exact-1 sale also has it count the provider requests that left (ctx.requestsSent).
-            const limits = Array.isArray(ctx?.pricedRequests) ? ctx.pricedRequests : null;
+            const limits = !freeMedia && Array.isArray(ctx?.pricedRequests) ? ctx.pricedRequests : null;
             // A free listener's sale core hands over the graph it bound (ctx.boundRun; see prepareRunNoodle).
-            const { wf, inputs, recovered } = await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true,
-              ...(ctx?.boundRun === true && { boundRun: true }),
-              ...(limits && { executionFetch: guardPricedRequests(backupKey || remote ? runtimeFetch : hostedRunFetch(), limits, { sent: ctx?.requestsSent ?? null }) }) });
+            const { wf, inputs, recovered } = freeMedia ? await prepareFreeMediaRun(params.arguments, ctx.legacyMedia === true)
+              : await registry.prepareRunNoodle(params.arguments, { allowShortLinks: true,
+                ...(ctx?.boundRun === true && { boundRun: true }),
+                ...(limits && { executionFetch: guardPricedRequests(backupKey || remote ? runtimeFetch : hostedRunFetch(), limits, { sent: ctx?.requestsSent ?? null }) }) });
             if (limits) wf.catalog = withPricedPromptCaps(wf.catalog, limits);
             progress = runNotices(wf, ctx);
             // Only a server that repairs damaged links (stdio) runs one; it says so, as its price_noodle does.
@@ -2921,7 +2956,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       try {
         // Over HTTP, the media URLs this call's caller passes are collected here (resolveInputs).
         const call = remote ? () => callerMediaUrls.run(mediaUrls, execute) : execute;
-        const output = await (executionLimit === null ? call() : withHostedRun(call, executionLimit));
+        const timeout = executionLimit ?? (freeMedia ? hostedRunTimeout(runTimeoutMs ?? undefined) : null);
+        const output = await (timeout === null ? call() : withHostedRun(call, timeout));
         if (progress) {
           const finish = () => progress.finish(runResult);
           // An enclosing scope that fails later rolls this result back: its error gets the salvage too.

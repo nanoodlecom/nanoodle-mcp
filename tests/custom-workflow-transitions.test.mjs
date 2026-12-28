@@ -83,18 +83,25 @@ for (const [target, { title, plan, answer, expected }] of Object.entries(targets
     assert.equal(providerAttempts(run.nodes.edit)[0].usd, 0.0001);
   });
 
-  test(title + " accepts its own plan but its video renderer remains local", async () => {
+  test(title + " feeds its hosted renderer without adding a second model request", () => {
     const editor = director(target, plan);
     const render = { id: "movie", type: "transitionimage", fields: { effect: target } };
     const both = wired(editor, render);
     const wf = new Workflow(both, { quiet: true });
     assert.deepEqual(wf.loadWarnings, []);
     assert.ok(wf.outputs.some(o => o.nodeId === "movie"));
-    assert.equal(safety(graph(editor)).ok, true);
-    const computed = await quote(both);
-    const refusal = computed.safety.refusals.find(r => r.code === "NODE_NOT_ALLOWED");
-    assert.equal(refusal.type, "transitionimage");
-    assert.match(refusal.message, /render .* locally/);
+    const checked = safety(both);
+    assert.deepEqual(checked.refusals, []);
+    const pricing = priceGraph(checked.workflowGraph, catalog);
+    assert.deepEqual(refusalsForQuote(pricing), []);
+    assert.deepEqual(pricing.requestLimits.map(r => r.target), [target]);
+    assert.equal(pricing.estimatedCostUsd, priceGraph(graph(editor), catalog).estimatedCostUsd);
+
+    const other = Object.keys(targets).find(effect => effect !== target);
+    const mismatch = safety(wired(editor, { ...render, fields: { effect: other } }));
+    const refusal = mismatch.refusals.find(r => r.nodeId === "movie");
+    assert.equal(refusal?.code, "CANNOT_RUN");
+    assert.match(refusal.message, /matching animation/);
   });
 }
 

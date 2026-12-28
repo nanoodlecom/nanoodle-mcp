@@ -5,7 +5,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakeChain, nanoGptMock, throwawayNearKey, WORKED_GRAPH } from "./fixtures/near-fake-chain.mjs";
@@ -19,6 +19,50 @@ import { sendTransfer, rpcFor } from "../scripts/near-testnet-lib.mjs";
 const MERCHANT = "merchant.testnet", PAYER = "payer.testnet";
 // Short real waits, not zero: the script polls for the refund, and the server needs real time to send it.
 const noSleep = (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 60)));
+
+test("free custom graph in the NEAR CLI never transfers, renders once and respects --quote-only", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "near-free-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "qr.json");
+  const graph = { v: 1, nodes: [{ id: "code", type: "qr", fields: { text: "Hello", look: "plain" } }], links: [] };
+  await writeFile(file, JSON.stringify(graph));
+  const argv = ["--url", "https://fixture.invalid", "--network", "testnet", "--payer", PAYER, "--graph-file", file];
+  for (const quoteOnly of [true, false]) {
+    const calls = [], lines = [];
+    const code = await runNearPay([...argv, ...(quoteOnly ? ["--quote-only"] : [])], {
+      print: line => lines.push(line), fetch: () => assert.fail("no chain request"),
+      mcp: { initialize() {}, call(name, args) {
+        calls.push(name);
+        assert.deepEqual(args, { graph, inputs: {} });
+        return { structuredContent: { free: true }, content: name === "price_noodle" ? [] : [{ type: "text", text: "https://fixture.invalid/out/qr.png" }] };
+      } },
+    });
+    assert.equal(code, 0, lines.join("\n"));
+    assert.deepEqual(calls, quoteOnly ? ["price_noodle"] : ["price_noodle", "run_noodle"]);
+    assert.match(lines.join("\n"), quoteOnly ? /graph was not run/ : /out\/qr\.png/);
+    assert.match(lines.join("\n"), /no funds moved/);
+  }
+});
+
+test("free custom graph handling preserves paid quotes and refuses ambiguous responses", async () => {
+  const argv = ["--url", "https://fixture.invalid", "--network", "testnet", "--payer", PAYER, "--tool", "run_noodle", "--args", '{"graph":{}}'];
+  const payment = { status: "payment_required", paymentId: "nq_test", network: "testnet", payTo: MERCHANT, amountYocto: "1" };
+  for (const [price, result, quoteOnly, expected, count] of [
+    [{ structuredContent: {} }, { structuredContent: { payment } }, true, 0, 2],
+    [{ structuredContent: {} }, null, false, 2, 1],
+    [{ isError: true }, null, true, 1, 1],
+    [{ structuredContent: { free: true } }, { structuredContent: { free: true, payment } }, false, 1, 2],
+    [{ structuredContent: { free: true } }, { isError: true, structuredContent: { free: true } }, false, 1, 2],
+  ]) {
+    const calls = [];
+    const code = await runNearPay([...argv, ...(quoteOnly ? ["--quote-only"] : [])], {
+      print() {}, fetch: () => assert.fail("no chain request"),
+      mcp: { initialize() {}, call(name) { calls.push(name); return name === "price_noodle" ? price : result; } },
+    });
+    assert.equal(code, expected);
+    assert.deepEqual(calls, ["price_noodle", "run_noodle"].slice(0, count));
+  }
+});
 
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "near-pay-"));

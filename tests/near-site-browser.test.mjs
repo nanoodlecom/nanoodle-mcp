@@ -8,6 +8,65 @@ const receipt = { outcome: "succeeded", charged: { amount: "0.002" }, refund: { 
 const complete = { content: [{ type: "text", text: "A finished result" }], structuredContent: { receipt } };
 const store = () => { const data = new Map(); return { setItem: (k, v) => data.set(k, v), getItem: k => data.get(k) || null }; };
 
+test("direct free runs finish once, keep available files and never displace a resumable payment", async () => {
+  const storage = store(), calls = [], polls = [], shown = [];
+  const output = { content: [{ type: "text", text: "Image: https://example.test/out/qr.png" }], structuredContent: { free: true } };
+  const studio = startStudio({ config, storage,
+    rpc: async (name, args) => {
+      calls.push(name);
+      if (name === "poster") return { structuredContent: { payment } };
+      return { ...output, isError: !!args.inputs.partial };
+    },
+    status: async p => { polls.push(p.paymentId); return { status: "expired" }; },
+    update: s => shown.push(s),
+  });
+  for (const partial of [false, true]) {
+    const run = await studio.quote("run_noodle", { graph: { v: 1 }, inputs: { partial } });
+    assert.equal(run.phase, "finished");
+    assert.equal(run.payment, undefined);
+    assert.equal(run.result.isError, partial);
+    assert.equal(resultText(run.result), output.content[0].text);
+    assert.equal(shown.at(-1), run);
+  }
+  assert.equal(storage.getItem("nanoodle-near-studio:v1"), null);
+  await studio.quote("poster", {});
+  assert.deepEqual(calls, ["run_noodle", "run_noodle", "poster"]);
+  assert.deepEqual(polls, [payment.paymentId]);
+  assert.deepEqual(JSON.parse(storage.getItem("nanoodle-near-studio:v1")).map(s => s.name), ["poster"]);
+  assert.equal(studio.sessions.length, 3);
+});
+
+test("only explicit free custom results can finish without a payment request", async () => {
+  for (const [name, hosted, response] of [["run_noodle", false, {}], ["poster", false, { free: true }], ["run_workflow", true, { free: true }]]) {
+    const studio = startStudio({ config: { ...config, hosted }, rpc: async () => ({ structuredContent: response }),
+      update: () => assert.fail("not a result"), status: () => assert.fail("not a quote") });
+    await assert.rejects(studio.quote(name, {}), /could not be quoted/);
+    assert.equal(studio.sessions.length, 0);
+  }
+  const conflict = startStudio({ config, rpc: async () => ({ structuredContent: { free: true, payment } }),
+    update: () => assert.fail("not a result"), status: () => assert.fail("not a quote") });
+  await assert.rejects(conflict.quote("run_noodle", {}), /cannot include a payment/);
+});
+
+test("the first custom request accepts streamed media and a JSON quote without a second call", async () => {
+  const args = { graph: { v: 1 }, inputs: {}, _pay_with: "near" };
+  const free = { structuredContent: { free: true }, content: [{ type: "text", text: "https://example.test/out/clip.mp4" }] };
+  for (const result of [free, { structuredContent: { payment } }]) {
+    const output = await callMcp("run_noodle", args, { fetch: async (_, request) => {
+      const { params } = JSON.parse(request.body);
+      assert.equal(request.headers.Accept, "text/event-stream");
+      assert.equal(typeof params._meta.progressToken, "string");
+      assert.deepEqual(params.arguments, args);
+      if (result !== free) return Response.json({ result });
+      return new Response(`data: ${JSON.stringify({ id: 1, result })}\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+    } });
+    assert.deepEqual(output, result);
+  }
+  await assert.rejects(callMcp("run_noodle", args, {
+    fetch: async () => new Response("", { headers: { "Content-Type": "text/event-stream" } }),
+  }), /No payment was sent/);
+});
+
 test("paid output stays visible while the current structured receipt replaces stale pending copy", () => {
   const content = [{ type: "text", text: "Paid in moonlight, the fox sails home. ✓" },
     { type: "text", text: "charged: $0.002; refund pending" }, { type: "text", text: "Paid 0.01 USDC on NEAR mainnet. Refund pending." }];

@@ -65,7 +65,8 @@ export function endpointDiscovery({
   }
   if (names.has(GUIDE) && names.has(PRICE) && names.has(RUN)) {
     lines.push(
-      "- [Custom graph rules](" + SOURCE + "#what-a-paid-server-will-run): call free " + code(GUIDE) + " for supported node, port and model metadata (optional node_type, kind, search and limit filters; format_only skips model lookup); call free " + code(PRICE) + " with your graph and inputs to validate and estimate; then use " + code(RUN) + " to request a run. Hosted paid composition accepts a priced subset, not arbitrary endpoints, caller media, or local files.",
+      "- [Custom graph rules](" + SOURCE + "#what-a-paid-server-will-run) explain which nodes are supported. Use " + code(GUIDE) + " for node, port and model metadata. You can filter by node_type, kind, search and limit. Set format_only to skip model lookup. Use " + code(PRICE) + " with your graph and inputs to validate and estimate for free. Hosted graphs can process media made in the graph. Arbitrary endpoints, caller media and local files are excluded.",
+      "- Eligible media-only graphs return " + code("structuredContent.free=true") + " from " + code(PRICE) + ". When the user wants to run one, call " + code(RUN) + " once with the same graph and inputs. A free result is final. Show it without requesting payment or calling again.",
     );
     if (customNano && (near || nanusd)) {
       lines.push("- Custom workflows default to " + (near ? "NEAR" : "NanoUSD") + ". For Nano (XNO), include " +

@@ -108,25 +108,52 @@ ffprobe -version
 NANOODLE_OFFLINE=1 node --test tests/maker-host.test.mjs tests/sdk-chromium.test.mjs tests/patchling.test.mjs
 ```
 
-HTTP and Agent Market check the browser before quoting or running a graph,
-even for steps on a conditional branch. The probe uses the SDK host and a
-fixed test page. It checks Canvas and, for Build 3D or a mesh wired to Game,
-WebGL 2. The probe has a 12-second deadline. Concurrent checks share results
-for 30 seconds. Stdio uses the SDK's own preflight.
+HTTP and Agent Market check required tools before quoting or running a graph,
+even for steps on a conditional branch. The sandbox probe uses a fixed
+test page. It checks Canvas 2D and, for Build 3D or a mesh wired to Game,
+WebGL 2. Each probe has a 12-second deadline. Concurrent checks share
+results for 30 seconds. Stdio uses the SDK’s own preflight.
 
 Motion Director edits JSON without a browser. Use `animate2d` as the target
 for Animate 2D. For Transition image, use the effect name `particlemorph`
-or `inktransition`. A hosted custom workflow can return this plan for
-[local rendering](../README.md#local-animation-and-transitions). The browser
-checks for Game, Draw 2D and Build 3D do not enable general video rendering
-on a shared server. Run `animate2d`, `particles`, `transitionimage` and
-`transitionvideo` over stdio or in the editor.
+or `inktransition`. Return the JSON alone or [wire it to a renderer](../README.md#local-animation-and-transitions)
+in the same hosted workflow.
+
+## Media processing
+
+A valid [custom media graph](near-payments.md#which-graphs-a-paid-server-will-run)
+with no model steps or creator payout runs free. These jobs share the
+same queue and deadline as paid media runs. Each process runs one workflow
+with media or browser steps at a time. Its steps run one at a time and up
+to four more workflows can wait. Queue time counts against the deadline.
+
+Install dependencies as the service user with `npm ci` in a checkout.
+Keep the platform packages for `sharp` and the AVIF decoder installed.
+Check the following on that same account.
+
+- **Chromium** needs Canvas 2D for lettering, styled QR codes and
+  animation. `render3d` and some video lettering effects also need WebGL 2.
+  The SDK uses a separate loopback browser session to draw with bundled
+  assets. Allow local connections for browser control. This renderer
+  cannot take over if the sandbox check for model-written code fails.
+- **FFmpeg and ffprobe** must be on `PATH` for full media support.
+  Use a working H.264 encoder such as `libx264`, AAC and PCM audio,
+  image codecs and scaling filters. `transitionvideo` uses `xfade` and
+  `acrossfade`. `overlayvideo` uses `overlay`. Checks depend on the graph,
+  so a missing video filter does not block a plain QR code.
+- **Source files** for hosted custom workflows come from
+  [allowed upstream steps](near-payments.md#media-sources) or built-in
+  samples. [Saved tools](../README.md#serve-mode--host-your-noodles-as-a-service---serve)
+  that process caller media on the server require inline `data:` inputs.
+  Only stdio can read a local path.
 
 | Refusal | What to check |
 | --- | --- |
 | `MAKER_HOST_UNAVAILABLE` | Check the executable, sandbox and required graphics support. Hosted runs refuse `NANOODLE_CHROME_NO_SANDBOX=1` even on a trusted listener. |
 | `MAKER_VIDEO_UNAVAILABLE` | A video is wired to Game. Put both `ffmpeg` and `ffprobe` on the service user's `PATH`. |
-| `MAKER_HOST_BUSY` | Retry later. Each process runs one such workflow at a time, one step at a time, with room for four waiting workflows. Queue time counts against the original deadline. |
+| `MEDIA_BROWSER_UNAVAILABLE` | Verify Chromium can start and draw with Canvas 2D or WebGL 2 as requested. |
+| `MEDIA_FFMPEG_UNAVAILABLE` | Check the named program, filter or encoder on the service account. |
+| `MAKER_HOST_BUSY` | The shared media queue is full. Retry later. |
 
 HTTP serves Game HTML under `/out/` as an attachment with a sandbox policy
 and content sniffing disabled. Download it to play locally. The normal

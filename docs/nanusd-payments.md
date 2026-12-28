@@ -103,6 +103,11 @@ was not independently verified at design time.
 
 ## How a payment flows
 
+If `price_noodle` returns `structuredContent.free` set to `true`, the
+[custom media graph](near-payments.md#which-graphs-a-paid-server-will-run)
+runs through `run_noodle` without a quote or deposit. Mixed graphs charge
+for model usage and normal fees. Saved tools keep their existing terms.
+
 The NanoUSD gate is an instance of the shared payment route
 (`src/pay/route-core.mjs`) with the NanoUSD adapter
 (`src/nanusd/adapter.mjs`) — the same lifecycle as the Nano and NEAR
@@ -116,8 +121,8 @@ gates, its own route throughout:
    (`src/sale/workflow-sale.mjs`) on **exact-1** terms, as on the NEAR
    and Nano rails: the core checks the graph (no short links, only the
    [allowed node types](near-payments.md#which-graphs-a-paid-server-will-run),
-   text inputs and [browser checks](hosted-execution.md#browser-checks)
-   for Game, Draw 2D and Build 3D), binds it (the model limits the
+   text inputs and [media and browser checks](hosted-execution.md#browser-checks)),
+   binds it (the model limits the
    catalog sets are written into the graph the quote prices) and prices
    it; the amount asked is the most the bound graph's models can cost
    plus 20% (E + 20%), in raw at the 1:1 peg, rounded up to the

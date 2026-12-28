@@ -1,6 +1,6 @@
 ---
 name: noodles
-description: How nanoodle workflow tools ("noodles") work — what the MCP tools this plugin serves actually do, what their inputs accept, where outputs land, and that every call spends real NanoGPT credit. Use when calling a nanoodle MCP tool or when the user asks about noodles, nanoodle graphs, or adding/changing workflow tools.
+description: How nanoodle workflow tools ("noodles") work — what the MCP tools this plugin serves actually do, what their inputs accept, where outputs land, and which calls spend real NanoGPT credit. Use when calling a nanoodle MCP tool or when the user asks about noodles, nanoodle graphs, or adding/changing workflow tools.
 ---
 
 # What a noodle is
@@ -13,10 +13,10 @@ files at startup and serves **each file as one MCP tool**.
 
 # Facts that matter when calling these tools
 
-- **Every call spends real money** from the user's nano-gpt.com balance. Don't
-  loop or retry aggressively; the final content block of every result reports
-  the run's cost as `cost: $X.XXXX`. Surface that cost to the user.
-- **All inputs are strings.** Media-typed inputs (image / audio / video) accept
+- **Model steps spend real money.** Check the estimate first. Avoid
+  repeated attempts. Surface the reported cost or receipt to the user.
+  Local media processing and price checks use no model credit.
+- **On stdio**, workflow inputs are strings. Media inputs accept
   a local file path or an `https://` URL. Local paths are read and sent inline
   (base64) — there is a ~4 MB cap, checked before any money is spent.
   `humanize-comment` is the exception: `keep` is an array of strings (verbatim
@@ -25,8 +25,8 @@ files at startup and serves **each file as one MCP tool**.
   `title` is a boolean (default false) that rejects a paragraph-length rewrite.
   `Guidance` is at most 600 characters; a leading one-thread prefix is not counted.
   Omit `keep`, `ending`, `maxChars`, and `title` and the call behaves as before.
-- **Text outputs** come back as text blocks. **Media outputs** are saved to the
-  server's output directory and the result block gives the absolute saved path
+- **Text outputs** come back as text blocks. Hosted **media outputs** use
+  temporary links. Over stdio the result gives the absolute saved path
   (e.g. `Image: saved /path/to/poster-Image-....png`). Read or open that file
   to show the user.
 - **A failed run is not a protocol error** — it comes back as a tool result
@@ -57,14 +57,16 @@ a still image or sampled video frames. Video sampling needs ffmpeg. In charge
 mode, the deposit caps the charge and the run checks only the pictures the
 remaining budget can cover.
 
-Local-media graphs (resize, combine, trim, extract-audio, video-frames,
-soundtrack) load and run headlessly — this package depends on nanoodle ≥ 0.9,
-which can execute them. They need ffmpeg on PATH for formats the pure-JS
-path cannot handle. Decide, Clean voice (`cleanvoice`), 3D model (`model3d`),
-3D input (`mupload`), and custom endpoint nodes also load and run; they are
-not skipped at startup. A closed Decide gate is a normal result (`gated`),
-not an error. Unknown node types are still skipped at startup with a stderr
-note.
+Install `ffmpeg` and `ffprobe` on the server’s PATH for media processing.
+Install Chromium for lettering, 3D renders, Animate 2D and Transition image.
+Game, Draw 2D and Build 3D also require a working browser sandbox.
+Motion Director can return a JSON plan without launching a browser.
+Wire its `text` output to `plan` on the matching renderer to get a film.
+
+On stdio, Decide, Clean voice (`cleanvoice`), 3D model (`model3d`), 3D input
+(`mupload`) and custom endpoint nodes also load and run. A closed Decide
+gate is a normal result (`gated`). Unknown node types are skipped at
+startup with a stderr note.
 
 # Custom workflows and paying in NEAR
 
@@ -73,8 +75,21 @@ note.
 node types, wiring rules, an example graph and the priced models, then
 `price_noodle` (free) with the same `graph` and `inputs` to see the estimated
 cost per node, the 20% service fee, the deposit and the likely refund — fix
-anything it lists before running. On a NEAR-paid server a paid call without
-payment returns a quote: send ONE native NEAR transfer of exactly
+anything it lists before running.
+
+Hosted `run_noodle` accepts text inputs. Wire media from matching outputs
+in the same graph or use built-in samples. Uploads, paths, media URLs and
+inline files are refused. A valid custom media graph without model steps
+or a creator payout runs free without a deposit. For example, set `qr`
+fields to `{"text":"Welcome","look":"plain"}`. In mixed graphs the model
+steps and normal fees still apply. Lip Sync uses a paid model. Trimming
+its audio is free. Saved tools keep their own terms.
+
+If `price_noodle` returns `structuredContent.free` set to `true`, call
+`run_noodle` with the same arguments and no payment fields.
+
+On a NEAR-paid server a paid call without payment returns a quote.
+For a native NEAR quote, send ONE transfer of exactly
 `payment.amountYocto` to `payment.payTo`, then repeat the call with the same
 arguments plus `_payment_id`, `_payment_tx` (the transaction hash) and
 `_payment_sender`; the result carries a receipt, and the unused deposit is

@@ -119,6 +119,7 @@ import {
 import { providerPaymentFailure } from "../tools.mjs";
 import { withHostedRun } from "../hosted-run.mjs";
 import { assertMakerHost } from "../maker-host.mjs";
+import { canRenderFree } from "../free-media.mjs";
 import { salvageOutputs, timedOut, release, unpaidFailure, withUnpaidSalvage } from "./salvage.mjs";
 import {
   TERMS, legacyCapAtomic, legacyQuoteMoney, settleLegacy, saleEstimate, exactRefusals, capNanoOf, usdOfNano, compactItems,
@@ -514,6 +515,10 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * it to the exact call that was priced (the bound graph and its inputs).
    * Throws GraphArgsError / ParamsError / GraphRefusedError.
    *
+   * `allowFreeMedia` applies only to the initial call for a custom workflow.
+   * After the normal checks, a graph with media to render and no provider
+   * calls can go directly to runFreeMedia, before creating any quote.
+   *
    * `unpaid` (stage S10): a free listener's run_noodle (rail "none"), which
    * nobody pays for. Its call is checked exactly as that listener has always
    * checked a caller's graph: by the registry, which on an HTTP listener reads
@@ -531,7 +536,7 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    * only by a live quote still runs, as nothing is quoted. Returns only
    * { run, catalogDefaults }: the bound call to run, and what binding wrote.
    */
-  async function prepare({ registry, name, args, tool }, { defaults = null, paid = false, terms = TERMS.LEGACY, unpaid = false } = {}) {
+  async function prepare({ registry, name, args, tool }, { defaults = null, paid = false, terms = TERMS.LEGACY, unpaid = false, allowFreeMedia = false } = {}) {
     if (unpaid) {
       if (name !== RUN_NOODLE) throw new TypeError("an unpaid sale runs only run_noodle");
       const prep = await registry.prepareRunNoodle(args, { allowShortLinks: false });
@@ -574,6 +579,12 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     await assertMakerHost(graph);
     graph = withCatalogDefaults(graph, defaults);
     const pricing = priceGraph(graph, catalogs, { inputs });
+    // Only the first call for a caller's own graph can render immediately.
+    // A payment id always resumes its recorded sale, including older quotes.
+    const run = { name: RUN_NOODLE, arguments: { graph: pricing.boundGraph, inputs } };
+    if (allowFreeMedia && !paid && name === RUN_NOODLE && !tool && canRenderFree(graph, pricing, metadata)) {
+      return { freeMedia: true, legacyMedia: !exact, run };
+    }
     // Exact-1 holds its cap, not the deposit-1 deposit, to the server's limit (below).
     const refusals = refusalsForQuote(pricing, { maxDepositUsd: paid || exact ? Infinity : L.maxDepositUsd });
     if (refusals.length) throw new GraphRefusedError(refusals);
@@ -590,7 +601,6 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     let author;
     walletModule ??= await import("../wallet.mjs");
     try { author = walletModule.authorAddress(metadata); } catch (e) { throw new GraphArgsError(e.message); }
-    const run = { name: RUN_NOODLE, arguments: { graph: pricing.boundGraph, inputs } };
     return { pricing, author, run, catalogDefaults: catalogDefaultsOf(graph, pricing.boundGraph),
       argsHash: hashArgs(name, args), boundGraphHash: hashArgs(RUN_NOODLE, run.arguments),
       ...(exact && { terms, lines, estimate }) };
@@ -803,9 +813,22 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
    */
   async function runUnpaid(call, ctx) {
     const prepared = await prepare(call, { unpaid: true });
+    return executeUnpaid(call.registry, prepared.run, { ...ctx, boundRun: true });
+  }
+
+  /** No wallet or model access. The registry checks the bound graph again
+   * and uses a network-disabled executor. Keep hosted deadlines and salvage. */
+  async function runFreeMedia(registry, prepared, ctx) {
+    if (!prepared.freeMedia || prepared.run?.name !== RUN_NOODLE) throw new TypeError("expected a free media workflow");
+    const answer = await executeUnpaid(registry, prepared.run, { ...ctx, freeMedia: true, legacyMedia: prepared.legacyMedia });
+    return { ...answer, structuredContent: { ...answer.structuredContent, free: true } };
+  }
+
+  async function executeUnpaid(registry, params, ctx) {
     let res;
     try {
-      res = await call.registry.callTool(prepared.run, { ...ctx, boundRun: true });
+      const execute = () => registry.callTool(params, ctx);
+      res = await (ctx.freeMedia ? withHostedRun(execute, runLimitMs) : execute());
     } catch (e) {
       const answer = await unpaidFailure(e, { deliver: UNPAID_PORT.deliver });
       if (answer) return answer;
@@ -1100,5 +1123,5 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
     return persisted(port, { status: "expired" });
   }
 
-  return { prepare, recordValues, run, finish, complete, recover, abandon, interrupt, oweRefund, expire };
+  return { prepare, recordValues, run, runFreeMedia, finish, complete, recover, abandon, interrupt, oweRefund, expire };
 }

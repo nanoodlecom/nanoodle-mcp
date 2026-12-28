@@ -10,6 +10,8 @@
  * most) through `run_noodle`. Pick something else with:
  *   --tool <name> --args '<json>'     a saved tool; "_pay_with": "near" is added
  *   --graph-file <path> [--inputs '<json>']   your own graph through run_noodle
+ * Eligible media-only graphs run immediately for free. They need no payer
+ * key. With --quote-only, price_noodle checks the graph without running it.
  *
  * Steps:
  *   quote     call without paying -> payment id, pay-to account, exact amount
@@ -42,7 +44,7 @@ import {
 import { mcpClient } from "./near-simulate.mjs";
 import { e2eGraph, DEFAULT_REAL_MODEL } from "./near-testnet-e2e.mjs";
 
-const USAGE = `usage: node scripts/near-pay.mjs --url <server> --network testnet|mainnet --payer <account> --payer-key-file <path>
+const USAGE = `usage: node scripts/near-pay.mjs --url <server> --network testnet|mainnet --payer <account> [--payer-key-file <path>]
          [--tool <name> --args '<json>' | --graph-file <path> [--inputs '<json>']]
          [--rpc url[,url]] [--max-near n] [--model id] [--quote-only]
          [--payment-id nq_… --payment-tx <hash>]   (already paid from a wallet: skip the transfer)`;
@@ -77,7 +79,10 @@ export async function runNearPay(argv, { print = console.log, fetch: fetchImpl, 
   const quoteOnly = !!opts["quote-only"];
   const resume = opts["payment-id"] || opts["payment-tx"] ? { paymentId: opts["payment-id"], txHash: opts["payment-tx"] } : null;
   if (resume && !(/^nq_/.test(resume.paymentId || "") && resume.txHash)) return usage("--payment-id nq_… and --payment-tx <hash> go together");
-  if (!quoteOnly && !resume && !opts["payer-key-file"]) return usage("--payer-key-file is required (or pass --quote-only, or --payment-id with --payment-tx)");
+  const custom = opts.tool ? opts.tool === "run_noodle" : !!opts["graph-file"];
+  const needsKey = !quoteOnly && !resume && !opts["payer-key-file"];
+  const missingKey = () => usage("--payer-key-file is required for paid runs (or pass --quote-only, or --payment-id with --payment-tx)");
+  if (needsKey && !custom) return missingKey();
   let maxYocto;
   try { maxYocto = parseNearToYocto(String(opts["max-near"] ?? "1")); } catch { return usage("--max-near must be a NEAR amount"); }
 
@@ -107,15 +112,34 @@ export async function runNearPay(argv, { print = console.log, fetch: fetchImpl, 
     ...(fetchImpl ? { fetch: fetchImpl } : {}),
   });
 
-  print(`Server ${base}, paying on ${network} from ${P}\n`);
+  print(`Server ${base}, account ${P} on ${network}\n`);
   /* -------------------------------- quote -------------------------------- */
   let q, D, M, pay = null, P0 = null;
   if (!resume) {
   try {
     await mcp.initialize();
+    // An ordinary custom call can now *run* before any payment challenge.
+    // Check without executing when the user only requested a quote.
+    if (custom && (quoteOnly || needsKey)) {
+      const price = await mcp.call("price_noodle", args);
+      if (price?.isError || price?.rpcError || !price?.structuredContent || price.structuredContent.payment) {
+        check(false, "the server can price the graph", text(price) || "No price returned");
+        return finish("nothing was sent");
+      }
+      if (needsKey && price.structuredContent.free !== true) return missingKey();
+      if (quoteOnly && price.structuredContent.free === true) {
+        check(true, "the graph is free and requires no deposit");
+        return finish("quote only: no funds moved, the graph was not run");
+      }
+    }
     const qr = await mcp.call(name, args);
     print(text(qr).split("\n").map((l) => "  | " + l).join("\n"));
     q = qr?.structuredContent?.payment;
+    if (name === "run_noodle" && qr?.structuredContent?.free === true) {
+      check(!qr.isError && !qr.rpcError && !q && !qr.structuredContent.receipt, "the free graph completed without a payment request");
+      return finish("no funds moved");
+    }
+    if (needsKey) return missingKey();
     if (!check(!qr?.isError && q?.status === "payment_required" && /^nq_/.test(q.paymentId || "") && /^\d+$/.test(q.amountYocto || ""),
       `${name} answers with a NEAR quote`, q ? `${q.amountNear} NEAR to ${q.payTo}, id ${q.paymentId}, expires ${q.expiresAt}` : JSON.stringify(qr?.rpcError || qr?.structuredContent || null))) return finish();
   } catch (e) { check(false, "the server answers", e.message); return finish(); }

@@ -346,7 +346,7 @@ export async function createNanusdDoor({ registry, config, stateDir = null, tran
   const wrapped = {
     ...routed,
     // price_noodle answers with this door's exact-1 figures and refusals, never the free-server note.
-    callTool: (params, ctx) => params && params.name === "price_noodle" ? sale.price(params.arguments) : routed.callTool(params, ctx),
+    callTool: (params, ctx) => params && params.name === "price_noodle" ? sale.price(params.arguments, ctx) : routed.callTool(params, ctx),
   };
   // The status page and tests read records through the gate; a sale's carries its receipt.
   const gate = { ...route, quote: (id) => sale.statusRecord(id) };

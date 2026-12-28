@@ -137,15 +137,15 @@ Serve mode (host your noodles over HTTP instead of stdio):
                    env or --env-file — keeps a key-bearing ws URL off the command line)
   --allow-unsafe-graphs  DANGEROUS — free --serve only (refused with --charge-usd, NEAR
                    payments or --nanusd-serve), and only on a network where you trust
-                   every caller. Every HTTP listener, free or paid, normally runs a
-                   caller's run_noodle graph only when it passes the same safety checks a
-                   NEAR-paid server applies (price_noodle lists them; no upload, vision,
-                   endpoint or local-media nodes). This flag turns those checks off: any
-                   caller can then run endpoint nodes (this machine POSTs to any address
-                   it can reach — loopback services, your LAN, cloud metadata — and hands
-                   the reply back), upload nodes that fetch any URL written into them,
-                   and local-media nodes, at your expense. Local file paths in inputs and
-                   short links stay refused, and media inputs are still checked, either way
+                   every caller. By default, HTTP listeners apply the same run_noodle
+                   safety checks as a NEAR-paid server. Supported media nodes can process
+                   files made in the graph. Upload, vision and endpoint nodes are blocked.
+                   Use price_noodle to check a graph. This flag disables those checks.
+                   Any caller can then run endpoint nodes that POST to any address this
+                   machine can reach (loopback services, your LAN, cloud metadata) and
+                   read the reply, or run upload nodes that fetch arbitrary URLs at your
+                   expense. Local file paths in inputs and short links stay refused, and
+                   media inputs are still checked either way
   --xno-usd n      static XNO/USD rate override (default: NanoGPT's own x402 invoices
                    are the rate oracle — the rate we pay is the rate we charge; cached 60s).
                    The NEAR rail uses it too, for its XNO/USD and NEAR→XNO swap rate
