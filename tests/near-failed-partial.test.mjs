@@ -65,8 +65,18 @@ function provider() {
   const json = (status, obj) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
   const promptOf = (body) => JSON.stringify(body?.messages ?? body ?? "");
   const hang = (signal) => new Promise((_, reject) => {
-    if (signal?.aborted) reject(signal.reason);
-    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    if (signal?.aborted) return reject(signal.reason);
+    // A real open request keeps Node alive while the hosted deadline is unref'ed.
+    // Bound the wait in case the mock never receives the cancellation.
+    const waiting = setTimeout(() => {
+      signal?.removeEventListener("abort", aborted);
+      reject(new Error("stub: the image request was not cancelled"));
+    }, 5_000);
+    function aborted() {
+      clearTimeout(waiting);
+      reject(signal.reason);
+    }
+    signal?.addEventListener("abort", aborted, { once: true });
   });
   const refusal = (prompt) => ({ error: { message: /ECHO/.test(prompt) ? `stub: content policy violation in: ${prompt.slice(0, 400)}` : "stub: the model refused this prompt" } });
   async function chat(body, { wallet = false, invoiceUsd = null } = {}) {
