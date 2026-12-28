@@ -26,7 +26,15 @@ export const LOCAL_MEDIA_TYPES = new Set([
   "soundtrack",   // non-PCM/compressed audio
   "trim",         // non-PCM/compressed audio
   "extractaudio", // always — pulls an audio track out of video
+  "mixaudio", "trimvideo", "overlayvideo", "transitionvideo", "depthshift", "vlettering",
+  "particles", "animate2d", "transitionimage", // draw in Chromium, then encode locally
+  "composite", "mask", "inpaint", // reading or fitting image assets
+  "splitsong", "videosound", // duration probes and audio extraction
 ]);
+
+// A standalone maker needs a browser. Its reference pictures may need to be
+// resized, and video inputs to Game are decoded for their stills.
+const MAKER_MEDIA = new Set(["game", "draw2d", "build3d"]);
 
 /** True if `name` resolves to an executable somewhere on PATH (mirrors spawn's lookup). */
 async function onPath(name) {
@@ -50,9 +58,11 @@ export async function detectFfmpeg() {
 export function toolsNeedingFfmpeg(tools) {
   const names = [];
   for (const t of tools) {
-    const nodes = t?.wf?.graph?.nodes || [];
+    const { nodes = [], links = [] } = t?.wf?.graph ?? {};
     // sfw_check samples video with ffmpeg. A still image does not.
-    if (t?.ffmpegFor === "video" || nodes.some((n) => LOCAL_MEDIA_TYPES.has(n.type))) names.push(t.name);
+    if (t?.ffmpegFor === "video" || nodes.some(n => LOCAL_MEDIA_TYPES.has(n.type)
+      || (n.type === "render3d" && n.fields?.mode === "video")
+      || (MAKER_MEDIA.has(n.type) && links.some(l => l.to?.node === n.id && /^(?:image|vid)\d*$/.test(l.to.port))))) names.push(t.name);
   }
   return names;
 }
@@ -70,10 +80,8 @@ export async function warnIfFfmpegMissing(tools, log = (m) => console.error(m)) 
   if (ffprobe && ffmpeg) return [];
   const missing = [!ffprobe && "ffprobe", !ffmpeg && "ffmpeg"].filter(Boolean).join(" and ");
   log(
-    `nanoodle-mcp: warning — ${missing} not on PATH. ${at.length} tool(s) use local-media ` +
-    `nodes and will fail for common formats (JPEG/WebP resize, video frames, compressed audio): ` +
-    `${at.join(", ")}. Install ffmpeg (e.g. \`apt install ffmpeg\`) to enable them; pure ` +
-    `image/LLM/vision tools are unaffected.`
+    `nanoodle-mcp: warning — ${missing} not on PATH. Local media processing may fail for ${at.join(", ")}. ` +
+    `Install ffmpeg to enable video encoding, frame extraction and additional image and audio formats.`
   );
   return at;
 }

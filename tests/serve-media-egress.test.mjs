@@ -142,6 +142,13 @@ test("a public https media URL that redirects to an internal address is refused 
   assert.deepEqual(await readFile(join(outDir, files[0])), PNG, "the published bytes are the public URL's");
 });
 
+// The SDK tries file_url first. Refuse it without a charge so that these tests
+// exercise the guarded local download and multipart upload fallback.
+function refuseTranscriptLink(body) {
+  assert.match(JSON.parse(body).file_url, /^https:\/\/cdn\.example\//);
+  return Response.json({ error: { message: "please upload the file" } }, { status: 400 });
+}
+
 test("a caller's media keeps its type: a WAV clip reaches transcription as audio/wav, not the library's audio/mpeg default", { timeout: 60_000 }, async () => {
   // The public-address download returns bytes only; the library reads the media
   // type off the response, and a transcription step without one sends the clip as audio/mpeg.
@@ -156,6 +163,7 @@ test("a caller's media keeps its type: a WAV clip reaches transcription as audio
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     if (String(input).endsWith("/api/v1/audio/transcriptions")) {
+      if (typeof init.body === "string") return refuseTranscriptLink(init.body);
       const file = init.body.get("file");
       sent.push(`${file.name} ${file.type}`);
       return new Response(JSON.stringify({ text: "hello" }), { status: 200, headers: { "content-type": "application/json" } });
@@ -198,6 +206,7 @@ test("a caller's media is typed by its bytes, never by what the far end claims",
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     if (String(input).endsWith("/api/v1/audio/transcriptions")) {
+      if (typeof init.body === "string") return refuseTranscriptLink(init.body);
       sent.push(init.body.get("file").type);
       return new Response(JSON.stringify({ text: "hello" }), { status: 200, headers: { "content-type": "application/json" } });
     }
@@ -365,7 +374,8 @@ test("every engine node type is sorted by whether it reads a caller's media on t
   }
   for (const type of [...without, ...sending, ...Object.keys(PROVIDER_STEPS_READING_MEDIA)]) assert.ok(Object.hasOwn(NODE_TYPES, type), `${type} is an engine node type`);
   // render3d renders a 3D model with a local browser and may encode video with ffmpeg.
-  for (const type of ["resize", "vframes", "combine", "soundtrack", "trim", "extractaudio", "inpaint", "decide", "lipsync", "slice-3d", "sprite-stack-render", "render3d"]) {
+  for (const type of ["resize", "vframes", "combine", "soundtrack", "trim", "extractaudio", "inpaint", "decide", "lipsync", "slice-3d", "sprite-stack-render", "render3d",
+    "game", "draw2d", "build3d", "splitsong", "videosound"]) {
     assert.ok(reading.has(type), `${type} reads media on this machine`);
   }
 });

@@ -61,11 +61,12 @@ const graph = (extra = {}) => ({ v: 1, nodes: [
   { id: "t", type: "text", name: "Topic", fields: { text: "a lighthouse" } },
   { id: "i", type: "image", name: "Poster", fields: { model: IMAGE, size: "1024x1024", variations: "3" } },
 ], links: [{ id: "l1", from: { node: "t", port: "text" }, to: { node: "i", port: "prompt" } }], ...extra });
-/** Two image steps wired into an edit whose model takes one image: the run warns that an input was left out. */
-const droppedInput = () => ({ v: 1, nodes: [
+/** Two inputs on a one-reference edit now stop before execution. Use a
+ * successful edit with an out-of-range guidance setting for a real warning. */
+const clampedSetting = () => ({ v: 1, nodes: [
   { id: "t", type: "text", name: "Topic", fields: { text: "a lighthouse" } },
   ...["a", "b"].map((id) => ({ id, type: "image", name: `Ref ${id}`, fields: { model: IMAGE, size: "1024x1024" } })),
-  { id: "e", type: "edit", name: "Poster", fields: { model: "one/ref", size: "1024x1024" } },
+  { id: "e", type: "edit", name: "Poster", fields: { model: "two/refs", size: "1024x1024", guidance: "8" } },
 ], links: [
   ...["a", "b", "e"].map((to) => ({ id: `t${to}`, from: { node: "t", port: "text" }, to: { node: to, port: "prompt" } })),
   { id: "r1", from: { node: "a", port: "image" }, to: { node: "e", port: "image1" } },
@@ -106,8 +107,9 @@ const withJob = (extra = {}) => ({ v: 1, nodes: [
 const up = { lose: [], cost: null, unpriced: false, job: "COMPLETED", bad: "priced", runs: 0, seq: 0, invoices: new Map(), paid: new Set() };
 const reset = (o = {}) => Object.assign(up, { lose: [], cost: null, unpriced: false, job: "COMPLETED", bad: "priced", runs: 0 }, o);
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const CATALOG = [...WORKED_CATALOGS.image, { id: "one/ref", pricing: { per_image: { "1024x1024": 0.009 }, currency: "USD" },
-  supported_parameters: { max_output_images: 1, max_input_images: 1 }, architecture: { input_modalities: ["text", "image"], output_modalities: ["image"] } }];
+const CATALOG = [...WORKED_CATALOGS.image, { id: "two/refs", pricing: { per_image: { "1024x1024": 0.009 }, currency: "USD" },
+  supported_parameters: { max_output_images: 1, max_input_images: 2, guidance_scale: { min: 1, max: 5 } },
+  architecture: { input_modalities: ["text", "image"], output_modalities: ["image"] } }];
 CATALOG.push({ ...CATALOG.at(-1), id: "one/bad" });
 let realFetch;
 async function provider(url, init = {}) {
@@ -119,6 +121,10 @@ async function provider(url, init = {}) {
     if (u.pathname === "/api/v1/3d-models") return json(200, { data: [{ id: MESH, pricing: { per_run: 0.027, currency: "USD" },
       architecture: { input_modalities: ["text", "image"], output_modalities: ["3d"] } }] });
     // A finished 3D job: the model on a public host, and three files beside it on the content route.
+    if (u.pathname === "/api/video/status" && up.job === "PREVIEW_ONLY") {
+      const preview = { label: "thumbnail", contentType: "image/png", url: `/api/images/content?id=pic-1&sig=${SECRET}` };
+      return json(200, { data: { status: "COMPLETED", output: { kind: "3d", model3d_assets: [preview] } } });
+    }
     if (u.pathname === "/api/video/status" && up.job !== "COMPLETED") return json(200, { data: { status: up.job, error: "mesh failed" } });
     if (u.pathname === "/api/video/status") return json(200, { data: { status: "COMPLETED", output: { kind: "3d", format: "glb", model_url: "https://cdn.mock.invalid/mesh.glb",
       model3d_assets: [["depth", "image/png"], ["normals", "image/png"], ["points", "model/ply"]].map(([label, contentType], i) => ({ label, contentType, url: `/api/images/content?id=pic-${i + 1}&sig=${SECRET}` })) } } });
@@ -270,20 +276,27 @@ test("near: the process dies before the change is sent: the restart sends the re
 });
 
 test("near: a full result, and a run with any other warning, still pay the 20%, and the author gets it", async (t) => {
-  for (const terms of [TERMS.EXACT, TERMS.LEGACY]) for (const g of [graph(), droppedInput()]) {
+  for (const terms of [TERMS.EXACT, TERMS.LEGACY]) for (const g of [graph(), clampedSetting()]) {
     reset({ cost: 0.008 }); // each request
     const total = 8_000_000n * BigInt(g.nodes.length - 1);
     const w = await nearWorld(t, { terms }), p = await nearPay(w, "near", { graph: { ...g, x402: { author: AUTHOR } }, ...ARGS });
     const res = await w.callTool(p.paid);
     assert.ok(!res.isError, text(res));
-    if (g.nodes.length > 2) assert.match(text(res), /note: "Poster": dropped 1 image\(s\) over this model's limit of 1/);
+    if (g.nodes.length > 2) assert.match(text(res), /note: "Poster": guidance "8" is not offered by two\/refs, so "5" is used/);
     const { costAtomic, feeAtomic } = chargeOf(total, NEAR_PAIR), s = w.ledger.getQuote(p.id).settlement;
     assert.deepEqual([s.costYocto, s.feeYocto, s.feeWaived], [String(costAtomic), String(feeAtomic), undefined]);
     assert.equal(w.balance("near") - p.before, p.amount - costAtomic - feeAtomic);
     assert.ok(BigInt(s.authorPayout.amountRaw) > 0n);
     assert.match(text(res), /\+ 20% service fee/);
     assert.doesNotMatch(text(res), WHY);
-    assert.equal(files(res), 1, "a full result returns the workflow's one output, as before");
+    const variations = g.nodes.at(-1).fields.variations;
+    assert.equal(files(res), Number(variations || 1), "all returned pictures are delivered");
+    assert.equal(res.content.filter(c => c.type === "image").length, 1, "only the selected image is inline");
+    if (variations) {
+      assert.match(text(res), /^Poster\.image2: \S+\/out\//m);
+      assert.match(text(res), /^Poster\.image3: \S+\/out\//m);
+    }
+    noLink(text(res), w.file());
   }
 });
 
@@ -400,10 +413,10 @@ for (const wallet of [false, true]) for (const [name, args] of NANO_CALLS) {
 
 test("nano: any other warning still pays the 20% to the author", async (t) => {
   reset();
-  const w = await nanoWorld(t), p = await nanoPay(w, "run_noodle", { graph: { ...droppedInput(), x402: { author: AUTHOR } }, ...ARGS });
+  const w = await nanoWorld(t), p = await nanoPay(w, "run_noodle", { graph: { ...clampedSetting(), x402: { author: AUTHOR } }, ...ARGS });
   const res = await w.callTool(p.paid), { feeAtomic } = chargeOf(M, XNO_PAIR);
   await until(() => w.chain.transfers.length === 2, "both sends");
-  assert.match(text(res), /dropped 1 image\(s\)[\s\S]*plus the 20% service fee/);
+  assert.match(text(res), /guidance "8" is not offered by two\/refs, so "5" is used[\s\S]*plus the 20% service fee/);
   assert.deepEqual(w.chain.transfers.find((x) => x[0] === AUTHOR), [AUTHOR, String(feeAtomic), "author payout:"]);
 });
 
@@ -496,9 +509,9 @@ for (const [name, args] of USD_CALLS) {
 
 test("nanusd: a run_noodle with any other warning still pays the 20%", async (t) => {
   reset();
-  const w = await usdWorld(t), door = await w.open(), p = await usdPay(door, w.mock, "run_noodle", { graph: droppedInput(), ...ARGS });
+  const w = await usdWorld(t), door = await w.open(), p = await usdPay(door, w.mock, "run_noodle", { graph: clampedSetting(), ...ARGS });
   const res = await door.wrapped.callTool(p.paid);
-  assert.match(text(res), /dropped 1 image\(s\)[\s\S]*plus the 20% service fee/);
+  assert.match(text(res), /guidance "8" is not offered by two\/refs, so "5" is used[\s\S]*plus the 20% service fee/);
   assert.equal(res.structuredContent.receipt.chargedUsd, "0.0324");
 });
 
@@ -688,6 +701,18 @@ test("a saved tool's step set to skip on error: billed and lost, or billed and f
 
 /* ---------------- a file beside a 3D model ---------------- */
 
+test("near: private 3D asset metadata alone cannot count as delivery of a file", async t => {
+  reset({ job: "PREVIEW_ONLY" });
+  const mesh = { v: 1, nodes: [{ id: "m", type: "model3d", name: "Mesh", fields: { model: MESH, prompt: "a lighthouse" } }], links: [] };
+  const w = await nearWorld(t, { terms: TERMS.EXACT }), p = await nearPay(w, "near", { graph: mesh });
+  const res = await w.callTool(p.paid);
+  assert.match(text(res), /no model, image or report could be delivered/);
+  assert.equal(res.structuredContent.receipt.feeWaived, "paid_file_lost");
+  assert.equal(w.balance("near") - p.before, p.amount - chargeOf(M, NEAR_PAIR).costAtomic);
+  assert.equal(files(res), 0);
+  noLink(text(res), w.file());
+});
+
 test("near: a 3D model that lost one of the files beside it is delivered with the others, for the model cost only", async (t) => {
   for (const terms of [TERMS.EXACT, TERMS.LEGACY]) {
     reset({ lose: [1] });
@@ -795,7 +820,8 @@ test("market: the hire's fixed price is not changed, and the delivery says so be
     assert.equal(row.assignment.status, "submitted");
     assert.equal(/At least one file this run paid for could not be collected\. The price of this job is fixed on the marketplace, so it is not reduced for that file\./.test(md), lose.length > 0);
     assert.equal(store.get(id).run.fileLost, lose.length ? true : undefined);
-    assert.equal(row.versions[0].files.length, lose.length ? 2 : 1);
+    assert.equal(row.versions[0].files.length, 3 - lose.length);
+    if (!lose.length) assert.deepEqual(store.get(id).run.outputs.map(o => o.key), ["Poster", "Poster.image2", "Poster.image3"]);
     noLink(md, JSON.stringify(store.get(id)));
   }
 });

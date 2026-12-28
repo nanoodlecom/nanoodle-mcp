@@ -213,7 +213,12 @@ jobs:
           path: /tmp/ffmpeg.tar.xz
           key: ffmpeg-7.0.2-linux-amd64-abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67
       - run: npm ci
-      - run: npm test
+      - name: Test local image and video rendering with Chrome
+        env:
+          NANOODLE_CHROME: /opt/google/chrome/chrome
+        run: |
+          test -x "$NANOODLE_CHROME"
+          npm test
       - name: Simulate Market hires with local stand-ins
         run: npm run simulate:market
 
@@ -274,7 +279,7 @@ jobs:
           assert.ok(resolved && integrity, "the installed SDK has locked provenance");
           assert.equal(require(manifest).version, version);
           assert.deepEqual([version, resolved, integrity], JSON.parse(process.env.SDK_IDENTITY));
-          for (const type of ["slice-3d", "sprite-stack-render"]) {
+          for (const type of ["slice-3d", "sprite-stack-render", "transitionimage", "transitionvideo"]) {
             const guide = await noodleGuide({ node_type: type });
             assert.ok(guide.structuredContent.nodeTypes.find(n => n.type === type)?.settings.length);
           }

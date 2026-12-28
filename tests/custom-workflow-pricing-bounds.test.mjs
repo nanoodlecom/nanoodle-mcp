@@ -246,19 +246,55 @@ test("pricing-6: an edit is priced with its reference-image surcharges", () => {
   assert.ok(near(item(edit("flux-2-flex", 1)).usd, 0.12)); // per_image_with_references
   assert.ok(near(item(edit("minimax-h3/image-edit", 9, "1k")).usd, 0.03 + 8 * 0.005));
   assert.ok(near(item(edit("minimax-h3-image", 4, "1k")).usd, 0.04 + 3 * 0.008));
-  // More images than the model takes: the runner drops the rest, so they are not billed.
+  // More images than the model takes: the SDK rejects the run before billing.
   assert.ok(near(item(edit("minimax-h3/image-edit", 12, "1k")).usd, 0.03 + 8 * 0.005));
   assert.match(item(edit("minimax-h3-image", 4, "1k")).basis, /from 4 source images/);
 });
 
-test("pricing-12: an edit is priced as the one image it requests, whatever its variations", async () => {
+test("pricing-12: an edit prices every requested variation, including its reference surcharge", async () => {
   const g = { nodes: [{ id: "u", type: "upload", fields: { image: STILL } },
     { id: "n", type: "edit", fields: { model: "flux-2-flex", prompt: "x", variations: "3" } }], links: [link("1", "u", "image", "n", "image")] };
   const p = price(g);
-  assert.ok(near(item(p).usd, 0.12), String(item(p).usd));
-  assert.match(item(p).basis, /^1 image /);
+  assert.ok(near(item(p).usd, 3 * 0.12), String(item(p).usd));
+  assert.match(item(p).basis, /^3 images /);
+  assert.equal(p.requestLimits.at(-1).limit, 3);
   const post = (await sent(p.boundGraph)).find((b) => /images\/generations/.test(b.path));
-  assert.ok(post.body.n == null || post.body.n === 1, JSON.stringify(post.body.n));
+  assert.equal(post.body.n, 3);
+});
+
+test("an edit matching a generated picture reserves the highest possible size for every variation", () => {
+  const entry = { id: "fixture/edit", pricing: { per_image: { "512x512": 0.1, "1536x1024": 0.4 } },
+    supported_parameters: { resolutions: ["512x512", "1536x1024"], max_output_images: 4 } };
+  const fields = { model: entry.id, prompt: "blue", size: "512x512", variations: "1e1" };
+  const fixed = price(one("edit", fields), { image: [entry] });
+  assert.equal(item(fixed).usd, 4 * 0.1);
+  assert.equal(fixed.requestLimits[0].size, "512x512");
+  const p = price(one("edit", { ...fields, matchSource: true }), { image: [entry] });
+  assert.equal(item(p).usd, 4 * 0.4);
+  assert.equal(item(p).fixedPrice, false);
+  assert.match(item(p).basis, /highest listed size.*varies/);
+  assert.equal(p.requestLimits[0].size, undefined);
+});
+
+test("video and music bill each requested sample, including catalog clamping, and guard the count on send", async () => {
+  const video = [{ id: "fixture/video", pricing: { per_second: 0.1, multiplier_parameter: "num_samples", multiplier_default: 2, multiplier_max: 3 },
+    supported_parameters: { parameters: { duration: { default: "4", min: 2, max: 6 }, num_samples: { min: 1, max: 3 } } } }];
+  const catalogs = { ...REAL, video };
+  for (const [type, model, rate, max] of [["tvideo", "fixture/video", 0.1, 3], ["music", "mirelo-ai/sfx2.0", 0.0165, 4]]) {
+    for (const [asked, count] of [[undefined, 2], [1, 1], [9, max]]) {
+      const p = price(one(type, { model, prompt: "rain", duration: "4", num_samples: asked }), catalogs);
+      assert.ok(near(item(p).usd, 4 * rate * count));
+      const request = (await sent(p.boundGraph, catalogs)).find(b => b.body.model === model);
+      assert.equal(request.body.num_samples ?? 2, count);
+      let calls = 0;
+      const fetch = guardPricedRequests(async () => { calls++; return new Response(); }, p.requestLimits);
+      const send = body => fetch("https://fixture.invalid" + request.path, { method: "POST", body: JSON.stringify(body) });
+      await assert.rejects(send({ ...request.body, num_samples: count + 1 }), { code: "REQUEST_EXCEEDS_QUOTE" });
+      assert.equal(calls, 0);
+      await send(request.body);
+      assert.equal(calls, 1);
+    }
+  }
 });
 
 /* ---------------- pricing-8: minimum billable durations ---------------- */
@@ -455,8 +491,9 @@ test("a text field given as an array is priced at the text the runner sends, not
 test("a field wired from a node that may bring nothing is priced at its static value too", async () => {
   const MODEL = "anthropic/claude-fable-5.1";
   const big = "x".repeat(20000);
-  // A choice with no options fails, and onError "skip" lets the run go on with nothing on its wire.
-  const skipped = { id: "c", type: "choice", name: "Empty", fields: { options: "", onError: "skip", locked: true } };
+  // The fake provider refuses this call at run time. A structurally invalid
+  // node (such as a Choice without options) now fails SDK preflight instead.
+  const skipped = { id: "c", type: "llm", name: "Fail", fields: { model: MODEL, prompt: "skip", maxTokens: 8, onError: "skip", locked: true } };
   const prompt = price({ nodes: [skipped, { id: "s", type: "text", name: "Sys", fields: { text: "be brief" } },
     { id: "n", type: "llm", fields: { model: MODEL, maxTokens: 16, prompt: big } }],
   links: [link("1", "c", "text", "n", "prompt"), link("2", "s", "text", "n", "system")] });
