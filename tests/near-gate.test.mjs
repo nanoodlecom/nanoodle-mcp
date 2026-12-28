@@ -1563,14 +1563,22 @@ test("exact-1: PRICE_ROSE refunds in full before any model work", async () => {
   assert.equal(w.ledger.getQuote(p.paymentId).notStarted, true);
 });
 
-test("exact-1 quotes refuse a graph with nothing to sell, a cap above the limit, and a caller's static timeoutMs or onError", async () => {
+test("exact-1 runs Text for free and refuses comments alone, a cap above the limit and a caller's static timeoutMs", async () => {
   const w = await world({ saleTerms: TERMS.EXACT, baseUrl: "https://exact-refusals.example", limits: { maxDepositUsd: 0.01 } });
   const tooDear = await call(w, "run_noodle", { graph: IMAGE_GRAPH, inputs: INPUTS });
   assert.equal(tooDear.isError, true);
   assert.match(text(tooDear), /\$0\.0108 with the 20% service fee, is above this server's limit of \$0\.01/);
   const free = await call(w, "run_noodle", { graph: { v: 1, nodes: [WORKED_GRAPH.nodes[0]], links: [] }, inputs: INPUTS });
-  assert.equal(free.isError, true);
-  assert.match(text(free), /nothing to pay for/);
+  assert.ok(!free.isError, text(free));
+  assert.equal(free.structuredContent.free, true);
+  assert.equal(free.structuredContent.payment, undefined);
+  assert.deepEqual(free.content[0], { type: "text", text: INPUTS.Idea });
+  const note = { id: "note", type: "comment", fields: { text: "No output" } };
+  const empty = await call(w, "run_noodle", { graph: { v: 1, nodes: [note], links: [] } });
+  assert.equal(empty.isError, true);
+  assert.equal(empty.structuredContent.refusals[0].code, "NOTHING_TO_SELL");
+  assert.match(text(empty), /nothing to pay for/);
+  assert.equal(w.ledger.quotes().length, 0);
   const timed = structuredClone(IMAGE_GRAPH);
   timed.nodes[1].fields.timeoutMs = 20000;
   assert.match(text(await call(w, "run_noodle", { graph: timed, inputs: INPUTS })), /fields\.timeoutMs sets a deadline of its own/);

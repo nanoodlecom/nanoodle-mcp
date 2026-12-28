@@ -46,7 +46,7 @@ export function endpointDiscovery({
     ? "This endpoint takes " + (usdc ? "NEAR or Circle-issued USDC" : "native NEAR") + " on NEAR " + network + ", not Nano (XNO)."
     : nanusd
     ? "This endpoint takes NanoUSD (NANUSD) on the NanUSD network — a separate Nano-protocol network whose accounts start with usd_ — not Nano (XNO) and not USDC on NEAR. NanoUSD is issued by Nanswap and backed 1:1 by USDC reserves."
-    : "This endpoint does not collect payment from callers; live runs draw from the operator’s balance. Connect only if authorized.";
+    : "This endpoint does not collect payment from callers. Model calls draw from the operator’s balance. Connect only if authorized.";
   const lines = [
     "# " + name,
     "",
@@ -66,8 +66,9 @@ export function endpointDiscovery({
   }
   if (names.has(GUIDE) && names.has(PRICE) && names.has(RUN)) {
     lines.push(
-      "- [Custom graph rules](" + SOURCE + "#what-a-paid-server-will-run) explain which nodes are supported. Use " + code(GUIDE) + " for node, port and model metadata. You can filter by node_type, kind, search and limit. Set format_only to skip model lookup. Use " + code(PRICE) + " with your graph and inputs to validate and estimate for free. Hosted graphs can process media made in the graph. Arbitrary endpoints, caller media and local files are excluded.",
-      "- Eligible media-only graphs return " + code("structuredContent.free=true") + " from " + code(PRICE) + ". When the user wants to run one, call " + code(RUN) + " once with the same graph and inputs. A free result is final. Show it without requesting payment or calling again.",
+      "- [Custom graph rules](" + SOURCE + "#what-a-paid-server-will-run) explain which nodes are supported. Use " + code(GUIDE) + " for node, port and model metadata. You can filter by node_type, kind, search and limit. Set format_only to skip model lookup. Use " + code(PRICE) + " with your graph and inputs to validate and estimate for free. It never runs the graph, fetches uploaded files or contacts custom endpoints.",
+      "- Text, Choice and Join can run on their own or alongside logic, uploads, local media and Endpoint steps. Comments alone cannot run. Eligible graphs without model steps or creator payouts need no deposit. Look for " + code("structuredContent.free=true") + " from " + code(PRICE) + ". When the user wants to run one, call " + code(RUN) + " once with the same graph and inputs. A free result is final. Show it without requesting payment or calling again.",
+      "- Upload files as base64 data URLs. Media also accepts public HTTPS links. Endpoint steps can send data to opted-in public HTTPS services that may charge separately. Get permission before sharing data.",
     );
     if (customNano && (near || nanusd)) {
       lines.push("- Custom workflows default to " + (near ? "NEAR" : "NanoUSD") + ". For Nano (XNO), include " +
@@ -91,14 +92,14 @@ export function endpointDiscovery({
   lines.push("", "## Costs and data");
   if (charged || near || nanusd) {
     lines.push("- Paid tools do not require a Nanoodle login or a NanoGPT API key from the caller. A quote is not permission to spend. Use an authorized wallet or show the checkout link for approval. After confirmed payment, resume the same tool and arguments with the original " + code("_payment_id") + "; do not pay a replacement quote to retry. Keep status/watch URLs and payment IDs private.");
-    lines.push("- The quote caps the charge. Successful calls settle at metered model cost plus a 20% markup up to that cap. Unused funds return to the payer. A graph can assign the available markup to its author, capped by what the deposit has left after cost. The graph does this by naming a payout address, and otherwise the operator keeps the markup. Review the failure terms on the quote: a run that fails costs at most the model cost of the steps that ran, with no service fee, and can cost that also when no finished output comes back. " + LOST_FILE_TERMS);
+    lines.push("- The quote caps Nanoodle’s charge. Successful calls settle at metered model cost plus a 20% markup up to that cap. Unused funds return to the payer. A graph can assign the available markup to its author, capped by what the deposit has left after cost. The graph does this by naming a payout address, and otherwise the operator keeps the markup. Review the failure terms on the quote: a run that fails costs at most the model cost of the steps that ran, with no service fee, and can cost that also when no finished output comes back. " + LOST_FILE_TERMS);
     if (customNano) lines.push("- For a custom workflow paid in Nano, send the exact quoted amount. The payment tag comes back. If a run fails, only the model cost of the steps that ran is charged, with no service fee. If nothing was billed, everything comes back.");
     if (charged) lines.push("- [Nano payment guide](" + SOURCE + "#charging-per-call---charge-usd): Nano quotes, monitoring and resuming an existing result.");
     if (near) lines.push("- [NEAR payment guide](" + SOURCE + "/blob/main/docs/near-payments.md): asset-specific transfers, receipts, same-asset refunds and recovery.");
     if (nanusd) lines.push("- [NanoUSD payment guide](" + SOURCE + "/blob/main/docs/nanusd-payments.md): asset transfers, receipts, same-asset refunds and recovery.");
   }
   lines.push(
-    "- [Runtime privacy and retention](" + SOURCE + "#privacy--what-your-server-keeps): inputs pass through this server to [NanoGPT](https://nano-gpt.com/privacy). For ordinary invocations the server does not persist prompts or input media; paid runs retain payment and receipt records. HTTP results return text and temporary media URLs (sometimes inline images), not client-side file paths. HTTP media retention is 24 hours by default; a self-host operator can set it. Keep media result URLs private.",
+    "- [Runtime privacy and retention](" + SOURCE + "#privacy--what-your-server-keeps): model inputs pass through this server to [NanoGPT](https://nano-gpt.com/privacy). For ordinary invocations the server does not persist prompts or input media; paid runs retain payment and receipt records. HTTP results return text and temporary media URLs (sometimes inline images), not client-side file paths. HTTP media retention is 24 hours by default; a self-host operator can set it. Keep media result URLs private.",
     "",
     "## Source and local installs",
     "- [Server source and licensing](" + SOURCE + "#licensing): server code, installed dependencies and served graphs have distinct license terms.",

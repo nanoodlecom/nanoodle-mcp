@@ -2,14 +2,13 @@ import { NODE_TYPES } from "nanoodle";
 import { NODE_POLICY, pricingVocabulary } from "./custom-workflow.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
-const HELPERS = new Set(["text", "choice", "join", "comment"]);
-const INPUTS_AND_LOGIC = new Set(["upload", "aupload", "vupload", "mupload", "dupload", "split", "compare"]);
+const INPUTS_AND_LOGIC = new Set(["text", "choice", "join", "split", "compare", "upload", "aupload", "vupload", "mupload", "dupload"]);
 
 /**
  * Only a checked workflow of known unmetered operations can skip a sale.
  * Endpoint uses its own restricted transport, never provider credentials.
  * A missing model price or a model currently priced at $0 still needs a
- * quote. A graph of just text helpers keeps its existing sale terms.
+ * quote. A comment alone has no operation to run.
  */
 export function isFreeMediaGraph(graph, metadata = graph?.x402) {
   // As in wallet.authorAddress, a blank optional author field names nobody.
@@ -22,7 +21,7 @@ export function isFreeMediaGraph(graph, metadata = graph?.x402) {
     if (typeof type !== "string" || !NODE_POLICY[type]?.allowed) return false;
     const spec = NODE_TYPES[type];
     if (!spec || spec.network || (!spec.local && type !== "endpoint")) return false;
-    if (HELPERS.has(type)) continue;
+    if (type === "comment") continue;
     if (type !== "endpoint" && !INPUTS_AND_LOGIC.has(type) && !isHostedMediaType(type)) return false;
     operation = true;
   }

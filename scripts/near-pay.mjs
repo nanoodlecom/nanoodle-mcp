@@ -10,8 +10,9 @@
  * most) through `run_noodle`. Pick something else with:
  *   --tool <name> --args '<json>'     a saved tool; "_pay_with": "near" is added
  *   --graph-file <path> [--inputs '<json>']   your own graph through run_noodle
- * Eligible media-only graphs run immediately for free. They need no payer
- * key. With --quote-only, price_noodle checks the graph without running it.
+ * Eligible custom graphs without model steps or creator payouts run
+ * immediately without a deposit or payer key. Endpoint services may charge
+ * separately. With --quote-only, price_noodle checks the graph without running it.
  *
  * Steps:
  *   quote     call without paying -> payment id, pay-to account, exact amount
@@ -47,7 +48,12 @@ import { e2eGraph, DEFAULT_REAL_MODEL } from "./near-testnet-e2e.mjs";
 const USAGE = `usage: node scripts/near-pay.mjs --url <server> --network testnet|mainnet --payer <account> [--payer-key-file <path>]
          [--tool <name> --args '<json>' | --graph-file <path> [--inputs '<json>']]
          [--rpc url[,url]] [--max-near n] [--model id] [--quote-only]
-         [--payment-id nq_… --payment-tx <hash>]   (already paid from a wallet: skip the transfer)`;
+         [--payment-id nq_… --payment-tx <hash>]   (already paid from a wallet: skip the transfer)
+
+Use --quote-only to check a custom graph with price_noodle without running it.
+Text, Choice and Join can run on their own. Eligible graphs without model steps
+or creator payouts need no NEAR deposit or payer key. Endpoint services may
+charge separately.`;
 
 const near = (y) => `${formatYoctoAsNear(BigInt(y))} NEAR`;
 const text = (r) => (r?.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
@@ -128,7 +134,7 @@ export async function runNearPay(argv, { print = console.log, fetch: fetchImpl, 
       }
       if (needsKey && price.structuredContent.free !== true) return missingKey();
       if (quoteOnly && price.structuredContent.free === true) {
-        check(true, "the graph is free and requires no deposit");
+        check(true, "the graph runs free on Nanoodle and requires no NEAR deposit");
         return finish("quote only: no funds moved, the graph was not run");
       }
     }
@@ -137,7 +143,7 @@ export async function runNearPay(argv, { print = console.log, fetch: fetchImpl, 
     q = qr?.structuredContent?.payment;
     if (name === "run_noodle" && qr?.structuredContent?.free === true) {
       check(!qr.isError && !qr.rpcError && !q && !qr.structuredContent.receipt, "the free graph completed without a payment request");
-      return finish("no funds moved");
+      return finish("no funds moved by this script");
     }
     if (needsKey) return missingKey();
     if (!check(!qr?.isError && q?.status === "payment_required" && /^nq_/.test(q.paymentId || "") && /^\d+$/.test(q.amountYocto || ""),

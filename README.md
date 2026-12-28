@@ -32,7 +32,7 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.0**
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.1**
 uses [`nanoodle` 0.28.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D and Motion Director](#game-draw-2d-build-3d-and-motion-director),
 [transitions](#make-a-transition) and the other steps. It loads
@@ -543,7 +543,7 @@ written into the graph. What a caller of a free listener sees change:
 
 On a free listener, callers can still set a step’s `timeoutMs` and
 `onError`. An exact-1 server refuses both on custom graphs, even for
-free media runs.
+free runs.
 
 **A failed run returns what finished.** On stdio and on a free listener, a
 `run_noodle` that fails after some of its steps finished answers with a first
@@ -1410,7 +1410,7 @@ It needs no network, keys or funds, and exits non-zero if any of its 35 checks f
 
 ### How pricing works
 
-For [custom media workflows](#what-a-paid-server-will-run) that run free,
+For [custom workflows](#what-a-paid-server-will-run) that run free,
 no deposit minimum applies. For paid runs, `price_noodle`, quotes,
 receipts and tool descriptions use the following terms.
 
@@ -1735,10 +1735,14 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Depth and 3D | `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
 | Audio and video | `extractaudio`, `mixaudio`, `soundtrack`, `trim`, `trimvideo`, `overlayvideo`, `vframes`, `vlettering`, `combine` |
 
-**When a run is free.** A valid custom graph with no model steps or
-creator payout can run without a deposit if it includes media processing,
-an upload, `split`, `compare` or `endpoint`. Text, Choice, Join and Comment
-alone still cannot start an exact-1 sale. Send this object to
+**When a run is free.** A valid graph you supply to `run_noodle` can run
+without a deposit if it has at least one executable step, no model steps
+and no creator payout. Since 0.16.1, Text, Choice and Join can run free
+on their own or together. Comment nodes add notes to a graph. A graph
+of comments alone has nothing to run.
+
+Uploads, Split text, Compare, media processing and Custom endpoints
+also qualify under the same rules. For example, send this object to
 `price_noodle` and then `run_noodle` to get a QR code.
 
 ```json

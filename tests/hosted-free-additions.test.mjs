@@ -25,10 +25,11 @@ test("an unmetered operation is enough, but neither a zero estimate nor a free b
   const boundGraph = graph(step("split"));
   const zero = { boundGraph, estimatedCostUsd: 0, items: [], unpriced: [], refusals: [], requestLimits: [] };
   assert.equal(canRenderFree(boundGraph, zero), true);
-  for (const type of ["upload", "aupload", "vupload", "mupload", "dupload", "split", "compare", "endpoint"]) {
+  for (const type of ["text", "choice", "join", "upload", "aupload", "vupload", "mupload", "dupload", "split", "compare", "endpoint"]) {
     assert.equal(isFreeMediaGraph(graph(step(type))), true, type);
   }
-  assert.equal(isFreeMediaGraph(graph(step("text"), step("choice"), step("join"), step("comment"))), false);
+  assert.equal(isFreeMediaGraph(graph()), false);
+  assert.equal(isFreeMediaGraph(graph(step("comment"))), false);
   for (const type of [...Object.keys(NODE_TYPES).filter(type => NODE_TYPES[type].network), "future-step"]) {
     const mixed = graph(step("compare"), step(type));
     assert.equal(canRenderFree(mixed, zero), false, type);
@@ -102,6 +103,33 @@ for (const [type, Asset] of Object.entries(inputs)) {
   });
 }
 
+test("Text, Choice and Join each run alone without a catalog, a model or a sale", async t => {
+  const { direct } = await host(t);
+  for (const [node, expected] of [
+    [step("text", { text: "Open day" }), "Open day"],
+    [step("choice", { options: "Blue\nGreen", selected: "Green" }), "Green"],
+    [step("join"), ""],
+  ]) {
+    const answer = await direct({ graph: graph(node) });
+    assert.equal(answer.split("\n")[0], expected, node.type);
+  }
+});
+
+test("a caller can join text and a choice for free alongside a comment", async t => {
+  const { direct } = await host(t);
+  const g = graph(
+    { ...step("text"), name: "Title" },
+    { ...step("choice", { options: "Blue\nGreen" }), name: "Color" },
+    step("join", { sep: " / " }), step("comment", { text: "Private note" }),
+  );
+  for (const [node, port] of [["text", "a"], ["choice", "b"]]) {
+    g.links.push({ from: { node, port: "text" }, to: { node: "join", port } });
+  }
+  const answer = await direct({ graph: g, inputs: { Title: "Open day", Color: "Green" } });
+  assert.equal(answer.split("\n")[0], "Open day / Green");
+  assert.doesNotMatch(answer, /Private note/);
+});
+
 for (const op of [step("split", { names: "title\nother" }), step("compare", { op: "equals", value: "Open day" })]) {
   test(`${op.type} as a text sink needs no media step or sale`, async t => {
     const { direct } = await host(t);
@@ -122,16 +150,18 @@ test("an endpoint alone runs after CORS permission, with no model or payment", a
 
 test("only an initial, caller-owned graph without a creator payout can use direct execution", async t => {
   const { registry, requests } = await host(t);
-  const args = { graph: graph(endpoint) };
-  const call = { registry, name: "run_noodle", args };
   const refused = e => e.refusals?.some(r => r.code === "NOTHING_TO_SELL");
-  await assert.rejects(sale.prepare(call, { ...exact, paid: true }), refused);
-  await assert.rejects(sale.prepare(call, { ...exact, allowFreeMedia: false }), refused);
   const author = "nano_3i1aq1cchnmbn9x5rsbap8b15akfh7wj7pwskuzi7ahz8oq6cobd99d4r3b7";
-  await assert.rejects(sale.prepare({ ...call, args: { graph: { ...args.graph, x402: { author } } } }, exact), refused);
-  await assert.rejects(sale.prepare({
-    registry: { prepareCall() {} }, name: "saved", tool: { wf: args }, args: {},
-  }, exact), refused);
+  for (const node of [endpoint, step("text", { text: "Open day" })]) {
+    const args = { graph: graph(node) };
+    const call = { registry, name: "run_noodle", args };
+    await assert.rejects(sale.prepare(call, { ...exact, paid: true }), refused);
+    await assert.rejects(sale.prepare(call, { ...exact, allowFreeMedia: false }), refused);
+    await assert.rejects(sale.prepare({ ...call, args: { graph: { ...args.graph, x402: { author } } } }, exact), refused);
+    await assert.rejects(sale.prepare({
+      registry: { prepareCall() {} }, name: "saved", tool: { wf: args }, args: {},
+    }, exact), refused);
+  }
   assert.deepEqual(requests, []);
 });
 

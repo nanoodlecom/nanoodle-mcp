@@ -79,7 +79,17 @@ test("free rendering has no credentials, wallet, backup or network transport and
   assert.equal((await readdir(outDir)).length, 2);
 });
 
-test("the internal free path refuses models, share links and non-media tools before execution", async t => {
+test("the free path executes a standalone text input at zero cost", async t => {
+  const { load } = await setup(t);
+  const registry = await load({ remote: true, allowUnsafeGraphs: true, apiKey: "fake-test-key" });
+  const params = run({ nodes: [graph().nodes[0]], links: [] }, { Message: "Open day" });
+  const output = await registry.callTool(params, { ...free, keepRunResult: true });
+  assert.equal(output.costUsd, 0);
+  assert.equal(output.costExact, true);
+  assert.equal(output.runResult.nodes.copy.out.text, "Open day");
+});
+
+test("the internal free path refuses models, share links, empty workflows and other tools before execution", async t => {
   const { load } = await setup(t);
   const registry = await load({ remote: true, allowUnsafeGraphs: true, apiKey: "fake-test-key" });
   const ran = t.mock.method(Workflow.prototype, "run", () => assert.fail("no graph should run"));
@@ -93,7 +103,9 @@ test("the internal free path refuses models, share links and non-media tools bef
   for (const url of ["https://da.gd/demo", "https://nanoodle.com/#g=example", "#j=example"]) {
     await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { url } }, free), /requires a workflow graph/);
   }
-  await assert.rejects(registry.callTool(run({ nodes: [graph().nodes[0]], links: [] }), free), /media workflow/);
+  for (const nodes of [[], [{ id: "note", type: "comment", fields: { text: "An annotation" } }]]) {
+    await assert.rejects(registry.callTool(run({ nodes, links: [] }, {}), free), /executable step/);
+  }
   await assert.rejects(registry.callTool(run({ ...graph(), x402: { author: "creator" } }), free), /author payment/);
   await assert.rejects(registry.callTool(run(JSON.stringify(graph())), free), /requires a workflow graph/);
   for (const name of ["saved-tool", "price_noodle", "noodle_guide"]) {

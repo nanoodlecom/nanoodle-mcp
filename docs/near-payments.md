@@ -1126,9 +1126,13 @@ in `nanoodle` 0.28.0. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 
-**When a graph runs free.** Include at least one media processor, upload,
-Split text, Compare or Custom endpoint. Leave out models and creator
-payouts (`x402.author`). Try the [score check](../README.md#check-a-score-without-a-model)
+**When a graph runs free.** Supply a valid custom graph with at least
+one executable step, no model steps and no creator payout (`x402.author`).
+Since 0.16.1, graphs made entirely of Text, Choice or Join qualify,
+just like Split text, Compare, uploads, media processing and Custom
+endpoints. Comment nodes can annotate a graph but cannot run by themselves.
+
+Try the [score check](../README.md#check-a-score-without-a-model)
 or the [plain QR example](../README.md#what-a-paid-server-will-run).
 When `price_noodle` returns `structuredContent.free` set to `true`,
 call `run_noodle` with the same arguments and no payment fields.
@@ -1137,7 +1141,6 @@ A third-party endpoint can have its own charges.
 In mixed graphs the server charges for model usage and the normal fees.
 File handling, rendering, encoding and text logic add no charge. Saved
 tools and workflows with creator payouts keep their existing terms.
-Text, Choice, Join and Comment alone cannot start an exact-1 sale.
 
 | Node type | Allowed | Requirements and behavior |
 |---|---|---|

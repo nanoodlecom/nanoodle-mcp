@@ -10,7 +10,7 @@ import { canRenderFree } from "../src/free-media.mjs";
 import { exactRefusals, saleEstimate } from "../src/sale/terms.mjs";
 import { loadTools, noodleGuide } from "../src/tools.mjs";
 
-const local = ["upload", "aupload", "vupload", "dupload", "mupload", "split", "compare", "endpoint"];
+const local = ["text", "choice", "join", "comment", "upload", "aupload", "vupload", "dupload", "mupload", "split", "compare", "endpoint"];
 const noNetwork = { fetch: async () => assert.fail("unexpected network request") };
 const paths = { chat: "models?detailed=true", image: "image-models", video: "video-models", audio: "audio-models" };
 const rows = {
@@ -62,6 +62,7 @@ test("noodle_guide and the MCP schema expose every SDK node and the hosted port 
     assert.equal(byType[type].settings.find(s => s.field === "maxSourceSeconds").min, 1, type);
   }
   assert.match(text, /OPTIONS.*POST.*Content-Type.*X-Nanoodle-Endpoint/);
+  assert.match(text, /free=true.*run_noodle.*without a deposit.*text, choice, join.*Comments are optional and cannot run alone/);
   assert.match(text, /temporary public HTTPS link/);
   assert.match(text, /maxSourceSeconds/);
   assert.match(text, /mupload\.model/);
@@ -98,6 +99,10 @@ for (const type of local) {
     const result = await new Workflow(graph, { apiKey: null, quiet: true, ...noNetwork }).run();
     assert.equal(result.costUsd, 0);
     assert.deepEqual(result.errors, []);
+    if (type === "text" || type === "comment") assert.equal(result.nodes.greeting.out.text, "Hello");
+    if (type === "comment") assert.equal(result.nodes.note.out, null);
+    if (type === "choice") assert.equal(result.nodes.name.out.text, "Mira");
+    if (type === "join") assert.equal(result.nodes.message.out.text, "Hello, Mira");
     if (type === "dupload") assert.equal(result.nodes.note.out.text, "Hello");
     if (type === "split") assert.equal(result.nodes.read.out.score, "85");
     if (type === "compare") assert.equal(result.nodes.check.out.yes, "85");

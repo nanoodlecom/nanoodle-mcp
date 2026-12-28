@@ -3498,7 +3498,7 @@ const KEY_FIELDS = {
   image: ["model", "prompt", "size", "variations"], edit: ["model", "prompt", "size", "variations"],
   tvideo: ["model", "prompt", "duration", "resolution", "aspect"], ivideo: ["model", "prompt", "duration", "resolution", "aspect"],
   music: ["model", "prompt", "duration"], tts: ["model", "prompt", "voice"],
-  model3d: ["model", "prompt", "modelOpts"], text: ["text"], choice: ["options", "selected"], join: ["sep"], comment: ["text"],
+  model3d: ["model", "prompt", "modelOpts"],
 };
 
 /**
@@ -3518,10 +3518,6 @@ const GUIDE_PORTS = {
     "Set target directly to animate2d, particlemorph or inktransition. Omit target for Animate 2D. Null and blank targets are invalid. Each takes a JSON plan. Only animate2d also accepts a path name.",
     "Connect motiondirector.text to plan on animate2d, on transitionimage with effect matching the target, or on another Motion Director with the same target. This output is a complete JSON plan. Controls such as path, size, travel and fit each take a single value. Render in the same hosted workflow or return the plan as text.",
   ].join(" ") },
-  text: { fields: "text (leave it empty to make it a caller input named after the node)" },
-  choice: { fields: "options (one per line), selected" },
-  join: { fields: "sep (separator, default a space)" },
-  comment: { fields: "text (a note; does nothing)" },
   llm: { media: "img1, img2, ... (images, for a model that can see them)", fields: `model (a chat model), maxTokens (output limit; default ${DEFAULT_CHAT_OUTPUT_TOKENS})` },
   decide: { media: "img1, img2, ... (candidate images)", fields: "model (a decision model), mode (pick, choose, score or yesno), question, options (choose), levels (score)" },
   image: { fields: "model (an image model), size, variations" },
@@ -3540,6 +3536,22 @@ const GUIDE_PORTS = {
 // Some editor settings (for example local paths and endpoint credentials)
 // aren't valid on the hosted service. Project only the supported fields.
 const HOSTED_GUIDE = {
+  text: {
+    keyFields: ["text"],
+    fields: "Set text to the words to return, or leave it empty to make it a caller input named after the node.",
+  },
+  choice: {
+    keyFields: ["options", "selected"],
+    fields: "Set options to one choice per line. The text output returns selected if it matches a choice, otherwise the first choice.",
+  },
+  join: {
+    keyFields: ["sep"],
+    fields: "Wire text to a and b. Set sep to the separator between them. The default is a space.",
+  },
+  comment: {
+    keyFields: ["text"],
+    fields: "Set text to a note for readers of the graph. A comment has no output and needs another step to run.",
+  },
   upload: {
     keyFields: ["image", "url"],
     fields: "Supply a raster image in image, or a public HTTPS link in url. Wire upload.image to an image input such as resize.image.",
@@ -3738,7 +3750,18 @@ function hostedExample(type, model = SAMPLE_MODELS[type]) {
   const wire = (node, port, to, input = port) => graph.links.push({
     id: "l" + (graph.links.length + 1), from: { node, port }, to: { node: to, port: input },
   });
-  if (type === "split" || type === "compare") {
+  if (type === "text" || type === "comment") {
+    add("greeting", "text", { text: "Hello" });
+    if (type === "comment") add("note", "comment", { text: "Edit the greeting to change the message." });
+  } else if (type === "choice" || type === "join") {
+    add("name", "choice", { options: "Alex\nMira", selected: "Mira" });
+    if (type === "join") {
+      add("greeting", "text", { text: "Hello" });
+      add("message", "join", { sep: ", " });
+      wire("greeting", "text", "message", "a");
+      wire("name", "text", "message", "b");
+    }
+  } else if (type === "split" || type === "compare") {
     add("answer", "text", { text: '{"score":85}' });
     add("read", "split", { names: "score" });
     wire("answer", "text", "read");
@@ -3847,7 +3870,7 @@ const MODEL_KINDS_LINE = "Model kinds: " + KINDS.map(kind => {
 
 const WIRING_RULES = [
   "A text wire replaces the matching field at run time. Use only the text ports listed for that step. An unwired prompt, or a text node's text, becomes a caller input keyed by the node's name.",
-  "Check free=true in price_noodle. Custom workflows with uploads, split, compare, rendering, processing or endpoint and no model can run free with run_noodle. Plain text helpers alone and creator payouts have separate rules. In mixed graphs model steps such as Motion Director and lipsync cost money and the usual service fee applies.",
+  "Check free=true in price_noodle, then call run_noodle with the same graph and inputs for a run without a deposit. Custom workflows without models or creator payouts can use text, choice, join, split, compare, uploads, rendering, processing or endpoint for free on this server. Comments are optional and cannot run alone. In mixed graphs model steps such as Motion Director and lipsync cost money and the usual service fee applies.",
   "For example, wire lettering.image to transitionimage.image2 for a free animated title. Use image.picture1 or edit.picture2 for individual generated pictures. Composite accepts an images list. Other local picture inputs use the first picture. Use single pictures for model steps. A vframes step exposes frame1, frame2, ... as picture outputs.",
   "To select one branch, wire yes and no from compare for a local test, or from decide-branch for a model decision. Give decide-branch the same model and question as Decide. The selected port forwards its text input, or the answer when no text was supplied. Pricing covers all possible model calls.",
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
@@ -4063,7 +4086,8 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     exampleHeading,
     JSON.stringify(minimalExample),
     "",
-    ...(nodeType && GUIDE_NODE_MODEL_KIND[nodeType] === null ? [`${nodeType} runs on the server or locally without a model catalog.`] : formatOnly ? ["Models omitted by request. Remove format_only to list models."] : [
+    ...(nodeType === "comment" ? ["Only the text step in this example runs. The comment adds a note."] :
+      nodeType && GUIDE_NODE_MODEL_KIND[nodeType] === null ? [`${nodeType} runs on the server or locally without a model catalog.`] : formatOnly ? ["Models omitted by request. Remove format_only to list models."] : [
       `Priced models${nodeType ? ` for ${nodeType}` : kind ? ` (${kind})` : ""}. Examples within the default $${DEFAULT_LIMITS.maxDepositUsd} cap appear first.`,
       ...(models.length ? models.map(m => `- ${m.kind} ${m.id} [${m.nodeTypes.join(", ")}]: ${m.unitPrice}` +
         (m.aboveDefaultCap ? ` (above the default $${DEFAULT_LIMITS.maxDepositUsd} cap for ${m.nodeTypes.length > 1 ? "all listed examples" : "this example"})` : "")) :
