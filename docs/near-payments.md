@@ -1121,11 +1121,15 @@ use instead.
 | `music`, `tts` | yes | NanoGPT audio models. |
 | `model3d` | yes | NanoGPT 3D models; any image comes from an upstream NanoGPT node. |
 | `vision` | **no** | Its chat call carries no output limit, so its cost has no upper bound. Use `llm` with the image on `img1`. |
-| `vedit`, `remix`, `transcribe`, `cleanvoice` | **no** | Billed by the length of an input clip, which is not known before the run. |
-| `upload`, `aupload`, `vupload`, `mupload` | **no** | Caller-supplied media. As a file path it reads the server's disk; as a URL the server fetches it; as inline data it can trigger local ffmpeg resizing. |
+| `vedit`, `videosound`, `splitsong`, `remix`, `transcribe`, `cleanvoice` | **no** | Billed by the length of an input clip, which is not known before the run. |
+| `upload`, `aupload`, `vupload`, `mupload`, `dupload` | **no** | Caller-supplied media. As a file path it reads the server's disk; as a URL the server fetches it; as inline data it can trigger local ffmpeg resizing. |
 | `inpaint` | **no** | Takes its image and mask straight from fields (any URL or inline data) and composites the mask locally. |
 | `lipsync` | **no** | May trim audio locally with ffmpeg. |
-| `resize`, `vframes`, `combine`, `soundtrack`, `trim`, `extractaudio` | **no** | Local media processing (pure JS or ffmpeg) on the server. |
+| `transitionimage`, `transitionvideo`, `animate2d`, `particles` | **no** | Render the film in a local executor or the editor. Legacy image transitions follow the same rule. |
+| `motiondirector`, `game`, `draw2d`, `build3d` | **no** | These model steps require a local executor. |
+| `split`, `compare` | **no** | Pricing does not cover their dynamic branches. |
+| `resize`, `vframes`, `combine`, `soundtrack`, `trim`, `extractaudio`, `mask`, `qr`, `composite`, `depthshift`, `lettering`, `vlettering`, `mixaudio`, `trimvideo`, `overlayvideo` | **no** | Local media processing on the server. |
+| `render3d`, `slice-3d`, `sprite-stack-render` | **no** | These render locally. |
 | `endpoint` | **no** | POSTs to any URL written in the graph, which would let a caller reach internal addresses. |
 | anything else (including the retired `draw`) | **no** | Unknown to the engine. |
 

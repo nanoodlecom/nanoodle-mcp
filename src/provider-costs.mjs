@@ -12,6 +12,67 @@
  * client method added by a later engine cannot bypass it. Nothing else about
  * a call changes: same arguments, same `this`, same balance report.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { fitPromptText } from "nanoodle";
+
+// The SDK now buys one request per part of a long speech. Hosted quotes
+// allow a single request. Hold the catalog cap here for that model, so the
+// SDK neither rejects a long literal in preflight nor splits generated text.
+// Fit the final wired text at the client boundary, using the SDK's own trim.
+export function singleSpeechModels(catalog, nodes) {
+  const caps = new Map();
+  const models = new Set(nodes.filter(n => n.type === "tts").map(n => String(n.fields?.model || "").trim()));
+  if (!models.size || !Array.isArray(catalog?.audio)) return null;
+  const audio = catalog.audio.map(row => {
+    if (!models.has(row?.id)) return row;
+    const { max_chars, ...settings } = row.supported_parameters ?? {};
+    const cap = Math.floor(Number(max_chars));
+    if (!Number.isSafeInteger(cap) || cap <= 0) return row;
+    caps.set(row.id, Math.min(cap, caps.get(row.id) ?? Infinity));
+    return { ...row, supported_parameters: settings };
+  });
+  return caps.size ? { caps, catalog: { ...catalog, audio } } : null;
+}
+
+// A progress event identifies the node whose speech request follows. Keep
+// its trim notice with that run even when two speech steps run in parallel.
+const speechStep = new AsyncLocalStorage();
+
+function guardSpeech(wf) {
+  const speech = singleSpeechModels(wf.catalog, wf.graph?.nodes ?? []);
+  if (!speech || typeof wf.run !== "function") return;
+  const run = wf.run;
+  wf.run = async function(inputs, options = {}) {
+    const receiver = Object.assign(Object.create(this), { catalog: speech.catalog });
+    const trims = [];
+    const onProgress = evt => {
+      if (evt.type === "node-start") {
+        speechStep.enterWith({ client: wf.client, fit(model, text) {
+          const cap = speech.caps.get(model);
+          if (!cap || typeof text !== "string" || text.length <= cap) return text;
+          const fitted = fitPromptText(text, cap);
+          const trim = { nodeId: evt.nodeId, name: evt.name, from: text.length, to: fitted.length, cap };
+          trims.push(trim);
+          try { Promise.resolve(options.onProgress?.({ type: "prompt-trimmed", ...trim })).catch(() => {}); } catch {}
+          if (!fitted) throw new Error("The speech prompt cannot fit the quoted character limit.");
+          return fitted;
+        } });
+      }
+      return options.onProgress?.(evt);
+    };
+    let result;
+    try {
+      result = await speechStep.run(null, () => run.call(receiver, inputs, { ...options, onProgress }));
+      return result;
+    } catch (error) {
+      result = error?.result;
+      throw error;
+    } finally {
+      if (Array.isArray(result?.promptTrims)) result.promptTrims.push(...trims);
+    }
+  };
+}
+
 const GUARDED = Symbol("provider cost reports guarded");
 
 /** Only a finite, non-negative number is a price; anything else is reported as none. */
@@ -80,7 +141,7 @@ export function createSpendMeter(limitNano) {
  * than once (the first guard stays). `spend` (createSpendMeter) also counts
  * them and refuses new provider calls once its limit is reached.
  */
-export function guardCostReports(wf, { spend = null } = {}) {
+export function guardCostReports(wf, { spend = null, singleSpeech = false } = {}) {
   if (!wf || !wf.client || wf.client[GUARDED]) return wf;
   const client = wf.client;
   const wrapped = new WeakMap();
@@ -93,6 +154,8 @@ export function guardCostReports(wf, { spend = null } = {}) {
         const unbilled = UNBILLED_METHODS.has(prop);
         wrapped.set(value, function (...args) {
           if (!unbilled && spend?.reached()) throw spend.refuse();
+          const step = prop === "audio" && speechStep.getStore();
+          if (step?.client === guarded) args[1] = step.fit(args[0], args[1]);
           // Called as client.method(): run on the real client. Called detached: keep the caller's `this`.
           return value.apply(this === guarded ? target : this, args.map((a) => checkedArg(a, spend)));
         });
@@ -101,5 +164,6 @@ export function guardCostReports(wf, { spend = null } = {}) {
     },
   });
   wf.client = guarded;
+  if (singleSpeech) guardSpeech(wf);
   return wf;
 }

@@ -60,7 +60,7 @@ test("the paid server refuses malformed saved and composed graphs before model d
     links: [...WORKED_GRAPH.links, { from: { node: "second", port: "text" }, to: WORKED_GRAPH.links[0].to }],
   };
   const cases = [
-    ["bad-target", badTarget, "UNSAFE_WIRING", /undeclared target port "promtp"/],
+    ["bad-target", badTarget, "UNSAFE_WIRING", /Node "n2" has no input port "promtp"/],
     ["dangling-source", dangling, "UNSAFE_WIRING", /missing source node "missing"/],
     ["competing-inputs", competing, "UNSAFE_WIRING", /has competing wires/],
     ["missing-node-id", { ...WORKED_GRAPH, nodes: [...WORKED_GRAPH.nodes, { type: "text" }] }, "BAD_GRAPH", /missing or invalid id/],

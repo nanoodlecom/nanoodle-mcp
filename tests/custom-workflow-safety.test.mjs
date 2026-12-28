@@ -31,7 +31,8 @@ test("the allowlist matches the documented table", () => {
 });
 
 // vision sends no output limit; vedit/remix/transcribe/cleanvoice bill by input media length.
-const REFUSED = ["upload", "aupload", "vupload", "mupload", "inpaint", "lipsync", "resize", "vframes", "combine", "composite", "depthshift",
+const REFUSED = ["dupload", "split", "compare", "mask", "qr", "lettering", "particles", "animate2d", "transitionimage", "transitionvideo", "vlettering", "mixaudio",
+  "trimvideo", "overlayvideo", "splitsong", "videosound", "upload", "aupload", "vupload", "mupload", "inpaint", "lipsync", "resize", "vframes", "combine", "composite", "depthshift",
   "soundtrack", "trim", "extractaudio", "slice-3d", "sprite-stack-render", "endpoint", "vision", "vedit", "remix", "transcribe", "cleanvoice"];
 if (Object.hasOwn(NODE_TYPES, "render3d")) REFUSED.push("render3d");
 
@@ -47,6 +48,15 @@ for (const type of REFUSED) {
     assert.ok(hit.message.includes(NODE_POLICY[type].why.replace(/\.$/, "")), hit.message);
   });
 }
+
+test("legacy image transitions keep the local-only policy after migration", () => {
+  for (const type of ["particlemorph", "inktransition"]) {
+    const result = checkGraphSafety(graph([{ id: "old", type, fields: {} }]));
+    const refusal = result.refusals.find(r => r.code === "NODE_NOT_ALLOWED");
+    assert.equal(refusal.type, "transitionimage");
+    assert.match(refusal.message, /render Transition image locally/);
+  }
+});
 
 test("an upload node's message says what to do instead", () => {
   const r = checkGraphSafety(graph([{ id: "u", type: "upload", fields: {} }]));
@@ -157,7 +167,7 @@ test("an invalid routing assignment still refuses and preserves SDK wire diagnos
   assert.ok(r.refusals.every(refusal => refusal.code === "UNSAFE_WIRING"));
   assert.ok(r.refusals.some(refusal => refusal.message.includes('targets "url", which a wire may not set on a paid server')));
   for (const warning of new Workflow(invalid, { quiet: true }).warnings) {
-    assert.match(warning, /undeclared target port "url"/);
+    assert.match(warning, /has no input port "url"/);
     assert.ok(r.refusals.some(refusal => refusal.message === warning));
   }
 });

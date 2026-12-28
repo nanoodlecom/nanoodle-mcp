@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
+import { NODE_TYPES } from "nanoodle";
 import {
   LOCAL_MEDIA_TYPES,
   detectFfmpeg,
@@ -29,9 +30,25 @@ test("toolsNeedingFfmpeg flags only graphs with a local-media node", () => {
 
 test("every flagged type is a real node handler name", () => {
   // Guards against typos drifting from nanoodle-js nodes.mjs.
+  for (const t of LOCAL_MEDIA_TYPES) assert.ok(Object.hasOwn(NODE_TYPES, t), t);
   for (const t of ["resize", "vframes", "combine", "soundtrack", "trim", "extractaudio"]) {
     assert.ok(LOCAL_MEDIA_TYPES.has(t), `${t} should be a local-media type`);
   }
+});
+
+test("makers use ffmpeg for wired assets, motion films and video renders need it for encoding", () => {
+  const withAsset = (type, port) => {
+    const saved = tool(type, [type, "upload"]);
+    saved.wf.graph.links = [{ from: { node: 1, port: "image" }, to: { node: 0, port } }];
+    return saved;
+  };
+  const movie = tool("movie", ["render3d"]);
+  movie.wf.graph.nodes[0].fields = { mode: "video" };
+  const tools = [tool("idea", ["game"]), tool("model", ["build3d"]), tool("director", ["motiondirector"]),
+    tool("still", ["render3d"]), movie, withAsset("game", "vid1"), withAsset("draw2d", "image2"),
+    withAsset("build3d", "image"), tool("films", ["particles", "animate2d"]),
+    tool("pictures", ["transitionimage"]), tool("clips", ["transitionvideo"])];
+  assert.deepEqual(toolsNeedingFfmpeg(tools), ["movie", "game", "draw2d", "build3d", "films", "pictures", "clips"]);
 });
 
 test("detectFfmpeg finds an executable on a scratch PATH", async () => {

@@ -20,7 +20,7 @@ import { NANOGPT_API_ORIGIN } from "../nanogpt-origin.mjs";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MediaRef } from "nanoodle";
-import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, otherFiles, extForMedia, ParamsError } from "../tools.mjs";
+import { computePrice, prepareRunNoodle, describeRunFailure, runNotices, leftOutNotices, lostPaidFile, resultPorts, otherFiles, extForMedia, ParamsError } from "../tools.mjs";
 import { guardCostReports } from "../provider-costs.mjs";
 import { DEFAULT_LIMITS, GraphArgsError, GraphRefusedError, exactUsd, guardPricedRequests, withPricedPromptCaps } from "../custom-workflow.mjs";
 import { runFundingBudget } from "../run-funding.mjs";
@@ -169,7 +169,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
           }
           let result;
           try {
-            result = await guardCostReports(wf).run(resolved, hostedRunOptions({ onProgress }));
+            result = await guardCostReports(wf, { singleSpeech: true }).run(resolved, hostedRunOptions({ onProgress }));
           } catch (e) {
             const d = describeRunFailure(e);
             // describeRunFailure returns a new error only when the engine reported per-step
@@ -190,13 +190,20 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
             writeFileSync(path, bytes, { mode: 0o600 });
             outputs.push({ key, kind: "file", path, filename, byteSize: bytes.length, mime: media.mime || null });
           };
-          for (const o of wf.outputs) {
-            const value = result.outputs[o.key];
+          for (const o of resultPorts(wf, result)) {
+            const { value } = o;
             if (value === undefined) continue;
             if (value instanceof MediaRef) {
-              await saveFile(o.key, value);
+              try {
+                await saveFile(o.key, value);
+              } catch (e) {
+                if (!o.variation) throw e;
+                hostedRunOptions();
+                unsaved.push(`note: "${o.key}" could not be saved and is left out`);
+                continue;
+              }
               // An output whose step lost a file is delivered with every other file of that step that did arrive.
-              for (const { url, what } of otherFiles(result, { nodeId: o.nodeId, value })) {
+              for (const { url, what } of otherFiles(result, o)) {
                 try {
                   await saveFile(`${o.key} (${what})`, new MediaRef(url, { fetch: wf.client.fetch }));
                 } catch {
@@ -209,7 +216,7 @@ export function createWorkflowRunner({ apiKey, payment, budgetUsd, baseUrl, fetc
             }
           }
           const costUsd = typeof result.costUsd === "number" && Number.isFinite(result.costUsd) ? result.costUsd : null;
-          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices, ...leftOutNotices(wf, result), ...unsaved], outputs, ...(lostPaidFile(result) && { fileLost: true }) };
+          const run = { costUsd, costExact: result.costExact !== false && costUsd != null, notices: [...notices, ...leftOutNotices(wf, result), ...unsaved], outputs, ...(lostPaidFile(result, wf) && { fileLost: true }) };
           if (onRunComplete) await onRunComplete(run);
           return run;
         };

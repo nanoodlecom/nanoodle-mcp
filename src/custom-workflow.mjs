@@ -50,6 +50,7 @@ import {
 import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { knownUsd } from "./usd.mjs";
+import { singleSpeechModels } from "./provider-costs.mjs";
 import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { T3, bindT3, t3Basis, t3Fields, t3Matches, t3Price, t3Problem } from "./meshy-t3.mjs";
 
@@ -83,6 +84,35 @@ export const DEFAULT_LIMITS = Object.freeze({
 /** Output tokens assumed for a chat node that sets no positive maxTokens. */
 export const DEFAULT_CHAT_OUTPUT_TOKENS = 2000;
 
+// Use the pinned SDK's payload and pricing rules for the model requests
+// this server already supports. Local-only steps stay off the allowlist.
+const sdk = name => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
+const [
+  { SONG_COUNT_RE }, { picturesAsked }, { imageSettings, videoSettings, samplesOf }, { audioSettings }, { fieldValue },
+] = await Promise.all(["model-rules", "picture-sets", "model-settings", "audio-params", "values"].map(sdk));
+
+// Only an omitted target selects the old Animate 2D default. Keep malformed
+// values through binding so a second pass cannot turn them into a paid edit.
+function directorTarget(n) {
+  const { target = "animate2d" } = n.fields || {};
+  return typeof target === "string" ? fieldValue(n, "target", target) ?? target : target;
+}
+// A target identifies a plan format. Both image formats share one renderer.
+const DIRECTOR_TARGETS = new Map([
+  ["animate2d", NODE_TYPES.animate2d.title], ["particlemorph", "Particle morph"], ["inktransition", "Ink transition"],
+]);
+const invalidDirectorTarget = n => n.type === "motiondirector" && !DIRECTOR_TARGETS.has(directorTarget(n));
+
+/** The same fixed setting must be valid for local runs, saved tools and hosted quotes. */
+export function directorTargetRefusal(graph) {
+  const n = graph.nodes.find(invalidDirectorTarget);
+  if (n) return {
+    code: "CANNOT_RUN", nodeId: n.id, type: n.type,
+    message: `Choose Animate 2D, Particle morph or Ink transition for ${label(n)}. Set fields.target to "animate2d", "particlemorph" or "inktransition", or omit it for Animate 2D.`,
+  };
+}
+
+
 // ---------------------------------------------------------------------------
 // Node allowlist. Deny by default: a type absent here (or unknown to the
 // engine) is refused. One entry per engine node type; a test keeps it complete.
@@ -92,6 +122,9 @@ const WHY = {
   text: "Pure text logic.",
   comment: "A note; does nothing.",
   chat: "NanoGPT chat models. Any media they read must come from an upstream NanoGPT node (see wiring rules).",
+  maker: "Creating or editing a project requires a local executor.",
+  director: "Motion director can edit a plan in your local executor with one chat request.",
+  branching: "Its dynamic text outputs and branches are not covered by this server’s price calculation.",
   vision: "Its chat call carries no output limit, so its cost has no upper bound.",
   mediaLength: "Bills by the length of its input media, which is not known before the run, so its cost cannot be bounded up front.",
   image: "NanoGPT image models. `edit` sources must be upstream NanoGPT images.",
@@ -113,15 +146,21 @@ export const NODE_POLICY = Object.freeze({
   text: allow(WHY.text), choice: allow(WHY.text), join: allow(WHY.text),
   comment: allow(WHY.comment),
   llm: allow(WHY.chat), decide: allow(WHY.chat),
+  game: deny(WHY.maker), draw2d: deny(WHY.maker), build3d: deny(WHY.maker), motiondirector: deny(WHY.director),
   vision: deny(WHY.vision),
+  split: deny(WHY.branching), compare: deny(WHY.branching),
   image: allow(WHY.image), edit: allow(WHY.image),
   tvideo: allow(WHY.video), ivideo: allow(WHY.video),
-  vedit: deny(WHY.mediaLength),
+  vedit: deny(WHY.mediaLength), videosound: deny(WHY.mediaLength), splitsong: deny(WHY.mediaLength),
   music: allow(WHY.audio), tts: allow(WHY.audio),
   remix: deny(WHY.mediaLength), transcribe: deny(WHY.mediaLength), cleanvoice: deny(WHY.mediaLength),
   model3d: allow(WHY.model3d),
   upload: deny(WHY.upload), aupload: deny(WHY.upload), vupload: deny(WHY.upload), mupload: deny(WHY.upload),
-  inpaint: deny(WHY.inpaint),
+  dupload: deny(WHY.upload), inpaint: deny(WHY.inpaint),
+  mask: deny(WHY.local), qr: deny(WHY.local), lettering: deny(WHY.local), particles: deny(WHY.local),
+  animate2d: deny(WHY.local), transitionimage: deny(WHY.local), transitionvideo: deny(WHY.local),
+  vlettering: deny(WHY.local), mixaudio: deny(WHY.local),
+  trimvideo: deny(WHY.local), overlayvideo: deny(WHY.local),
   lipsync: deny(WHY.lipsync),
   resize: deny(WHY.local), vframes: deny(WHY.local), combine: deny(WHY.local),
   composite: deny(WHY.local), depthshift: deny(WHY.local),
@@ -136,9 +175,16 @@ const INSTEAD = {
   "slice-3d": "run this workflow in the Nanoodle editor or a local executor",
   "sprite-stack-render": "run this workflow in the Nanoodle editor or a local executor",
   render3d: "run this workflow in the Nanoodle editor or a local executor",
+  transitionimage: "render Transition image locally or in the Nanoodle editor",
+  transitionvideo: "join the clips locally or in the Nanoodle editor",
   upload: "generate the image with an image node instead",
   aupload: "generate the audio with a music or tts node instead",
   vupload: "generate the video with a tvideo or ivideo node instead",
+  dupload: "supply the text directly in a text node instead",
+  split: "use literal text inputs or run the workflow locally",
+  compare: "use a decide node or run the workflow locally",
+  splitsong: "run this workflow in the Nanoodle editor or a local executor",
+  videosound: "run this workflow in the Nanoodle editor or a local executor",
   mupload: "generate the 3D model with a model3d node instead",
   inpaint: "use an edit node fed by an upstream image node instead",
   lipsync: "remove this node; lipsync is not offered on a paid server",
@@ -416,8 +462,8 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
 // ---------------------------------------------------------------------------
 
 /** Ports whose value the engine treats as media (it may fetch or inline it). Same set as the engine's run loop. */
-const MEDIA_PORT_RE = /^(?:image|mask|audio|video|model|endframe)$|^(?:img|image|ref|clip|vid|frame)\d+$/;
-const MEDIA_OUT_TYPES = new Set(["image", "audio", "video", "model3d"]);
+const MEDIA_PORT_RE = /^(?:image|mask|audio|video|model|endframe|mesh|game|drawing)$|^(?:img|image|ref|clip|vid|frame|mesh)\d+$/;
+const MEDIA_OUT_TYPES = new Set(["image", "audio", "video", "model3d", "game"]);
 /**
  * The ports a text wire may feed, per allowed node type. Deny by default: a
  * wire replaces its target field at run time, after the price was set, so
@@ -768,6 +814,11 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     return done(null);
   }
   const g = wf.graph;
+  const targetProblem = directorTargetRefusal(g);
+  if (targetProblem) {
+    refusals.push(targetProblem);
+    return done(null);
+  }
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
 
   const seen = new Set();
@@ -779,24 +830,22 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     try { planBranches(g, topoSort(g).map(n => n.id)); } catch (e) { refusals.push({ code: "BAD_GRAPH", message: String((e && e.message) || e) }); }
   }
 
-  for (const w of wf.warnings || []) {
-    const m = /^unknown node type "([^"]*)" \(node ([^)]*)\)/.exec(w);
-    if (m) {
-      const n = byId.get(m[2]) || { id: m[2], type: m[1] };
+  for (const { code, nodeId, message } of wf.loadWarnings) {
+    if (code === "cycle") continue; // topoSort already recorded BAD_GRAPH above
+    const n = byId.get(nodeId);
+    if (code === "unknown-node-type" && n) {
       refusals.push({
-        code: "UNKNOWN_NODE", nodeId: m[2], type: m[1],
-        message: `node "${clipName(displayName(n))}" has unknown type "${clipName(m[1])}"; use one of the allowed types listed by noodle_guide`,
+        code: "UNKNOWN_NODE", nodeId, type: n.type,
+        message: `node "${clipName(displayName(n))}" has unknown type "${clipName(n.type)}"; use one of the allowed types listed by noodle_guide`,
       });
-    } else if (w.startsWith("wire ") || (w.startsWith("input ") && w.includes(" has competing wires from "))) {
-      refusals.push({ code: "UNSAFE_WIRING", message: w });
-    } else {
-      // Media-field placeholder scrubbed by the loader. Media fields must be left empty.
-      const fm = /^node ([^ ]+) \(/.exec(w);
-      const n = fm && byId.get(fm[1]);
+    } else if (code === "media-placeholder") {
       refusals.push({
-        code: "UNSAFE_FIELD", ...(n ? { nodeId: n.id, type: n.type } : {}),
+        code: "UNSAFE_FIELD", ...(n ? { nodeId, type: n.type } : {}),
         message: `${n ? label(n) : "a node"} has a media field holding something other than media; leave media fields empty and wire media from an upstream NanoGPT node`,
       });
+    } else {
+      // Invalid, competing or unsupported wires. Keep the engine's exact reason.
+      refusals.push({ code: "UNSAFE_WIRING", message });
     }
   }
 
@@ -1019,7 +1068,13 @@ export function assertGraphSafe(graph, opts) {
 // Inputs
 // ---------------------------------------------------------------------------
 
-/** The tool-schema key for an input name (same rule as src/tools.mjs schemaKey). */
+// Workflow._fillInputs restores the saved default for a blank required
+// input. An explicitly blank optional input clears that field.
+function effectiveInput(inp, value) {
+  return typeof value === "string" && !value.trim() && !inp.optional && inp.def != null && String(inp.def) !== ""
+    ? inp.def : value;
+}
+
 /**
  * Deep copy of the graph with each unambiguous input written into its node
  * field. Execution accepts the same friendly and schema-safe spellings.
@@ -1029,13 +1084,17 @@ export function applyInputs(workflowGraph, inputs) {
   if (!inputs || typeof inputs !== "object" || !Object.keys(inputs).length) return g;
   const workflow = new Workflow(workflowGraph, { quiet: true });
   const { assignments } = matchInputs(keyedInputs(workflow), inputs);
+  writeInputs(g, assignments);
+  return g;
+}
+
+function writeInputs(g, assignments) {
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
   for (const [{ inp }, { value }] of assignments) {
     const n = byId.get(inp.nodeId);
     if (!n) continue;
-    n.fields = { ...(n.fields || {}), [inp.field]: value };
+    n.fields = { ...(n.fields || {}), [inp.field]: effectiveInput(inp, value) };
   }
-  return g;
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,8 +1195,7 @@ function basisFor(n, pricedNode, entry, pricingGraph) {
   }
   const p = (entry && entry.pricing) || {};
   if (kind === "image") {
-    const sp = entry.supported_parameters || {}, maxOut = sp.max_output_images || 1, fixed = sp.fixed_image_count || 0;
-    const count = fixed > 1 ? fixed : Math.min(maxOut, Math.max(1, parseInt(f.variations, 10) || 1));
+    const count = picturesAsked(n, entry);
     const per = p.per_image || {};
     const size = per[f.size] != null ? f.size
       : per.square != null ? "square" : per.square_hd != null ? "square_hd" : (Object.keys(per)[0] || f.size || "default size");
@@ -1469,6 +1527,7 @@ function sharePromptCaps(g, catalogs) {
 export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {}) {
   const g = applyInputs(bindPaidGraph(workflowGraph, catalogs).graph, inputs);
   const { inBound } = textBounds(g, { otherText: 0 });
+  const fitted = new Set();
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
     const f = n.fields = { ...(n.fields || {}) };
@@ -1489,9 +1548,14 @@ export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {})
       const maxChars = num(entry && entry.supported_parameters && entry.supported_parameters.max_chars);
       const c = Math.max(textLen(f.prompt), wired("prompt") ? inBound(n.id, "prompt") : 0);
       f.prompt = lenOnly(maxChars && maxChars > 0 ? Math.min(c, maxChars) : c);
+      fitted.add(n.id);
     }
   }
-  return estimateGraphCost(g, catalogs);
+  // The SDK follows known text wires itself and prices long speech as several
+  // calls. Hosted speech fits one prompt before dispatch (guardCostReports).
+  // Here the fitted length already includes what the wire can bring.
+  if (fitted.size) g.links = g.links.filter(l => l.to.port !== "prompt" || !fitted.has(l.to.node));
+  return estimateGraphCost(g, singleSpeechModels(catalogs, g.nodes)?.catalog ?? catalogs);
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,7 +1679,7 @@ function pricedApartFromSize(sp, per, size) {
  * listed it is held at the highest listed price. So is a size the model accepts when
  * its prices are listed by output tier and not by size. An edit always sends its source
  * images: the with-references price and each reference past the included ones are
- * added. Edit sends one request for one image (no variations).
+ * added. Both image and edit can ask for variations in a single request.
  */
 function imagePrice(n, entry, g) {
   const p = entry.pricing || {}, sp = entry.supported_parameters || {}, f = n.fields || {};
@@ -1635,9 +1699,21 @@ function imagePrice(n, entry, g) {
   else if (size === RUNNER_IMAGE_SIZE) { unit = Math.max(...prices); at = `the highest listed size (${RUNNER_IMAGE_SIZE} is not listed)`; }
   else if (pricedApartFromSize(sp, per, size)) { unit = Math.max(...prices); at = `${size}, at the highest listed price (${Object.keys(per).join(", ")})`; }
   else throw new Unpriced(`size "${size}" is not one of the sizes its catalog prices (${Object.keys(per).join(", ")})`, "set fields.size to one of them");
-  const fixedCount = num(sp.fixed_image_count) || 0;
-  const count = fixedCount > 1 ? fixedCount
-    : n.type === "edit" ? 1 : Math.min(num(sp.max_output_images) || 1, Math.max(1, parseInt(f.variations, 10) || 1));
+  // The SDK can choose a listed size instead, or match an edit's source
+  // aspect after the upstream image is available. Reserve the highest price
+  // the actual request could carry in either case.
+  const { send, open } = imageSettings(n, entry);
+  const dynamicSize = open?.key === "size";
+  const sentSize = String(send.size);
+  if (dynamicSize || sentSize !== size) {
+    const ceiling = !dynamicSize && Object.hasOwn(per, sentSize) ? per[sentSize] : Math.max(...prices);
+    if (ceiling > unit) {
+      unit = ceiling;
+      at = dynamicSize ? "the highest listed size (matched to the source)" : sentSize;
+    }
+  }
+  const count = picturesAsked(n, entry);
+  if (!Number.isSafeInteger(count) || count < 1) throw new Unpriced("its catalog has no usable number of output images");
   let refs = 0;
   if (n.type === "edit") {
     if (p.per_processed_megapixel_with_references != null) throw new Unpriced("it bills its source images by their megapixels, which are not known up front");
@@ -1647,9 +1723,28 @@ function imagePrice(n, entry, g) {
     const extra = highest([num(p.extra_reference_image_per_output), ...numbers(p.extra_reference_image_per_output_by_resolution)]);
     if (extra != null) unit += Math.max(0, refs - (num(p.included_reference_images) ?? 0)) * extra;
   }
+  const variable = dynamicSize && Math.min(...prices) < Math.max(...prices);
   const refPart = refs ? ` from ${refs} source image${refs === 1 ? "" : "s"}` : "";
-  return { usd: unit * count, basis: `${count} image${count === 1 ? "" : "s"} at ${at}${refPart} (fixed price)`,
-    request: { endpoint: "image", measure: "images", limit: count } };
+  return { usd: unit * count, variable, basis: `${count} image${count === 1 ? "" : "s"} at ${at}${refPart} (${variable ? "varies" : "fixed price"})`,
+    request: { endpoint: "image", measure: "images", limit: count,
+      ...(!dynamicSize && Math.min(...prices) < Math.max(...prices) && { size: sentSize }) } };
+}
+
+/** A sample count can be a literal field on a video or music step. One
+ * provider request buys them all. Use the count and wire key that the SDK
+ * sends, including its clamp and its decision to omit a default in music. */
+function billedSamples(n, entry) {
+  const p = entry.pricing || {};
+  if (p.multiplier_parameter == null) return null;
+  if (typeof p.multiplier_parameter !== "string" || !p.multiplier_parameter) throw new Unpriced("it has no usable sample count setting");
+  if (n.type === "music" && SONG_COUNT_RE.test(p.multiplier_parameter)) return null; // the SDK strips song counts
+  const { key, count, def } = samplesOf(n, entry);
+  const chosen = n.type === "tts" ? null : count;
+  const samples = chosen ?? def ?? num(p.multiplier_max);
+  if (!Number.isSafeInteger(samples) || samples < 1) throw new Unpriced(`it bills per ${key}, and its catalog states no usable count`);
+  const sent = n.type === "music" ? (chosen != null && chosen !== def ? chosen : null)
+    : n.type === "tts" ? null : chosen ?? def ?? null;
+  return { key, count: samples, sent };
 }
 
 /** Video terms that describe a request's length, tier or price, all read below. */
@@ -1772,12 +1867,15 @@ function videoTierPrice(n, entry, g) {
   const endframe = image && wiredInto(g, n.id, /^endframe$/) > 0;
   const audio = videoAudioDefault(entry);
   // The tier: the resolution the request carries, else the provider's default.
+  const { send } = videoSettings(n, entry);
   const requested = params.resolution && !blank(f.resolution) ? String(f.resolution) : null;
-  const tier = params.resolution ? requested : (p.default_resolution ?? (sp.defaults && sp.defaults.resolution) ?? p.resolution ?? null);
+  const tier = params.resolution ? requested ?? send.resolution : send.size != null ? null
+    : (p.default_resolution ?? (sp.defaults && sp.defaults.resolution) ?? p.resolution ?? null);
   // The length: the duration the request carries, else the provider's default.
   const secsOf = (v) => (parseFloat(v) > 0 ? parseFloat(v) : null);
-  const sentSecs = secsOf(f.duration);
-  if (!blank(f.duration) && sentSecs == null) throw new Unpriced(`duration ${JSON.stringify(String(f.duration))} is not a number of seconds`);
+  const asked = secsOf(f.duration);
+  const sentSecs = highest([asked, secsOf(send.duration), secsOf(send.seconds)]);
+  if (!blank(f.duration) && asked == null) throw new Unpriced(`duration ${JSON.stringify(String(f.duration))} is not a number of seconds`);
   const dP = params.duration || params.seconds;
   const hasSetting = !!dP && typeof dP === "object";
   // A duration the model does not offer is clamped, rounded or refused by the provider in ways
@@ -1785,8 +1883,8 @@ function videoTierPrice(n, entry, g) {
   // requested seconds from a stated minimum says what any duration costs, so it is priced.
   const offered = hasSetting ? videoDurationsOffered(dP)
     : (Array.isArray(p.supported_durations) ? p.supported_durations.map(secsOf).filter((x) => x != null) : []);
-  if (sentSecs != null && offered.length && !offered.includes(sentSecs) && num(p.minimum_billable_duration) == null) {
-    throw new Unpriced(`a ${sentSecs}s duration is not one of the durations its catalog prices (${offered.join(", ")})`,
+  if (asked != null && offered.length && !offered.includes(asked) && num(p.minimum_billable_duration) == null) {
+    throw new Unpriced(`a ${asked}s duration is not one of the durations its catalog prices (${offered.join(", ")})`,
       "set fields.duration to one of them or leave it empty for the model's default");
   }
   const fixedSecs = secsOf(p.fixed_duration_seconds);
@@ -1820,7 +1918,7 @@ function videoTierPrice(n, entry, g) {
       throw new Unpriced(`a ${secs}s duration is not one of the durations its catalog prices (${Object.keys(v).join(", ")})`,
         "set fields.duration to one of them or leave it empty for the model's default");
     }
-    if (tier != null && Object.hasOwn(v, tier)) return read(v[tier]);
+    if (tier != null && Object.hasOwn(v, tier) && (send.resolution == null || String(send.resolution) === String(tier))) return read(v[tier]);
     if (requested != null) {
       throw new Unpriced(`resolution "${requested}" is not one of the resolutions its catalog prices (${Object.keys(v).join(", ")})`,
         "set fields.resolution to one of them or leave it empty for the model's default");
@@ -1876,31 +1974,30 @@ function videoTierPrice(n, entry, g) {
     usd *= Math.max(1, num(p.audio_multiplier) ?? 1);
     if (num(p.audio_surcharge) > 0) usd += num(p.audio_surcharge) * billedSecs(); // per second or per clip: the larger
   }
-  if (p.multiplier_parameter != null) {
-    const m = num(p.multiplier_default) ?? num(p.multiplier_max);
-    if (m == null) throw new Unpriced(`it bills per ${p.multiplier_parameter}, and its catalog states no default count`);
-    usd *= Math.max(1, m);
-  }
+  const samples = billedSamples(n, entry);
+  if (samples) usd *= samples.count;
   usd += (num(p.fixed_per_request) ?? 0) + (image ? (num(p.image_input_fee) ?? 0) * (endframe ? 2 : 1) : 0);
   // The seconds billed: the request's, raised to the catalog's minimum.
   let shown = unknownLength ? null : secs ?? longest;
   if (shown != null) shown = billedSecs();
   const what = shown != null ? (tier != null ? `${shown}s of ${tier} video` : `${shown}s video`) : `one ${tier != null ? `${tier} ` : ""}video`;
   // The request carries the bound duration, or none (the provider's default, priced above).
-  return { usd, basis: `${what} at catalog price (varies)`, request: { endpoint: "video", measure: "seconds", limit: sentSecs ?? 0 } };
+  return { usd, basis: `${what} at catalog price (varies)${samples ? `, ${samples.count} samples` : ""}`,
+    request: { endpoint: "video", measure: "seconds", limit: sentSecs ?? 0,
+      ...(send.resolution != null && { resolution: String(send.resolution) }),
+      ...(send.size != null && { size: String(send.size) }), ...(samples && { samples }) } };
 }
 
 /**
  * Audio terms. A count multiplier (num_samples, number_of_songs) bills each sample:
- * the runner strips the song counts from a music request (one track), and any other
- * count is held at its catalog default, else its maximum. A promotion only lowers the
+ * the runner strips song counts from music requests. Other counts are held
+ * at the requested count, default or maximum. A promotion only lowers the
  * price, and billing and note are prose, so the price is read without them.
  */
 const AUDIO_TERMS = new Set(["currency", "per_thousand_chars", "per_generation", "per_second", "minimum", "per_billing_interval",
   "billing_interval_seconds", "billing_interval_label", "per_prompt_char_block", "prompt_char_block_size", "multiplier_parameter",
   "multiplier_min", "multiplier_max", "multiplier_default", "min_duration", "max_duration", "duration_step", "default_duration",
   "standard_per_second", "promotion", "billing", "note"]);
-const SONG_COUNT_RE = /^(number_of_songs|n|num_songs|song_count|generation_count|generation_count_parameter)$|generation_count|num_?songs|song_?count/i;
 /**
  * Text a tts or music request carries besides its prompt. A model billed per character
  * may count it too, so it is priced, and held at send time, with the prompt.
@@ -1917,7 +2014,8 @@ function audioPrice(n, entry) {
   const p = entry.pricing || {}, sp = entry.supported_parameters || {}, f = n.fields || {};
   assertKnownTerms(p, (k) => AUDIO_TERMS.has(k));
   const prompt = textLen(f.prompt) || 600; // an empty prompt never runs; the estimator's own allowance
-  const chars = prompt + (AUDIO_TEXT_FIELDS[n.type] || []).reduce((sum, k) => sum + textLen(f[k]), 0);
+  const { send } = audioSettings(n, entry);
+  const chars = prompt + textLen(send.language) + (AUDIO_TEXT_FIELDS[n.type] || []).reduce((sum, k) => sum + textLen(f[k]), 0);
   let usd, request = { endpoint: "audio", measure: null, limit: 0 };
   if (num(p.per_thousand_chars) > 0 || num(p.per_prompt_char_block) > 0) request = { endpoint: "audio", measure: "chars", limit: chars, promptChars: prompt };
   if (p.per_thousand_chars != null) usd = Math.max((num(p.per_thousand_chars) ?? 0) * chars / 1000 + (num(p.per_generation) ?? 0), num(p.minimum) ?? 0);
@@ -1925,19 +2023,16 @@ function audioPrice(n, entry) {
   else if (p.per_generation != null) usd = num(p.per_generation);
   else if (p.per_second != null || p.per_billing_interval != null) {
     if (n.type !== "music") throw new Unpriced("it bills by the length of the audio it produces, which is not known up front");
-    const lo = num(sp.min_duration), hi = num(sp.max_duration);
-    const sent = lo != null && hi != null; // the run sends a duration only to a model with a range
-    const d = parseFloat(f.duration);
-    const secs = sent ? Math.min(hi, Math.max(lo, Number.isFinite(d) ? d : 30)) : num(p.default_duration) ?? num(sp.default_duration);
+    const secs = num(send.duration) ?? num(p.default_duration) ?? num(sp.default_duration);
     if (secs == null) throw new Unpriced("it bills by duration, and its catalog states no duration the request will have");
     usd = p.per_second != null ? Math.max((num(p.per_second) ?? 0) * Math.ceil(secs), num(p.minimum) ?? 0)
       : Math.max(Math.ceil(secs / (num(p.billing_interval_seconds) || 60)) * (num(p.per_billing_interval) ?? 0), num(p.minimum) ?? 0);
     request = { endpoint: "audio", measure: "seconds", limit: secs };
   } else throw new Unpriced(`its catalog lists no price this server can apply to a ${n.type} node`);
-  if (p.multiplier_parameter != null && !(n.type === "music" && SONG_COUNT_RE.test(String(p.multiplier_parameter)))) {
-    const m = num(p.multiplier_default) ?? num(p.multiplier_max);
-    if (m == null) throw new Unpriced(`it bills per ${p.multiplier_parameter}, and its catalog states no default count`);
-    usd *= Math.max(1, m);
+  const samples = billedSamples(n, entry);
+  if (samples) {
+    usd *= samples.count;
+    request.samples = samples;
   }
   const perChar = p.per_thousand_chars != null || p.per_prompt_char_block != null;
   return { usd, request, ...(perChar ? { basis: `up to ${chars} characters at catalog price` } : {}) };
@@ -2042,9 +2137,14 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
     const entry = catalogEntry(cats, kind, runs);
-    const e = estimateGraphCost(nodeSlice(g, n), cats);
+    // The SDK throws for a bad target even without a catalog. Preserve the
+    // per-node refusal for saved graphs that go straight to pricing.
+    const e = invalidDirectorTarget(n) ? null : estimateGraphCost(nodeSlice(g, n), cats);
     let reason = null, fix = null, catalogMissing = false, priced = null;
-    if (e.unpriced >= 1 || !(e.priced >= 1)) {
+    if (!e) {
+      reason = "the animation target is unknown";
+      fix = "set fields.target to animate2d, particlemorph or inktransition";
+    } else if (e.unpriced >= 1 || !(e.priced >= 1)) {
       if (!Array.isArray(cats[kind])) { reason = `the ${kind} model catalog could not be loaded`; catalogMissing = true; }
       else if (!model && n.type !== "model3d" && n.type !== "cleanvoice") reason = "no model is set on this node";
       else if (model && !entry) reason = `model is missing from the NanoGPT ${kind} catalog`;
@@ -2067,14 +2167,15 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
       continue;
     }
     const usd = priced.usd;
+    const exact = !!e.exact && !priced.variable;
     items.push({
       ...shown,
-      basis: priced.basis || basisFor(n, n, entry || {}, g), usd, fixedPrice: !!e.exact,
+      basis: priced.basis || basisFor(n, n, entry || {}, g), usd, fixedPrice: exact,
     });
     // The same line in whole nano-dollars, under the node's own id. An image or video
     // tier is the exact price its request carries (the engine calls some catalog video
     // prices "varies", as they vary by tier), so it counts as fixed.
-    lines.push({ nodeId: n.id, usdNano: ceilNanoUsd(usd), fixed: !!e.exact || kind === "image" || n.type === "tvideo" || n.type === "ivideo" });
+    lines.push({ nodeId: n.id, usdNano: ceilNanoUsd(usd), fixed: exact || (kind === "image" && !priced.variable) || n.type === "tvideo" || n.type === "ivideo" });
     estimatedCostUsd += usd;
     // What this node's requests may carry (a node type a paid server refuses has none: its requests are refused).
     if (priced.request) {
@@ -2248,9 +2349,15 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
   const open = limits.map((l) => ({ ...l }));
   const awaitingReplay = new Map(); // request body → limits held by its 402 answers, in order
   const take = (endpoint, model, body) => {
-    let best = null, over = null, t3Mismatch = false;
+    let best = null, over = null, t3Mismatch = false, settingsMismatch = false;
     for (const l of open) {
       if (l.endpoint !== endpoint || l.model !== model) continue;
+      if ((l.samples && (body[l.samples.key] ?? null) !== l.samples.sent)
+        || (l.size != null && String(body.size) !== l.size)
+        || (l.resolution != null && String(body.resolution) !== l.resolution)) {
+        settingsMismatch = true;
+        continue;
+      }
       if (l.t3Options && !t3Matches(body, l.t3Options)) { t3Mismatch = true; continue; }
       const size = requestSize(l.measure, body), limit = l.measure ? l.limit : 0;
       if (size <= limit) { if (!best || limit < best.limit) best = l; }
@@ -2259,6 +2366,7 @@ export function guardPricedRequests(fetch, limits, { sent = null } = {}) {
     if (best) { open.splice(open.indexOf(best), 1); return best; }
     if (t3Mismatch) throw overQuote("the Meshy T3 settings differ from the quoted settings");
     if (over) throw overQuote(`this request to "${model}" carries ${over.size} ${MEASURE_UNIT[over.measure]}, more than the ${over.limit} this run was priced for`);
+    if (settingsMismatch) throw overQuote(`the sample count, size or resolution for "${model}" differs from its quote`);
     const again = limits.some((l) => l && l.endpoint === endpoint && l.model === model);
     throw overQuote(`this run was not priced for ${again ? "another" : "a"} ${endpoint} request to "${model}"`);
   };
@@ -2808,7 +2916,7 @@ const GUIDE_PORTS = {
   llm: { text: ["prompt", "system"], media: "img1, img2, ... (images, for a model that can see them)", fields: `model (a chat model), maxTokens (output limit; default ${DEFAULT_CHAT_OUTPUT_TOKENS})` },
   decide: { text: ["text", "question", "options", "levels"], media: "img1, img2, ... (candidate images)", fields: "model (a decision model), mode (pick, choose, score or yesno), question, options (choose), levels (score)" },
   image: { text: ["prompt", "negativePrompt"], fields: "model (an image model), size, variations" },
-  edit: { text: ["prompt", "negativePrompt"], media: "image, image2, ... (source images)", fields: "model (an image model), size" },
+  edit: { text: ["prompt", "negativePrompt"], media: "image, image2, ... (source images)", fields: "model (an image model), size, variations" },
   tvideo: { text: ["prompt"], media: "ref1, ref2, ... (reference images)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
   ivideo: { text: ["prompt"], media: "image (first frame), endframe (last frame)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
   music: { text: ["prompt", "lyrics", "negative_prompt"], fields: "model (an audio model), duration (seconds)" },
@@ -2832,10 +2940,45 @@ const SPRITE_NODE_HELP = {
 };
 const SPRITE_EXAMPLE = "https://nanoodle.com/guide/examples/slice-3d";
 
+const MOTION_NODE_HELP = {
+  motiondirector: [
+    "In the local executor, set target to animate2d, particlemorph or inktransition. Omit target for Animate 2D. Null and blank targets are invalid.",
+    "Choose a chat model and supply a prompt. Wire motiondirector.text to plan on Animate 2D or a Transition image with the matching effect. A model request can cost money.",
+  ].join(" "),
+  animate2d: [
+    "Connect a picture to image, or leave it empty for a jellyfish. An optional background picture fills the frame.",
+    "For a sprite, connect draw2d.sheet to image and draw2d.layout to layout from the same step. Set clip to a clip name or leave it blank for the first row.",
+    "Set path (default drift), size (1–100% of the shorter side, default 42) and travel (0–45% of each frame dimension, default 18).",
+    'A saved or wired partial plan overrides only the controls it names. For example, {"size":65} keeps path and travel. A path name alone keeps size and travel.',
+    "Connect motiondirector.text with target animate2d to plan for a complete plan. The plan's cycles repeat the movement. The step's cycles repeat the particles.",
+    "Set effect to plan to follow the plan, none to hide particles, or a scene name to override it.",
+  ].join(" "),
+  particles: [
+    "Set effect to fireflies, current, stars, aurora, petals, galaxy or rain. Connect a picture to background to draw the particles over it.",
+    "Set density to light, medium or dense. Use the same seed to repeat a pattern and cycles to choose 1 to 4 whole loops.",
+  ].join(" "),
+  transitionimage: [
+    "Choose effect particlemorph (default) or inktransition. Both produce a silent MP4.",
+    "For particlemorph, wire a starting cutout to image or leave it empty for a butterfly. In morph mode, particles form word (one line, up to 64 characters, default BLOOM). A picture on image2 replaces word.",
+    "With an end picture on image2, set morphFit to auto to center each subject independently and ignore transparent margins. Set morphFit to original or omit it to preserve the padding. Both preserve aspect ratios. Set morphFit in fields, outside the motion plan.",
+    "For scatter or gather mode, leave image2 empty. Set scatter from 0 to 150 to adjust the spread.",
+    'Connect motiondirector.text with target particlemorph to plan or supply JSON such as {"scatter":55}. A plan can override scatter, duration, playback, hold and seed.',
+    "For inktransition, wire the first picture to image and the last to image2. Empty ports use sample pictures. Use fit=contain to keep the full picture or cover to fill the frame.",
+    "Set direction to right, left, up, down or center. Set detail from 0 to 150 to adjust the ink edge.",
+    'Connect motiondirector.text with target inktransition to plan or supply JSON such as {"direction":"center"}. A plan can override direction, detail, duration, playback, hold and seed.',
+  ].join(" "),
+  transitionvideo: [
+    "Wire the first clip to video and the second to video2. Select effect crossfade (default), wipeleft, wiperight, wipeup or wipedown.",
+    "Set duration to the overlap in seconds (0.1–10, default 1). Short clips limit the overlap. Audio fades from the first clip to the second for every effect.",
+    "This outputs a 30 fps MP4 in the first clip’s shape. Audio that extends beyond the pictures plays over the nearest frame. Use combine for a straight cut.",
+  ].join(" "),
+};
+const LOCAL_NODE_HELP = { ...SPRITE_NODE_HELP, ...MOTION_NODE_HELP };
+
 /** Discoverable node type to hosted pricing catalog, or null for local rendering and logic. */
 export const GUIDE_NODE_MODEL_KIND = Object.freeze(Object.fromEntries([
-  ...Object.keys(NODE_POLICY).filter(type => NODE_POLICY[type].allowed), "decide-branch", ...Object.keys(SPRITE_NODE_HELP),
-].map(type => [type, KIND_OF({ type })])));
+  ...Object.keys(NODE_POLICY).filter(type => NODE_POLICY[type].allowed), "decide-branch", ...Object.keys(LOCAL_NODE_HELP),
+].map(type => [type, Object.hasOwn(LOCAL_NODE_HELP, type) ? null : KIND_OF({ type })])));
 
 const GUIDE_CAPABILITIES = {
   image: ["image_generation"], edit: ["image_to_image"],
@@ -2940,17 +3083,22 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   const nodeTypes = Object.keys(NODE_TYPES).map((type) => {
     const t = NODE_TYPES[type], pol = NODE_POLICY[type] || { allowed: false, why: "Not on this server's allowlist." };
     const gp = pol.allowed ? GUIDE_PORTS[type] || { text: [] } : null;
-    const spriteHelp = SPRITE_NODE_HELP[type];
-    const settings = spriteHelp ? SETTING_SPECS[type].map(({ f, ...spec }) => ({ field: f, ...spec })) : null;
+    const localHelp = LOCAL_NODE_HELP[type];
+    const settings = localHelp ? SETTING_SPECS[type].map(({ f, ...spec }) => ({ field: f, ...spec })) : null;
+    const keyFields = localHelp ? settings.map(s => s.field) : [...(KEY_FIELDS[type] || [])];
+    // These three text fields can also be wired, but are absent from the settings menu.
+    if (type === "motiondirector") keyFields.push("prompt");
+    if (type === "animate2d") keyFields.push("plan", "layout", "clip");
     return {
       type, title: t.title, allowed: pol.allowed, why: pol.why,
       inputs: [...(t.inputs || [])],
-      textPorts: gp ? [...gp.text] : [],
-      mediaPorts: spriteHelp ? t.inputs.join(", ") : gp?.media || null,
+      textPorts: gp ? [...gp.text] : type === "motiondirector" ? ["prompt", "plan"] : MOTION_NODE_HELP[type] ? [...keyFields] : [],
+      mediaPorts: localHelp && type !== "motiondirector" ? t.inputs.join(", ") : gp?.media || null,
       outputs: (t.outputs || []).map((o) => ({ name: o.name, type: o.type })),
-      keyFields: settings ? settings.map(s => s.field) : [...(KEY_FIELDS[type] || [])],
-      ...(gp ? { fields: gp.fields } : {}),
-      ...(spriteHelp ? { fields: spriteHelp, settings, exampleUrl: SPRITE_EXAMPLE } : {}),
+      keyFields,
+      ...(settings ? { settings } : {}),
+      ...(gp || localHelp ? { fields: localHelp || gp.fields } : {}),
+      ...(SPRITE_NODE_HELP[type] ? { exampleUrl: SPRITE_EXAMPLE } : {}),
     };
   });
 
@@ -2991,7 +3139,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   };
 
   const allowed = nodeTypes.filter((t) => t.allowed), refused = nodeTypes.filter((t) => !t.allowed);
-  const spriteTypes = nodeTypes.filter(t => Object.hasOwn(SPRITE_NODE_HELP, t.type));
+  const localTypes = nodeTypes.filter(t => Object.hasOwn(LOCAL_NODE_HELP, t.type));
   const lines = [
     "How to write a nanoodle workflow graph for this server.",
     "",
@@ -3012,17 +3160,19 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     "",
     `Refused node types: ${refused.map((t) => t.type).join(", ")}. A refusal names the node, the reason and what to use instead.`,
     "",
-    "Sprite workflows run in the Nanoodle editor and local executors. Paid hosted graphs exclude local media processing.",
-    ...spriteTypes.map(t => `- ${t.type} (${t.title}). ${t.fields} Settings: ${t.keyFields.join(", ")}.`),
+    "Sprite and motion workflows run in the Nanoodle editor and local executors. Paid hosted graphs exclude local media processing.",
+    "Animate 2D, Particle backdrop and Transition image render silent MP4s at 24 fps. Set duration to 1–30 seconds. Local executors need Chromium and ffmpeg with H.264 support.",
+    "For both Transition image effects, set playback to once for one pass or loop to return to the start. Set hold to pause at each end for 0–40% of each pass.",
+    ...localTypes.map(t => `- ${t.type} (${t.title}). ${t.fields} Settings include ${t.settings.map(s => s.field).join(", ")}.`),
     `Open the wired Slice 3D example at ${SPRITE_EXAMPLE}`,
     "",
-    "Wiring and field rules:",
+    "Wiring and field rules for paid hosted graphs:",
     ...WIRING_RULES.map((r) => `- ${r}`),
     "",
     "Minimal example (text → llm; use price_noodle before running):",
     JSON.stringify(minimalExample),
     "",
-    ...(nodeType && Object.hasOwn(SPRITE_NODE_HELP, nodeType) ? [`${nodeType} runs locally without a model catalog.`] : formatOnly ? ["Models omitted by request. Remove format_only to list models."] : [
+    ...(nodeType && Object.hasOwn(LOCAL_NODE_HELP, nodeType) ? [nodeType === "motiondirector" ? "Motion director is available in local executors. It makes one chat request." : `${nodeType} runs locally without a model catalog.`] : formatOnly ? ["Models omitted by request. Remove format_only to list models."] : [
       `Priced models${nodeType ? ` for ${nodeType}` : kind ? ` (${kind})` : ""}, cheapest first:`,
       ...(models.length ? models.map((m) => `- ${m.kind} ${m.id} [${m.nodeTypes.join(", ")}]: ${m.unitPrice}`) :
         ["- none matched (the catalog may be unavailable; try another filter)"]),

@@ -319,15 +319,18 @@ function engineWireablePorts(type) {
   for (const f of readdirSync(src).filter((f) => f.endsWith(".mjs"))) {
     for (const m of readFileSync(join(src, f), "utf8").matchAll(/["'`]([A-Za-z_][A-Za-z0-9_]*)["'`]/g)) cands.add(m[1]);
   }
-  for (const p of ["img", "image", "ref", "vid", "clip", "frame"]) for (const d of ["", "0", "1", "2", "9", "10", "48"]) cands.add(p + d);
+  for (const p of ["img", "image", "ref", "vid", "clip", "frame", "mesh"]) for (const d of ["", "0", "1", "2", "9", "10", "48"]) cands.add(p + d);
   const ports = [...cands];
   const { warnings } = materialize(graph([{ id: "s", type: "text", fields: { text: "x" } }, { id: "d", type, fields: {} }],
     ports.map((p, i) => link("l" + i, "s", "text", "d", p))));
   const refused = new Set();
-  for (const w of warnings) { const m = /→ d\.(\S+) uses (?:undeclared|unsupported)/.exec(w); if (m) refused.add(m[1]); }
+  for (const w of warnings) {
+    const m = /(?:has no input|uses unsupported target) port "([^"]+)"/.exec(w);
+    if (m) refused.add(m[1]);
+  }
   return ports.filter((p) => !refused.has(p)).sort();
 }
-const family = (p) => p.replace(/^(img|image|ref|vid|clip|frame)\d+$/, "$1<n>");
+const family = (p) => p.replace(/^(img|image|ref|vid|clip|frame|mesh)\d+$/, "$1<n>");
 
 test("a text wire is refused on every port the engine accepts, except the decided prose ports (critic-5)", () => {
   for (const type of ALLOWED) {
@@ -382,19 +385,19 @@ test("a hosted 3D quote permits a single image and refuses additional views", ()
 });
 
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {
-  // nanoodle 0.17.1. A difference means the engine changed: decide whether a wire may feed the new
+  // nanoodle 0.27.0. A difference means the engine changed: decide whether a wire may feed the new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
   const KNOWN = {
-    text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "sep", "timeoutMs"], comment: [],
-    llm: ["audio", "format", "img", "img<n>", "maxTokens", "model", "prompt", "reasoningEffort", "showThinking", "system", "temperature", "timeoutMs"],
-    decide: ["gate", "img", "img<n>", "levels", "mode", "model", "options", "question", "text", "timeoutMs"],
-    image: ["aspect", "customCivitaiAir", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "seed", "sel", "size", "timeoutMs", "variations"],
-    edit: ["aspect", "customCivitaiAir", "image", "image<n>", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "seed", "size", "timeoutMs"],
-    tvideo: ["aspect", "duration", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "prompt", "ref", "ref<n>", "resolution", "timeoutMs"],
-    ivideo: ["aspect", "duration", "endframe", "image", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "prompt", "resolution", "timeoutMs"],
-    music: ["duration", "extraJson", "instrumental", "lyrics", "model", "negative_prompt", "prompt", "response_format", "seed", "text", "timeoutMs"],
-    tts: ["extraJson", "instructions", "model", "prompt", "response_format", "speed", "text", "timeoutMs", "voice"],
-    model3d: ["image", "image<n>", "model", "modelOpts", "prompt", "timeoutMs"],
+    text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "runIf", "sep", "timeoutMs"], comment: [],
+    llm: ["audio", "document", "format", "img", "img<n>", "maxTokens", "model", "prompt", "reasoningEffort", "runIf", "showThinking", "system", "temperature", "timeoutMs", "video"],
+    decide: ["gate", "img", "img<n>", "levels", "mode", "model", "options", "question", "runIf", "text", "timeoutMs"],
+    image: ["aspect", "customCivitaiAir", "guidance", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "promptExpansion", "runIf", "seed", "sel", "size", "steps", "timeoutMs", "variations"],
+    edit: ["aspect", "customCivitaiAir", "image", "image<n>", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "runIf", "seed", "size", "timeoutMs", "variations"],
+    tvideo: ["aspect", "background_music", "duration", "fps", "guest_audio", "guest_image", "keyframes", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "multi_prompt", "num_samples", "presenter_audio", "presenter_image", "prompt", "ref", "ref<n>", "refaudio", "refvideo", "resolution", "runIf", "size", "timeoutMs"],
+    ivideo: ["aspect", "duration", "element_list", "endframe", "fps", "image", "keyframes", "loraStrength", "loraUrl", "loras", "middle", "model", "modelOpts", "multi_prompt", "num_samples", "prompt", "ref", "ref<n>", "refaudio", "refvideo", "resolution", "runIf", "size", "timeoutMs"],
+    music: ["duration", "extraJson", "image", "instrumental", "lyrics", "model", "negative_prompt", "num_samples", "prompt", "response_format", "runIf", "seed", "text", "timeoutMs", "video"],
+    tts: ["audio", "extraJson", "instructions", "language", "model", "prompt", "response_format", "runIf", "speed", "text", "timeoutMs", "voice"],
+    model3d: ["image", "image<n>", "model", "modelOpts", "prompt", "reference", "runIf", "timeoutMs"],
   };
   assert.deepEqual(ALLOWED.slice().sort(), Object.keys(KNOWN).sort());
   for (const type of ALLOWED) assert.deepEqual([...new Set(engineWireablePorts(type).map(family))].sort(), KNOWN[type], type);

@@ -33,7 +33,7 @@ import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, guardBilledErrors, withPricedPromptCaps } from "./custom-workflow.mjs";
-import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES } from "./custom-workflow.mjs";
+import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, directorTargetRefusal } from "./custom-workflow.mjs";
 import { estUsd, exactUsd } from "./custom-workflow.mjs";
 import { gunzipSync } from "node:zlib";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -51,6 +51,24 @@ export function editorShareUrl(rawText) {
 }
 
 /** Public NanoGPT catalog endpoints by pricing kind — no API key, `{ data: [...] }`. */
+// The SDK upgrade adds local workflows. It grants no new permissions to
+// saved tools or to caller graphs on a server with general checks turned off.
+const LOCAL_ONLY = new Set([
+  "split", "compare", "dupload", "game", "draw2d", "build3d", "motiondirector",
+  "mask", "qr", "lettering", "vlettering", "particles", "animate2d", "transitionimage",
+  "transitionvideo", "trimvideo", "overlayvideo", "mixaudio", "videosound", "splitsong",
+]);
+function remoteStepRefusal(graph) {
+  const step = graph.nodes.find(n => LOCAL_ONLY.has(n.type));
+  if (step) return { code: "NODE_NOT_ALLOWED", nodeId: step.id, type: step.type,
+    message: `${NODE_TYPES[step.type].title} is available in a local executor or the Nanoodle editor.` };
+}
+
+function refuseNewRemoteSteps(graph) {
+  const issue = directorTargetRefusal(graph) || remoteStepRefusal(graph);
+  if (issue) throw new ParamsError(issue.message);
+}
+
 const CATALOG_PATH = {
   chat: "/api/v1/models?detailed=true",
   decision: "/api/v1/decision-models",
@@ -59,6 +77,24 @@ const CATALOG_PATH = {
   audio: "/api/v1/audio-models",
   model3d: "/api/v1/3d-models",
 };
+
+/**
+ * The MCP has already chosen the catalog for this run, including any failed
+ * reads. The SDK can try a second, unbounded-by-us read when an entry is
+ * missing. Let it know there are no additional rows. This keeps a quoted
+ * payload on the same catalog and preserves the timeout and failure cache.
+ * Only the SDK's anonymous model-list GETs are affected.
+ */
+function workflowFetch(baseUrl, fetch) {
+  const base = String(baseUrl ?? NANOGPT_API_ORIGIN).trim().replace(/\/+$/, "");
+  const lists = new Set(["image", "video", "audio", "model3d"].map(kind => base + CATALOG_PATH[kind]));
+  return (url, init) => {
+    if (lists.has(url) && init?.redirect === "manual" && !init.method && !init.headers && !init.body) {
+      return Promise.resolve(Response.json({ data: [] }));
+    }
+    return fetch(url, init);
+  };
+}
 
 /** Cached catalog arrays by `${base}|${kind}` — the public catalogs move slowly and every fetch is unauthenticated. */
 const catalogCache = new Map();
@@ -110,7 +146,8 @@ async function readCatalog(base, kind, fetch, timeoutMs) {
       signal,
     });
     if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
-    return (await response.json()).data;
+    const rows = await response.json();
+    return Array.isArray(rows) ? rows : rows?.data;
   };
   if (base !== NANOGPT_API_ORIGIN || timeoutMs < 2) return read(base);
 
@@ -423,8 +460,13 @@ function typeChain(graph) {
  * chip-kinds guard in tests/chip-kinds.test.mjs enforces that.
  */
 export const CHIP_KINDS = {
-  text: "text", join: "text", choice: "text", transcribe: "text",
-  llm: "llm", vision: "llm",
+  text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
+  llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm",
+  draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
+  composite: "image", mask: "image", qr: "image", lettering: "image",
+  animate2d: "video", particles: "video", transitionimage: "video", transitionvideo: "video",
+  depthshift: "video", vlettering: "video", trimvideo: "video", overlayvideo: "video",
+  mixaudio: "audio", cleanvoice: "audio", splitsong: "audio", videosound: "video",
   image: "image", upload: "image", edit: "image", resize: "image", inpaint: "image", vframes: "image",
   tvideo: "video", ivideo: "video", vupload: "video", lipsync: "video", soundtrack: "video", vedit: "video", combine: "video",
   aupload: "audio", music: "audio", tts: "audio", extractaudio: "audio", trim: "audio", remix: "audio",
@@ -472,40 +514,53 @@ function graphIntent(graph) {
   return /[.!?…]$/.test(text) ? text : text + ".";
 }
 
+// These nodes return complementary files and text. Don't enumerate every
+// field on arbitrary nodes: a provider's metadata can contain signed links.
+const MULTI_PORT_RESULTS = new Map([
+  ["game", "a playable HTML game, available screenshots (start, map and cast) and a playtest report"],
+  ["draw2d", "a PNG drawing, sprite sheet, JSON layout and report"],
+  ["build3d", "a GLB model, preview, pose sheet and report"],
+  ["dupload", "a document and its text when available"],
+  ["split", "split text"],
+  ["compare", "text and the comparison decision"],
+  ["splitsong", "separate audio tracks"],
+  ["videosound", "video and audio when available"],
+  ["vframes", "video frames"],
+  ["slice-3d", "slice sheet, layout and image preview"],
+  ["sprite-stack-render", "image preview and MP4 for animated sheets or turntables"],
+]);
+const PICTURE_NODES = new Set(["image", "edit", "inpaint"]);
+
 /**
  * "returns …" segment from wf.outputs: text plainly; media with the sink's model /
- * size, plus the on-disk contract (media never rides inline in the result).
- * One file per media sink — the run keeps only a sink's primary output, so
- * variations never multiply what the caller receives.
+ * size, plus the on-disk contract. Name each kind of file a multi-port
+ * step returns. The model may return fewer pictures than requested.
  */
 function describeOutputs(wf) {
   const byId = new Map(wf.graph.nodes.map((n) => [n.id, n]));
-  let mediaFiles = 0;
+  let mediaFiles = 0, hasText = false;
   const parts = wf.outputs.map((o) => {
-    if (o.type === "slice-3d") {
-      mediaFiles += 2;
-      return "slice sheet, layout and image preview";
-    }
-    if (o.type === "sprite-stack-render") {
-      mediaFiles += 2;
-      return "image preview and MP4 for animated sheets or turntables";
+    if (MULTI_PORT_RESULTS.has(o.type)) {
+      const files = o.ports.filter(p => p.type !== "text").length;
+      mediaFiles += files;
+      hasText ||= files < o.ports.length;
+      return MULTI_PORT_RESULTS.get(o.type);
     }
     const kind = (o.ports && o.ports[0] && o.ports[0].type) || o.type; // odd types may declare no ports
-    if (kind === "text") return "text";
+    if (kind === "text") { hasText = true; return "text"; }
     const f = (byId.get(o.nodeId) || {}).fields || {};
     const details = [];
     if (f.model) details.push(shortModel(f.model));
     if (kind === "image" && f.size && f.size !== "auto") details.push(String(f.size).replace("x", "×"));
-    mediaFiles += 1;
-    return `${kind}${details.length ? ` (${details.join(", ")})` : ""}`;
+    const variations = PICTURE_NODES.has(o.type) && Number(f.variations) > 1;
+    mediaFiles += variations ? 2 : 1;
+    return `${kind}${details.length ? ` (${details.join(", ")})` : ""}${variations ? " and any additional variations" : ""}`;
   });
   if (!parts.length) return "";
   const joined = parts.join(" + ");
   if (!mediaFiles) return `returns ${joined}`;
   const pathNote = `(file path${mediaFiles > 1 ? "s" : ""} in result)`;
-  return parts.every((p) => p !== "text")
-    ? `returns ${joined} saved to disk ${pathNote}`
-    : `returns ${joined}; media saved to disk ${pathNote}`;
+  return hasText ? `returns ${joined}; media saved to disk ${pathNote}` : `returns ${joined} saved to disk ${pathNote}`;
 }
 
 /** Whether any node of the graph calls the NanoGPT API (and so needs a key or a wallet). */
@@ -696,7 +751,7 @@ const toolTitle = (name) => name.replace(/[_-]+/g, " ").replace(/^./, (c) => c.t
  * The one tool that isn't tied to a saved file: it takes any nanoodle share
  * link, or a graph the caller composed, and runs it.
  */
-const runNoodleTool = (spendSource, { remote = false, checked = remote } = {}) => ({
+const runNoodleTool = (spendSource, { remote = false, checked = remote, local = false } = {}) => ({
   name: RUN_NOODLE_NAME,
   title: "Run a workflow",
   annotations: EXECUTE_ANNOTATIONS,
@@ -704,8 +759,11 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote } = {}) =
     "Run any nanoodle workflow: pass a share link as `url` (a nanoodle.com/#g=… workflow link, a " +
     `nanoodle.com/play.html#a=… app link${remote ? "" : ", or a da.gd/TinyURL short link to one"}) OR a custom ` +
     "workflow graph you composed as `graph`, plus any workflow inputs as `inputs`. Design with " +
-    "noodle_guide, check the estimated cost with price_noodle (free), then run it here. Runs on NanoGPT — every call spends real " +
-    `credit from ${spendSource}. Direct share links decode locally; ` +
+    "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
+    (local
+      ? `Each NanoGPT model call spends real credit from ${spendSource}. Local steps alone use no model credit. `
+      : `Runs on NanoGPT — every call spends real credit from ${spendSource}. `) +
+    "Direct share links decode locally; " +
     (remote
       ? "this server follows no short link and reads no file on its own disk" +
         (checked ? ", and it runs only graphs that pass its safety checks (price_noodle lists what stops a run here; allowed node types: see noodle_guide)." : ".")
@@ -714,7 +772,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote } = {}) =
 });
 
 /** Free: the itemized price of a graph, without running it or creating a quote. */
-const priceNoodleTool = ({ remote = false } = {}) => ({
+const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
   name: PRICE_NOODLE_NAME,
   title: "Price a workflow (free)",
   // openWorldHint: resolving a fragment-less short link reads the network.
@@ -724,8 +782,10 @@ const priceNoodleTool = ({ remote = false } = {}) => ({
     "and `inputs` as run_noodle and returns the estimated cost (itemized per paid node: node, " +
     "model, basis, USD), the 20% service fee on the actual cost, the deposit a paid server would " +
     "hold (the most a run can be charged), the likely refund, and every problem that would stop the " +
-    "graph from running; iterate until pricing.safety.ok is true. It never " +
-    "runs anything and creates no payment. Workflow: design with noodle_guide → price_noodle → run_noodle.",
+    (local
+      ? "graph from running. For local workflows, check thisServer.ok. The separate pricing.safety verdict applies to paid hosting. "
+      : "graph from running; iterate until pricing.safety.ok is true. ") +
+    "It never runs anything and creates no payment. Workflow: design with noodle_guide → price_noodle → run_noodle.",
   inputSchema: { type: "object", properties: graphArgProperties({ remote }) },
 });
 
@@ -737,7 +797,8 @@ const noodleGuideTool = () => ({
   description:
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
-    "graph, hosted NanoGPT model candidates with their unit prices, and local slice-3d and sprite-stack-render wiring. Filter with " +
+    "graph, hosted NanoGPT model candidates with their unit prices, Motion director, " +
+    "and wiring for local steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. Filter with " +
     "`kind`, `node_type`, `search` (model ID substring) and `limit`. Use `format_only` to skip catalog reads. " +
     "Then check the estimated cost with price_noodle before calling run_noodle.",
   inputSchema: {
@@ -745,7 +806,7 @@ const noodleGuideTool = () => ({
     properties: {
       kind: { type: "string", enum: GUIDE_KINDS, description: "Only list models of this kind." },
       search: { type: "string", description: "Only list models whose id contains this text." },
-      node_type: { type: "string", enum: Object.keys(GUIDE_NODE_MODEL_KIND), description: "Look up a node and limit model candidates to its catalog. Local sprite nodes have no model catalog." },
+      node_type: { type: "string", enum: Object.keys(GUIDE_NODE_MODEL_KIND), description: "Look up a node and limit model candidates to its catalog. Local steps have no model catalog." },
       format_only: { type: "boolean", description: "Return the graph format, rules and example without looking up models." },
       limit: { type: "integer", minimum: 1, maximum: 50, description: "How many models to list (default 20)." },
     },
@@ -822,20 +883,24 @@ const CALLER_MEDIA_TYPES = "PNG, JPEG, GIF, WebP, AVIF or HEIC images; WAV, MP3,
  * Node types the engine marks `local` that read no media wired into them: the
  * text steps, a note, and the input nodes, where a caller's media enters.
  */
-export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze(["text", "choice", "join", "comment", "upload", "aupload", "vupload", "mupload"]);
+export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze(["text", "choice", "join", "split", "compare", "comment", "upload", "aupload", "vupload", "mupload", "dupload"]);
 /**
  * Provider steps that also read media on this machine, and the input ports it
  * comes through: inpaint composites its mask onto the image (any port), decide
  * shrinks every image it judges (its img ports), and lipsync trims audio a model
- * refused as too long (its audio port). Each runs ffmpeg on it.
+ * refused as too long (its audio ports). Makers read assets in Chromium,
+ * and both linked-sound steps open their input here to measure its duration.
  */
-export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({ inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio$/ });
+export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
+  inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio\d*$/,
+  game: /^/, draw2d: /^/, build3d: /^/, splitsong: /^audio$/, videosound: /^video$/,
+});
 /**
  * Provider steps that send their media on as it came: a URL by reference (an
  * image they inline is shrunk only when it already came inline).
  */
 export const PROVIDER_STEPS_SENDING_MEDIA = Object.freeze(["llm", "vision", "image", "edit", "tvideo", "ivideo", "vedit", "model3d",
-  "music", "remix", "tts", "transcribe", "cleanvoice", "endpoint"]);
+  "music", "remix", "tts", "transcribe", "cleanvoice", "motiondirector", "endpoint"]);
 
 /**
  * Node types that read media on this machine, each with the input ports it
@@ -973,6 +1038,8 @@ function remoteMediaRefusal(graph, inp, key, value) {
  * playlist), and after the bytes' own type only for inline data.
  */
 async function resolveInputs(wf, args, label, { remote = false } = {}) {
+  const targetProblem = directorTargetRefusal(wf.graph);
+  if (targetProblem) throw new ParamsError(targetProblem.message);
   const keyed = keyedInputs(wf);
   const { assignments, unknown, duplicates, missing } = matchInputs(keyed, args);
   if (unknown.length) {
@@ -1205,6 +1272,10 @@ export function gateNotices(wf, result) {
   });
 }
 
+// SDK 0.25 can choose the asset manifest itself as a 3D step's only
+// result. Its URLs can be signed. It is neither a model nor a report.
+const assetsOnly = (type, out) => type === "model3d" && out && Object.hasOwn(out, "assets") && Object.keys(out).length === 1;
+
 /**
  * What a finished run left out, as lines the caller must see: a wired picture the model does not
  * take, or a paid file that could not be collected (nanoodle >= 0.17.1 keeps the rest of the step's
@@ -1216,7 +1287,12 @@ export function leftOutNotices(wf, result, { failed = true } = {}) {
   const byId = new Map((((wf && wf.graph) || {}).nodes || []).map((n) => [n.id, n]));
   const label = (id) => { const node = byId.get(id); return `"${node ? displayName(node) : id}"`; };
   return [
-    ...warnings.map((w) => `note: ${label(w.nodeId)}: ${w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message)}`),
+    ...warnings.map((w) => {
+      if (w.code === "output-missing" && assetsOnly(byId.get(w.nodeId)?.type, result.nodes?.[w.nodeId]?.out)) {
+        return `note: ${label(w.nodeId)}: no model, image or report could be delivered for this 3D job`;
+      }
+      return `note: ${label(w.nodeId)}: ${w.code === "download" ? String(w.message).split(" (")[0] : urlOrigins(w.message)}`;
+    }),
     // A step set to skip when it fails: that it gave nothing, and what the provider billed for it
     // (`failed: false` for a run that failed itself: its settlement accounts for every step).
     ...(failed ? failedSteps(result) : []).map(({ nodeId, code, costUsd }) => `note: ${label(nodeId)}: ` +
@@ -1235,12 +1311,13 @@ function failedSteps(result) {
 
 /**
  * True when a run that finished lost a file it had paid for: the engine's "download" warning, or its
- * "download" error on a step set to skip when it fails, which lost its only file. Such a run is
+ * "download" error on a step set to skip when it fails, or a 3D output with only private metadata. Such a run is
  * charged its model cost with no service fee (src/sale/terms.mjs FEE_WAIVED). Any other warning (an
  * input the model does not take) changes nothing.
  */
-export const lostPaidFile = (result) => (Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download"))
-  || failedSteps(result).some((s) => s.code === "download");
+export const lostPaidFile = (result, wf) => (Array.isArray(result?.warnings) && result.warnings.some((w) => w?.code === "download"))
+  || failedSteps(result).some((s) => s.code === "download")
+  || !!wf?.outputs.some(o => assetsOnly(o.type, result.nodes?.[o.nodeId]?.out));
 /** True when a run that finished went on without a step the provider had billed, and which then failed (FEE_WAIVED_STEP). */
 export const lostPaidStep = (result) => failedSteps(result).some((s) => s.costUsd > 0);
 
@@ -1259,18 +1336,58 @@ const INLINE_IMAGE_MAX = 1_500_000;
 const EXT_MIME = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 const MAX_ARTIFACT_NAME_BYTES = 255;
 
-function* resultPorts(wf, result) {
-  for (const sink of wf.outputs) {
-    const { key, nodeId } = sink;
-    yield { key, nodeId, value: result.outputs[key] };
-    if (sink.type !== "slice-3d" && sink.type !== "sprite-stack-render") continue;
-    // RunResult exposes the primary port in outputs and every generated port in nodes.
-    const out = result.nodes[nodeId]?.out;
-    for (const port of sink.ports.slice(1)) {
-      const raw = out?.[port.name];
-      if (raw == null) continue;
-      yield { key: `${key}.${port.name}`, nodeId, value: port.type === "text" ? raw : new MediaRef(raw) };
+// A song can lack the vocals track, and Sound for video can return audio
+// alone. Match the engine's choice of primary port so we save it only once.
+function primaryPort({ type, ports = [] }, out) {
+  if (out && ["splitsong", "videosound", "compare", "render3d", "model3d"].includes(type)) {
+    return ports.find((p) => Object.hasOwn(out, p.name)) ?? ports[0];
+  }
+  return ports[0];
+}
+
+function* extraPorts({ key, nodeId, type, ports }, out, fetch) {
+  if (!out) return;
+  if (PICTURE_NODES.has(type) && Array.isArray(out.images)) {
+    // The selected picture can be anywhere in the list. Keep it as the
+    // primary output and offer each other distinct picture once.
+    const seen = new Set([out.image]);
+    let i = 2;
+    for (const url of out.images) {
+      if (typeof url !== "string" || !/^(?:https?|data|blob):/i.test(url) || seen.has(url)) continue;
+      seen.add(url);
+      const port = "image" + i++;
+      yield { key: `${key}.${port}`, nodeId, type, port, value: new MediaRef(url, { fetch }), variation: true };
     }
+    return;
+  }
+  if (!MULTI_PORT_RESULTS.has(type)) return;
+  const main = primaryPort({ type, ports }, out);
+  // A wire into the frame count can change it after the graph was loaded.
+  if (type === "vframes") ports = Object.keys(out).filter((name) => /^frame[1-9]\d*$/.test(name)).map((name) => ({ name, type: "image" }));
+  if (type === "compare") ports = [{ name: "decision", type: "text" }];
+  for (const port of ports) {
+    if (port.name === main?.name || !Object.hasOwn(out, port.name)) continue;
+    const raw = out[port.name];
+    if (raw == null || (raw === "" && type !== "split")) continue;
+    const value = port.type !== "text" ? new MediaRef(raw, { fetch }) : typeof raw === "string" ? raw : JSON.stringify(raw);
+    // Keep the original unlabelled JSON layout block for Slice 3D clients.
+    yield { key: `${key}.${port.name}`, nodeId, type, port: port.name, value, labelled: type !== "slice-3d" };
+  }
+}
+
+const lostAt = (result, id) => result.warnings?.some(w => w?.code === "download" && w.nodeId === id);
+
+/** The same ordered outputs for MCP, partial deliveries and the Market.
+ * RunResult.outputs has just the primary value. Companion ports live on the node. */
+export function* resultPorts(wf, result) {
+  for (const sink of wf.outputs) {
+    const { key, nodeId, type } = sink;
+    const value = result.outputs[key], out = result.nodes?.[nodeId]?.out;
+    if (assetsOnly(type, out)) { yield { key, nodeId, type, unavailable: true }; continue; }
+    yield { key, nodeId, type, port: primaryPort(sink, out)?.name, value };
+    // Keep the existing recovery labels and handling in otherFiles after a loss.
+    if (PICTURE_NODES.has(type) && lostAt(result, nodeId)) continue;
+    if (value !== undefined) yield* extraPorts(sink, out, wf.client?.fetch);
   }
 }
 
@@ -1279,9 +1396,11 @@ function* resultPorts(wf, result) {
  * files (another picture of several, or a depth map or point cloud beside a 3D model); else none.
  * Each is { url, what }. The engine's `assets` list is text, not a file, and is never read.
  */
-export function otherFiles(result, { nodeId, value }) {
+export function otherFiles(result, { nodeId, value, type }) {
+  // Already listed by resultPorts, also when the engine dropped a missing file.
+  if (MULTI_PORT_RESULTS.has(type)) return [];
   const out = result.nodes?.[nodeId]?.out;
-  if (!out || !result.warnings?.some((w) => w?.code === "download" && w.nodeId === nodeId)) return [];
+  if (!out || !lostAt(result, nodeId)) return [];
   const files = new Map();
   for (const [port, v] of Object.entries(out)) {
     const pictures = port === "images" && Array.isArray(v);
@@ -1302,7 +1421,7 @@ export function otherFiles(result, { nodeId, value }) {
  * byte is written, so whoever owns the list can also remove a partial file.
  * The name and extension are the ones the --out-ttl sweep removes (sweep.mjs).
  */
-async function saveArtifact(value, key, prefix, outDir, list, publicBase) {
+async function saveArtifact({ value, key, type, port, variation }, prefix, outDir, list, publicBase) {
   await mkdir(outDir, { recursive: true });
   // bytes() before naming: for hosted media the mime is only known after the fetch
   const bytes = await value.bytes(hostedRunOptions());
@@ -1328,6 +1447,9 @@ async function saveArtifact(value, key, prefix, outDir, list, publicBase) {
   }
   if (!publicBase) return [{ type: "text", text: `${key}: saved ${path}` }];
   const blocks = [{ type: "text", text: `${key}: ${publicBase}/out/${basename(path)}` }];
+  // Keep the original single inline frame. All 48 frame downloads may fit
+  // the individual image limit yet add nearly 100 MB to a JSON-RPC response.
+  if (variation || (type === "vframes" && port !== "frame1")) return blocks;
   const mime = /^image\//.test(value.mime || "") ? value.mime : EXT_MIME[ext];
   if (mime && bytes.length <= INLINE_IMAGE_MAX) {
     blocks.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: mime });
@@ -1360,7 +1482,7 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   // node's result), as opposed to a /out/ URL, a "saved <path>" pointer, or the
   // cost line? The paid gates use this flag to distinguish text outputs from
   // media pointers when choosing how to retain a result.
-  let textOutput = false;
+  let textOutput = false, variationLost = false;
   for (const o of resultPorts(wf, result)) {
     const value = o.value;
     if (value === undefined) {
@@ -1374,24 +1496,31 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
       continue;
     }
     if (value instanceof MediaRef) {
+      const before = artifacts.length;
       try {
-        content.push(...await saveArtifact(value, o.key, prefix, outDir, artifacts, publicBase));
+        content.push(...await saveArtifact(o, prefix, outDir, artifacts, publicBase));
       } catch (e) {
         failedReads?.add(o.nodeId);
-        throw e;
+        // An unavailable variation still leaves the buyer every other
+        // picture, at model cost only. A partial write needs normal rollback.
+        if (!o.variation || artifacts.length !== before) throw e;
+        hostedRunOptions();
+        variationLost = true;
+        content.push({ type: "text", text: `note: "${o.key}" could not be saved and is left out` });
+        continue;
       }
       // An output whose step lost a file is handed over with every other file of that step that did arrive.
       for (const { url, what } of otherFiles(result, o)) {
         const key = `${o.key} (${what})`;
         try {
-          content.push(...await saveArtifact(new MediaRef(url, { fetch: wf.client?.fetch }), key, prefix, outDir, artifacts, publicBase));
+          content.push(...await saveArtifact({ value: new MediaRef(url, { fetch: wf.client?.fetch }), key }, prefix, outDir, artifacts, publicBase));
         } catch {
           hostedRunOptions(); // past the run's deadline this throws, as every other write does
           content.push({ type: "text", text: `note: "${o.key}": ${what} could not be saved and is left out` });
         }
       }
     } else {
-      content.push({ type: "text", text: String(value) });
+      content.push({ type: "text", text: o.labelled ? `${o.key}: ${value}` : String(value) });
       textOutput = true;
     }
   }
@@ -1412,7 +1541,7 @@ async function emitResult(wf, result, prefix, outDir, { artifacts, publicBase, n
   // costExact rides along so the gate can label a lower-bound total as one instead of as the actual cost
   const output = { content, costUsd: ranUsd, costExact: result.costExact !== false, textOutput };
   // Every paid rail charges no service fee for such a run. Not enumerable: it never reaches a reply.
-  if (lostPaidFile(result)) Object.defineProperty(output, "fileLost", { value: true });
+  if (variationLost || lostPaidFile(result, wf)) Object.defineProperty(output, "fileLost", { value: true });
   if (lostPaidStep(result)) Object.defineProperty(output, "stepLost", { value: true });
   return output;
 }
@@ -1470,7 +1599,7 @@ export function readOnlyFetch(fetch) {
  * would have:
  *   - every finished sink first, with emitResult's labels;
  *   - with `deliver: "all"`, then the finished paid steps (engine network
- *     nodes that are not sinks), the first output of each, labelled
+ *     nodes that are not sinks), their main output and companion ports, labelled
  *     `partial: <node name>` (`partial: <node name> (step <id>)` when another
  *     step has the same name). A hosted recipe keeps its steps private, so a
  *     rail that salvages one should ask for "sinks" only.
@@ -1526,7 +1655,7 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
     && (!made.has(value.url) || (unpaid.callerMedia?.size > 0 && unpaid.callerMedia.has(hrefOf(value.url))));
   const items = [];
   for (const o of resultPorts(wf, result)) {
-    if (o.value !== undefined) items.push({ nodeId: o.nodeId, key: o.key, value: again(o.value), partial: false });
+    if (o.value !== undefined || o.unavailable) items.push({ ...o, value: again(o.value) });
   }
   if (deliver === "all") {
     const sinks = new Set(wf.outputs.map((o) => o.nodeId));
@@ -1537,12 +1666,16 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
       if (!n || sinks.has(n.id) || !NODE_TYPES[n.type]?.network) continue;
       const rec = result.nodes && result.nodes[n.id];
       if (!rec || !(rec.status === "done" || (rec.status === "gated" && rec.out))) continue;
-      const port = (NODE_TYPES[n.type].outputs || [])[0];
+      if (assetsOnly(n.type, rec.out)) { items.push({ nodeId: n.id, unavailable: true }); continue; }
+      const ports = NODE_TYPES[n.type].outputs || [];
+      const port = primaryPort({ type: n.type, ports }, rec.out);
       const raw = port && rec.out ? rec.out[port.name] : undefined;
       if (raw == null) continue;
       const media = port.type !== "text" && typeof raw === "string" && raw !== "";
       const name = displayName(n), key = named.get(name) > 1 ? `partial: ${name} (step ${n.id})` : `partial: ${name}`;
-      items.push({ nodeId: n.id, key, value: media ? new MediaRef(raw, { fetch: read }) : raw, partial: true });
+      const step = { key, nodeId: n.id, type: n.type };
+      items.push({ ...step, port: port.name, value: media ? new MediaRef(raw, { fetch: read }) : raw, labelled: true });
+      items.push(...extraPorts({ ...step, ports }, rec.out, read));
     }
   }
   const byNode = Map.groupBy(items, (item) => item.nodeId);
@@ -1551,15 +1684,15 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
   const keep = async (nodeId, group) => {
     const blocks = [], written = [];
     // Unpaid: a node this server must not read again is not kept, and nothing is read or logged for it.
-    if (unpaid && (unpaid.failedReads?.has(nodeId) || group.some(({ value }) => unreadable(value)))) {
+    if (group.some(item => item.unavailable) || (unpaid && (unpaid.failedReads?.has(nodeId) || group.some(({ value }) => unreadable(value))))) {
       kept.set(nodeId, null);
       return;
     }
     try {
-      for (const { key, value, partial } of group) {
+      for (const item of group) {
         hostedRunOptions(); // throws once the scope this is called in has closed or timed out
-        if (value instanceof MediaRef) blocks.push(...await saveArtifact(value, key, prefix, outDir, written, publicBase));
-        else blocks.push({ type: "text", text: partial ? `${key}: ${String(value)}` : String(value) });
+        if (item.value instanceof MediaRef) blocks.push(...await saveArtifact(item, prefix, outDir, written, publicBase));
+        else blocks.push({ type: "text", text: item.labelled ? `${item.key}: ${item.value}` : String(item.value) });
       }
     } catch (e) {
       await Promise.allSettled(written.map(async (path) => {
@@ -1622,7 +1755,7 @@ async function emitPartial(wf, ran, result, prefix, outDir, { publicBase, notice
  */
 export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGPT_API_ORIGIN, fetch = globalThis.fetch, log = () => {}, catalogTimeoutMs,
   allowShortLinks = true, read = null, requireFreshCatalogs = false, executionFetch = hostedRunFetch(fetch),
-  remote = false, checkGraph = false, boundRun = false } = {}) {
+  remote = false, hosted = false, checkGraph = false, boundRun = false } = {}) {
   if (args == null) args = {};
   if (typeof args !== "object" || Array.isArray(args)) {
     throw new ParamsError("tools/call arguments must be an object");
@@ -1647,13 +1780,15 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
       throw e;
     }
   } else if (remote) assertLoadable(r);
-  const wf = new Workflow(r.graph, { apiKey, payment, baseUrl, quiet: true, fetch: executionFetch });
+  const wf = new Workflow(r.graph, { apiKey, payment, baseUrl, quiet: true, fetch: workflowFetch(baseUrl, executionFetch) });
+  if (remote || hosted) refuseNewRemoteSteps(wf.graph);
   // Older SDKs silently drop null nodes. Reject them before running any sibling.
   const nullNode = r.graph.nodes.indexOf(null);
   if (nullNode !== -1) throw new Error(`node at position ${nullNode + 1} must be an object`);
   if (wf.warnings.length) {
     throw new Error(`this ${r.source === "graph" ? "graph" : "share link"} can't run headlessly — ${warningRefusals(wf.warnings).map((w) => w.message).join("; ")}`);
   }
+  const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`, { remote });
   // The graph is a stranger's, so the catalog matters MOST here: it's what
   // clamps variations to the model's real max_output_images and refs to
   // max_input_images before anything is billed. Cached, timeout-bounded and
@@ -1670,7 +1805,6 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
     consequence: requireFreshCatalogs ? ", so graphs using it cannot be quoted" : ", so this link runs with whatever payload it asked for",
   });
   wf.catalog = catalogs;
-  const inputs = await resolveInputs(wf, r.inputs, `run_noodle (${r.source === "graph" ? "inline graph" : r.url})`, { remote });
   return { graph: r.graph, workflowGraph: wf.graph, inputs, callerInputs: r.inputs, wf, catalogs, source: r.source, url: r.url, ...(r.recovered ? { recovered: true } : {}) };
 }
 
@@ -1918,7 +2052,7 @@ const UNCHECKED_NOTE = " This operator turned the graph safety checks off for a 
  * (RUN_CHECK_LIMITS); without it, only what the engine cannot load. Missing
  * or unknown inputs stop a run either way.
  */
-function runStoppers(read, { checked, remote }) {
+function runStoppers(read, { checked, remote, hosted }) {
   if (checked) {
     const c = checkGraphSafety(read.graph, { inputs: read.inputs, limits: RUN_CHECK_LIMITS });
     return [...c.refusals.map(onThisServer), ...(c.workflowGraph ? inputRefusals(c.workflowGraph, read.inputs, { remote }) : [])];
@@ -1930,7 +2064,12 @@ function runStoppers(read, { checked, remote }) {
   try { wf = new Workflow(read.graph, { quiet: true }); } catch (e) {
     return [{ code: "BAD_GRAPH", message: `not a usable nanoodle graph: ${(e && e.message) || e}` }];
   }
-  return [...warningRefusals(wf.warnings), ...inputRefusals(wf.graph, read.inputs, { remote })];
+  // The loader stops a run before input validation. In particular, a broken
+  // wire can make a new required input appear, which goes away once repaired.
+  if (wf.warnings.length) return warningRefusals(wf.warnings);
+  const issue = directorTargetRefusal(wf.graph) || ((hosted || remote) && remoteStepRefusal(wf.graph));
+  if (issue) return [issue];
+  return inputRefusals(wf.graph, read.inputs, { remote });
 }
 
 /**
@@ -1950,10 +2089,10 @@ function warningRefusals(warnings) {
  * run costs here and who pays it; the NEAR figures follow, labelled as such,
  * then the NEAR server's refusals and, apart, what stops a run here.
  */
-function freePriceResult(computed, { remote, checked }) {
+function freePriceResult(computed, { remote, checked, hosted }) {
   const note = (remote ? FREE_PRICE_NOTE : LOCAL_PRICE_NOTE) + (remote && !checked ? UNCHECKED_NOTE : "");
   const { pricing, safety, read } = computed;
-  const stoppers = read ? runStoppers(read, { checked, remote }) : safety.refusals;
+  const stoppers = read ? runStoppers(read, { checked, remote, hosted }) : safety.refusals;
   const list = (rs) => rs.map((r) => `- ${r.message}`);
   const hereLines = stoppers.length
     ? ["", "These stop a run on this server:", ...list(stoppers)]
@@ -2025,11 +2164,11 @@ function withSavedGraph(params, byName) {
   throw new ParamsError(`"graph" is not valid JSON${saved.length ? ` or the name of a saved workflow on this server (${saved.slice(0, 20).join(", ")}${saved.length > 20 ? ", …" : ""})` : ""}; pass the graph object itself${saved.length ? " or one of those names" : ""}`);
 }
 
-async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote = false, checked = remote }) {
+async function priceNoodle(params, { baseUrl, log, catalogTimeoutMs, remote = false, hosted = false, checked = remote }) {
   // Over HTTP no share link is resolved over the network (see prepareRunNoodle).
   const computed = await computePrice(params.arguments, { baseUrl, log, catalogTimeoutMs, allowShortLinks: !remote,
     ...(remote && { linkFetch: refuseLinkFetch }) });
-  return freePriceResult(computed, { remote, checked });
+  return freePriceResult(computed, { remote, checked, hosted });
 }
 
 /**
@@ -2142,7 +2281,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
   const scopedFetch = hostedRunFetch(remote ? callerMediaFetch(globalThis.fetch, callerMediaOptions) : undefined);
   const runtimeFetch = backupKey ? nanoGptBackupFetch({ baseUrl, key: backupKey, authorize: authorizeBackup, fetch: scopedFetch }) : scopedFetch;
   // A saved tool's run may be paid for: a failed step costs what the provider says it billed.
-  const savedFetch = guardBilledErrors(runtimeFetch);
+  const savedFetch = workflowFetch(baseUrl, guardBilledErrors(runtimeFetch));
+  const local = !remote && !hosted && !publicBase;
   // Wallet mode (payment callback, no key) changes only where money comes from.
   const spendSource = apiKey || !payment ? "your API key's balance" : "your x402 Nano wallet";
   // Observed costs inform quotes and descriptions. A missing sidecar must not block startup.
@@ -2179,6 +2319,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       try {
         text = await readFile(path, "utf8");
         wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: savedFetch });
+        if (!local) refuseNewRemoteSteps(wf.graph);
         // The library normalizes graphs and drops unknown keys — the hand-added
         // "x402" block (per-graph price / author payout address) rides the raw file.
         const parsed = JSON.parse(text);
@@ -2364,8 +2505,8 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           inputSchema: t.inputSchema,
           ...(t.pricedPerRequest ? { pricedPerRequest: true, depositNote: t.depositNote } : {}),
         })),
-        runNoodleTool(spendSource, { remote, checked: checkCallerGraphs }),
-        priceNoodleTool({ remote }),
+        runNoodleTool(spendSource, { remote, checked: checkCallerGraphs, local }),
+        priceNoodleTool({ remote, local }),
         noodleGuideTool(),
       ];
     },
@@ -2426,7 +2567,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
      */
     prepareRunNoodle(args, opts = {}) {
       return prepareRunNoodle(args, { apiKey, payment, baseUrl, log, catalogTimeoutMs,
-        ...((backupKey || remote) && { executionFetch: runtimeFetch }), ...opts,
+        ...((backupKey || remote) && { executionFetch: runtimeFetch }), ...opts, hosted: !local,
         ...(remote && { remote: true, checkGraph: checkCallerGraphs }) });
     },
 
@@ -2491,7 +2632,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           // An exact-1 sale paid through an API key also passes its spend meter (ctx.spend).
           // A local client's cancel (src/server.mjs) arrives as ctx.signal: the running step stops and the rest never run.
           // Only a local server honours it: over HTTP a run may already be paid for, and a paid run finishes.
-          runResult = await guardCostReports(wf, { spend: ctx?.spend ?? null }).run(inputs, hostedRunOptions({ onProgress: progress.onProgress,
+          runResult = await guardCostReports(wf, { spend: ctx?.spend ?? null, singleSpeech: !!(remote || hosted || ctx?.pricedRequests) }).run(inputs, hostedRunOptions({ onProgress: progress.onProgress,
             ...(!remote && ctx?.signal instanceof AbortSignal && { signal: ctx.signal }) }));
           return runResult;
         } catch (error) {
@@ -2527,7 +2668,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             return output;
           }
           if (params.name === PRICE_NOODLE_NAME) {
-            return priceNoodle(remote ? params : withSavedGraph(params, byName), { baseUrl, log, catalogTimeoutMs, remote, checked: checkCallerGraphs });
+            return priceNoodle(remote ? params : withSavedGraph(params, byName), { baseUrl, log, catalogTimeoutMs, remote, hosted: !local, checked: checkCallerGraphs });
           }
           if (params.name === NOODLE_GUIDE_NAME) return noodleGuide(params.arguments, { baseUrl, log, catalogTimeoutMs });
         }
@@ -2632,7 +2773,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
           });
           // a writer payment that settles after its writer stopped waiting: the operator log keeps it
           hf.state.onLate = (c) => log(`humanize-comment: late x402 settlement for writer ${c.letter} (${c.kind}), invoice ${c.paymentId}, $${c.amountUsd}; result not used`);
-          runWf = Workflow.fromJSON(tool.rawText, { apiKey, payment, baseUrl, quiet: true, catalog: tool.wf.catalog, fetch: hf.fetch });
+          runWf = Workflow.fromJSON(tool.rawText, { apiKey, payment, baseUrl, quiet: true, catalog: tool.wf.catalog, fetch: workflowFetch(baseUrl, hf.fetch) });
         }
         const result = await runWorkflow(runWf, inputs, { sinks: tool.wf, prefix: tool.name });
         if (tool.humanize) {

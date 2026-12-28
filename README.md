@@ -32,8 +32,8 @@ agents can pay to run your noodles with no account anywhere — or
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
 streamable HTTP, JSON-RPC 2.0 — small enough to read). Two runtime dependencies:
-[`nanoodle`](https://github.com/nanoodlecom/nanoodle-js) (MIT), the zero-dep
-workflow executor that does all the heavy lifting, and
+[`nanoodle` 0.27.0](https://github.com/nanoodlecom/nanoodle-js) (MIT), the
+workflow executor, and
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
 signing Nano blocks — loaded only on the x402 paths, see
 [Licensing](#licensing). Your NanoGPT API key goes straight from your
@@ -192,6 +192,34 @@ required). A useful agent request is: “Use character-sprites to make an animat
 fighter from my description, inspect the joints and alpha edges, then build a
 small playable arena with heavy gravity and impactful combat.”
 
+## Make a transition
+
+On the local stdio server, ask `noodle_guide` for `transitionimage` or
+`transitionvideo`. Both steps make MP4s on this computer. Rendering needs
+no model credits. The hosted server can describe these steps and tell you
+how to run them locally.
+
+| Node | Inputs | Effect options |
+|---|---|---|
+| Transition image (`transitionimage`) | `image` and `image2` | `particlemorph` (default) or `inktransition` |
+| Transition video (`transitionvideo`) | `video` and `video2` | `crossfade` (default), `wipeleft`, `wiperight`, `wipeup` or `wipedown` |
+
+Set `fields.effect` to an option from the table. Older `particlemorph` and
+`inktransition` nodes keep their effect, connections and output names.
+For an optional Motion director step, set `fields.target` to the same image
+effect and connect its `text` output to `plan`. That edit uses a chat model
+and can cost money.
+
+For video, `fields.duration` sets the overlap in seconds from 0.1 to 10.
+The overlap shortens for brief clips and sound fades over the join.
+Two three-second clips with the default one-second crossfade make a
+five-second video. Use `combine` for a straight cut.
+
+[Download the five-second example](https://nanoodle.com/examples/motion/transition-video.noodle-graph.json)
+and save it in your `--graphs` folder. To inspect the graph first,
+call `price_noodle` and check `thisServer.ok`. The `pricing.safety` result
+applies to paid hosting. [Try the same workflow in the editor](https://nanoodle.com/guide/graph-format#video-transitions).
+
 ## Install
 
 Use **Node 22.23.5+, 24.22.3+, or 26.13.1+**. Run
@@ -207,7 +235,9 @@ To run paid model steps, set `NANOGPT_API_KEY` to your
 [NanoGPT](https://nano-gpt.com) API key or configure
 [wallet mode](#wallet-mode--no-account-no-api-key-x402).
 
-**Optional: `ffmpeg` on PATH.** Tools whose graphs include a local-media node
+**Local video tools.** Install FFmpeg and ffprobe on your `PATH`. Transition
+image also uses Chromium and an H.264 encoder. Transition video needs the
+`xfade` and `acrossfade` filters. Other tools with a local-media node
 (resize, video frames, combine, audio trim/extract) use a pure-JS path for the
 common case but fall back to `ffmpeg`/`ffprobe` for formats it can't handle —
 JPEG/WebP resize, reading video frames, compressed audio. Without ffmpeg those

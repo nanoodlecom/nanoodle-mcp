@@ -468,14 +468,14 @@ test("stdio golden: a short link is followed and a local file read as before, no
     assert.deepEqual(failed.result, { content: [
       { type: "text", text: unpaidFailedWords() },
       { type: "text", text: nano.REPLY },
-      { type: "text", text: 'run failed at "Bad": 400: {"error":{"message":"stub: the model refused this prompt"}}' },
+      { type: "text", text: 'run failed at "Bad": 400: stub: the model refused this prompt' },
     ], isError: true });
     // A saved tool: only its finished final outputs.
     const saved = await rpc("tools/call", { name: "pair", arguments: { Topic: "x" } });
     assert.deepEqual(texts(saved.result), [unpaidFailedWords({ sinksOnly: true }), nano.REPLY,
-      'run failed at "Bad": 400: {"error":{"message":"stub: the model refused this prompt"}}']);
+      'run failed at "Bad": 400: stub: the model refused this prompt']);
     // Nothing finished: the error alone, as before.
     const lone = await rpc("tools/call", { name: "run_noodle", arguments: { graph: graphOf([llm("b", "Bad", { prompt: "FAIL now" })]) } });
-    assert.deepEqual(lone.result, { content: [{ type: "text", text: 'run failed at "Bad": 400: {"error":{"message":"stub: the model refused this prompt"}}' }], isError: true });
+    assert.deepEqual(lone.result, { content: [{ type: "text", text: 'run failed at "Bad": 400: stub: the model refused this prompt' }], isError: true });
   } finally { child.kill("SIGKILL"); }
 });
