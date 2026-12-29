@@ -493,3 +493,61 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
     });
   });
 }
+
+// Fit once on the simulated paid server, then reuse that same GLB without
+// payment or any additional model request. The response files are real.
+test("Face Rig makes one placement edit and Lip Sync 3D reuses the rig for free", browserTest, async t => {
+  const server = await start(t, "paid HTTP");
+  const { state, call } = server;
+  const { emptyWav } = await import(new URL("./audio-ops.mjs", import.meta.resolve("nanoodle")));
+  const { unpackGlb } = await import(new URL("./gltf-scene.mjs", import.meta.resolve("nanoodle")));
+  const model = animatedMesh({ jaw: true });
+  const neutral = { id: "head", type: "mupload", fields: { model } };
+  const fit = { id: "rig", type: "facerig", name: "Rig", fields: { model: BUILDER, prompt: "Keep the jaw control" } };
+  const link = (node, port, dest, input) => ({ from: { node, port }, to: { node: dest, port: input } });
+  const graph = { v: 1, nodes: [neutral, fit], links: [link("head", "model", "rig", "mesh")] };
+  const reply = '--- a/motion.json\n+++ b/motion.json\n@@ -1 +1 @@\n-{"fit":null}\n' +
+    '+{"fit":{"front":"+Z","parts":{},"keys":[0],"anchor":null}}';
+  const { result } = await execute(server, graph, [reply]);
+  assert.ok(!result.isError && !result.rpcError, text(result));
+  assert.equal(result.structuredContent.receipt.outcome, "succeeded");
+  assert.equal(Number(result.structuredContent.receipt.actualCost.usd), 0.0001);
+  assert.equal(state.sent.length, 1);
+  assert.equal(state.sent[0].model, BUILDER);
+  assert.ok(state.sent[0].max_tokens <= 4096);
+  const messages = JSON.stringify(state.sent[0].messages);
+  assert.match(messages, /Kite/);
+  assert.match(messages, /image_url/);
+  assert.doesNotMatch(messages, /local-mesh-only|data:model|particles/);
+  assert.ok(!messages.includes(model.split(",")[1]));
+  const rig = await readArtifact(server, result, "Rig", "glb");
+  assert.deepEqual(JSON.parse(block(result, "Rig.controls")).controls, ["jawOpen"]);
+  assert.equal((await readArtifact(server, result, "Rig.sheet", "jpg")).readUInt16BE(), 0xffd8);
+  const { bytes, samples } = emptyWav(4000, 1, 8000);
+  for (let i = 0; i < samples.length; i++) samples[i] = Math.round(9000 * Math.sin(i * 0.12));
+  const audio = "data:audio/wav;base64," + Buffer.from(bytes).toString("base64");
+  const cues = JSON.stringify({ mouthCues: [{ start: 0.05, end: 0.4, value: "aa" }] });
+  const speech = {
+    v: 1, nodes: [
+      { ...neutral, fields: { model: "data:model/gltf-binary;base64," + rig.toString("base64") } },
+      { id: "voice", type: "aupload", fields: { audio } },
+      { id: "speech", type: "lipsync3d", name: "Speech", fields: { cues } },
+    ],
+    links: [link("head", "model", "speech", "mesh"), link("voice", "audio", "speech", "audio")],
+  };
+  const price = await call("price_noodle", { graph: speech });
+  assert.equal(price.structuredContent?.free, true, text(price));
+  const performance = await call("run_noodle", { graph: speech });
+  assert.ok(!performance.isError && !performance.rpcError, text(performance));
+  const api = JSON.parse(block(performance, "Speech.controls"));
+  assert.deepEqual(api.controls, ["jawOpen"]);
+  assert.equal(api.seconds, 0.5);
+  assert.equal(api.clip, "Speech");
+  assert.deepEqual(JSON.parse(block(performance, "Speech.cues")).mouthCues, [
+    { start: 0, end: 0.05, value: "rest" }, ...JSON.parse(cues).mouthCues, { start: 0.4, end: 0.5, value: "rest" },
+  ]);
+  assert.ok((await readArtifact(server, performance, "Speech.audio", "wav")).equals(Buffer.from(bytes)));
+  const { json } = unpackGlb(await readArtifact(server, performance, "Speech", "glb"));
+  assert.ok(json.animations.some(a => a.name === api.clip && a.channels.some(c => c.target.path === "weights")));
+  assert.equal(state.sent.length, 1);
+});

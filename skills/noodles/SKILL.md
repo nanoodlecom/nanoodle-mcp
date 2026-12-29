@@ -77,7 +77,7 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` on nanoodle-mcp 0.17.0 supports all 57 executor
+Hosted `run_noodle` on nanoodle-mcp 0.18.0 supports all 59 executor
 node types. Check the actual model, settings, wires and inputs with
 `price_noodle`. A caller-supplied graph with at least one executable
 step, no model steps and no creator payout can run free. Since 0.16.1,
@@ -90,6 +90,11 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   Only stdio reads local paths.
 - Some models receive a temporary public HTTPS link to a file. Anyone
   with that link can read the file during the run. Keep it private.
+- To give a 3D face a voice, ask `noodle_guide` for `{"node_type":"lipsync3d"}`.
+  Reuse a fitted GLB on `mesh` and wire a recording to `audio`. Check
+  `price_noodle` for a free run. Fitting a new model with `facerig` costs one
+  chat call. For a game wire `lipsync3d.model` to `game.mesh` and
+  `lipsync3d.audio` to `game.audio`. Hosted runs upload both files.
 - To animate a GLB, ask `noodle_guide` for `{"node_type":"animated"}`.
   Wire the model to `mesh`, describe the motion in `prompt`, and set
   `loop` to `false` to hold the final pose. The first clip on

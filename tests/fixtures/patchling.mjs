@@ -86,13 +86,17 @@ export const graph = (type, fields) => ({
 });
 
 // A self-contained triangle. Check the original vertices survive the round trip.
-export function animatedMesh({ scene = true, triangles = true } = {}) {
+export function animatedMesh({ scene = true, triangles = true, jaw = false } = {}) {
   const vertices = Buffer.alloc(36);
   [-1, 0, 0, 1, 0, 0, 0, 1, 0].forEach((value, i) => vertices.writeFloatLE(value, i * 4));
+  // Reuse the vertex accessor as a small, nonzero morph delta for the
+  // single-control rig. No external models are needed for the speech test.
+  const shape = jaw ? { weights: [0], extras: { targetNames: ["jawOpen"] } } : {};
+  const primitive = { attributes: { POSITION: 0 }, ...(jaw && { targets: [{ POSITION: 0 }] }) };
   const source = JSON.stringify({
     asset: { version: "2.0", extras: { fixture: "local-mesh-only" } },
     scene: 0, scenes: [{ nodes: scene ? [0] : [] }], nodes: [{ name: "Kite", mesh: 0 }],
-    meshes: [{ primitives: triangles ? [{ attributes: { POSITION: 0 } }] : [] }],
+    meshes: [{ ...shape, primitives: triangles ? [primitive] : [] }],
     buffers: [{ byteLength: vertices.length }], bufferViews: [{ buffer: 0, byteLength: vertices.length }],
     accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [-1, 0, 0], max: [1, 1, 0] }],
   });

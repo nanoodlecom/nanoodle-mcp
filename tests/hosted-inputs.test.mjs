@@ -305,3 +305,31 @@ test("Animated checks only the effective GLB for a scene and embedded data, incl
   g.links.length = 0;
   assert.equal(errors(g, { Figure: empty }), "");
 });
+
+test("an uploaded face is checked for its connected step, including overrides and hosted downloads", async () => {
+  const neutral = animatedMesh({ jaw: true });
+  const bytes = Buffer.from(neutral.split(",")[1], "base64");
+  const [{ faceFile }, { proposal }, { rigFace }] = await Promise.all(["file", "fit", "rig"]
+    .map(file => import(new URL("./face/" + file + ".mjs", sdk))));
+  const model = faceFile(bytes);
+  const rig = data("model/gltf-binary", rigFace(model, proposal(model)).bytes);
+  const g = graph(node("head", "mupload", { model: neutral }, "Face"), node("r", "facerig"));
+  g.links.push(wire("head", "model", "r", "mesh"));
+  assert.equal(errors(g), "");
+  assert.match(errors(g, { Face: rig }), /already has a Face Rig/);
+  const t = transport(bytes, "model/gltf-binary");
+  assert.equal((await hydrateHostedInputs(g, { ...t, inputs: { Face: url } })).graph.nodes[0].fields.model, neutral);
+  g.nodes[1].type = "lipsync3d";
+  assert.match(errors(g), /Connect a GLB from Face Rig/);
+  assert.equal(errors(g, { Face: rig }), "");
+  await assert.rejects(hydrateHostedInputs(g, { ...t, inputs: { Face: url } }), /GLB from Face Rig/);
+  g.links.length = 0;
+  assert.equal(errors(g), "");
+  const tooLong = Buffer.alloc(12 * 1024 * 1024 + 1);
+  tooLong.write("RIFF");
+  tooLong.write("WAVE", 8);
+  assert.equal(hostedMediaType(tooLong, "audio"), "audio/wav");
+  g.nodes[0] = node("voice", "aupload", { url });
+  g.links.push(wire("voice", "audio", "r", "audio"));
+  await assert.rejects(hydrateHostedInputs(g, transport(tooLong, "audio/wav")), /12 MiB/);
+});

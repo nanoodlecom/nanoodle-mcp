@@ -22,7 +22,7 @@ const model = step("m", "model3d", { model: "fixture", prompt: "A tree" });
 
 test("every hosted media inlet refuses stored files, including bare paths and nested values", () => {
   const types = Object.keys(NODE_TYPES).filter(isHostedMediaType);
-  assert.equal(types.length, 23);
+  assert.equal(types.length, 24);
   const numbered = { mixaudio: ["audio", "audio3"], composite: ["image", "image4"], combine: ["vid1", "clip2"] };
   for (const type of types) {
     const ports = numbered[type] || NODE_TYPES[type].inputs;
@@ -41,7 +41,7 @@ test("every hosted media inlet refuses stored files, including bare paths and ne
 
 test("all non-optional media requirements are checked before running any upstream paid node", () => {
   const required = [
-    "mask", "mixaudio", "trim", "trimvideo", "extractaudio", "resize", "vframes", "lipsync",
+    "mask", "mixaudio", "trim", "trimvideo", "extractaudio", "resize", "vframes", "lipsync", "lipsync3d",
     "combine", "composite", "soundtrack", "depthshift", "overlayvideo", "transitionvideo",
     "render3d", "slice-3d", "sprite-stack-render",
   ];
