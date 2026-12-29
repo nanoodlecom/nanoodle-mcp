@@ -1158,7 +1158,7 @@ tools and workflows with creator payouts keep their existing terms.
 | `inpaint` | yes | A picture, a mask and a priceable inpainting model. |
 | `tvideo`, `ivideo` | yes | NanoGPT video models. A LoRA URL goes to the provider. The server never fetches it. |
 | `vedit`, `videosound` | yes | A video and prompt with a supported source or output [price bound](#pricing-media-inputs). |
-| `music`, `tts` | yes | NanoGPT audio models. |
+| `music`, `tts` | yes | NanoGPT audio models. For a [voice sample](hosted-execution.md#speech-samples), wire audio into a compatible Speech model. |
 | `remix`, `transcribe`, `splitsong` | yes | An audio wire and a supported recording or generation price. |
 | `cleanvoice` | yes | One audio or video wire and a bounded recording length. |
 | `model3d` | yes | NanoGPT 3D models. Any image must come from an allowed upstream step. |

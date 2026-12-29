@@ -332,7 +332,7 @@ const DECIDED_MEDIA_PORTS = {
   },
   audio: {
     game: /^audio$/, lipsync: /^audio2?$/, mixaudio: /^audio\d*$/, soundtrack: /^audio$/, trim: /^audio$/, vlettering: /^audio$/,
-    splitsong: /^audio$/, remix: /^audio$/, transcribe: /^audio$/, cleanvoice: /^audio$/,
+    splitsong: /^audio$/, remix: /^audio$/, transcribe: /^audio$/, cleanvoice: /^audio$/, tts: /^audio$/,
   },
   video: {
     vedit: /^video$/, videosound: /^video$/, cleanvoice: /^video$/,

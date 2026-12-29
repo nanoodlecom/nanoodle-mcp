@@ -26,6 +26,8 @@ Only call a service you trust with the data. Check `structuredContent.free`
 in `price_noodle` before running.
 Mixed graphs charge for model usage and the usual fee. For example,
 Lip Sync uses a paid video model, while trimming its audio adds no cost.
+For Speech, check the model's [voice sample requirements](hosted-execution.md#speech-samples)
+before wiring an Audio input or a trimmed clip into `tts.audio`.
 
 Unset (the default), nothing about the Nano rail changes: its tool list,
 answers, files and sends are what they were. Saved tools keep their deposit

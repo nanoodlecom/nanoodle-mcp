@@ -36,6 +36,19 @@ test("every flagged type is a real node handler name", () => {
   }
 });
 
+test("Speech warns about an inline sample that may need conversion, not a voice or a staged link", () => {
+  const speech = model => {
+    const saved = tool(model, ["tts", "music"]);
+    saved.wf.graph.nodes[0].fields = { model };
+    saved.wf.graph.links = [{ from: { node: 1, port: "audio" }, to: { node: 0, port: "audio" } }];
+    return saved;
+  };
+  const ordinary = speech("voxtral-mini-tts-3-0");
+  ordinary.name = "no-sample";
+  ordinary.wf.graph.links = [];
+  assert.deepEqual(toolsNeedingFfmpeg([ordinary, speech("f5-tts"), speech("voxtral-mini-tts-3-0")]), ["voxtral-mini-tts-3-0"]);
+});
+
 test("makers use ffmpeg for wired assets, motion films and video renders need it for encoding", () => {
   const withAsset = (type, port) => {
     const saved = tool(type, [type, "upload"]);
