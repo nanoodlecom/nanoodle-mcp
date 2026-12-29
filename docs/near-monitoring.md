@@ -354,6 +354,10 @@ Coverage:
   without including buyer text or changing readiness for other jobs. The scan
   reports incomplete coverage when a listing has more than 20 pending jobs.
 - Catalog pricing and Market net-price coverage for all four predefined graphs.
+  The monitor gives each fresh public catalog read up to 16 seconds in total,
+  including up to eight seconds for the primary origin before fallback. The
+  server keeps its own request deadlines. An unavailable price still fails the
+  check, even if an older catalog is cached.
   The free MCP check prices a custom two-step graph separately in NEAR and USDC
   against one fresh provider estimate, so a preview failure identifies the
   affected currency.

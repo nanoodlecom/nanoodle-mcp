@@ -750,8 +750,9 @@ test("fixed Nano workflows discovered outside the showcase are watched for under
     ] } });
   });
   t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
-  f.deps.priceSavedWorkflow = async graph => {
+  f.deps.priceSavedWorkflow = async (graph, options) => {
     assert.equal(graph.name, "extra-fixed");
+    assert.equal(options.catalogTimeoutMs, 16_000);
     return { pricing: { likelyChargeUsd: 0.012, unpriced: [], refusals: [] } };
   };
   const report = await runOperationalCheck(f.config, f.deps);
@@ -814,6 +815,7 @@ test("a formerly adequate deposit fails when fresh provider pricing rises or a m
   f.deps.computePrice = async ({ graph, inputs }, options) => {
     assert.equal(options.requireFreshCatalogs, true);
     assert.equal(options.allowShortLinks, false);
+    assert.equal(options.catalogTimeoutMs, 16_000);
     localCalls.push(graph.name);
     if (graph.name === "sing") return { safety: { ok: true }, pricing: { likelyChargeUsd: 0.06 } };
     if (graph.name === "neon-shrine-duel") return { safety: { ok: false }, pricing: null };
