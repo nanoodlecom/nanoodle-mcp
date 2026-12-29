@@ -104,6 +104,8 @@ Chromium profile. Animated uses the same sandbox to check a GLB and
 render the edited keyframes. Install a browser whose sandbox works for the service
 user. Run it as a regular user and set `NANOODLE_CHROME` in the service
 environment if the SDK would otherwise select a different browser.
+On Linux the SDK prefers the installed Google Chrome over a Playwright
+download. This helps when only the installed browser can start its sandbox.
 On Debian, the `chromium` package on `PATH` works with the sandbox enabled
 when the service user can create unprivileged user namespaces.
 
@@ -117,8 +119,12 @@ the Playwright cache holds another browser.
 export NANOODLE_CHROME=/opt/google/chrome/chrome
 ffmpeg -version
 ffprobe -version
+node scripts/check-game-browser.mjs
 NANOODLE_OFFLINE=1 node --test tests/maker-host.test.mjs tests/sdk-chromium.test.mjs tests/patchling.test.mjs
 ```
+
+The Game check opens a fresh sandboxed browser and verifies that WebGL 2 can
+draw and read back a pixel. It runs a fixed local page without a model call.
 
 HTTP and Agent Market check required tools before quoting or running a graph,
 even for steps on a conditional branch. The sandbox probe uses a fixed

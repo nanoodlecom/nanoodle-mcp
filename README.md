@@ -241,7 +241,8 @@ To run paid model steps, set `NANOGPT_API_KEY` to your
 
 **Browser and media tools.** Game, Draw 2D, Build 3D and Animated need Chrome or
 Chromium with its sandbox enabled. Run as a regular user. Set `NANOODLE_CHROME`
-to the executable to choose a specific browser. Otherwise the SDK checks
+to the executable to choose a specific browser. An unusable path stops the
+workflow before any model request. Otherwise the SDK checks
 `CHROME_PATH`, installed Google Chrome on Linux, the Playwright cache, then
 `PATH`. Build 3D, Animated and Game
 with a mesh need WebGL 2. Motion Director edits a plan without a browser.

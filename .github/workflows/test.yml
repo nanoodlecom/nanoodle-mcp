@@ -220,7 +220,9 @@ jobs:
           NANOODLE_CHROME: /opt/google/chrome/chrome
         run: |
           test -x "$NANOODLE_CHROME"
-          npm test
+          # Check cold Chrome and WebGL before running the timed host probes.
+          node scripts/check-game-browser.mjs
+          npm test -- --test-concurrency=2
       - name: Simulate Market hires with local stand-ins
         run: npm run simulate:market
 
