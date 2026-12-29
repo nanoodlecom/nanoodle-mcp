@@ -5,11 +5,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { freePort, mcpClient, stopServerChild } from "../scripts/near-simulate.mjs";
@@ -17,9 +16,8 @@ import { parseNearToYocto } from "../src/near/amount.mjs";
 import { createFakeChain, throwawayNearKey, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
 import { BUILDER, REPAIR, chat, diff, game, graph, replies } from "./fixtures/patchling.mjs";
 
-const chrome = process.env.NANOODLE_CHROME || process.env.CHROME_PATH ||
-  ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
-    .flatMap(name => process.env.PATH.split(delimiter).map(dir => join(dir, name))).find(existsSync);
+const { findChromium } = await import(new URL("./chromium.mjs", import.meta.resolve("nanoodle")));
+const chrome = await findChromium();
 const browserTest = { skip: !chrome && "set NANOODLE_CHROME to a sandboxed Chrome or Chromium" };
 const merchant = "merchant.testnet", payer = "payer.testnet";
 const text = result => result.content?.map(part => part.text || "").join("\n") || JSON.stringify(result.rpcError || {});
@@ -85,7 +83,7 @@ async function start(t, mode) {
   const args = ["--import", join(import.meta.dirname, "fixtures/loopback-only.mjs"),
     join(import.meta.dirname, "../bin/nanoodle-mcp.mjs"), "--graphs", graphs, "--out", out];
   const env = { PATH: process.env.PATH, HOME: home, NANOGPT_API_KEY: "test-key", NANOGPT_BASE_URL: url,
-    NANOODLE_WRITER_LOCK_DIR: join(home, "locks"), NANOODLE_CHROME: chrome };
+    NANOODLE_WRITER_LOCK_DIR: join(home, "locks"), ...(chrome && { NANOODLE_CHROME: chrome }) };
   if (mode !== "stdio") {
     const port = await freePort();
     base = `http://127.0.0.1:${port}`;

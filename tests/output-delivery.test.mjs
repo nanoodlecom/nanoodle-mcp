@@ -1,9 +1,8 @@
 // All output bytes, catalogs and market uploads are local fixtures.
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import { MediaRef, NODE_TYPES, RunError, Workflow } from "nanoodle";
@@ -241,9 +240,8 @@ test("3D salvage marks an asset list as undelivered and keeps a standalone depth
   assert.doesNotMatch(JSON.stringify(partial), /private-signature/);
 });
 
-const chrome = process.env.NANOODLE_CHROME || process.env.CHROME_PATH ||
-  ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
-    .some(name => process.env.PATH.split(delimiter).some(dir => existsSync(join(dir, name))));
+const { findChromium } = await import(new URL("./chromium.mjs", import.meta.resolve("nanoodle")));
+const chrome = await findChromium();
 test("Market uploads a compressed game, links it with decompression instructions and delivers its companions",
   { skip: !chrome && "requires the hosted Chromium preflight" }, async t => {
     const outDir = await directory(t);

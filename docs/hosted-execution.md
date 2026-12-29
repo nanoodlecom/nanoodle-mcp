@@ -103,6 +103,8 @@ Game, Draw 2D and Build 3D run model-written code in a fresh, offline
 Chromium profile. Install a browser whose sandbox works for the service
 user. Run it as a regular user and set `NANOODLE_CHROME` in the service
 environment if the SDK would otherwise select a different browser.
+On Linux the SDK prefers the installed Google Chrome over a Playwright
+download. This helps when only the installed browser can start its sandbox.
 On Debian, the `chromium` package on `PATH` works with the sandbox enabled
 when the service user can create unprivileged user namespaces.
 
