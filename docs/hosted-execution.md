@@ -119,8 +119,12 @@ the Playwright cache holds another browser.
 export NANOODLE_CHROME=/opt/google/chrome/chrome
 ffmpeg -version
 ffprobe -version
+node scripts/check-game-browser.mjs
 NANOODLE_OFFLINE=1 node --test tests/maker-host.test.mjs tests/sdk-chromium.test.mjs tests/patchling.test.mjs
 ```
+
+The Game check opens a fresh sandboxed browser and verifies that WebGL 2 can
+draw and read back a pixel. It runs a fixed local page without a model call.
 
 HTTP and Agent Market check required tools before quoting or running a graph,
 even for steps on a conditional branch. The sandbox probe uses a fixed
