@@ -8,8 +8,8 @@ import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { hostedUrl, hostedGet } from "./hosted-https.mjs";
 
 const sdk = name => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
-const [{ headerSize }, { unpackGlb }, { optionalNode }] = await Promise.all(
-  ["picture-size", "gltf-scene", "graph"].map(sdk)
+const [{ headerSize }, { unpackGlb }, { optionalNode }, { animationSource }] = await Promise.all(
+  ["picture-size", "gltf-scene", "graph", "animated"].map(sdk)
 );
 
 const SOURCES = new Map([
@@ -85,9 +85,11 @@ const invalid = message => { throw new Error(message); };
 
 // A GLB must be self-contained. Do not hand an embedded reference to a
 // renderer, even if its host would normally disallow external downloads.
-function checkMesh(bytes) {
+function checkMesh(bytes, animate) {
+  let contents;
   try {
-    const { json } = unpackGlb(bytes);
+    contents = unpackGlb(bytes);
+    const { json } = contents;
     if (json?.asset?.version !== "2.0") throw new Error();
     // The SDK and the browser must agree on the sole JSON chunk.
     if (bytes.readUInt32LE(16) !== 0x4e4f534a) throw new Error();
@@ -101,16 +103,17 @@ function checkMesh(bytes) {
       for (const value of Object.values(item)) if (value && typeof value === "object") todo.push(value);
     }
   } catch { invalid("Use a self-contained GLB v2 file with embedded buffers and images."); }
+  if (animate) animationSource(contents);
 }
 
-export function hostedMediaType(bytes, kind, declared) {
+export function hostedMediaType(bytes, kind, declared, { animate = false } = {}) {
   if (!bytes.length || bytes.length > MAX_BYTES[kind]) invalid("The uploaded file is empty or too large.");
   const type = callerMediaType(bytes, kind);
   if (!type || (kind !== "model3d" && !type.startsWith(kind + "/")))
     invalid("The file is not a supported " + kind + " container. Check the actual file type.");
   if (declared && declared !== "application/octet-stream" && (ALIASES.get(declared) ?? declared) !== type)
     invalid("The declared media type does not match the file.");
-  if (kind === "model3d") checkMesh(bytes);
+  if (kind === "model3d") checkMesh(bytes, animate);
   if (kind === "image" && type !== "image/heic" && type !== "image/avif") {
     const size = headerSize(bytes);
     if (!size || size.w > 16384 || size.h > 16384 || size.w * size.h > 32 * 1024 * 1024)
@@ -134,7 +137,7 @@ function documentType(bytes, type) {
 
 // Validate before decode, including base64 padding. Node's permissive
 // decoder skips malformed bytes that the SDK or another client may reject.
-function source(value, kind, urlField = false) {
+function source(value, kind, { urlField = false, animate = false } = {}) {
   if (value == null) return null;
   if (typeof value !== "string") invalid("An upload must be a string.");
   const raw = value.trim();
@@ -152,7 +155,7 @@ function source(value, kind, urlField = false) {
   if (!bytes.length || bytes.length > MAX_BYTES[kind] || bytes.toString("base64") !== encoded)
     invalid("Use a complete, non-empty file with standard base64 encoding.");
   const declared = header[1].toLowerCase();
-  const mime = kind === "document" ? documentType(bytes, declared) : hostedMediaType(bytes, kind, declared);
+  const mime = kind === "document" ? documentType(bytes, declared) : hostedMediaType(bytes, kind, declared, { animate });
   let name = "";
   if (kind === "document" && header[2]) {
     let decoded;
@@ -204,6 +207,10 @@ function plan(graph, { inputs = {} } = {}) {
   catch {
     return { refusals: [{ code: "BAD_INPUTS", message: "Check the uploaded file inputs for conflicting names or values." }] };
   }
+  // Only the effective file connected to Animated must have a scene and embedded model data.
+  const animated = new Set(graph.nodes.filter(n => n.type === "animated").map(n => n.id));
+  const meshes = new Set(graph.links?.filter(l =>
+    l?.from?.port === "model" && l.to?.port === "mesh" && animated.has(l.to.node)).map(l => l.from.node));
   let total = 0;
   for (const node of graph.nodes) {
     const { id, type, fields = {} } = node;
@@ -213,11 +220,13 @@ function plan(graph, { inputs = {} } = {}) {
       try {
         // Validate defaults even when overridden. Resolve only the effective
         // input: an unused saved link must never trigger a download.
-        const fallback = linkField(type) ? source(fields.url, kind, true) : null;
-        const saved = source(fields[field], kind) ?? fallback;
+        const fallback = linkField(type) ? source(fields.url, kind, { urlField: true }) : null;
+        const animate = type === "mupload" && meshes.has(id);
         if (suppliedField && typeof suppliedField.value !== "string") invalid("An upload must be a string.");
-        const override = suppliedField && source(suppliedField.value, kind);
-        const active = override ?? (suppliedField && optionalNode(node) ? null : saved);
+        const override = suppliedField && source(suppliedField.value, kind, { animate });
+        const useSaved = !override && !(suppliedField && optionalNode(node));
+        const saved = source(fields[field], kind, { animate: animate && useSaved }) ?? fallback;
+        const active = useSaved ? saved : override;
         const wired = type === "inpaint" && graph.links?.some(l => l.to.node === id && l.to.port === field);
         if (!active && !wired && (type === "inpaint" || !optionalNode(node))) {
           const formats = kind === "document" ? "a base64 PDF, TXT, Markdown or CSV data URL"
@@ -227,7 +236,7 @@ function plan(graph, { inputs = {} } = {}) {
         if (active?.mime === "application/pdf" && graph.links?.some(link => link.from.node === id))
           invalid("Return a PDF as a file only. For a downstream step use a TXT, Markdown or CSV document.");
         total += active?.size ?? 0;
-        uploads.push({ id, field, kind, type, active, keys: suppliedField?.keys ?? [] });
+        uploads.push({ id, field, kind, type, active, animate, keys: suppliedField?.keys ?? [] });
       } catch (error) {
         refusals.push({ code: "UNSAFE_FIELD", nodeId: id, type, message: type + "." + field + " — " + error.message });
       }
@@ -254,7 +263,7 @@ export async function hydrateHostedInputs(graph, { inputs = {}, signal, hostedTr
   const args = new Map(Object.entries(inputs));
   const downloads = new Map();
   let room = TOTAL - total;
-  for (const { id, field, kind, type, active, keys } of uploads) {
+  for (const { id, field, kind, type, active, animate, keys } of uploads) {
     signal?.throwIfAborted();
     const fields = byId.get(id).fields;
     if (linkField(type)) delete fields.url;
@@ -269,7 +278,7 @@ export async function hydrateHostedInputs(graph, { inputs = {}, signal, hostedTr
         downloads.set(active.url, result);
       }
       const { bytes, contentType } = downloads.get(active.url);
-      const mime = hostedMediaType(bytes, kind, contentType);
+      const mime = hostedMediaType(bytes, kind, contentType, { animate });
       room -= bytes.length;
       if (room < 0) invalid("Uploaded files together may contain up to 20 MiB.");
       value = "data:" + mime + ";base64," + bytes.toString("base64");

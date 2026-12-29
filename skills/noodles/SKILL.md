@@ -59,7 +59,7 @@ remaining budget can cover.
 
 Install `ffmpeg` and `ffprobe` on the server’s PATH for media processing.
 Install Chromium for lettering, 3D renders, Animate 2D and Transition image.
-Game, Draw 2D and Build 3D also require a working browser sandbox.
+Game, Draw 2D, Build 3D and Animated also require a working browser sandbox.
 Motion Director can return a JSON plan without launching a browser.
 Wire its `text` output to `plan` on the matching renderer to get a film.
 
@@ -77,7 +77,7 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` on nanoodle-mcp 0.16.0 supports all 56 executor
+Hosted `run_noodle` on nanoodle-mcp 0.17.0 supports all 57 executor
 node types. Check the actual model, settings, wires and inputs with
 `price_noodle`. A caller-supplied graph with at least one executable
 step, no model steps and no creator payout can run free. Since 0.16.1,
@@ -90,6 +90,10 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   Only stdio reads local paths.
 - Some models receive a temporary public HTTPS link to a file. Anyone
   with that link can read the file during the run. Keep it private.
+- To animate a GLB, ask `noodle_guide` for `{"node_type":"animated"}`.
+  Wire the model to `mesh`, describe the motion in `prompt`, and set
+  `loop` to `false` to hold the final pose. The first clip on
+  `animated.model` is the new one. Existing clips remain available.
 - Since 0.16.3, ask for `{"node_type":"model3d"}` to see a two-view
   example. Wire one picture to `image`, one to `image2` and check the price
   with the exact model and inputs. For a mesh processor, wire a GLB to

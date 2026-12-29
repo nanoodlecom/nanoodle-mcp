@@ -15,7 +15,23 @@ import { setTimeout as delay } from "node:timers/promises";
 import { freePort, mcpClient, stopServerChild } from "../scripts/near-simulate.mjs";
 import { parseNearToYocto } from "../src/near/amount.mjs";
 import { createFakeChain, throwawayNearKey, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
-import { BUILDER, REPAIR, chat, diff, game, graph, replies } from "./fixtures/patchling.mjs";
+import { BUILDER, REPAIR, animatedMesh, animatedUpload, animationEdits, chat, diff, game,
+  graph as fixtureGraph, replies as fixtureReplies } from "./fixtures/patchling.mjs";
+
+const replies = {
+  ...fixtureReplies,
+  animated: [
+    fixtureReplies.build3d[0],
+    '--- a/motion.json\n+++ b/motion.json\n@@ -1,3 +1,3 @@\n {\n-  "move": {}\n+  "move": {"whole":{"turn":[[0,[0,0,0]],[1,[28,0,0]]]}}\n }',
+  ],
+};
+function graph(type, fields) {
+  if (type !== "animated") return fixtureGraph(type, fields);
+  const base = fixtureGraph("build3d", { rounds: 0 }).nodes[0];
+  const result = fixtureGraph(type, { prompt: "Tip forward", rounds: 0, clip: "Tip", loop: false, ...fields }).nodes[0];
+  return { v: 1, nodes: [{ ...base, id: "tower", name: "Tower" }, result],
+    links: [{ id: "model", from: { node: "tower", port: "model" }, to: { node: "result", port: "mesh" } }] };
+}
 
 const chrome = process.env.NANOODLE_CHROME || process.env.CHROME_PATH ||
   ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
@@ -125,6 +141,7 @@ async function readArtifact(server, result, key, extension) {
   assert.ok(reference.startsWith(server.base + "/out/"), reference);
   const response = await fetch(reference, { redirect: "error" });
   assert.equal(response.status, 200);
+  if (extension === "glb") assert.equal(response.headers.get("content-type"), "model/gltf-binary");
   if (extension === "html") {
     assert.match(response.headers.get("content-type"), /^text\/html/);
     assert.match(response.headers.get("content-disposition"), /^attachment/);
@@ -134,7 +151,50 @@ async function readArtifact(server, result, key, extension) {
   return Buffer.from(await response.arrayBuffer());
 }
 
-async function assertOutput(server, type, result) {
+// Inspect the GLB samples. A one-shot reaches the final tilt, while a looping
+// lift moves the mesh away from its rest pose and returns it to the start.
+async function assertAnimation(model, result, uploaded) {
+  const { unpackGlb } = await import(new URL("./gltf-scene.mjs", import.meta.resolve("nanoodle")));
+  const { json, bin } = unpackGlb(model);
+  const [clip] = json.animations;
+  assert.equal(clip.extras.nanoodleAnimated, true);
+  assert.match(block(result, "Result.report"), /the exported model moves/);
+  const path = uploaded ? "translation" : "rotation";
+  const channel = clip.channels.find(c => c.target.path === path);
+  const { input, output } = clip.samplers[channel.sampler];
+  function values(index, width) {
+    const a = json.accessors[index], view = json.bufferViews[a.bufferView];
+    assert.equal(a.componentType, 5126);
+    const start = (view.byteOffset || 0) + (a.byteOffset || 0);
+    return Array.from({ length: a.count * width }, (_, i) => bin.readFloatLE(start + i * 4));
+  }
+  const times = values(input, 1);
+  assert.deepEqual([times[0], times.at(-1)], [0, uploaded ? 1.25 : 2]);
+  if (!uploaded) {
+    assert.equal(json.animations[0].name, "Tip");
+    assert.equal(json.animations[0].extras.loop, false);
+    assert.match(block(result, "Result.report"), /plays once/);
+    const rotations = values(output, 4);
+    assert.deepEqual(rotations.slice(0, 4), [0, 0, 0, 1]);
+    // The 28 degree X rotation is encoded as a quaternion with a 14 degree half-angle.
+    assert.ok(Math.abs(rotations.at(-4) - Math.sin(14 * Math.PI / 180)) < 1e-6);
+    return;
+  }
+  const original = unpackGlb(Buffer.from(animatedMesh().split(",")[1], "base64")).bin;
+  assert.deepEqual(bin.subarray(0, original.byteLength), original);
+  assert.equal(json.asset.extras.fixture, "local-mesh-only");
+  assert.equal(clip.name, "Lift");
+  assert.equal(clip.extras.loop, true);
+  assert.equal(channel.target.node, 0);
+  const offsets = values(output, 3);
+  assert.equal(offsets.length, times.length * 3);
+  assert.deepEqual(offsets.slice(0, 3), [0, 0, 0]);
+  assert.equal(Math.max(...offsets.filter((_, i) => i % 3 === 1)), 1);
+  assert.deepEqual(offsets.slice(-3), [0, 0, 0]);
+  assert.match(block(result, "Result.report"), /clip Lift, 1\.25 s, loops[\s\S]*the end meets the start/);
+}
+
+async function assertOutput(server, type, result, uploaded = false) {
   assert.ok(!result.isError && !result.rpcError, text(result));
   if (type === "motiondirector") {
     const plan = JSON.parse(result.content.find(p => p.text?.startsWith("{")).text);
@@ -161,7 +221,11 @@ async function assertOutput(server, type, result) {
   }
   const model = await file("", "glb");
   assert.equal(model.toString("ascii", 0, 4), "glTF");
-  assert.ok(model.includes("#2244cc"), "the GLB contains the revised model");
+  if (type === "animated") {
+    await assertAnimation(model, result, uploaded);
+  } else {
+    assert.ok(model.includes("#2244cc"), "the GLB contains the revised model");
+  }
   assert.equal((await file(".image", "png")).readUInt32BE(), 0x89504e47);
   assert.equal((await file(".sheet", "jpg")).readUInt16BE(), 0xffd8);
 }
@@ -182,6 +246,18 @@ async function checkPricing(server, type) {
   assert.deepEqual(pricing.unpriced, []);
   assert.ok(pricing.estimatedCost.items.some(item => item.type === type && item.model === BUILDER));
   assert.ok(Number(pricing.deposit.usd) > 0);
+  if (type === "animated") {
+    const repaired = await call("price_noodle", { graph: animatedUpload() });
+    const first = await call("price_noodle", { graph: animatedUpload({ rounds: 0 }) });
+    // This catalog allows 131072 input tokens and the hosted cap is 12288 output tokens.
+    // The displayed amount rounds after the edit prices are added.
+    const perEdit = (131072 * 0.1 + 12288 * 0.2) / 1e6;
+    for (const [p, edits] of [[first.structuredContent.pricing, 1], [repaired.structuredContent.pricing, 2]]) {
+      assert.deepEqual(p.estimatedCost.items.map(i => [i.type, i.model, i.usd]),
+        [[type, BUILDER, (perEdit * edits).toFixed(4)]]);
+      if (chain) assert.equal(Number(p.deposit.usd), Number((perEdit * edits * 1.2).toFixed(9)));
+    }
+  }
   assert.equal(price.structuredContent.payment, undefined);
   assert.equal(state.sent.length, 0, "noodle_guide and price_noodle sent no chat");
 }
@@ -189,6 +265,7 @@ async function checkPricing(server, type) {
 async function execute(server, workflow, answers) {
   const { state, call, chain } = server;
   const args = { graph: workflow };
+  let amount;
   state.sent = [];
   state.answers = [...answers];
   if (chain) {
@@ -197,23 +274,35 @@ async function execute(server, workflow, answers) {
     assert.equal(payment?.status, "payment_required", text(quote));
     assert.equal(state.sent.length, 0, "the quote sent no chat");
     args._payment_id = payment.paymentId;
-    args._payment_tx = chain.transfer(payer, merchant, BigInt(payment.amountYocto));
+    amount = BigInt(payment.amountYocto);
+    args._payment_tx = chain.transfer(payer, merchant, amount);
     args._payment_sender = payer;
   }
   const result = await call("run_noodle", args);
-  return { args, result };
+  return { args, result, amount };
 }
 
-async function run(server, type) {
+async function run(server, type, workflow = graph(type), answers = replies[type]) {
   const { state, call, chain } = server;
-  const { args, result } = await execute(server, graph(type), replies[type]);
-  await assertOutput(server, type, result);
+  const uploaded = type === "animated" && workflow.nodes[0].type === "mupload";
+  const { args, result } = await execute(server, workflow, answers);
+  await assertOutput(server, type, result, uploaded);
   assert.deepEqual(state.sent.map(r => r.model), type === "game" ? [BUILDER, BUILDER, REPAIR]
     : type === "motiondirector" ? [BUILDER] : [BUILDER, BUILDER]);
   if (type !== "motiondirector") {
     assert.ok(state.sent[1].messages.at(-1).content.some(part => part.type === "image_url"), "review includes a screenshot");
   }
-  const cost = replies[type].length / 10000;
+  if (uploaded) {
+    for (const request of state.sent) {
+      const prompt = JSON.stringify(request.messages);
+      assert.match(prompt, /motion\.json/);
+      assert.match(prompt, /Kite/);
+      assert.doesNotMatch(prompt, /data:model|local-mesh-only/);
+      assert.ok(!prompt.includes(animatedMesh().split(",")[1]), "the mesh remains local");
+    }
+    assert.match(JSON.stringify(state.sent[1].messages), /n999/, "the correction identifies the unknown part");
+  }
+  const cost = answers.length / 10000;
   if (!chain) {
     assert.ok(text(result).includes("cost: $" + cost.toFixed(4)), text(result));
     return;
@@ -221,7 +310,7 @@ async function run(server, type) {
   const receipt = result.structuredContent.receipt;
   assert.equal(receipt.outcome, "succeeded");
   assert.equal(Number(receipt.actualCost.usd), cost);
-  const outputCap = { game: 32768, draw2d: 12288, build3d: 12288, motiondirector: 4096 };
+  const outputCap = { game: 32768, draw2d: 12288, build3d: 12288, animated: 12288, motiondirector: 4096 };
   for (const r of state.sent) {
     const cap = r.model === REPAIR ? 8192 : outputCap[type];
     assert.ok(Number.isSafeInteger(r.max_tokens) && r.max_tokens > 0 && r.max_tokens <= cap,
@@ -229,18 +318,62 @@ async function run(server, type) {
   }
   const replay = await call("run_noodle", args);
   assert.deepEqual(replay.structuredContent.receipt, receipt);
-  assert.equal(state.sent.length, replies[type].length, "replay sends no new chats");
+  assert.equal(state.sent.length, answers.length, "replay sends no new chats");
 }
 
 for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
   test(`Patchling through ${mode}`, { timeout: 240000 }, async t => {
     const server = await start(t, mode);
     const { call, state } = server;
-    for (const type of ["motiondirector", "game", "draw2d", "build3d"]) {
+    for (const type of ["motiondirector", "game", "draw2d", "build3d", "animated"]) {
       const options = type === "motiondirector" ? {} : browserTest;
       await t.test(`${type} guide and free estimate`, options, () => checkPricing(server, type));
       await t.test(`${type} execution`, options, () => run(server, type));
     }
+    await t.test("animated corrects a rejected edit and loops the uploaded GLB", browserTest,
+      () => run(server, "animated", animatedUpload(), animationEdits));
+    await t.test("invalid animated settings and missing mesh are refused before charging or chatting", async () => {
+      const missing = animatedUpload();
+      missing.links = [];
+      const empty = animatedUpload();
+      empty.nodes[0].fields.model = animatedMesh({ scene: false });
+      // Local stdio checks Chromium availability before opening the GLB.
+      const noBrowser = !server.base && (!chrome || !existsSync(chrome));
+      for (const [workflow, error] of [
+        [missing, /mesh|GLB/i],
+        [empty, noBrowser ? /scene|GLB|Chromium binary \(not found\)/i : /scene|GLB/i],
+        [animatedUpload({ duration: 31 }), /length|duration|seconds/i],
+        [animatedUpload({ loop: "sometimes" }), /loop/i],
+        [animatedUpload({ clip: "bad\nclip" }), /clip|single line/i],
+        [animatedUpload({ rounds: 7 }), /rounds|repairs/i],
+      ]) {
+        state.sent = [];
+        const balance = server.chain?.balance(payer);
+        const args = { graph: workflow };
+        const price = await call("price_noodle", args);
+        assert.equal(price.structuredContent?.pricing?.safety.ok, false, text(price));
+        assert.equal(price.structuredContent.payment, undefined);
+        const result = await call("run_noodle", args);
+        assert.ok(result.isError || result.rpcError, text(result));
+        assert.match(text(result), error);
+        assert.equal(result.structuredContent?.payment, undefined);
+        assert.equal(server.chain?.balance(payer), balance);
+        assert.equal(state.sent.length, 0);
+      }
+    });
+    await t.test("a GLB without surfaces stops before chat and any deposit is returned in full", browserTest, async () => {
+      const workflow = animatedUpload();
+      workflow.nodes[0].fields.model = animatedMesh({ triangles: false });
+      const { result, amount } = await execute(server, workflow, []);
+      assert.equal(result.isError, true, text(result));
+      assert.match(text(result), /model|mesh|GLB|triangle/i);
+      assert.deepEqual(state.sent, []);
+      if (server.chain) {
+        const receipt = result.structuredContent.receipt;
+        assert.equal(receipt.outcome, "run_failed");
+        assert.equal(BigInt(receipt.refund.yocto), amount);
+      }
+    });
     for (const [field, value] of [["plan", "{"], ["target", null]]) {
       await t.test(`invalid motion ${field} stops before the first chat`, async () => {
         state.sent = [];

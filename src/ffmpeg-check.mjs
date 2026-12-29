@@ -35,7 +35,7 @@ export const LOCAL_MEDIA_TYPES = new Set([
 
 // A standalone maker needs a browser. Its reference pictures may need to be
 // resized, and video inputs to Game are decoded for their stills.
-const MAKER_MEDIA = new Set(["game", "draw2d", "build3d"]);
+const MAKER_MEDIA = new Set(["game", "draw2d", "build3d", "animated"]);
 
 // A link-only voice gets its sample through staging. Only an inline model
 // may need the SDK's local cutter, including for generated audio.

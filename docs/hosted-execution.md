@@ -100,7 +100,8 @@ Nano, NEAR and USDC. No real inference or funds are used in these tests.
 ## Browser checks
 
 Game, Draw 2D and Build 3D run model-written code in a fresh, offline
-Chromium profile. Install a browser whose sandbox works for the service
+Chromium profile. Animated uses the same sandbox to check a GLB and
+render the edited keyframes. Install a browser whose sandbox works for the service
 user. Run it as a regular user and set `NANOODLE_CHROME` in the service
 environment if the SDK would otherwise select a different browser.
 On Debian, the `chromium` package on `PATH` works with the sandbox enabled
@@ -121,7 +122,7 @@ NANOODLE_OFFLINE=1 node --test tests/maker-host.test.mjs tests/sdk-chromium.test
 
 HTTP and Agent Market check required tools before quoting or running a graph,
 even for steps on a conditional branch. The sandbox probe uses a fixed
-test page. It checks Canvas 2D and, for Build 3D or a mesh wired to Game,
+test page. It checks Canvas 2D and, for Build 3D, Animated or a mesh wired to Game,
 WebGL 2. Each probe has a 12-second deadline. Concurrent checks share
 results for 30 seconds. Stdio uses the SDK’s own preflight.
 
