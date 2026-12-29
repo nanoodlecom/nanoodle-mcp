@@ -456,8 +456,9 @@ function typeChain(graph) {
  */
 export const CHIP_KINDS = {
   text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
-  llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm",
+  llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm", artdirector: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
+  creaturebreeder: "image", spellforge: "image", livingworlds: "image",
   animated: "image", facerig: "image", lipsync3d: "image",
   composite: "image", mask: "image", qr: "image", lettering: "image",
   animate2d: "video", particles: "video", transitionimage: "video", transitionvideo: "video",
@@ -518,6 +519,9 @@ const MULTI_PORT_RESULTS = new Map([
   ["build3d", "a GLB model, preview, pose sheet and report"],
   ["animated", "a GLB with a new animation clip, preview, pose sheet and report"],
   ["facerig", "a fitted GLB, controls, preview, pose sheet and report"],
+  ["creaturebreeder", "an animated GLB, preview, sheet, DNA, design plan and report"],
+  ["spellforge", "a transparent PNG, sprite sheet, JSON layout, design plan and report"],
+  ["livingworlds", "an animated island GLB, preview, sheet, map, design plan and report"],
   ["lipsync3d", "a speaking GLB, original audio, cues, controls, preview, pose sheet and report"],
   ["dupload", "a document and its text when available"],
   ["split", "split text"],
@@ -766,6 +770,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
     "For a talking face, use Face Rig (facerig) once, then Lip Sync 3D (lipsync3d) with a fitted GLB and audio. Reusing a rig avoids new placement charges. " +
     "To add a motion clip to a GLB, wire its model output to Animated (animated.mesh). " +
+    "Make game assets with Creature Breeder, Spell Forge or Living Worlds. Art Director adds one optional paid edit. " +
     (local
       ? `Each NanoGPT model call spends real credit from ${spendSource}. Local steps alone use no model credit. `
       : `Model calls use NanoGPT — every call spends real credit from ${spendSource}. Eligible workflows without models run immediately for free. `) +
@@ -795,6 +800,7 @@ const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
     "It never runs anything and creates no payment. " +
     "Face Rig (facerig) makes one chat call. Lip Sync 3D (lipsync3d) can run free with a saved rig and a recording. " +
     "For Animated, include the GLB source and its wire to animated.mesh. Set rounds to 0 for one edit. " +
+    "Creature Breeder, Spell Forge and Living Worlds use no model credit. Art Director adds a single chat call. " +
     (remote ? "Pricing never downloads uploads or contacts custom endpoints. The run checks remote files and endpoint availability. " : "") +
     "Workflow: design with noodle_guide → price_noodle → run_noodle.",
   inputSchema: { type: "object", properties: graphArgProperties({ remote }) },
@@ -809,6 +815,7 @@ const noodleGuideTool = () => ({
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
     "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Face Rig (facerig), Lip Sync 3D (lipsync3d), Motion Director, " +
+    "Art Director (artdirector), Creature Breeder (creaturebreeder), Spell Forge (spellforge), Living Worlds (livingworlds), " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
     "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
     "Eligible workflows without model calls run free. Lip sync (lipsync) uses a paid video model. Lip Sync 3D (lipsync3d) animates a fitted GLB without a model call. Filter with " +
@@ -871,7 +878,7 @@ export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
  * image they inline is shrunk only when it already came inline).
  */
 export const PROVIDER_STEPS_SENDING_MEDIA = Object.freeze(["llm", "vision", "image", "edit", "tvideo", "ivideo", "vedit", "model3d",
-  "music", "remix", "transcribe", "cleanvoice", "motiondirector", "endpoint"]);
+  "music", "remix", "transcribe", "cleanvoice", "motiondirector", "artdirector", "endpoint"]);
 
 /**
  * Node types that read media on this machine, each with the input ports it

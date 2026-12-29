@@ -353,6 +353,18 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
   test(`Patchling through ${mode}`, { timeout: 240000 }, async t => {
     const server = await start(t, mode);
     const { call, state } = server;
+    await t.test("Art Director returns an edited plan without opening a browser", async () => {
+      const design = { id: "edit", type: "artdirector", fields: { model: BUILDER, target: "livingworlds",
+        prompt: "Try seed 17.", plan: { seed: 42, village: 25 } } };
+      const answer = diff("design.json", '  "seed": 42,', '  "seed": 17,');
+      const { result } = await execute(server, { v: 1, nodes: [design], links: [] }, [answer]);
+      assert.ok(!result.isError && !result.rpcError, text(result));
+      const plan = JSON.parse(result.content.find(p => p.text?.startsWith("{")).text);
+      assert.equal(plan.seed, 17);
+      assert.equal(plan.village, 25);
+      assert.equal(state.sent.length, 1);
+      if (server.chain) assert.equal(state.sent[0].max_tokens, 4096);
+    });
     for (const type of ["motiondirector", "game", "draw2d", "build3d", "animated"]) {
       const options = type === "motiondirector" ? {} : browserTest;
       await t.test(`${type} guide and free estimate`, options, () => checkPricing(server, type));
@@ -549,4 +561,63 @@ test("Face Rig makes one placement edit and Lip Sync 3D reuses the rig for free"
   const { json } = unpackGlb(await readArtifact(server, performance, "Speech", "glb"));
   assert.ok(json.animations.some(a => a.name === api.clip && a.channels.some(c => c.target.path === "weights")));
   assert.equal(state.sent.length, 1);
+});
+
+test("Creature Breeder and Living Worlds deliver free hosted assets with a local palette", browserTest, async t => {
+  const server = await start(t, "paid HTTP");
+  const { state, call } = server;
+  const assets = [
+    { id: "pet", name: "Pet", type: "creaturebreeder", fields: { family: "reef", seed: 42 } },
+    { id: "isle", name: "Isle", type: "livingworlds", fields: { biome: "sakura", seed: 42 } },
+  ];
+  const graph = { v: 1, nodes: [...assets, { id: "palette", type: "qr", fields: { text: "shell", look: "plain" } }],
+    links: assets.map(n => ({ from: { node: "palette", port: "image" }, to: { node: n.id, port: "image" } })) };
+  const price = await call("price_noodle", { graph });
+  assert.equal(price.structuredContent?.free, true, text(price));
+  const result = await call("run_noodle", { graph });
+  assert.ok(!result.isError && !result.rpcError, text(result));
+  assert.equal(state.sent.length, 0);
+  for (const { name } of assets) {
+    assert.equal((await readArtifact(server, result, name, "glb")).toString("ascii", 0, 4), "glTF");
+    for (const port of ["image", "sheet"]) {
+      assert.equal((await readArtifact(server, result, name + "." + port, "png")).readUInt32BE(), 0x89504e47);
+    }
+    const plan = JSON.parse(block(result, name + ".plan"));
+    assert.equal(plan.seed, 42);
+    assert.match(plan.color, /^#[0-9a-f]{6}$/);
+    assert.ok(block(result, name + ".report").length);
+  }
+  const dna = JSON.parse(block(result, "Pet.dna"));
+  assert.equal(dna.kind, "creature");
+  assert.equal(dna.color, JSON.parse(block(result, "Pet.plan")).color);
+  assert.ok(JSON.parse(block(result, "Isle.map")).heights.length);
+});
+
+test("Spell Forge renders a free sheet and replays the result of one paid Art Director edit", browserTest, async t => {
+  const server = await start(t, "paid HTTP");
+  const { state, call } = server;
+  const spell = { id: "gate", name: "Gate", type: "spellforge", fields: { spell: "portal", seed: 42, frames: 4 } };
+  const graph = { v: 1, nodes: [spell], links: [] };
+  const free = await call("run_noodle", { graph });
+  assert.ok(!free.isError && !free.rpcError, text(free));
+  assert.equal(state.sent.length, 0);
+  assert.equal((await readArtifact(server, free, "Gate", "png")).readUInt32BE(), 0x89504e47);
+  const sheet = await readArtifact(server, free, "Gate.sheet", "png");
+  assert.equal(sheet.readUInt32BE(), 0x89504e47);
+  const layout = JSON.parse(block(free, "Gate.layout"));
+  assert.equal(layout.clips.portal.frames, 4);
+  assert.equal(sheet.readUInt32BE(16), 4 * layout.cell[0]);
+  assert.ok(block(free, "Gate.report").length);
+  const director = { id: "edit", type: "artdirector", fields: { model: BUILDER, target: "spellforge",
+    plan: block(free, "Gate.plan"), prompt: "Change the seed to 17." } };
+  const edited = { v: 1, nodes: [director, spell], links: [{ from: { node: "edit", port: "plan" }, to: { node: "gate", port: "plan" } }] };
+  const answer = diff("design.json", '  "seed": 42,', '  "seed": 17,');
+  const { result } = await execute(server, edited, [answer]);
+  assert.ok(!result.isError && !result.rpcError, text(result));
+  assert.equal(result.structuredContent.receipt.outcome, "succeeded");
+  assert.equal(Number(result.structuredContent.receipt.actualCost.usd), 0.0001);
+  assert.equal(state.sent.length, 1);
+  assert.equal(state.sent[0].max_tokens, 4096);
+  assert.equal(JSON.parse(block(result, "Gate.plan")).seed, 17);
+  assert.doesNotMatch(JSON.stringify(state.sent[0].messages), /data:|image_url|glTF/);
 });

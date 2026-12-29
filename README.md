@@ -32,10 +32,10 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.18.1**
-uses [`nanoodle` 0.32.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp**
+uses [`nanoodle`](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D, Animated and Motion Director](#game-draw-2d-build-3d-animated-and-motion-director),
-[talking faces](#give-a-3d-face-a-voice), [transitions](#make-a-transition) and the other steps. It loads
+[game assets](#make-a-creature-spell-or-world), [talking faces](#give-a-3d-face-a-voice), [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
 signing Nano blocks only on the x402 paths. See
 [Licensing](#licensing). Your NanoGPT API key goes straight from your
@@ -239,13 +239,14 @@ To run paid model steps, set `NANOGPT_API_KEY` to your
 [NanoGPT](https://nano-gpt.com) API key or configure
 [wallet mode](#wallet-mode--no-account-no-api-key-x402).
 
-**Browser and media tools.** Game, Draw 2D, Build 3D and Animated need Chrome or
-Chromium with its sandbox enabled. Run as a regular user. Set `NANOODLE_CHROME`
+**Browser and media tools.** Game, Draw 2D, Build 3D, Animated, Face Rig,
+Lip Sync 3D, Creature Breeder, Spell Forge and Living Worlds need Chrome
+or Chromium with its sandbox enabled. Run as a regular user. Set `NANOODLE_CHROME`
 to the executable to choose a specific browser. An unusable path stops the
 workflow before any model request. Otherwise the SDK checks
 `CHROME_PATH`, installed Google Chrome on Linux, the Playwright cache, then
-`PATH`. Build 3D, Animated and Game
-with a mesh need WebGL 2. Motion Director edits a plan without a browser.
+`PATH`. The 3D steps and Game with a mesh need WebGL 2. Art Director
+and Motion Director edit plans without a browser.
 See the [hosted browser checks](docs/hosted-execution.md#browser-checks)
 for HTTP and Agent Market.
 
@@ -1296,6 +1297,10 @@ can spend your configured model balance. The final step determines the result.
 | `facerig` | `model`, reusable GLB | `controls`, `image`, `sheet`, `report` |
 | `lipsync3d` | `model`, speaking GLB | `audio`, `cues`, `controls`, `image`, `sheet`, `report` |
 | `motiondirector` | `text`, edited motion plan as JSON | |
+| `artdirector` | `plan`, edited asset settings as JSON | |
+| `creaturebreeder` | `model`, creature GLB | `image`, `sheet`, `dna`, `plan`, `report` |
+| `spellforge` | `image`, spell PNG | `sheet`, `layout`, `plan`, `report` |
+| `livingworlds` | `model`, island GLB | `image`, `sheet`, `map`, `plan`, `report` |
 
 **Use assets in Game.** Connect the files to their input ports. In the prompt,
 refer to a clip by name or ask for an action at a particular sound cue. For
@@ -1384,6 +1389,59 @@ Transition video takes a clip effect and overlap directly. It has no plan
 input. Keep pictures and framing on the renderer. A hosted graph can
 return the edited JSON alone or render it in the same run. The director
 is paid and the render adds no charge.
+
+#### Make a creature, spell or world
+
+Ask `noodle_guide` for `{"node_type":"creaturebreeder"}`, `spellforge`
+or `livingworlds`. Each `minimalExample` works without a model. Send it to
+`price_noodle` and check for `free: true` before calling `run_noodle`.
+
+| Asset | Try this | Use the result |
+| --- | --- | --- |
+| Creature Breeder | Wire two creatures’ `dna` outputs to `parentA` and `parentB`. Set `blend` to 65 for more of parent B. | Wire `model` to `game.mesh`. |
+| Spell Forge | Mix `portal` with `lightning` using `blendWith` and `blend`. | Wire `sheet` to `animate2d.image` and `layout` to `animate2d.layout`. |
+| Living Worlds | Choose `biome` and adjust `relief`, `forest`, `village` and `river`. | Wire `model` to `render3d.model` for a new view. Read `map` for the layout. |
+
+Set `seed` from 0 to 9999 to choose a variation. A partial JSON `plan`
+overrides matching controls. Wire one palette picture to `image` to
+override the accent `color`. Keep parent DNA on its own inputs.
+
+**Optional Art Director.** This example makes one paid Patchling edit
+with Google Gemini 4 Helium. The model receives a text brief and a small
+design plan. Spell Forge renders the edited plan on the executor. Check
+the model and cost with `price_noodle` before running.
+
+```json
+{
+  "graph": {
+    "v": 1,
+    "nodes": [
+      {"id":"edit","type":"artdirector","fields":{
+        "model":"google/gemini-4-helium","target":"spellforge",
+        "plan":"{\"spell\":\"portal\",\"seed\":17}",
+        "prompt":"Mix in 35% lightning and set the accent to #48c4ab. Keep the seed."
+      }},
+      {"id":"gate","type":"spellforge","fields":{}}
+    ],
+    "links": [
+      {"id":"l1","from":{"node":"edit","port":"plan"},"to":{"node":"gate","port":"plan"}}
+    ]
+  }
+}
+```
+
+To reuse this graph, keep the model and the wire. Change the director’s
+`fields.target` and the receiving node’s `type` together. Replace the
+starting plan and prompt with a matching pair.
+
+| Target and receiver | Starting plan | Prompt |
+| --- | --- | --- |
+| `creaturebreeder` | `{"family":"storm","seed":72}` | Give this thunder fox longer ears at 80% and a mint accent of #48c4ab. |
+| `spellforge` | `{"spell":"portal","seed":17}` | Mix in 35% lightning and set the accent to #48c4ab. |
+| `livingworlds` | `{"biome":"sakura","seed":23}` | Set the river to 85% and the village to 70%. Leave room for a grove. |
+
+You can also connect the renderer’s `plan` output to a second Art Director
+with the same target to revise the result.
 
 #### Give a 3D face a voice
 
@@ -1823,7 +1881,7 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.18.1 supports **all 59 executor node types**
+Hosted `run_noodle` supports **all 63 executor node types**
 for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
@@ -1834,7 +1892,8 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Custom service | `endpoint` |
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
-| Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `motiondirector` |
+| Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `motiondirector`, `artdirector` |
+| Game assets | `creaturebreeder`, `spellforge`, `livingworlds` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
 | Pictures and lettering | `qr`, `lettering`, `mask`, `resize`, `composite` |
 | Depth and 3D | `lipsync3d`, `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
@@ -2077,7 +2136,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows `nanoodle` 0.32.0.** Stdio supports all 59 SDK
+- **Local coverage follows the pinned SDK.** Stdio supports all 63 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).

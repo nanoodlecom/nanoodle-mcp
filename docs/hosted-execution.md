@@ -128,9 +128,16 @@ draw and read back a pixel. It runs a fixed local page without a model call.
 
 HTTP and Agent Market check required tools before quoting or running a graph,
 even for steps on a conditional branch. The sandbox probe uses a fixed
-test page. It checks Canvas 2D and, for Build 3D, Animated, Face Rig, Lip Sync 3D or a mesh wired to Game,
-WebGL 2. Each probe has a 12-second deadline. Concurrent checks share
+test page. It checks Canvas 2D for Spell Forge and other makers. Build 3D,
+Animated, Face Rig, Lip Sync 3D, Creature Breeder, Living Worlds and a mesh
+wired to Game also require WebGL 2. Each probe has a 12-second deadline. Concurrent checks share
 results for 30 seconds. Stdio uses the SDK’s own preflight.
+
+[Art Director](../README.md#make-a-creature-spell-or-world) edits JSON with
+one text-only chat call and needs no browser. Wire the resulting plan to a
+matching asset step. The executor reads the optional palette image in
+Chromium and handles any parent DNA locally. Hosted runs bring these
+inputs to the server.
 
 Motion Director edits JSON without a browser. Use `animate2d` as the target
 for Animate 2D. For Transition image, use the effect name `particlemorph`

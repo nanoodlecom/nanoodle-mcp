@@ -10,9 +10,9 @@ import { noodleGuide } from "../src/tools.mjs";
 const noCatalog = { fetch: async () => assert.fail("unexpected catalog read") };
 const media = Object.keys(MEDIA_TEXT_PORTS);
 
-test("the guide lists the hosted text ports, media and SDK settings for all 24 media steps", async () => {
+test("the guide lists the hosted text ports, media and SDK settings for all 27 media steps", async () => {
   const { content, structuredContent } = await noodleGuide({ format_only: true }, noCatalog);
-  assert.equal(media.length, 24);
+  assert.equal(media.length, 27);
   for (const type of media) {
     const item = structuredContent.nodeTypes.find(n => n.type === type);
     assert.equal(item.allowed, true, type);
@@ -52,7 +52,10 @@ test("all model-free media lookups skip the catalog and give a free runnable exa
     const pricing = priceGraph(workflow, {}, { inputs });
     assert.equal(canRenderFree(workflow, pricing), true, type);
     const filled = applyInputs(pricing.boundGraph, inputs);
-    if (type === "lipsync3d") {
+    if (["creaturebreeder", "spellforge", "livingworlds"].includes(type)) {
+      assert.equal(filled.nodes.at(-1).type, type);
+      if (type === "creaturebreeder") assert.deepEqual(filled.links.map(l => l.to.port), ["parentA", "parentB"]);
+    } else if (type === "lipsync3d") {
       assert.deepEqual(filled.nodes.map(n => n.type), ["mupload", "aupload", "lipsync3d"]);
       assert.deepEqual(filled.links.map(l => l.to.port), ["mesh", "audio"]);
     } else {

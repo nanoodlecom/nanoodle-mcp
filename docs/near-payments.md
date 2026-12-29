@@ -1121,8 +1121,8 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.18.1 supports all 59 node types
-in `nanoodle` 0.32.0. The server checks fields, typed wires, model
+Hosted `run_noodle` supports all 63 node types
+in the pinned SDK. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 
@@ -1157,6 +1157,8 @@ tools and workflows with creator payouts keep their existing terms.
 | `facerig` | yes | Fit a GLB in one Patchling call. Review the pose sheet before reusing the fitted model. |
 | `lipsync3d` | yes | Use a fitted face and speech to generate a GLB with an animation. No model charge. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
+| `artdirector` | yes | One bounded Patchling chat edit returns a JSON design plan. |
+| `creaturebreeder`, `spellforge`, `livingworlds` | yes | [Generate game assets](../README.md#make-a-creature-spell-or-world) in a sandboxed browser with no model charge. |
 | `image`, `edit` | yes | NanoGPT image models. |
 | `inpaint` | yes | A picture, a mask and a priceable inpainting model. |
 | `tvideo`, `ivideo` | yes | NanoGPT video models. A LoRA URL goes to the provider. The server never fetches it. |
@@ -1231,6 +1233,10 @@ available. Examples of matching wires follow.
 | --- | --- |
 | A smaller QR code | `qr.image` → `resize.image` |
 | An animated drawing | `draw2d.sheet` → `animate2d.image` and `draw2d.layout` → `animate2d.layout` |
+| A creature with two parents | Each `creaturebreeder.dna` → the child’s `parentA` or `parentB` |
+| A directed spell | `artdirector.plan` with target `spellforge` → `spellforge.plan` |
+| An animated spell | `spellforge.sheet` → `animate2d.image`, `spellforge.layout` → `animate2d.layout` |
+| An island in a game | `livingworlds.model` → `game.mesh` |
 | A speaking character | `build3d.model` → `facerig.mesh`, `facerig.model` → `lipsync3d.mesh`, `aupload.audio` → `lipsync3d.audio` |
 | A new 3D motion | `build3d.model` → `animated.mesh`, then `animated.model` → `render3d.model` |
 | A crossfade | Two `transitionimage.video` outputs → `transitionvideo.video` and `transitionvideo.video2` |
@@ -1292,7 +1298,7 @@ outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 | --- | ---: | ---: | ---: |
 | `game` | 0–8 | 3 | 32,768 |
 | `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
-| `motiondirector`, `facerig` | — | — | 4,096 |
+| `motiondirector`, `artdirector`, `facerig` | — | — | 4,096 |
 
 [Face Rig and Lip Sync 3D](hosted-execution.md#face-rig-and-lip-sync-3d)
 each take a single GLB. With a saved rig and a recording, a custom
@@ -1307,6 +1313,12 @@ tokens by default. Set `rounds: 0` for a single call. The host checks the
 GLB and the edited keyframes in a sandboxed browser. A check can trigger
 a correction. A provider failure ends the step. Vision models see the GLB
 preview even without pose references and need a listed context length.
+
+Art Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
+to `creaturebreeder` (default), `spellforge` or `livingworlds`. Use the
+`plan` output on the matching renderer or another Art Director with the
+same target. One edit makes one chat request with no retries. Keep parent
+DNA and palette pictures on the local renderer.
 
 Motion Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
 directly to `animate2d`, `particlemorph` or `inktransition`. Omit the field
@@ -1379,8 +1391,8 @@ deposit applies. A deposit above the server's cap is refused.
   additional GLBs on `model2`, `model3` and so on.
 - A **text port** can receive `prompt` on model steps that expose it.
   `decide` takes `text`, `question`, `options` and `levels`. Additional
-  text ports are `system` on `llm`, `plan` on `motiondirector`, `a` and `b` on
-  `join`, `negativePrompt` on `image` and `edit`, and `lyrics` and
+  text ports are `system` on `llm`, `plan` on `motiondirector` and `artdirector`,
+  `a` and `b` on `join`, `negativePrompt` on `image` and `edit`, and `lyrics` and
   `negative_prompt` on `music`.
   Media steps also accept specific text and control ports. For example,
   wire text to `qr.text` or a matching Motion Director plan to
