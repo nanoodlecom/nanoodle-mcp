@@ -158,7 +158,7 @@ const WHY = {
   image: "NanoGPT image models. Wire images made by upstream workflow steps into Edit.",
   video: "NanoGPT video models. Sources come only from upstream workflow steps. A LoRA URL is passed to the provider and never fetched by the server.",
   audio: "NanoGPT audio models.",
-  model3d: "NanoGPT 3D models. Any image must come from an upstream workflow step.",
+  model3d: "NanoGPT 3D models. Supply pictures and meshes through upstream workflow steps.",
   upload: "Supply a typed base64 data URL or a public HTTPS media file. Documents take inline data only. Hosted workflows cannot read server file paths.",
   inpaint: "Repaints part of a picture with a priced mask model. Supply image and mask as validated image inputs or wire them from earlier steps.",
   lipsync: "Generates avatar video from upstream sound and, for models that need it, an upstream portrait. The server must be able to bound the price before the run.",
@@ -529,8 +529,8 @@ const MEDIA_WIRE_PORTS = {
   edit: [[/^image\d*$/, "image"]],
   tvideo: [[/^ref\d+$/, "image"]],
   ivideo: [[/^(?:image|endframe)$/, "image"]],
-  // The paid quote covers a single input view. Keep numbered multi-view ports local.
-  model3d: [[/^image$/, "image"], [/^model$/, "model3d"]],
+  // One picture per view. The selected model determines the order and count.
+  model3d: [[/^image(?:[2-9]|[1-9]\d+)?$/, "image"], [/^model$/, "model3d"]],
 };
 const mediaPortKind = (type, port) => ((MEDIA_WIRE_PORTS[type] || []).find(([re]) => re.test(port)) || [])[1] || null;
 const UNSAFE_VALUE_RE = /^\s*(https?|data|file|blob):/i;
@@ -976,8 +976,8 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       refusals.push({ ...base, message: `${label(D)}: audio wired into an llm node is billed by its length, which cannot be priced up front; remove the wire from ${label(S)}` });
       continue;
     }
-    if (D.type === "model3d" && /^image\d+$/.test(port)) {
-      refusals.push({ ...base, message: `${label(D)}: this server prices one input view. Wire one image to "image" and remove "${port}", or run the multi-view graph locally.` });
+    if (D.type === "model3d" && port === "reference") {
+      refusals.push({ ...base, message: `${label(D)}: a texture or style reference is not a view. Remove the "reference" wire or run this graph locally.` });
       continue;
     }
     if (MEDIA_PORT_RE.test(port)) {
@@ -1334,7 +1334,7 @@ const num = (x) => (x != null && isFinite(+x) ? +x : null);
 // A talking portrait can be a separate job on a video model. Use the same
 // mode, active parameters and pricing table as the pinned SDK's submitter.
 const [{ videoJobRow, talkKey }, { videoEntry, videoJobOpts, videoPorts },
-  { avatarNeedsPortrait }, { parseWav, statedSeconds }, { dataUrlBytes, sniffMime }, { avatarClampSecs },
+  { avatarNeedsPortrait, checkRequirements }, { parseWav, statedSeconds }, { dataUrlBytes, sniffMime }, { avatarClampSecs },
   { apiMessage, submitRefused }] = await Promise.all(
   ["video-jobs", "video-reference", "requirements", "sound-length", "media", "estimate", "http"].map(sdk));
 
@@ -1570,7 +1570,8 @@ function textOnly3d(entry) {
  */
 export function bindPaidGraph(workflowGraph, catalogs, inputs) {
   const g = structuredClone(workflowGraph);
-  const refusals = [];
+  const refusals = [], viewPlans = new Map();
+  let viewSources;
   for (const n of g.nodes) {
     for (const k of (n && Object.hasOwn(MODEL_ID_FIELDS, n.type) ? MODEL_ID_FIELDS[n.type] : [])) {
       const v = n.fields ? n.fields[k] : null;
@@ -1591,6 +1592,14 @@ export function bindPaidGraph(workflowGraph, catalogs, inputs) {
     const model = modelIdOf(f.model);
     const entry = catalogEntry(catalogs, kind, model);
     if (n.type === "motiondirector") f.target = directorTarget(n);
+    if (n.type === "model3d" && wiredInto(g, n.id, /^image\d+$/)) {
+      try {
+        viewSources ??= modelViewSources(g, inputs);
+        viewPlans.set(n.id, planModelViews(n, catalogs, viewSources));
+      } catch (e) {
+        refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type, message: `${label(n)}: ${e.message}` });
+      }
+    }
     if (n.type === "model3d" && model === T3 && entry && (isEmptyOpaque(f.modelOpts) || isPlainObject(f.modelOpts))) {
       f.modelOpts = bindT3(isEmptyOpaque(f.modelOpts) ? {} : f.modelOpts, entry);
     }
@@ -1667,7 +1676,7 @@ export function bindPaidGraph(workflowGraph, catalogs, inputs) {
     }
   }
   refusals.push(...speechRefusals(g, catalogs, inputs));
-  return { graph: g, refusals };
+  return { graph: g, refusals, viewPlans };
 }
 
 /**
@@ -2550,7 +2559,70 @@ const MODEL3D_TERMS = new Set(["currency", "unit", "per_run", "per_run_by_varian
   "max_input_width", "max_input_height"]);
 const MODEL3D_INPUT_RE = /^(text|image|multiview):/;
 /** A 3D job goes through the video submit endpoint; its price holds for one job of the model priced. */
-const MODEL3D_REQUEST = Object.freeze({ endpoint: "video", measure: null, limit: 0 });
+const MODEL3D_REQUEST = Object.freeze({ type: "model3d", endpoint: "video", measure: null, limit: 0 });
+const [{ model3dViews, planPictures }, { MODEL3D_IMAGE_DEFAULT, model3dInputMods }, { conditionalNodes }, { portIdx }] =
+  await Promise.all(["model3d-request", "catalog", "input-wires", "graph"].map(sdk));
+
+// Resolve the same numbered pictures the SDK will send. A conditional step is
+// fine; a conditional view would change the job (and possibly its price).
+function modelViewSources(graph, inputs) {
+  const g = inputs === undefined ? graph : applyInputs(graph, inputs);
+  const byId = new Map(g.nodes.map(s => [s.id, s]));
+  const carries = inputs === undefined ? () => true : effectiveWire(g, byId);
+  return { byId, carries, links: g.links, conditional: conditionalNodes(g, topoSort(g)) };
+}
+
+function planModelViews(n, catalog, { byId, carries, links, conditional }) {
+  if (n.fields.model != null && typeof n.fields.model !== "string") throw new Error("the 3D model ID must be text");
+  const model = n.fields.model || MODEL3D_IMAGE_DEFAULT;
+  const spec = model3dViews(catalogEntry(catalog, "model3d", model));
+  if (!spec || model === T3) throw new Error("the catalog lists no supported multi-view input for this model");
+  if (!isEmptyOpaque(n.fields.modelOpts) || !isEmptyOpaque(n.fields.extraJson)) throw new Error("use the default settings for multi-view input");
+  const ports = new Map(), counts = new Map();
+  for (const wire of links) {
+    const { from, to } = wire, port = to.port;
+    if (to.node !== n.id || !/^(image\d*|model|reference)$/.test(port)) continue;
+    const source = byId.get(from.node), mesh = port === "model";
+    if (!source || !mediaPortKind("model3d", port) || sourceType(source, from.port, "model3d") !== (mesh ? "model3d" : "image") || ports.has(port))
+      throw new Error(`wire one file to each 3D input, including "${port}"`);
+    if (conditional.has(source.id) || source.fields?.onError === "skip" || !carries(wire))
+      throw new Error(`the file on "${port}" must be present for a multi-view quote`);
+    ports.set(port, true);
+    if (!mesh) counts.set(portIdx(port), 1);
+  }
+  if (!counts.has(1)) throw new Error('connect the first view to "image"');
+  if ([...counts.keys()].some(index => index > spec.max)) throw new Error(`this 3D model takes at most ${spec.max} views`);
+  checkRequirements("model3d", n, { catalog, ports });
+  const mesh = ports.has("model");
+  const plan = planPictures({ catalog, model, counts, mesh, reference: false });
+  if (!plan.key || plan.left) throw new Error("the model cannot send these views as one job");
+  return { key: plan.key, sides: plan.views.map(v => v.side ?? null), front: plan.image != null, mesh, prompt: model3dInputMods(catalog, model).text };
+}
+
+// A missing multiview tier must never fall back to an image or text tier.
+// For catalogs without input-dependent tiers, verify the default against
+// both the raw catalog and the SDK's independent estimate.
+function modelViewPrice(p, plan, estimate) {
+  assertKnownTerms(p, k => ["currency", "unit", "per_run", "per_run_by_variant", "default_variant", "per_generation", "companion_artifacts_included"].includes(k));
+  const by = p.per_run_by_variant, variant = p.default_variant;
+  const keyed = isPlainObject(by) && Object.keys(by).some(k => MODEL3D_INPUT_RE.test(k));
+  let key = variant;
+  if (keyed) {
+    if (typeof key !== "string" || !MODEL3D_INPUT_RE.test(key))
+      throw new Unpriced("the 3D model has no default input tier for multi-view pricing");
+    key = key.replace(MODEL3D_INPUT_RE, "multiview:");
+  }
+  let usd = null;
+  if (by === undefined && key === undefined) usd = knownUsd(p.per_run);
+  else if (isPlainObject(by) && typeof key === "string" && Object.hasOwn(by, key)) usd = knownUsd(by[key]);
+  if (p.currency !== "USD" || !(usd > 0) || usd !== estimate.usd ||
+      (!keyed && p.per_run != null && knownUsd(p.per_run) !== usd) ||
+      (p.per_generation != null && knownUsd(p.per_generation) !== usd) ||
+      (p.unit != null && p.unit !== "USD/generation") ||
+      (p.companion_artifacts_included != null && p.companion_artifacts_included !== true))
+    throw new Unpriced("the catalog has no verified USD price for this multi-view input");
+  return { usd, basis: `one 3D model from ${plan.sides.length + Number(plan.front)} views`, request: { ...MODEL3D_REQUEST, views: plan } };
+}
 
 /**
  * A model3d node at its default variant, switched to the input the run sends (an
@@ -2559,8 +2631,9 @@ const MODEL3D_REQUEST = Object.freeze({ endpoint: "video", measure: null, limit:
  * not at its text default. A model billed per input megapixel is held at its
  * largest input size.
  */
-function model3dPrice(n, entry, g, estimate) {
+function model3dPrice(n, entry, g, estimate, views) {
   const p = entry.pricing || {};
+  if (views) return modelViewPrice(p, views, estimate);
   if (entry.id === T3) {
     // No arbitrary surcharges and no fallback to the default or highest row.
     assertKnownTerms(p, k => ["currency", "per_run", "per_run_by_variant", "default_variant"].includes(k));
@@ -2581,18 +2654,19 @@ function model3dPrice(n, entry, g, estimate) {
   }
   const variant = p.default_variant != null ? String(p.default_variant) : null;
   if (variant && MODEL3D_INPUT_RE.test(variant)) {
-    const mods = entry.modalities || (entry.architecture && entry.architecture.input_modalities);
-    const input = wiredInto(g, n.id, /^image$/) && (!Array.isArray(mods) || mods.includes("image")) ? "image" : "text";
+    const carries = effectiveWire(g);
+    const image = g.links.some(l => l.to.node === n.id && l.to.port === "image" && carries(l));
+    const input = image && model3dInputMods({ model3d: [entry] }, entry.id).image ? "image" : "text";
     const key = variant.replace(MODEL3D_INPUT_RE, `${input}:`);
     const v = Object.hasOwn(by, key) ? num(by[key]) : highest(Object.entries(by).filter(([k]) => k.startsWith(`${input}:`)).map(([, x]) => num(x)));
     if (v == null) throw new Unpriced(`its catalog lists no price for ${input} input`);
-    return { usd: v, request: MODEL3D_REQUEST };
+    return { usd: v, request: { ...MODEL3D_REQUEST, input } };
   }
   return { usd: highest([estimate.usd, variant != null ? num(by[variant]) : null]), request: MODEL3D_REQUEST };
 }
 
 /** The server's price for one paid node of the pricing copy, or { reason } when it is refused as unpriced. */
-function serverPrice(n, kind, entry, g, estimate, catalogs) {
+function serverPrice(n, kind, entry, g, estimate, catalogs, views) {
   try {
     if (patchlingChat(n.type)) return patchlingPrice(n, entry, g, catalogs);
     if (n.type === "llm") return llmPrice(n, entry, g);
@@ -2605,7 +2679,7 @@ function serverPrice(n, kind, entry, g, estimate, catalogs) {
     if (n.type === "lipsync") return avatarPrice(n, entry, g, catalogs);
     if (n.type === "tvideo" || n.type === "ivideo") return videoPrice(n, entry, g);
     if (n.type === "tts" || n.type === "music") return audioPrice(n, entry, g);
-    if (kind === "model3d") return model3dPrice(n, entry, g, estimate);
+    if (kind === "model3d") return model3dPrice(n, entry, g, estimate, views);
   } catch (e) {
     if (e instanceof Unpriced) return { reason: e.message, ...(e.fix ? { fix: e.fix } : {}) };
     throw e;
@@ -2644,7 +2718,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
-    if (n.type === "tts" && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
+    if ((n.type === "tts" || n.type === "model3d") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
     const kind = KIND_OF(n);
     const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
@@ -2668,7 +2742,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
       else reason = "the catalog lists a pricing shape the estimator does not recognise";
     } else {
       // Node types a paid server refuses keep the estimator's forecast (operator-installed graphs may hold them).
-      priced = NODE_POLICY[n.type] && NODE_POLICY[n.type].allowed ? serverPrice(n, kind, entry || {}, g, e, cats) : { usd: e.usd };
+      priced = NODE_POLICY[n.type] && NODE_POLICY[n.type].allowed ? serverPrice(n, kind, entry || {}, g, e, cats, bound.viewPlans.get(n.id)) : { usd: e.usd };
       if (priced.reason) { reason = priced.reason; fix = priced.fix || null; }
       else if (!(Number.isFinite(priced.usd) && priced.usd > 0)) {
         reason = "its catalog price is $0, which for a router means it bills the price of the model it picks, unknown up front";
@@ -3618,7 +3692,15 @@ const GUIDE_PORTS = {
     "Choose an avatar video model. Lip sync is a paid model step. For example, wire tts.audio to trim.audio, set trim.fields.length to 3 seconds, then wire trim.audio to lipsync.audio.",
     "For per-second prices, give each trim or extractaudio a fixed positive length unless the catalog caps billable seconds. A flat clip price also works. Use audio2 only for a two-speaker model. Wire an upstream picture to image if the model needs a portrait.",
   ].join(" ") },
-  model3d: { media: "image", fields: `model (default tripo3d/v2.5). Only ${T3} accepts modelOpts: ${t3Fields}. Use boolean switches. target_formats must include glb. For example: {"topology":"quad","target_polycount":7500,"texture_resolution":"4k","enable_pbr":true}.` },
+  model3d: {
+    inputs: ["image", "image2", "model"], media: "model, image, image2, ...",
+    fields: [
+      `Choose a 3D model in fields.model (default ${MODEL3D_IMAGE_DEFAULT}).`,
+      "For a mesh processor, connect mupload.model, build3d.model or model3d.model to model. Processors that read a GLB from a link need a public HTTPS server origin.",
+      "For multiple views of one object, supply one picture per input starting at image, then image2 and so on. All views must be available on the same run. Use default settings. Follow the model's view order and check the price with price_noodle.",
+      `Only ${T3} accepts modelOpts. Allowed options include ${t3Fields}. Use boolean switches. target_formats must include glb. Example settings are {"topology":"quad","target_polycount":7500,"texture_resolution":"4k","enable_pbr":true}.`,
+    ].join(" "),
+  },
 };
 
 // Some editor settings (for example local paths and endpoint credentials)
@@ -3654,7 +3736,7 @@ const HOSTED_GUIDE = {
   },
   mupload: {
     keyFields: ["model", "url"],
-    fields: "Supply a self-contained GLB in model, or a public HTTPS link in url. Wire mupload.model to render3d.model or slice-3d.model.",
+    fields: "Supply a self-contained GLB in model, or a public HTTPS link in url. Wire mupload.model to a processor at model3d.model, to render3d.model or slice-3d.model, or to a mesh input on Game or Build 3D.",
   },
   dupload: {
     keyFields: ["document"],
@@ -3845,6 +3927,14 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
       add("source", "aupload", { url: "https://media.example.com/sample.wav" });
       wire("source", "audio", "model");
     }
+  } else if (type === "model3d") {
+    // Use the verified two-view example, since the cheapest row in a
+    // catalog can be a processor that takes only a mesh.
+    add("first", "upload", { url: "https://media.example.com/front.png" });
+    add("second", "upload", { url: "https://media.example.com/side.png" });
+    add("object", "model3d", { model: MODEL3D_IMAGE_DEFAULT });
+    wire("first", "image", "object");
+    wire("second", "image", "object", "image2");
   } else if (type === "text" || type === "comment") {
     add("greeting", "text", { text: "Hello" });
     if (type === "comment") add("note", "comment", { text: "Edit the greeting to change the message." });
@@ -4080,7 +4170,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     // These three text fields can also be wired, but are absent from the settings menu.
     if (type === "animate2d") keyFields.push("plan", "layout", "clip");
     const numbered = NUMBERED_MEDIA[type];
-    const inputs = hosted?.inputs || numbered || t.inputs || [];
+    const inputs = gp?.inputs || numbered || t.inputs || [];
     return {
       type, title: t.title, allowed: pol.allowed, why: pol.why,
       inputs: [...inputs],
@@ -4125,7 +4215,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     (a._sort == null) - (b._sort == null) || (a._sort ?? 0) - (b._sort ?? 0) || a.id.localeCompare(b.id));
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
-  const hosted = nodeType === "tts" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
+  const hosted = nodeType === "tts" || nodeType === "model3d" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
   const minimalExample = hosted ? { graph: hostedExample(nodeType, models[0]?.id, !!models[0]?.voiceSample), inputs: {} } : mediaOnly ? {
     graph: {
       v: 1,
@@ -4157,7 +4247,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   const allowed = nodeTypes.filter((t) => t.allowed);
   const exampleHeading = hosted
     ? `Minimal example for ${nodeType}. ` + (minimalExample.graph.nodes.some(n => n.fields.url)
-      ? "Replace the example URL with your own before running. " : "") + "Check with price_noodle first."
+      ? (nodeType === "model3d" ? "Replace the two example URLs with your own before running. " : "Replace the example URL with your own before running. ") : "") + "Check with price_noodle first."
     : mediaOnly ? "Free media example (lettering → transitionimage). Pass this object to run_noodle."
     : "Minimal example (text → llm; use price_noodle before running):";
   const lines = [

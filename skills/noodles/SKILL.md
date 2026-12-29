@@ -90,6 +90,10 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   Only stdio reads local paths.
 - Some models receive a temporary public HTTPS link to a file. Anyone
   with that link can read the file during the run. Keep it private.
+- Since 0.16.3, ask for `{"node_type":"model3d"}` to see a two-view
+  example. Wire one picture to `image`, one to `image2` and check the price
+  with the exact model and inputs. For a mesh processor, wire a GLB to
+  `model`. A processor that fetches the GLB by link needs a public host.
 - Since 0.16.2, use `noodle_guide` with `{"node_type":"tts"}` to find
   Speech models with `voiceSample`. Check `required` and `delivery`
   before wiring a recording to `tts.audio`. Use a recording you have

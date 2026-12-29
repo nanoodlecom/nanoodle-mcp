@@ -32,7 +32,7 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.2**
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.3**
 uses [`nanoodle` 0.28.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D and Motion Director](#game-draw-2d-build-3d-and-motion-director),
 [transitions](#make-a-transition) and the other steps. It loads
@@ -1244,6 +1244,19 @@ For a rigged model or a sprite animation, call `noodle_guide` with
 includes ports, settings, pose playback and a wired example. On a hosted
 server, connect the `model` output from `mupload`, `model3d` or `build3d`
 to `slice-3d.model`, then wire `sheet` to `sprite-stack-render.sheet`. [Slice 3D example](https://nanoodle.com/guide/examples/slice-3d)
+
+To build one 3D model from several photos, ask `noodle_guide` for
+`{"node_type":"model3d"}`. Its two-view example uses Tripo v2.5. Replace
+both example URLs with pictures of the same object. Connect one picture
+to `image` and the next to `image2`. Use the order your model expects.
+The [hosted 3D input guide](docs/hosted-execution.md#multiple-views-of-one-object)
+explains which requests can be priced.
+
+For a 3D processor such as Tripo Segment, connect `mupload.model`,
+`build3d.model` or `model3d.model` to its `model` input. Choose the processor
+in `fields.model`. A processor that opens a link to the GLB needs a server
+with a [public HTTPS address](docs/hosted-execution.md#temporary-media-links).
+Call `price_noodle` with the graph and the file inputs before running.
 
 ### Game, Draw 2D, Build 3D and Motion Director
 
