@@ -77,6 +77,7 @@ test("all hosted media profiles check their own tools, including modes or looks 
   await check(null, "combine", { dedup: false });
   await check(null, "lipsync", {}, { audio: "trim" });
   await check(unavailable, "lipsync3d");
+  for (const type of ["creaturebreeder", "spellforge", "livingworlds"]) await check(unavailable, type);
   await check(null, "lipsync", {}, { audio: "tts", audio2: "tts" });
   for (const type of ["qr", "lettering"]) await check(drawing, type);
   await check(drawing, "qr", { look: "plain", codeColor: "#112233" });
@@ -227,12 +228,13 @@ esac
 
 test("no hosted maker can opt out of its sandbox, including on trusted HTTP listeners", async t => {
   setEnv(t, { NANOODLE_CHROME_NO_SANDBOX: "1" });
-  for (const type of ["game", "draw2d", "build3d"]) {
+  for (const type of ["game", "draw2d", "build3d", "creaturebreeder", "spellforge", "livingworlds"]) {
     const [r] = await makerRefusals(graph(type));
     assert.equal(r.code, unavailable);
     assert.match(r.message, /sandboxed Chromium/);
   }
   assert.deepEqual(await makerRefusals(graph("motiondirector")), []);
+  assert.deepEqual(await makerRefusals(graph("artdirector")), []);
 
   const dir = await scratch(t);
   await writeFile(join(dir, "craft.json"), JSON.stringify(graph("draw2d")));

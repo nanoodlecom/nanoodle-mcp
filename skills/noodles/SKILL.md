@@ -59,7 +59,8 @@ remaining budget can cover.
 
 Install `ffmpeg` and `ffprobe` on the server’s PATH for media processing.
 Install Chromium for lettering, 3D renders, Animate 2D and Transition image.
-Game, Draw 2D, Build 3D and Animated also require a working browser sandbox.
+Game, Draw 2D, Build 3D, Animated, Face Rig, Lip Sync 3D, Creature Breeder,
+Spell Forge and Living Worlds also require a working browser sandbox.
 Motion Director can return a JSON plan without launching a browser.
 Wire its `text` output to `plan` on the matching renderer to get a film.
 
@@ -77,7 +78,7 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` on nanoodle-mcp 0.18.1 supports all 59 executor
+Hosted `run_noodle` supports all 63 executor
 node types. Check the actual model, settings, wires and inputs with
 `price_noodle`. A caller-supplied graph with at least one executable
 step, no model steps and no creator payout can run free. Since 0.16.1,
@@ -90,6 +91,14 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   Only stdio reads local paths.
 - Some models receive a temporary public HTTPS link to a file. Anyone
   with that link can read the file during the run. Keep it private.
+- For game assets, ask `noodle_guide` for `creaturebreeder`, `spellforge`
+  or `livingworlds` as `node_type`. Each example runs without a model.
+  Wire one optional palette picture to `image`. To breed a creature, connect
+  two `dna` outputs to `parentA` and `parentB`. Hosted runs upload these inputs.
+- For a text-directed edit, ask for `{"node_type":"artdirector"}`. Set
+  `target` to the asset type and connect `artdirector.plan` to its `plan`.
+  The director makes one paid Patchling request. Keep DNA and pictures
+  on the asset step.
 - To give a 3D face a voice, ask `noodle_guide` for `{"node_type":"lipsync3d"}`.
   Reuse a fitted GLB on `mesh` and wire a recording to `audio`. Check
   `price_noodle` for a free run. Fitting a new model with `facerig` costs one

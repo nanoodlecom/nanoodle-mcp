@@ -96,9 +96,10 @@ export { DEFAULT_CHAT_OUTPUT_TOKENS };
 // The executor is pinned. Reuse its input validation, variation count and
 // repair rules, which are internal to the SDK and loaded by its runners too.
 const sdk = (name) => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
-const [{ isAnswer, takesRunIf }, { documentText }, { optionalNode }] =
+const [{ isAnswer, takesRunIf }, { documentText }, { optionalNode, sourcesOf }] =
   await Promise.all(["branches", "documents", "graph"].map(sdk));
 const { faceSettings } = await sdk("face/settings");
+const { designSettings, checkDesignSources } = await sdk("atelier/settings");
 const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
   { GAME_ROUNDS, CRAFT_ROUNDS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
@@ -106,24 +107,29 @@ const [
   { fieldValue }, { checkMotionTargets }, { animationSettings },
 ] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires", "animation-settings"].map(sdk));
 
-// Only an omitted target selects the old Animate 2D default. Keep malformed
+// Only an omitted target selects the director’s default. Keep malformed
 // values through binding so a second pass cannot turn them into a paid edit.
 function directorTarget(n) {
-  const { target = "animate2d" } = n.fields || {};
+  const { target = n.type === "artdirector" ? "creaturebreeder" : "animate2d" } = n.fields || {};
   return typeof target === "string" ? fieldValue(n, "target", target) ?? target : target;
 }
 // A target identifies a plan format. Both image formats share one renderer.
 const DIRECTOR_TARGETS = new Map([
   ["animate2d", NODE_TYPES.animate2d.title], ["particlemorph", "Particle morph"], ["inktransition", "Ink transition"],
 ]);
-const invalidDirectorTarget = n => n.type === "motiondirector" && !DIRECTOR_TARGETS.has(directorTarget(n));
+const ART_TARGETS = new Map(["creaturebreeder", "spellforge", "livingworlds"].map(type => [type, NODE_TYPES[type].title]));
+const isDirector = type => type === "motiondirector" || type === "artdirector";
+const targetsOf = n => n.type === "artdirector" ? ART_TARGETS : DIRECTOR_TARGETS;
+const invalidDirectorTarget = n => isDirector(n.type) && !targetsOf(n).has(directorTarget(n));
 
 /** The same fixed setting must be valid for local runs, saved tools and hosted quotes. */
 export function directorTargetRefusal(graph) {
   const n = graph.nodes.find(invalidDirectorTarget);
   if (n) return {
     code: "CANNOT_RUN", nodeId: n.id, type: n.type,
-    message: `Choose Animate 2D, Particle morph or Ink transition for ${label(n)}. Set fields.target to "animate2d", "particlemorph" or "inktransition", or omit it for Animate 2D.`,
+    message: n.type === "artdirector"
+      ? `Set fields.target on ${label(n)} to "creaturebreeder", "spellforge" or "livingworlds", or omit it for Creature Breeder.`
+      : `Choose Animate 2D, Particle morph or Ink transition for ${label(n)}. Set fields.target to "animate2d", "particlemorph" or "inktransition", or omit it for Animate 2D.`,
   };
 }
 
@@ -136,7 +142,7 @@ const MAKER = Object.freeze({
   animated: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288 },
 });
 const isMaker = (type) => Object.hasOwn(MAKER, type);
-export const patchlingChat = (type) => isMaker(type) || type === "motiondirector" || type === "facerig";
+export const patchlingChat = (type) => isMaker(type) || isDirector(type) || type === "facerig";
 const outputDefault = (type) => isMaker(type) ? MAKER[type].output : patchlingChat(type) ? 4096 : DEFAULT_CHAT_OUTPUT_TOKENS;
 
 // ---------------------------------------------------------------------------
@@ -178,6 +184,10 @@ export const NODE_POLICY = Object.freeze({
   facerig: allow("Fits controls to a GLB with one Patchling edit. The model gets part names and, with vision, a sheet of face views."),
   lipsync3d: allow("Animates a fitted face from speech in Chromium. No model request. Use the animated GLB and original audio together."),
   motiondirector: allow(WHY.director),
+  artdirector: allow("One bounded Patchling chat edit returns a JSON design plan for Creature Breeder, Spell Forge or Living Worlds."),
+  creaturebreeder: allow("Breeds a GLB creature from a seed and optional parent DNA in Chromium. No model request."),
+  spellforge: allow("Renders a spell sprite sheet and animation layout in Chromium. No model request."),
+  livingworlds: allow("Builds a GLB landscape and map in Chromium. No model request."),
   vision: allow(WHY.vision),
   split: allow(WHY.branching), compare: allow(WHY.branching),
   image: allow(WHY.image), edit: allow(WHY.image),
@@ -501,7 +511,7 @@ export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   join: ["a", "b"],
   llm: ["prompt", "system"],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
-  facerig: ["prompt"], motiondirector: ["prompt", "plan"],
+  facerig: ["prompt"], motiondirector: ["prompt", "plan"], artdirector: ["prompt", "plan"],
   decide: ["text", "question", "options", "levels"],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
   music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
@@ -556,8 +566,9 @@ const LORA_TYPES = new Set(["tvideo", "ivideo", "vedit"]);
 /**
  * What a source port carries: the engine's declared output type, or text for
  * a branching decide's yes/no. Numbered frames and pictures each carry
- * one image. Local steps take the first image of a list, except Composite
- * which takes them all. A provider request may not take an unpriced list.
+ * one image. Composite takes the whole list. Palette inputs need a single
+ * picture, and other local steps take the first picture in a list. A
+ * provider request may not take an unpriced list.
  * Opaque outputs remain refused.
  */
 function sourceType(S, port, destination) {
@@ -615,7 +626,7 @@ const modelIdOf = (v) => String(v || "").trim();
 // These runners can supply defaults. A non-text value must never silently
 // select a different model when the graph is bound for a paid run.
 function badHostedModel(n) {
-  if ((RECORDING_TYPES.has(n.type) || n.type === "animated" || n.type === "facerig" || n.type === "vision" || n.type === "inpaint") &&
+  if ((RECORDING_TYPES.has(n.type) || n.type === "artdirector" || n.type === "animated" || n.type === "facerig" || n.type === "vision" || n.type === "inpaint") &&
       n.fields?.model != null && typeof n.fields.model !== "string") {
     return { code: "BAD_FIELD", nodeId: n.id, type: n.type,
       message: `${label(n)}: fields.model must be a model ID supplied as text.` };
@@ -967,6 +978,8 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       if (srcType !== mediaKind || !canProduceMedia(S)) {
         const takes = { model3d: "a 3D model", image: "an image", video: "a video", audio: "audio", game: "a game" }[mediaKind];
         refusals.push({ ...base, message: `${label(D)}: its media port "${port}" is fed by the ${srcType || "unknown"} output "${l.from.port}" of ${label(S)}; media ports accept only media from an upstream workflow step, and "${port}" takes ${takes}` });
+      } else if (ART_TARGETS.has(D.type) && l.from.port === "images") {
+        refusals.push({ ...base, message: `${label(D)} takes one palette picture. Connect image or picture1 instead of images.` });
       } else if (D.type === "draw2d" && port === "drawing" && !(S.type === "draw2d" && l.from.port === "image")) {
         refusals.push({ ...base, message: `${label(D)}: "drawing" requires the editable image output of another Draw 2D step. Wire a reference picture into "image".` });
       } else if ((isMaker(D.type) || D.type === "facerig" || D.type === "lipsync3d") && mediaKind === "model3d" && l.from.port !== "model") {
@@ -1008,7 +1021,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   // if some input supplies one; a video-only render supplies none.
   const hasMedia = g.nodes.some(n => isHostedMediaType(n.type));
   const hasLogic = g.nodes.some(n => n.type === "split" || n.type === "compare");
-  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => n.type === "motiondirector" || n.type === "animated" || n.type === "facerig");
+  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => isDirector(n.type) || n.type === "animated" || n.type === "facerig");
   const bound = isPlainObject(inputs) && (checkInputs || g.nodes.some(n => n.type === "game"))
     ? matchInputs(keyedInputs(wf), inputs) : null;
   const unresolved = new Set(bound?.missing.map(({ inp }) => inp.nodeId));
@@ -1024,7 +1037,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     ? mediaChecks(effectiveGraph, unresolved, carries) : null;
   // Use the same effective inputs as pricing. Leave missing caller
   // inputs and generated text for the later check when they are available.
-  function motionInputs(n) {
+  function makerInputs(n) {
     const values = { ...effectiveNodes.get(n.id).fields };
     const known = new Set();
     for (const port of TEXT_WIRE_PORTS[n.type]) {
@@ -1053,6 +1066,10 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       for (const problem of mediaFieldProblems(n)) {
         refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type, message: `${label(n)}: ${problem}` });
       }
+    }
+    if (ART_TARGETS.has(n.type) && wiredInto(g, n.id, /^image$/) > 1) {
+      refusals.push({ code: "UNSAFE_WIRING", nodeId: n.id, type: n.type,
+        message: `${label(n)} takes one palette picture. Keep only one wire into image.` });
     }
     if (checkMedia) {
       try { checkMedia(n); }
@@ -1105,7 +1122,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       if (!wired.has("mesh")) cannotRun("needs a GLB connected to mesh");
       if (!blank(f.mesh)) cannotRun("takes a GLB through a wire, not a saved mesh field");
       if (!blank(f.rounds) && Number(f.rounds) !== 0) cannotRun("uses one fixed placement edit. Omit rounds");
-      const { values, known } = motionInputs(n);
+      const { values, known } = makerInputs(n);
       known.add("model");
       try { faceSettings(values, field => known.has(field)); }
       catch (error) { cannotRun(error.message); }
@@ -1116,25 +1133,29 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
         refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
           message: label(n) + " takes its model file and any reference pictures through wires only." });
       }
-      const { values, known } = motionInputs(n);
+      const { values, known } = makerInputs(n);
       known.add("model");
       known.add("rounds");
       if (known.has("prompt") && blank(values.prompt)) cannotRun("needs a description of the motion");
       try { animationSettings(values, field => known.has(field)); }
       catch (error) { cannotRun(error.message); }
     }
-    if (n.type === "motiondirector") {
-      const { values: direction, known } = motionInputs(n);
+    if (isDirector(n.type)) {
+      const { values, known } = makerInputs(n);
+      values.target = directorTarget(n);
       known.add("target");
-      if (direction.model) known.add("model");
+      if (values.model || n.type === "artdirector") known.add("model");
+      const links = g.links.filter(l => l.to.node === n.id && allowedNode(byId.get(l.from.node)));
+      const sources = port => sourcesOf(links, port, key => byId.get(key), key => effectiveNodes.get(key).fields);
       try {
-        direction.target = directorTarget(n);
-        checkMotionTargets(n.type, direction, port => g.links.filter(l => l.to.node === n.id && l.to.port === port)
-          .map(({ from }) => {
-            const source = byId.get(from.node);
-            return { ...from, type: source?.type, ...(source?.type === "motiondirector" && { target: directorTarget(source) }) };
-          }));
-        checkDirector(direction, field => known.has(field));
+        if (n.type === "artdirector") {
+          if (!wholeSetting(f.rounds, 0, 0)) cannotRun("uses one design edit. Omit rounds");
+          checkDesignSources(n.type, values, sources);
+          designSettings(n.type, values, field => known.has(field));
+        } else {
+          checkMotionTargets(n.type, values, sources);
+          checkDirector(values, field => known.has(field));
+        }
       }
       catch (error) { cannotRun(error.message); }
     } else if (n.type === "edit") {
@@ -1614,7 +1635,7 @@ export function bindPaidGraph(workflowGraph, catalogs, inputs) {
     if (n.type === "videosound" && !modelIdOf(f.model)) f.model = VIDEO_SOUND_MODEL;
     const model = modelIdOf(f.model);
     const entry = catalogEntry(catalogs, kind, model);
-    if (n.type === "motiondirector") f.target = directorTarget(n);
+    if (isDirector(n.type)) f.target = directorTarget(n);
     if (n.type === "model3d" && wiredInto(g, n.id, /^image\d+$/)) {
       try {
         viewSources ??= modelViewSources(g, inputs);
@@ -1712,7 +1733,7 @@ export function bindPaidGraph(workflowGraph, catalogs, inputs) {
  * options wired into it); join the sum of its inputs plus the separator (static
  * or wired); llm its maxTokens × 4; decide a short label, its longest option or
  * level (choose and score modes answer with one), or, as a branch, the text it forwards.
- * Motion Director emits a small canonical plan. Other text such as a maker
+ * Both directors emit a small canonical plan. Other text such as a maker
  * report counts at MAX_TEXT_CHARS. A forecast passes `otherText: 0` instead.
  */
 function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
@@ -1741,8 +1762,9 @@ function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
       case "text": b = Math.max(textBytes(f.text), inBound(n.id, "text")); break;
       case "choice": b = Math.max(longestLineBytes(f.options), inBound(n.id, "options")); break;
       case "join": b = inBound(n.id, "a") + inBound(n.id, "b") + Math.max(textBytes(f.sep != null ? f.sep : " "), inBound(n.id, "sep")); break;
-      // Animate 2D allows 16 triples of numbers. Both transitions contain
-      // at most six bounded numbers or short enums in pretty-printed JSON.
+      // Animate 2D allows 16 triples of numbers. Transition and design
+      // plans contain at most eight bounded numbers, colors or short enums.
+      case "artdirector": b = 512; break;
       case "motiondirector": b = directorTarget(n) === "animate2d" ? 4096 : 512; break;
       // The SDK's still layout has two triples, scalar dimensions and
       // short enums. Animation adds at most 64 timestamps and a clip name.
@@ -1783,7 +1805,7 @@ function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
  *   - llm: system + prompt (+ LLM_IMAGE_TOKENS per wired image), capped at the
  *     model's context length;
  *   - Patchling: the brief's byte length. Separate allowances for SDK
- *     instructions, canonical motion data, generated code and pictures are
+ *     instructions, canonical plans, generated code and pictures are
  *     priced per request in patchlingPrice;
  *   - decide: question + the wired text it judges, its options and levels; a
  *     wired mode is priced as pick, the mode that asks twice;
@@ -1803,7 +1825,7 @@ function pricingCopy(boundGraph, inputs, catalogs) {
     const ctx = num(entry && entry.context_length);
     const ctxTokens = ctx && ctx > 0 ? ctx : Infinity;
     if (patchlingChat(n.type)) {
-      // Only the prompt is variable. A motion plan is canonicalized before
+      // Only the prompt is variable. A plan is canonicalized before
       // sending and is included in the fixed instruction allowance.
       f.prompt = lenOnly(tokens("prompt"));
     } else if (n.type === "llm") {
@@ -1988,9 +2010,9 @@ function chatUsd(p, inTok, outTok) {
 // have model-dependent token costs, so a request that can include even one is
 // held at the full catalog context length, or refused if that cap is unknown.
 const BUILD_INSTRUCTIONS = 16384;
-// The transition brief, diff instructions, canonical plan (under 512 bytes)
+// The transition or design brief, diff instructions, canonical plan (under 512 bytes)
 // and chat framing all fit this smaller envelope. Artwork never enters it.
-const TRANSITION_INSTRUCTIONS = 4096;
+const SMALL_PLAN_INSTRUCTIONS = 4096;
 const CODE_INPUT_LIMIT = 131072;
 const REPAIR_OUTPUT_LIMIT = 8192;
 
@@ -2011,11 +2033,11 @@ function patchlingRequest(entry, stage, input, output, images = false) {
 
 function patchlingPrice(n, entry, g, catalogs) {
   const f = n.fields;
-  if (n.type === "motiondirector") {
-    const instructions = f.target === "animate2d" ? BUILD_INSTRUCTIONS : TRANSITION_INSTRUCTIONS;
-    const request = patchlingRequest(entry, "motiondirector", instructions + textBytes(f.prompt), f.maxTokens);
+  if (isDirector(n.type)) {
+    const instructions = f.target === "animate2d" ? BUILD_INSTRUCTIONS : SMALL_PLAN_INSTRUCTIONS;
+    const request = patchlingRequest(entry, n.type, instructions + textBytes(f.prompt), f.maxTokens);
     return { usd: request.usd, request: { ...request, target: f.target },
-      basis: `one ${DIRECTOR_TARGETS.get(f.target)} plan edit, up to ${request.inputTokens} input + ${request.limit} output tokens` };
+      basis: `one ${targetsOf(n).get(f.target)} plan edit, up to ${request.inputTokens} input + ${request.limit} output tokens` };
   }
 
   if (n.type === "facerig") {
@@ -2755,7 +2777,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
-    if ((n.type === "tts" || n.type === "model3d" || n.type === "animated" || n.type === "facerig") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
+    if ((n.type === "tts" || n.type === "model3d" || n.type === "animated" || n.type === "facerig" || n.type === "artdirector") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
     const kind = KIND_OF(n);
     const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
@@ -2765,8 +2787,8 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     const e = invalidDirectorTarget(n) ? null : estimateGraphCost(nodeSlice(g, n), cats);
     let reason = null, fix = null, catalogMissing = false, priced = null;
     if (!e) {
-      reason = "the animation target is unknown";
-      fix = "set fields.target to animate2d, particlemorph or inktransition";
+      reason = n.type === "artdirector" ? "the design target is unknown" : "the animation target is unknown";
+      fix = n.type === "artdirector" ? "set fields.target to creaturebreeder, spellforge or livingworlds" : "set fields.target to animate2d, particlemorph or inktransition";
     // The generic SDK forecast cannot see uploaded durations through every
     // path or price a single isolated source-dependent model. These steps
     // use the full graph and a matching per-request guard instead.
@@ -3008,7 +3030,7 @@ function patchlingInputSize(limit, body) {
 
 // These calls have no max_tokens in the SDK. Never infer an allowance
 // for an unbounded ordinary llm request, or for an unbound maker build.
-const needsOutputLimit = (l) => l.stage === "repair" || l.stage === "motiondirector" || l.type === "vision";
+const needsOutputLimit = (l) => l.stage === "repair" || isDirector(l.stage) || l.type === "vision";
 
 const PRICE_HEADERS = ["x-cost", "x-nano-cost", "x-nanogpt-pricing"];
 /**
@@ -3708,6 +3730,7 @@ const KEY_FIELDS = {
   facerig: ["model", "prompt", "reasoningEffort", "maxTokens"],
   animated: ["model", "prompt", "clip", "duration", "loop", "rounds", "reasoningEffort", "maxTokens"],
   motiondirector: ["model", "prompt", "target", "plan", "maxTokens"],
+  artdirector: ["model", "prompt", "target", "plan", "maxTokens"],
   llm: ["model", "system", "prompt", "maxTokens"],
   decide: ["model", "mode", "question", "options", "levels"],
   image: ["model", "prompt", "size", "variations"], edit: ["model", "prompt", "size", "variations"],
@@ -3732,6 +3755,11 @@ const GUIDE_PORTS = {
     fields: "model (chat model), prompt (optional placement notes), reasoningEffort, maxTokens. A vision model also sees four rendered views. One edit with no retries. Reuse the model output for additional lines." },
   animated: { media: "mesh (one required GLB from build3d.model, model3d.model, mupload.model or animated.model), image, image2, ... (pose references)",
     fields: `${makerFields("animated")}, clip (name, default Motion), duration (0.25 to 30 seconds, default 2), loop (default true). Describe the movement in prompt. Set loop=false to hold the last pose. Keeps existing clips. Only a rejected edit can request a correction on the same model. Set rounds=0 for one call.` },
+  artdirector: { fields: [
+    `model (chat), prompt, target, optional plan, maxTokens (default ${outputDefault("artdirector")}).`,
+    "Set target directly to creaturebreeder (default), spellforge or livingworlds. The prompt describes the change. Supply a starting JSON plan to preserve existing settings.",
+    "Art Director makes one text-only Patchling edit. Connect artdirector.plan to plan on the matching asset or another Art Director with the same target. Send palette pictures and DNA directly to the asset.",
+  ].join(" ") },
   motiondirector: { fields: [
     `model (chat), prompt, target, optional plan, maxTokens (default ${outputDefault("motiondirector")}).`,
     "Set target directly to animate2d, particlemorph or inktransition. Omit target for Animate 2D. Null and blank targets are invalid. Each takes a JSON plan. Only animate2d also accepts a path name.",
@@ -3904,6 +3932,7 @@ const MOTION_NODE_HELP = {
     "For a sprite, connect draw2d.sheet to image and draw2d.layout to layout from the same step. Set clip to a clip name or leave it blank for the first row.",
     "Set path (default drift), size (1–100% of the shorter side, default 42) and travel (0–45% of each frame dimension, default 18).",
     'A saved or wired partial plan overrides only the controls it names. For example, {"size":65} keeps path and travel. A path name alone keeps size and travel.',
+    "For a spell, connect spellforge.sheet to image and spellforge.layout to layout.",
     "Connect motiondirector.text with target animate2d to plan for a complete plan. The plan's cycles repeat the movement. The step's cycles repeat the particles.",
     "Set effect to plan to follow the plan, none to hide particles, or a scene name to override it.",
   ].join(" "),
@@ -3930,6 +3959,9 @@ const MOTION_NODE_HELP = {
 // These operations run on the executor's own machine, including a hosted server.
 // Their SDK settings are separate from caller inputs such as the words on a title.
 const MEDIA_NODE_HELP = {
+  creaturebreeder: "Choose a family and seed for a new creature. To breed two, wire their dna outputs to parentA and parentB, then adjust blend, mutation and ears. Use model for a GLB, image for a portrait and sheet for more views.",
+  spellforge: "Choose spell, blendWith and blend to mix two effects. Set intensity, duration in seconds and frames (4 to 32). Connect sheet to animate2d.image and layout to animate2d.layout for playback.",
+  livingworlds: "Choose a biome and seed. Adjust relief, forest, village and river from 0 to 100. Use model for a GLB and map for the layout of the landscape.",
   lipsync3d: "Wire a fitted GLB to mesh and one recording (0.05 to 60 seconds, up to 12 MiB) to audio. Supply English dialogue or JSON cues for timing. Choose a take from 1 to 8. Connect the model and audio outputs to Game. Timing and gestures run on this machine.",
   ...SPRITE_NODE_HELP, ...MOTION_NODE_HELP,
   mask: "Connect a picture to image. Set from to transparency or brightness. Adjust level, grow and invert to refine the mask.",
@@ -3971,6 +4003,7 @@ const GUIDE_CAPABILITIES = {
 // Use the same graph for discovery and the copyable example. Pricing is a
 // local calculation. It never downloads an example file or calls a model.
 const SAMPLE_MODELS = {
+  artdirector: "google/gemini-4-helium",
   facerig: "qwen/qwen3-vl-8b-instruct",
   animated: "qwen/qwen3-vl-8b-instruct",
   tts: "voxtral-mini-tts-3-0",
@@ -3986,7 +4019,22 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
   const wire = (node, port, to, input = port) => graph.links.push({
     id: "l" + (graph.links.length + 1), from: { node, port }, to: { node: to, port: input },
   });
-  if (type === "facerig" || type === "lipsync3d") {
+  if (type === "creaturebreeder") {
+    add("reef", type, { family: "reef", seed: 18 });
+    add("storm", type, { family: "storm", seed: 72 });
+    add("child", type, { blend: 65, mutation: 12, ears: 80, seed: 42 });
+    wire("reef", "dna", "child", "parentA");
+    wire("storm", "dna", "child", "parentB");
+  } else if (type === "spellforge") {
+    add("gate", type, { spell: "portal", blendWith: "lightning", blend: 35, seed: 17, color: "#48c4ab" });
+  } else if (type === "livingworlds") {
+    add("valley", type, { biome: "sakura", river: 85, village: 70, seed: 23 });
+  } else if (type === "artdirector") {
+    add("model", type, { model, target: "spellforge", plan: '{"spell":"portal","seed":17}',
+      prompt: "Mix 35% lightning into this portal and make the accent #48c4ab. Keep the seed." });
+    add("gate", "spellforge", {});
+    wire("model", "plan", "gate");
+  } else if (type === "facerig" || type === "lipsync3d") {
     const files = "https://nanoodle.com/examples/face/";
     const fit = type === "facerig";
     add("face", "mupload", { url: files + (fit ? "pip.glb" : "pip-rig.glb") });
@@ -4139,8 +4187,9 @@ const MODEL_KINDS_LINE = "Model kinds: " + KINDS.map(kind => {
 
 const WIRING_RULES = [
   "A text wire replaces the matching field at run time. Use only the text ports listed for that step. An unwired prompt, or a text node's text, becomes a caller input keyed by the node's name.",
-  "Check free=true in price_noodle, then call run_noodle with the same graph and inputs for a run without a deposit. Custom workflows without models or creator payouts can use text, choice, join, split, compare, uploads, rendering, processing or endpoint for free on this server. Comments are optional and cannot run alone. In mixed graphs model steps such as Motion Director and lipsync cost money and the usual service fee applies.",
-  "For example, wire lettering.image to transitionimage.image2 for a free animated title. Use image.picture1 or edit.picture2 for individual generated pictures. Composite accepts an images list. Other local picture inputs use the first picture. Use single pictures for model steps. A vframes step exposes frame1, frame2, ... as picture outputs.",
+  "Check free=true in price_noodle, then call run_noodle with the same graph and inputs for a run without a deposit. Custom workflows without models or creator payouts can use text, choice, join, split, compare, uploads, rendering, processing or endpoint for free on this server. Comments are optional and cannot run alone. In mixed graphs model steps such as Art Director, Motion Director and lipsync cost money and the usual service fee applies.",
+  "Creature Breeder, Spell Forge and Living Worlds run without a model. Set a seed from 0 to 9999 and an optional #RRGGBB color. A JSON plan overrides the corresponding settings. One palette picture on image overrides color. Parent DNA stays outside the plan.",
+  "For example, wire lettering.image to transitionimage.image2 for a free animated title. Use image.picture1 or edit.picture2 for individual generated pictures. Composite accepts an images list. Use a single picture for an asset palette. Other local picture inputs use the first picture. Use single pictures for model steps. A vframes step exposes frame1, frame2, ... as picture outputs.",
   "To select one branch, wire yes and no from compare for a local test, or from decide-branch for a model decision. Give decide-branch the same model and question as Decide. The selected port forwards its text input, or the answer when no text was supplied. Pricing covers all possible model calls.",
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
   "A media wire must carry the matching output from an allowed upstream step. For a maker, choose a chat model with vision for wired pictures. A quote for pictures or playtest screenshots requires the model’s context length in the catalog. Wire a generated game into game to change it. Leave fields.game and the saved game input empty.",
@@ -4294,9 +4343,12 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     (a._sort == null) - (b._sort == null) || (a._sort ?? 0) - (b._sort ?? 0) || a.id.localeCompare(b.id));
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
-  const hosted = nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" ||
+  const hosted = ART_TARGETS.has(nodeType) || nodeType === "artdirector" || nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" ||
     nodeType === "facerig" || nodeType === "lipsync3d" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
-  const minimalExample = hosted ? { graph: hostedExample(nodeType, models[0]?.id, !!models[0]?.voiceSample), inputs: {} } : mediaOnly ? {
+  // Keep the Helium example when the catalog can price it within the cap,
+  // even if a short model list only shows cheaper alternatives.
+  const sample = (nodeType === "artdirector" && pool.find(m => m.id === SAMPLE_MODELS.artdirector && !m.aboveDefaultCap)) || models[0];
+  const minimalExample = hosted ? { graph: hostedExample(nodeType, sample?.id, !!sample?.voiceSample), inputs: {} } : mediaOnly ? {
     graph: {
       v: 1,
       nodes: [
@@ -4325,7 +4377,11 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   };
 
   const allowed = nodeTypes.filter((t) => t.allowed);
-  const exampleHeading = nodeType === "facerig"
+  const exampleHeading = ART_TARGETS.has(nodeType)
+    ? `Free example for ${nodeType}. Pass this object to run_noodle.`
+    : nodeType === "artdirector"
+    ? "Edit a portal with one paid Patchling request, then render it in Spell Forge. Check with price_noodle first."
+    : nodeType === "facerig"
     ? "Minimal example for facerig. Fit Pip with one paid edit. Check with price_noodle first."
     : nodeType === "lipsync3d"
     ? "Free example for lipsync3d. Reuse Pip’s fitted face and recording. Pass this object to run_noodle."

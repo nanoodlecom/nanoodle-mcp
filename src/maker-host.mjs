@@ -9,8 +9,9 @@ import { inlineVoice, missingMediaFeature, nativeAudio, probeMediaProgram } from
 import { abortable, sharedHostedCheck } from "./hosted-run.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
-const GLB_STEPS = new Set(["build3d", "animated", "facerig", "lipsync3d"]);
-const MAKERS = new Set(["game", "draw2d", ...GLB_STEPS]);
+const JPEG_SHEETS = new Set(["build3d", "animated", "facerig", "lipsync3d"]);
+const GLB_STEPS = new Set([...JPEG_SHEETS, "creaturebreeder", "livingworlds"]);
+const MAKERS = new Set(["game", "draw2d", "spellforge", ...GLB_STEPS]);
 const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type));
 const needsHost = graph => hasMaker(graph) || graph.nodes.some(n => isHostedMediaType(n?.type));
 
@@ -108,7 +109,7 @@ function mayNeedJpeg(from, nodes, inbound, drawnQr) {
     seen.add(from.node);
     const source = nodes.get(from.node), wires = inbound.get(from.node);
     if (!source) return false;
-    if (GLB_STEPS.has(source.type)) return from.port === "sheet";
+    if (JPEG_SHEETS.has(source.type)) return from.port === "sheet";
     if (source.type === "lettering") {
       return wires?.has("background") || wires?.has("backing")
         || String(source.fields?.backing).trim().toLowerCase() !== "transparent";

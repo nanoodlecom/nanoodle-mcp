@@ -22,7 +22,7 @@ const model = step("m", "model3d", { model: "fixture", prompt: "A tree" });
 
 test("every hosted media inlet refuses stored files, including bare paths and nested values", () => {
   const types = Object.keys(NODE_TYPES).filter(isHostedMediaType);
-  assert.equal(types.length, 24);
+  assert.equal(types.length, 27);
   const numbered = { mixaudio: ["audio", "audio3"], composite: ["image", "image4"], combine: ["vid1", "clip2"] };
   for (const type of types) {
     const ports = numbered[type] || NODE_TYPES[type].inputs;
@@ -56,7 +56,7 @@ test("all non-optional media requirements are checked before running any upstrea
   for (const type of ["qr", "lettering", "vlettering"]) {
     accepted(graph([step("n", type, { text: "Hello" })]));
   }
-  for (const type of ["animate2d", "transitionimage", "particles"]) accepted(graph([step("n", type)]));
+  for (const type of ["animate2d", "transitionimage", "particles", "creaturebreeder", "spellforge", "livingworlds"]) accepted(graph([step("n", type)]));
   assert.deepEqual(priceGraph({ nodes: [qr] }, {}).refusals, []);
 });
 
