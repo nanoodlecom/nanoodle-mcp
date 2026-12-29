@@ -610,7 +610,7 @@ const modelIdOf = (v) => String(v || "").trim();
 // These runners can supply defaults. A non-text value must never silently
 // select a different model when the graph is bound for a paid run.
 function badHostedModel(n) {
-  if ((RECORDING_TYPES.has(n.type) || n.type === "vision" || n.type === "inpaint") &&
+  if ((RECORDING_TYPES.has(n.type) || n.type === "animated" || n.type === "vision" || n.type === "inpaint") &&
       n.fields?.model != null && typeof n.fields.model !== "string") {
     return { code: "BAD_FIELD", nodeId: n.id, type: n.type,
       message: `${label(n)}: fields.model must be a model ID supplied as text.` };
@@ -1090,6 +1090,10 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     if (n.type === "vision" && !wired.has("image")) cannotRun("needs an image wired into its image port");
     if (n.type === "animated") {
       if (!wired.has("mesh")) cannotRun("needs a GLB connected to mesh");
+      if (Object.keys(f).some(key => mediaPortKind(n.type, key) && !blank(f[key]))) {
+        refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: label(n) + " takes its model file and any reference pictures through wires only." });
+      }
       const { values, known } = motionInputs(n);
       known.add("model");
       known.add("rounds");
@@ -1996,10 +2000,15 @@ function patchlingPrice(n, entry, g, catalogs) {
     // Survey images and the list of joints are part of the very first prompt.
     // The SDK retries only failed edits. There is no secondary repair model.
     const sees = !entry.capabilities || !!entry.capabilities.vision;
-    const call = patchlingRequest(entry, "maker", CODE_INPUT_LIMIT, f.maxTokens, sees);
-    const uses = 1 + f.rounds;
-    return { usd: uses * call.usd, requests: [{ ...call, uses }],
-      basis: `one animation plan and up to ${f.rounds} corrections, each up to ${call.inputTokens} input + ${call.limit} output tokens` };
+    // Reserve for the effective prompt, up to 256 named controls with
+    // transforms and 32 clip labels. Each accepted diff can grow motion.json
+    // by 65,536 characters. The provider's token context is a separate cap.
+    const input = 262144 + textBytes(f.prompt);
+    const requests = Array.from({ length: 1 + f.rounds }, (_, round) =>
+      patchlingRequest(entry, "maker", input + round * 65536, f.maxTokens, sees));
+    const repairs = f.rounds === 0 ? "" : f.rounds === 1 ? " and one possible correction" : ` and up to ${f.rounds} corrections`;
+    return { usd: requests.reduce((sum, r) => sum + r.usd, 0), requests,
+      basis: `one animation plan${repairs}, each up to ${requests.at(-1).inputTokens} input + ${f.maxTokens} output tokens` };
   }
   const buildInput = BUILD_INSTRUCTIONS + textBytes(f.prompt);
   const change = g.links.some(l => l.to.node === n.id && l.to.port === MAKER[n.type].change)
@@ -2715,7 +2724,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
-    if ((n.type === "tts" || n.type === "model3d") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
+    if ((n.type === "tts" || n.type === "model3d" || n.type === "animated") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
     const kind = KIND_OF(n);
     const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
@@ -3927,6 +3936,7 @@ const GUIDE_CAPABILITIES = {
 // Use the same graph for discovery and the copyable example. Pricing is a
 // local calculation. It never downloads an example file or calls a model.
 const SAMPLE_MODELS = {
+  animated: "qwen/qwen3-vl-8b-instruct",
   tts: "voxtral-mini-tts-3-0",
   vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting",
   vedit: "grok-imagine-video-edit", videosound: VIDEO_SOUND_MODEL,
@@ -3940,7 +3950,11 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
   const wire = (node, port, to, input = port) => graph.links.push({
     id: "l" + (graph.links.length + 1), from: { node, port }, to: { node: to, port: input },
   });
-  if (type === "tts") {
+  if (type === "animated") {
+    add("source", "mupload", { url: "https://media.example.com/figure.glb" });
+    add("model", "animated", { model, prompt: "Bow slowly and hold the pose.", clip: "Bow", duration: 1.5, loop: false, rounds: 0 });
+    wire("source", "model", "model", "mesh");
+  } else if (type === "tts") {
     add("model", "tts", { model, prompt: "Welcome to the workshop." });
     if (withSample) {
       add("source", "aupload", { url: "https://media.example.com/sample.wav" });
@@ -4086,7 +4100,7 @@ const WIRING_RULES = [
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
   "A media wire must carry the matching output from an allowed upstream step. For a maker, choose a chat model with vision for wired pictures. A quote for pictures or playtest screenshots requires the model’s context length in the catalog. Wire a generated game into game to change it. Leave fields.game and the saved game input empty.",
   `Game, Draw 2D and Build 3D require a sandboxed browser on the server. Each round can ask the main model for a diff and ${REPAIR_MODEL} for a repair. Both models must have prices. Set rounds to 0 for a build alone. Editing an upstream file can still require one round. The model list tests a build alone. Motion director makes one chat call.`,
-  "Feed a GLB to Animated on mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one.",
+  "Feed a self-contained GLB to animated.mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one. Animated needs a sandboxed browser with WebGL 2. A vision model sees the GLB preview even without pose references and needs a catalog context length for pricing.",
   "Keep model, maxTokens, voice and all other pricing settings fixed in fields. When trim or extractaudio feeds lipsync, set length directly in seconds.",
   "For duration-priced media, wire a bounded clip, for example aupload.audio to trim.audio with length=3 and trim.audio to transcribe.audio. Where offered, fields.maxSourceSeconds sets a positive whole-second limit. A longer source stops before submission. Use trim or trimvideo to shorten the clip.",
   "Some models, including those for cleanvoice, splitsong and videosound, need a temporary public HTTPS link to the source file. Anyone with that link can read the file while the run is active.",
@@ -4234,7 +4248,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     (a._sort == null) - (b._sort == null) || (a._sort ?? 0) - (b._sort ?? 0) || a.id.localeCompare(b.id));
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
-  const hosted = nodeType === "tts" || nodeType === "model3d" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
+  const hosted = nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
   const minimalExample = hosted ? { graph: hostedExample(nodeType, models[0]?.id, !!models[0]?.voiceSample), inputs: {} } : mediaOnly ? {
     graph: {
       v: 1,

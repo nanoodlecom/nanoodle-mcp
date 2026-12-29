@@ -281,3 +281,18 @@ test("inpaint wires require an image source and cannot set an upload field", () 
   g.links[1] = wire("txt", "text", "paint", "mask");
   assert.ok(safety().refusals.some(r => r.code === "UNSAFE_WIRING" && r.nodeId === "paint"));
 });
+
+test("Animated checks only the effective GLB for a scene and embedded data, including downloaded files", async () => {
+  const empty = glb();
+  const g = graph(node("m", "mupload", { model: empty }, "Figure"), node("a", "animated", { prompt: "Bow", model: "test/chat" }));
+  g.links.push(wire("m", "model", "a", "mesh"));
+  assert.match(errors(g), /self-contained GLB/);
+  assert.equal(errors(g, { Figure: url }), "");
+  const t = transport(Buffer.from(empty.split(",")[1], "base64"), "model/gltf-binary");
+  await assert.rejects(hydrateHostedInputs(g, { ...t, inputs: { Figure: url } }), /self-contained GLB/);
+  assert.deepEqual(t.calls.map(c => c[0]), ["lookup", "GET"]);
+  g.nodes[0].fields.model = url;
+  assert.match(errors(g, { Figure: empty }), /self-contained GLB/);
+  g.links.length = 0;
+  assert.equal(errors(g, { Figure: empty }), "");
+});

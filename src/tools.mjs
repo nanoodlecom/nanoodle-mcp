@@ -762,6 +762,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     `nanoodle.com/play.html#a=… app link${remote ? "" : ", or a da.gd/TinyURL short link to one"}) OR a custom ` +
     "workflow graph you composed as `graph`, plus any workflow inputs as `inputs`. Design with " +
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
+    "To add a motion clip to a GLB, wire its model output to Animated (animated.mesh). " +
     (local
       ? `Each NanoGPT model call spends real credit from ${spendSource}. Local steps alone use no model credit. `
       : `Model calls use NanoGPT — every call spends real credit from ${spendSource}. Eligible workflows without models run immediately for free. `) +
@@ -789,6 +790,7 @@ const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
       ? "graph from running. For local workflows, check thisServer.ok. The separate pricing.safety verdict applies to paid hosting. "
       : "graph from running; iterate until pricing.safety.ok is true. ") +
     "It never runs anything and creates no payment. " +
+    "For Animated, include the GLB source and its wire to animated.mesh. Set rounds to 0 for one edit. " +
     (remote ? "Pricing never downloads uploads or contacts custom endpoints. The run checks remote files and endpoint availability. " : "") +
     "Workflow: design with noodle_guide → price_noodle → run_noodle.",
   inputSchema: { type: "object", properties: graphArgProperties({ remote }) },
@@ -802,7 +804,7 @@ const noodleGuideTool = () => ({
   description:
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
-    "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Motion Director, " +
+    "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Motion Director, " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
     "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
     "Eligible workflows without model calls run free. Lip sync uses a paid model. Filter with " +

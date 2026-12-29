@@ -267,3 +267,25 @@ test("Animated rejects missing models or invalid controls at quote time", () => 
     assert.equal(check(g).ok, valid, port + " " + text);
   }
 });
+
+test("Animated requires text model IDs and takes GLBs and pose references only from wires", () => {
+  for (const fields of [{ model: true }, { model: 1 }, { mesh: "local.glb" }, { image2: "pose.png" }])
+    assert.equal(check(animated(fields)).ok, false, JSON.stringify(fields));
+  const p = priceGraph(animated({ model: [MODEL] }), catalog);
+  assert.ok(refusalsForQuote(p).some(r => r.code === "BAD_FIELD"));
+  assert.equal(p.requestLimits.length, 0);
+});
+
+test("Animated reserves prompt bytes separately from the survey and each correction", async () => {
+  const prompt = "Bow. ".repeat(26500); // larger than the old fixed byte ceiling, within the graph limit
+  const p = quote(animated({ rounds: 1, prompt }));
+  assert.deepEqual(refusalsForQuote(p), []);
+  const [first, retry] = p.requestLimits;
+  assert.equal(first.inputTokens, 131072); // vision held at its token context
+  assert.equal(retry.inputBytes - first.inputBytes, 65536);
+  const fetch = guardPricedRequests(async () => Response.json({}), p.requestLimits);
+  const send = text => fetch(chat, post({ model: MODEL, max_tokens: first.limit, messages: messages(text) }));
+  await send(prompt + "\nTargets: whole");
+  await send(prompt + " ".repeat(65536));
+  await assert.rejects(send(prompt), rejected);
+});
