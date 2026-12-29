@@ -324,7 +324,7 @@ const DECIDED_MEDIA_PORTS = {
   image: {
     game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/,
     vision: /^image$/, inpaint: /^(?:image|mask)$/,
-    llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^image$/,
+    llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^image(?:[2-9]|[1-9]\d+)?$/,
     animate2d: /^(?:image|background)$/, composite: /^image\d*$/, depthshift: /^(?:image|depth)$/,
     lettering: /^(?:material|background)$/, lipsync: /^image$/, mask: /^image$/, particles: /^background$/,
     qr: /^(?:image|material|background)$/, resize: /^image$/, "slice-3d": /^paletteImage$/,
@@ -600,14 +600,20 @@ test("the 3D model port accepts a model and wrong-kind media report what the por
   assert.deepEqual(codes(imgToMesh), ["UNSAFE_WIRING"]);
 });
 
-test("a hosted 3D quote permits a single image and refuses additional views", () => {
+test("3D views take one typed picture per port and need a matching catalog entry", () => {
   const nodes = [...SOURCES, target("model3d")];
   const first = link("first", "src", "image", "d", "image");
   const second = link("second", "src", "image", "d", "image2");
   assert.deepEqual(codes(checkGraphSafety(graph(nodes, [first]))), []);
-  const r = checkGraphSafety(graph(nodes, [first, second]));
-  assert.deepEqual(codes(r), ["UNSAFE_WIRING"]);
-  assert.match(r.refusals[0].message, /one input view.*image2/);
+  const r = checkGraphSafety(graph(nodes, [first, second]), { paid: true });
+  assert.deepEqual(codes(r), []);
+  const single = { id: "m3d", modalities: ["image"], pricing: { per_run: 1, currency: "USD" } };
+  const bound = cw.bindPaidGraph(r.workflowGraph, { model3d: [single] });
+  assert.match(bound.refusals.find(v => v.nodeId === "d").message, /multi-view/);
+  for (const [out, input] of [["image", "reference"], ["images", "image2"], ["image", "image0"], ["image", "image1"], ["image", "image02"]]) {
+    const invalid = link("invalid", "src", out, "d", input);
+    assert.ok(codes(checkGraphSafety(graph(nodes, [first, invalid]))).includes("UNSAFE_WIRING"), `${out} → ${input}`);
+  }
 });
 
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {

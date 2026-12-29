@@ -52,6 +52,15 @@ test("noodle_guide and the MCP schema expose every SDK node and the hosted port 
   assert.deepEqual(byType.split.outputs.map(o => o.name), ["title", "prompt"]);
   assert.deepEqual(byType.compare.outputs.map(o => o.name), ["yes", "no"]);
   assert.deepEqual(byType.vedit.inputs, ["video"]);
+  assert.match(byType.mupload.fields, /mupload\.model.*model3d\.model/);
+  assert.deepEqual(byType.model3d.inputs, ["image", "image2", "model"]);
+  assert.equal(byType.model3d.mediaPorts, "model, image, image2, ...");
+  const sample = authoringGuide({ nodeType: "model3d", formatOnly: true }).structured.minimalExample;
+  assert.deepEqual(sample.graph.nodes.map(n => n.type), ["upload", "upload", "model3d"]);
+  assert.equal(sample.graph.nodes.at(-1).fields.model, "tripo3d/v2.5");
+  assert.deepEqual(sample.graph.links.map(l => l.to.port), ["image", "image2"]);
+  assertGraphSafe(sample.graph, { paid: true });
+  assert.match(byType.model3d.fields, /mupload\.model.*build3d\.model.*model3d\.model.*public HTTPS/);
   assert.deepEqual(byType.inpaint.inputs, ["image", "mask"]);
   assert.deepEqual(byType.endpoint.outputs.map(o => o.name), ["text", "image", "audio", "video"]);
   assert.deepEqual(byType.endpoint.settings.find(s => s.field === "mode").options.slice().sort(),

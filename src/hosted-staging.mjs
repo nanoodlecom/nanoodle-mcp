@@ -8,10 +8,10 @@ import { NODE_TYPES } from "nanoodle";
 import { hostedProviderGet, hostedUrl } from "./hosted-https.mjs";
 import { hostedMediaType } from "./hosted-inputs.mjs";
 import { DEFAULT_HOSTED_RUN_MS } from "./hosted-run.mjs";
-import { speechNeedsStaging } from "./custom-workflow.mjs";
+import { applyInputs, speechNeedsStaging } from "./custom-workflow.mjs";
 
 const sdk = name => import(new URL("./" + name + ".mjs", import.meta.resolve("nanoodle")));
-const [{ optionalNode }, { checkRequirements }] = await Promise.all([sdk("graph"), sdk("requirements")]);
+const [{ isFieldWire, optionalNode }, { checkRequirements }] = await Promise.all([sdk("graph"), sdk("requirements")]);
 
 const MiB = 1024 * 1024;
 const MAX_FILE = 16 * MiB, MAX_RUN = 64 * MiB, MAX_TOTAL = 256 * MiB;
@@ -61,7 +61,11 @@ export function hostedStagingProblems(graph, { catalog, publicBase, inputs } = {
   // public link when the selected Speech model can only read one.
   const required = "This workflow needs a public HTTPS server origin for a link-only media input.";
   if (speechNeedsStaging(graph, catalog, inputs)) return [required];
-  const nodes = new Map(graph.nodes.map(n => [n.id, n])), inbound = new Map();
+  // Hosted uploads are resolved to bytes, even when the caller provides a
+  // URL. An explicitly cleared optional mesh contributes no file.
+  const effective = inputs && graph.nodes.some(n => n.type === "mupload" && optionalNode(n))
+    ? applyInputs(graph, inputs) : graph;
+  const nodes = new Map(effective.nodes.map(n => [n.id, n])), inbound = new Map();
   for (const wire of graph.links) {
     if (!inbound.has(wire.to.node)) inbound.set(wire.to.node, []);
     inbound.get(wire.to.node).push(wire);
@@ -70,13 +74,17 @@ export function hostedStagingProblems(graph, { catalog, publicBase, inputs } = {
     if (seen.has(id)) return true;
     seen.add(id);
     const node = nodes.get(id);
-    if (!node || optionalNode(node) || node.type === "decide") return false;
+    if (!node || node.type === "decide") return false;
+    if (optionalNode(node) && !(node.type === "mupload" && (node.fields.model || node.fields.url))) return false;
     return (inbound.get(id) ?? []).every(({ from, to }) => to.port !== "runIf" && certain(from.node, seen));
   };
   for (const node of graph.nodes) {
     const wires = inbound.get(node.id) ?? [];
     if (!wires.some(({ to }) => mediaKind(node.type, to.port)) || !certain(node.id)) continue;
-    if (wires.some(({ to }) => ["model", "extraJson", "modelOpts"].includes(to.port))) continue;
+    // The 3D model port accepts both a selector and a mesh. Only the
+    // selector makes the destination model unknown until execution.
+    if (wires.some(w => ["extraJson", "modelOpts"].includes(w.to.port) ||
+      (w.to.port === "model" && isFieldWire(node, w, nodes.get(w.from.node))))) continue;
     const ports = new Map(wires.map(({ to }) => [to.port, true]));
     let needsLink = false;
     try {
