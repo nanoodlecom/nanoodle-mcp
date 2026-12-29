@@ -32,9 +32,9 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.3**
-uses [`nanoodle` 0.28.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
-[Game, Draw 2D, Build 3D and Motion Director](#game-draw-2d-build-3d-and-motion-director),
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.17.0**
+uses [`nanoodle` 0.30.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
+[Game, Draw 2D, Build 3D, Animated and Motion Director](#game-draw-2d-build-3d-animated-and-motion-director),
 [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
 signing Nano blocks only on the x402 paths. See
@@ -210,7 +210,7 @@ Use local stdio for a file path on your computer. Rendering is free.
 
 Set `fields.effect` to an option from the table. Older `particlemorph` and
 `inktransition` nodes load as `transitionimage` with their original effect,
-connections and output names. To [direct an image transition](#game-draw-2d-build-3d-and-motion-director),
+connections and output names. To [direct an image transition](#game-draw-2d-build-3d-animated-and-motion-director),
 set Motion Director’s `fields.target` to the image effect and connect
 its `text` output to `plan`. That optional edit uses one paid chat request.
 
@@ -239,10 +239,11 @@ To run paid model steps, set `NANOGPT_API_KEY` to your
 [NanoGPT](https://nano-gpt.com) API key or configure
 [wallet mode](#wallet-mode--no-account-no-api-key-x402).
 
-**Browser and media tools.** Game, Draw 2D and Build 3D need Chrome or
+**Browser and media tools.** Game, Draw 2D, Build 3D and Animated need Chrome or
 Chromium with its sandbox enabled. Run as a regular user. Set `NANOODLE_CHROME`
-to the executable if the SDK picks the wrong browser. It checks that variable
-or `CHROME_PATH`, then the Playwright cache, then `PATH`. Build 3D and Game
+to the executable to choose a specific browser. Otherwise the SDK checks
+`CHROME_PATH`, installed Google Chrome on Linux, the Playwright cache, then
+`PATH`. Build 3D, Animated and Game
 with a mesh need WebGL 2. Motion Director edits a plan without a browser.
 See the [hosted browser checks](docs/hosted-execution.md#browser-checks)
 for HTTP and Agent Market.
@@ -474,7 +475,7 @@ checked, and a URL that is, or redirects to, loopback, the LAN, link-local or
 cloud metadata fails the run without being fetched. Such downloads stop at
 200 MB and 5 minutes. A saved tool that processes a media input on the
 server takes it only as a `data:` URL. This includes references for Game,
-Draw 2D and Build 3D, pictures judged by `decide` and local media transforms.
+Draw 2D, Build 3D and Animated, pictures judged by `decide` and local media transforms.
 Using inline bytes keeps ffmpeg from treating a URL ending in `.m3u8` as a
 playlist of files on the server. A saved tool with a document input (`dupload`)
 accepts PDF, TXT, Markdown or CSV only as a base64 `data:` URL over HTTP.
@@ -1050,7 +1051,7 @@ Every readable `*.json` graph in `--graphs` becomes one MCP tool:
 
 For `image`, `edit` and `inpaint`, the selected image is the primary
 result. Distinct variations such as `image2` and `image3` also get file
-paths or download links. The [Patchling steps](#game-draw-2d-build-3d-and-motion-director)
+paths or download links. The [Patchling steps](#game-draw-2d-build-3d-animated-and-motion-director)
 can return several files and a report together.
 
 **When the run does not use your prompt verbatim, the result says so.** Many
@@ -1242,8 +1243,8 @@ Before quoting a run, pass the actual graph, settings and inputs to
 For a rigged model or a sprite animation, call `noodle_guide` with
 `{"node_type":"slice-3d"}` or `{"node_type":"sprite-stack-render"}`. The guide
 includes ports, settings, pose playback and a wired example. On a hosted
-server, connect the `model` output from `mupload`, `model3d` or `build3d`
-to `slice-3d.model`, then wire `sheet` to `sprite-stack-render.sheet`. [Slice 3D example](https://nanoodle.com/guide/examples/slice-3d)
+server, connect the `model` output from `mupload`, `model3d`, `build3d`
+or `animated` to `slice-3d.model`, then wire `sheet` to `sprite-stack-render.sheet`. [Slice 3D example](https://nanoodle.com/guide/examples/slice-3d)
 
 To build one 3D model from several photos, ask `noodle_guide` for
 `{"node_type":"model3d"}`. Its two-view example uses Tripo v2.5. Replace
@@ -1258,7 +1259,9 @@ in `fields.model`. A processor that opens a link to the GLB needs a server
 with a [public HTTPS address](docs/hosted-execution.md#temporary-media-links).
 Call `price_noodle` with the graph and the file inputs before running.
 
-### Game, Draw 2D, Build 3D and Motion Director
+<a id="game-draw-2d-build-3d-and-motion-director"></a>
+
+### Game, Draw 2D, Build 3D, Animated and Motion Director
 
 Use these Patchling steps in a saved workflow or in `run_noodle`. Ask
 `noodle_guide` for `{"node_type":"game"}` and copy a chat model ID into
@@ -1288,15 +1291,18 @@ can spend your configured model balance. The final step determines the result.
 | `game` | `game`, playable HTML | `image`, `map` and `cast` screenshots, playtest `report` |
 | `draw2d` | `image`, PNG drawing | `sheet` PNG, `layout` JSON text, `report` |
 | `build3d` | `model`, GLB | `image` preview, `sheet` of poses, `report` |
+| `animated` | `model`, GLB with a new clip | `image` preview, `sheet` of poses, `report` |
 | `motiondirector` | `text`, edited motion plan as JSON | |
 
-**Animate a 3D model.** Check that `noodle_guide` lists `animated`. The
-server enables it only with a compatible engine. Connect a GLB from
+**Animate a 3D model.** Ask `noodle_guide` for `{"node_type":"animated"}`.
+Connect a GLB from
 `mupload.model`, `build3d.model` or another 3D step to `mesh`. Set
 `prompt` to the movement, for example “Dip the head, then stand tall”.
-`clip` names the motion and `duration` is in seconds. Set `loop` to
+`clip` names the motion and `duration` is in seconds (0.25 to 30).
+The motion loops by default. Set `loop` to
 `false` to play once and hold the last pose. The new clip comes first
-in the returned GLB on `model`. The other outputs are a preview on
+in the returned GLB on `model`. Existing clips stay in the file. Wire
+`animated.model` to Render 3D, Game or Slice 3D. The other outputs are a preview on
 `image`, a pose sheet on `sheet` and a text `report`.
 A quote covers one chat request plus up to `rounds` corrections by the
 same model (default 2). Set `rounds` to 0 for one request.
@@ -1742,7 +1748,7 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.16.0 supports **all 56 executor node types**
+Hosted `run_noodle` in nanoodle-mcp 0.17.0 supports **all 57 executor node types**
 for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
@@ -1753,7 +1759,7 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Custom service | `endpoint` |
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
-| Patchling models | `game`, `draw2d`, `build3d`, `motiondirector` |
+| Patchling models | `game`, `draw2d`, `build3d`, `animated`, `motiondirector` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
 | Pictures and lettering | `qr`, `lettering`, `mask`, `resize`, `composite` |
 | Depth and 3D | `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
@@ -1996,7 +2002,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows `nanoodle` 0.28.0.** Stdio supports all 56 SDK
+- **Local coverage follows `nanoodle` 0.30.0.** Stdio supports all 57 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).

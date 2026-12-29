@@ -101,12 +101,8 @@ const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
   { GAME_ROUNDS, CRAFT_ROUNDS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
   { imageSettings, videoSettings, samplesOf }, { audioSettings }, { knownText },
-  { fieldValue }, { checkMotionTargets },
-] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires"].map(sdk));
-
-// The editor and the SDK ship independently. Advertise Animated only
-// when the exact SDK installed on this server can also run and validate it.
-const { animationSettings } = NODE_TYPES.animated ? await sdk("animation-settings") : {};
+  { fieldValue }, { checkMotionTargets }, { animationSettings },
+] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires", "animation-settings"].map(sdk));
 
 // Only an omitted target selects the old Animate 2D default. Keep malformed
 // values through binding so a second pass cannot turn them into a paid edit.
@@ -176,7 +172,7 @@ export const NODE_POLICY = Object.freeze({
   comment: allow(WHY.comment),
   llm: allow(WHY.chat), decide: allow(WHY.chat),
   game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker),
-  ...(NODE_TYPES.animated && { animated: allow("Adds one GLB animation with Patchling. The quote includes the requested repair limit on the same chat model.") }),
+  animated: allow("Adds one GLB animation with Patchling. The quote includes the requested repair limit on the same chat model."),
   motiondirector: allow(WHY.director),
   vision: allow(WHY.vision),
   split: allow(WHY.branching), compare: allow(WHY.branching),
@@ -4067,7 +4063,7 @@ const WIRING_RULES = [
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
   "A media wire must carry the matching output from an allowed upstream step. For a maker, choose a chat model with vision for wired pictures. A quote for pictures or playtest screenshots requires the model’s context length in the catalog. Wire a generated game into game to change it. Leave fields.game and the saved game input empty.",
   `Game, Draw 2D and Build 3D require a sandboxed browser on the server. Each round can ask the main model for a diff and ${REPAIR_MODEL} for a repair. Both models must have prices. Set rounds to 0 for a build alone. Editing an upstream file can still require one round. The model list tests a build alone. Motion director makes one chat call.`,
-  ...(NODE_TYPES.animated ? ["Feed a GLB to Animated on mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one."] : []),
+  "Feed a GLB to Animated on mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one.",
   "Keep model, maxTokens, voice and all other pricing settings fixed in fields. When trim or extractaudio feeds lipsync, set length directly in seconds.",
   "For duration-priced media, wire a bounded clip, for example aupload.audio to trim.audio with length=3 and trim.audio to transcribe.audio. Where offered, fields.maxSourceSeconds sets a positive whole-second limit. A longer source stops before submission. Use trim or trimvideo to shorten the clip.",
   "Some models, including those for cleanvoice, splitsong and videosound, need a temporary public HTTPS link to the source file. Anyone with that link can read the file while the run is active.",

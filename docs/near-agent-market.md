@@ -91,7 +91,7 @@ Rules (implemented in `src/market/brief.mjs`):
 4. The graph must pass the [paid-server rules](near-payments.md#which-graphs-a-paid-server-will-run):
    valid nodes and wiring, [file input limits](near-payments.md#media-sources),
    a known price for every model and the caps on size, nodes and inputs.
-   [Game, Draw 2D and Build 3D](near-payments.md#patchling-steps) also require
+   [Game, Draw 2D, Build 3D and Animated](near-payments.md#patchling-steps) also require
    a [sandboxed browser](hosted-execution.md#browser-checks) on the worker.
    Motion Director can return a JSON plan without a browser. The worker
    can also [render it](hosted-execution.md#media-processing) with Chromium

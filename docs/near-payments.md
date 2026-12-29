@@ -1121,8 +1121,8 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.16.0 supports all 56 node types
-in `nanoodle` 0.28.0. The server checks fields, typed wires, model
+Hosted `run_noodle` in nanoodle-mcp 0.17.0 supports all 57 node types
+in `nanoodle` 0.30.0. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 
@@ -1153,6 +1153,7 @@ tools and workflows with creator payouts keep their existing terms.
 | `llm`, `decide` | yes | NanoGPT chat and decision models. |
 | `vision` | yes | A picture, a vision model with a known context and a bounded answer. |
 | `game`, `draw2d`, `build3d` | yes | Generate and test code in a sandboxed browser. The quote covers the build, edits and possible repairs. |
+| `animated` | yes | Add a clip to a GLB. The quote includes the requested limit on keyframe corrections. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
 | `image`, `edit` | yes | NanoGPT image models. |
 | `inpaint` | yes | A picture, a mask and a priceable inpainting model. |
@@ -1228,6 +1229,7 @@ available. Examples of matching wires follow.
 | --- | --- |
 | A smaller QR code | `qr.image` → `resize.image` |
 | An animated drawing | `draw2d.sheet` → `animate2d.image` and `draw2d.layout` → `animate2d.layout` |
+| A new 3D motion | `build3d.model` → `animated.mesh`, then `animated.model` → `render3d.model` |
 | A crossfade | Two `transitionimage.video` outputs → `transitionvideo.video` and `transitionvideo.video2` |
 | A sprite preview | `build3d.model` → `slice-3d.model`, then `slice-3d.sheet` → `sprite-stack-render.sheet` |
 | A talking portrait | `tts.audio` → `trim.audio` → `lipsync.audio`, plus `image.image` → `lipsync.image` |
@@ -1281,16 +1283,16 @@ Check the model and wiring with `price_noodle`.
 Use `noodle_guide` with `node_type` set to the step ID, then check the
 actual graph with `price_noodle`. Both calls are free. See [browser
 checks](hosted-execution.md#browser-checks) and [example inputs and
-outputs](../README.md#game-draw-2d-build-3d-and-motion-director).
+outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 
 | Step | Allowed `rounds` | Default rounds | Default `maxTokens` per main call |
 | --- | ---: | ---: | ---: |
 | `game` | 0–8 | 3 | 32,768 |
-| `draw2d`, `build3d` | 0–6 | 2 | 12,288 |
+| `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
 | `motiondirector` | — | — | 4,096 |
 
-When the installed engine lists `animated`, the server can add a motion
-to a GLB. A quote covers one Patchling edit and up to `rounds` corrections
+Animated requires a GLB on `mesh` and a motion `prompt`. The quote
+covers one Patchling edit and up to `rounds` corrections
 by the same chat model (0–6, default 2). Each call allows 12,288 output
 tokens by default. Set `rounds: 0` for a single call. The host checks the
 GLB and the edited keyframes in a sandboxed browser. A check can trigger

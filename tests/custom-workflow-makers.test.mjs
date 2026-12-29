@@ -1,7 +1,7 @@
 // Hosted policy and pricing only. No browser, provider, wallet or network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { NODE_TYPES, Workflow } from "nanoodle";
+import { Workflow } from "nanoodle";
 import {
   applyInputs, authoringGuide, checkGraphSafety, guardPricedRequests, priceGraph, pricedLines, refusalsForQuote,
 } from "../src/custom-workflow.mjs";
@@ -232,40 +232,38 @@ test("Motion Director checks known wired plans and prompts, and defers generated
   assert.equal(check(connect(node("llm"), "text", node("motiondirector"), "plan")).ok, true);
 });
 
-if (NODE_TYPES.animated) {
-  const animated = (fields = {}) => connect(
-    { type: "mupload", fields: { model: "https://media.example/knight.glb" } },
-    "model", node("animated", { prompt: "Bow", ...fields }), "mesh",
-  );
+const animated = (fields = {}) => connect(
+  { type: "mupload", fields: { model: "https://media.example/knight.glb" } },
+  "model", node("animated", { prompt: "Bow", ...fields }), "mesh",
+);
 
-  test("Animated quotes one keyframe edit and only the requested corrections on its own model", () => {
-    const rows = { chat: [row(MODEL)] };
-    const { structured } = authoringGuide({ catalogs: rows, nodeType: "animated" });
-    const info = structured.nodeTypes.find(t => t.type === "animated");
-    assert.ok(info.allowed);
-    assert.match(info.mediaPorts, /mesh/);
-    assert.match(info.fields, /loop=false/);
-    assert.ok(structured.models.some(m => m.id === MODEL && m.nodeTypes.includes("animated")));
-    for (const rounds of [0, 1, 2, 6]) {
-      const p = quote(animated({ rounds, duration: 1.5, loop: false }), rows);
-      assert.deepEqual(refusalsForQuote(p), []);
-      assert.equal(p.requestLimits.length, 1 + rounds);
-      assert.ok(p.requestLimits.every(l => l.model === MODEL && l.stage === "maker" && l.images && l.limit === 12288));
-      assert.equal(p.boundGraph.nodes.at(-1).fields.loop, false);
-      assert.match(p.items.find(i => i.type === "animated").basis, /animation plan/);
-    }
-  });
+test("Animated quotes one keyframe edit and only the requested corrections on its own model", () => {
+  const rows = { chat: [row(MODEL)] };
+  const { structured } = authoringGuide({ catalogs: rows, nodeType: "animated" });
+  const info = structured.nodeTypes.find(t => t.type === "animated");
+  assert.ok(info.allowed);
+  assert.match(info.mediaPorts, /mesh/);
+  assert.match(info.fields, /loop=false/);
+  assert.ok(structured.models.some(m => m.id === MODEL && m.nodeTypes.includes("animated")));
+  for (const rounds of [0, 1, 2, 6]) {
+    const p = quote(animated({ rounds, duration: 1.5, loop: false }), rows);
+    assert.deepEqual(refusalsForQuote(p), []);
+    assert.equal(p.requestLimits.length, 1 + rounds);
+    assert.ok(p.requestLimits.every(l => l.model === MODEL && l.stage === "maker" && l.images && l.limit === 12288));
+    assert.equal(p.boundGraph.nodes.at(-1).fields.loop, false);
+    assert.match(p.items.find(i => i.type === "animated").basis, /animation plan/);
+  }
+});
 
-  test("Animated rejects missing models or invalid controls at quote time", () => {
-    assert.equal(check(one("animated")).ok, false);
-    for (const fields of [{ duration: 0 }, { loop: "perhaps" }, { clip: "A\nB" }, { rounds: -1 }]) {
-      assert.equal(check(animated(fields)).ok, false);
-    }
-    for (const [port, text, valid] of [["loop", "off", true], ["duration", "0.75", true], ["duration", "0", false], ["rounds", "1", false]]) {
-      const g = animated();
-      g.nodes.push({ id: "choice", type: "text", fields: { text } });
-      g.links.push({ from: { node: "choice", port: "text" }, to: { node: "end", port } });
-      assert.equal(check(g).ok, valid, port + " " + text);
-    }
-  });
-}
+test("Animated rejects missing models or invalid controls at quote time", () => {
+  assert.equal(check(one("animated")).ok, false);
+  for (const fields of [{ duration: 0 }, { loop: "perhaps" }, { clip: "A\nB" }, { rounds: -1 }]) {
+    assert.equal(check(animated(fields)).ok, false);
+  }
+  for (const [port, text, valid] of [["loop", "off", true], ["duration", "0.75", true], ["duration", "0", false], ["rounds", "1", false]]) {
+    const g = animated();
+    g.nodes.push({ id: "choice", type: "text", fields: { text } });
+    g.links.push({ from: { node: "choice", port: "text" }, to: { node: "end", port } });
+    assert.equal(check(g).ok, valid, port + " " + text);
+  }
+});

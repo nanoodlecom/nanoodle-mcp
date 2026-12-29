@@ -2,7 +2,6 @@
 // NEAR chain. Only the chat replies are scripted. Chromium plays the game,
 // renders the drawings and models, and checks the patched versions.
 import { test } from "node:test";
-import { NODE_TYPES } from "nanoodle";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -259,7 +258,7 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
   test(`Patchling through ${mode}`, { timeout: 240000 }, async t => {
     const server = await start(t, mode);
     const { call, state } = server;
-    for (const type of ["motiondirector", "game", "draw2d", "build3d", ...(NODE_TYPES.animated ? ["animated"] : [])]) {
+    for (const type of ["motiondirector", "game", "draw2d", "build3d", "animated"]) {
       const options = type === "motiondirector" ? {} : browserTest;
       await t.test(`${type} guide and free estimate`, options, () => checkPricing(server, type));
       await t.test(`${type} execution`, options, () => run(server, type));

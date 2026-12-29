@@ -458,7 +458,7 @@ export const CHIP_KINDS = {
   text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
   llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
-  ...(NODE_TYPES.animated && { animated: "image" }),
+  animated: "image",
   composite: "image", mask: "image", qr: "image", lettering: "image",
   animate2d: "video", particles: "video", transitionimage: "video", transitionvideo: "video",
   depthshift: "video", vlettering: "video", trimvideo: "video", overlayvideo: "video",
@@ -858,7 +858,7 @@ export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
   inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio\d*$/,
   tts: /^audio$/, // an inline voice sample may need probing and conversion
   game: /^/, draw2d: /^/, build3d: /^/, splitsong: /^audio$/, videosound: /^video$/,
-  ...(NODE_TYPES.animated && { animated: /^/ }),
+  animated: /^/,
 });
 /**
  * Provider steps that send their media on as it came: a URL by reference (an
