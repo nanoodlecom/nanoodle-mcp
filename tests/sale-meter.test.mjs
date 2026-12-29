@@ -27,6 +27,7 @@ const CATALOGS = {
     { id: "flux-kontext", pricing: { per_image: { "1024x1024": 0.04 }, currency: "USD" } },
   ],
 };
+const slowSignals = [], slowDispatched = Promise.withResolvers();
 let refuseVideo = null, realFetch, out, registry, keepAlive, sent, invoices = 0;
 
 before(async () => {
@@ -56,7 +57,10 @@ before(async () => {
       // A provider that answers without a price.
       if (/NOCOST/.test(prompt)) return json(200, { choices: [{ message: { content: "ok" } }] });
       // A slow model: answers only when the run's deadline aborts the request.
-      if (/SLOW/.test(prompt)) return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true }));
+      if (/SLOW/.test(prompt)) return new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true });
+        if (slowSignals.push(init.signal) === 4) slowDispatched.resolve();
+      });
       if (/BAD/.test(prompt)) return json(400, { error: { message: "stub: bad request" } });
       // A provider whose upstream failed: a server error.
       if (/BOOM/.test(prompt)) return json(502, { error: { message: "stub: upstream failed" } });
@@ -87,16 +91,33 @@ async function failedRun(graph, { ms = null, ctx = {} } = {}) {
 }
 const byId = (m) => Object.fromEntries(m.nodes.map((n) => [n.nodeId, [n.basis, n.usdNano]]));
 
-test("4 x o1 a slow provider never answered, stopped by the run's deadline: each dispatched call is charged its line", async () => {
+test("4 x o1 a slow provider never answered, stopped by the run's deadline: each dispatched call is charged its line", { timeout: 10_000 }, async t => {
   const graph = { v: 1, nodes: ["a", "b", "c", "d"].map((id) => llm(id, "SLOW")), links: [] };
-  const e = await failedRun(graph, { ms: 300 });
+  // Both the timer and the monotonic deadline must start from the same
+  // clock. Advance it only after all four mock requests are in flight.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const ctx = pricedCtx(graph);
+  const pending = failedRun(graph, { ms: 300, ctx });
+  await Promise.race([slowDispatched.promise, pending]);
+  assert.equal(slowSignals.length, 4);
+  assert.equal(ctx.requestsSent.count, 4);
+  now = 299;
+  t.mock.timers.tick(299);
+  assert.ok(slowSignals.every(signal => !signal.aborted));
+  now = 300;
+  t.mock.timers.tick(1);
+  const e = await pending;
+  assert.ok(slowSignals.every(signal => signal.aborted && signal.reason?.code === "HOSTED_RUN_TIMEOUT"));
   assert.ok(e.runResult, "the failure carries the run record");
   const quoted = ["a", "b", "c", "d"].map((nodeId) => ({ nodeId, usdNano: LINE }));
   // A price that fell since the quote is passed on: line* = min(quoted, fresh).
   const fresh = [{ nodeId: "a", usdNano: LINE - 1n }, { nodeId: "b", usdNano: LINE + 1n }];
-  const m = meterRun({ runResult: e.runResult, quoted, fresh, graph });
+  const m = meterRun({ runResult: e.runResult, quoted, fresh, graph, requestsSent: ctx.requestsSent.count });
   assert.deepEqual(byId(m), { a: [BASIS.bound, LINE - 1n], b: [BASIS.bound, LINE], c: [BASIS.bound, LINE], d: [BASIS.bound, LINE] });
   assert.equal(m.meteredNano, 4n * LINE - 1n);
+  assert.deepEqual(byId(meterRun({ runResult: e.runResult, quoted, fresh, graph })), byId(m));
   assert.equal(m.limitHit, null);
 });
 
@@ -529,4 +550,54 @@ test("wallet mode: a step billed with no reported price is charged what its own 
     assert.deepEqual(byId(old), { a: [BASIS.bound, LINE] });
     assert.equal(old.nodes[0].invoice, undefined);
   }
+});
+
+test("a maker's SDK onSend is not a dispatch if the hosted deadline stops its chat locally", async t => {
+  const { currentProviderStep, providerAttempts } = await import("../src/provider-costs.mjs");
+  const graph = { v: 1, nodes: [{ id: "move", type: "motiondirector", fields: { model: "openai/o1", prompt: "sway slowly" } }], links: [] };
+  const ctx = pricedCtx(graph), before = sent.length;
+  const now = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => now() + (currentProviderStep() ? 1e8 : 0));
+  const e = await failedRun(graph, { ms: 60_000, ctx });
+  assert.equal(sent.length, before);
+  const quoted = [{ nodeId: "move", usdNano: LINE }];
+  assert.deepEqual(byId(meterRun({ runResult: e.runResult, graph, quoted, requestsSent: ctx.requestsSent.count })), { move: [BASIS.not_sent, 0n] });
+  assert.deepEqual(providerAttempts(e.runResult.nodes.move).map(call => call.sent), [false]);
+  assert.equal(ctx.requestsSent.count, 0);
+});
+
+for (const retry of ["deadline", 401, 402, 403, 429, 500, "lost"]) test(`an unpaid 402 followed by backup authorization and a keyed retry facing ${retry}`, async t => {
+  const pool = createRunFunding({ serial: async fn => fn(), balance: async () => 10n ** 33n, requireScope: true });
+  let expired = false, debited, posts = 0;
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (...args) => {
+    const [, init] = args;
+    if (init?.method !== "POST") return fetch(...args);
+    assert.equal(args.length, 2, "no dispatch callback passed to transport");
+    assert.deepEqual(Reflect.ownKeys(init).sort(), ["body", "headers", "method", "redirect", "signal"]);
+    if (++posts === 1) return fetch(...args);
+    assert.equal(new Headers(init.headers).get("authorization"), "Bearer fixture-key");
+    if (retry === "lost") throw Error("connection lost");
+    return json(retry, { error: "fixture" });
+  });
+  const backed = await loadTools({ dirs: [], baseUrl: "https://backup.example", outDir: out, publicBase: "http://127.0.0.1:1", log() {},
+    payment: async () => { throw new Error("no Nano payment expected"); }, backupKey: "fixture-key",
+    async authorizeBackup(...args) { await pool.authorizeBackup(...args); expired = retry === "deadline"; } });
+  const graph = { v: 1, nodes: [llm("a", "NOCOST please")], links: [] };
+  const ctx = pricedCtx(graph);
+  const now = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => now() + (expired ? 1e8 : 0));
+  const e = await pool.run({ id: "backup-retry", maxUsd: "1", maxRaw: 10n ** 30n }, async () => {
+    try {
+      await withHostedRun(() => backed.callTool({ name: "run_noodle", arguments: { graph, inputs: {} } }, ctx), 60_000);
+    } catch (error) { debited = pool.debited(); return error; }
+    assert.fail("the run should have failed");
+  });
+  assert.equal(debited.size, 1, "authorization still reserves the invoice");
+  assert.equal(posts, expired ? 1 : 2);
+  const quoted = [{ nodeId: "a", usdNano: LINE }];
+  const expected = expired ? [BASIS.not_sent, 0n]
+    : retry === "lost" || retry === 500 ? [BASIS.bound, LINE] : [BASIS.provider_refused, 0n];
+  assert.deepEqual(byId(meterRun({ runResult: e.runResult, graph, quoted, debited, requestsSent: ctx.requestsSent.count })), { a: expected });
+  assert.equal(ctx.requestsSent.count, expired ? 0 : 1);
 });

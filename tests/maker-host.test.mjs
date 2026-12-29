@@ -30,6 +30,12 @@ async function scratch(t) {
   return dir;
 }
 
+// SDK 0.29 also checks system-wide Chrome locations outside HOME and PATH.
+// An explicit missing executable prevents fallback to an installed browser.
+function withoutChrome(dir) {
+  return { HOME: dir, NANOODLE_CHROME: join(dir, "missing-chrome"), CHROME_PATH: undefined };
+}
+
 const unavailable = "MAKER_HOST_UNAVAILABLE";
 const refused = code => e => e instanceof GraphRefusedError && e.refusals.some(r => r.code === code);
 const args = { graph: graph("game") };
@@ -43,7 +49,7 @@ const media = (type, fields = {}, sources = {}) => ({
 });
 
 test("all hosted media profiles check their own tools, including modes or looks supplied by a wire", async t => {
-  setEnv(t, { PATH: "", HOME: await scratch(t), NANOODLE_CHROME: undefined, CHROME_PATH: undefined, NANOODLE_CHROME_NO_SANDBOX: "1" });
+  setEnv(t, { PATH: "", ...withoutChrome(await scratch(t)), NANOODLE_CHROME_NO_SANDBOX: "1" });
   const seen = new Set();
   const check = async (code, type, fields, sources) => {
     seen.add(type);
@@ -133,7 +139,7 @@ test("Speech checks sample conversion only for inline voices and audio the SDK c
 });
 
 test("a hosted price and sale refuse a failed local renderer before starting any provider call", async t => {
-  setEnv(t, { PATH: "", HOME: await scratch(t), NANOODLE_CHROME: undefined, CHROME_PATH: undefined });
+  setEnv(t, { PATH: "", ...withoutChrome(await scratch(t)) });
   let requests = 0;
   const fetch = () => { requests++; throw Error("unexpected request"); };
   for (const [workflowGraph, code] of [[media("lettering", { text: "Hello" }), drawing], [media("particles"), encoder]]) {
@@ -171,7 +177,7 @@ test("local drawing uses isolated SDK probes and can never satisfy a maker sandb
 
 test("a working ffmpeg, required filters, ffprobe and actual H.264 encoding are checked independently", { skip: process.platform === "win32" }, async t => {
   const dir = await scratch(t), program = join(dir, "ffmpeg"), starts = join(dir, "starts");
-  setEnv(t, { PATH: dir, HOME: dir, TEST_LAUNCHES: starts, NANOODLE_CHROME: undefined, CHROME_PATH: undefined });
+  setEnv(t, { PATH: dir, ...withoutChrome(dir), TEST_LAUNCHES: starts });
   await writeFile(program, `#!/bin/sh
 echo "$2" >> "$TEST_LAUNCHES"
 case "$2" in
@@ -280,7 +286,7 @@ test("a hosted price check and a sale refuse before any payment when the sandbox
 });
 
 test("video game ports need both ffmpeg and ffprobe, only when wired into Game", async t => {
-  setEnv(t, { PATH: "", HOME: await scratch(t), NANOODLE_CHROME: undefined, CHROME_PATH: undefined, NANOODLE_CHROME_NO_SANDBOX: undefined });
+  setEnv(t, { PATH: "", ...withoutChrome(await scratch(t)), NANOODLE_CHROME_NO_SANDBOX: undefined });
   const g = graph("game");
   g.nodes.unshift({ id: "v", type: "tvideo" });
   const to = { node: "result", port: "vid12" };

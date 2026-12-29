@@ -1122,7 +1122,7 @@ NEAR per call. Each alone behaves exactly as before.
 ## Which graphs a paid server will run
 
 Hosted `run_noodle` in nanoodle-mcp 0.16.0 supports all 56 node types
-in `nanoodle` 0.28.0. The server checks fields, typed wires, model
+in `nanoodle` 0.29.0. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 

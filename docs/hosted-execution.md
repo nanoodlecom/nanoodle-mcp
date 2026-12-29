@@ -27,6 +27,17 @@ never replace it merely because a model deadline expired. A provider may finish
 an already accepted job after local cancellation. Its costs remain the
 operator's, subject to the run's prepayment budget.
 
+For `exact-1` sales, each model request counts when the server hands it to
+the network transport. If the deadline stops a request before that point,
+the caller pays nothing for it. An in-flight request can still incur a
+charge even if the server never receives its answer.
+
+When the API key backup is enabled, reserving a provider quote does not
+charge the caller. If the deadline prevents the retry, or the provider
+refuses it with HTTP 401, 402, 403 or 429, that attempt costs the caller
+nothing. A lost connection after dispatch can leave the charge uncertain.
+See [the payment terms](near-payments.md) for how the server settles a run.
+
 A failed run's finished outputs can be written afterwards. When the engine ran
 and the call then failed (the engine threw, this deadline struck, or writing
 the outputs failed after the engine returned), the registry's error carries the

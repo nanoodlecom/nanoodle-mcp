@@ -752,3 +752,41 @@ test("a port that declares persistsAsync is waited for on every write, held to t
   const e = new SaleError("PRICE_ROSE", CHECK_REFUSED.PRICE_ROSE);
   assert.deepEqual([e.name, e.code, e instanceof Error], ["SaleError", "PRICE_ROSE", true]);
 });
+
+for (const inFlight of [0, 1]) test(`exact-1 at the hosted deadline charges only for POSTs handed to fetch (${inFlight} of 4)`, async (t) => {
+  const { atomicOfNano } = await import("../src/sale/terms.mjs");
+  const { loadTools } = await import("../src/tools.mjs");
+  const { currentProviderStep } = await import("../src/provider-costs.mjs");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const outDir = await mkdtemp(join(tmpdir(), "dispatch-sale-"));
+  t.after(() => rm(outDir, { recursive: true, force: true }));
+  const model = "openai/o1", catalogs = { chat: [{ id: model, pricing: { prompt: 15, completion: 60, unit: "per_million_tokens" } }] };
+  const posts = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    if (init.method !== "POST") return Response.json({ data: new URL(url).pathname === "/api/v1/models" ? catalogs.chat : [] });
+    posts.push(currentProviderStep());
+    return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+  });
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", outDir, hosted: true, publicBase: "http://127.0.0.1:1", log() {} });
+  const graph = { v: 1, nodes: ["a", "b", "c", "d"].map(id => ({ id, type: "llm", fields: { model, prompt: "hi", maxTokens: 100 } })), links: [] };
+  const s = createWorkflowSale({ catalogsFor: async () => catalogs, now: () => T });
+  const call = { registry, name: RUN_NOODLE, args: { graph, inputs: {} } };
+  const rec = await exactRecord(s, call), log = [], port = fakePort(rec, log);
+  // The event loop is busy. The timer has not fired but the transport
+  // can see that the hosted deadline has already passed.
+  const now = performance.now.bind(performance);
+  let expired = false;
+  t.mock.method(performance, "now", () => {
+    if (currentProviderStep() != null && posts.length >= inFlight) expired = true;
+    return now() + (expired ? 1e8 : 0);
+  });
+  await s.run(rec, call, port, null);
+  const done = port.store.rec;
+  assert.equal(posts.length, inFlight);
+  assert.equal(expired, true);
+  const due = atomicOfNano(rec.lines[0].usdNano * BigInt(inFlight), PAIR);
+  assert.equal(done.settlement?.chargedAtomic ?? "0", String(due));
+  assert.deepEqual(log.filter(e => e[0] === "send").map(e => e[2]), [String(BigInt(rec.paidAtomic) - due)]);
+});

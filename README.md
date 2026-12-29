@@ -32,8 +32,8 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.3**
-uses [`nanoodle` 0.28.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.4**
+uses [`nanoodle` 0.29.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D and Motion Director](#game-draw-2d-build-3d-and-motion-director),
 [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
@@ -1985,7 +1985,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows `nanoodle` 0.28.0.** Stdio supports all 56 SDK
+- **Local coverage follows `nanoodle` 0.29.0.** Stdio supports all 56 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).
