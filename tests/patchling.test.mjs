@@ -20,7 +20,12 @@ import { BUILDER, REPAIR, animatedMesh, animatedUpload, animationEdits, chat, di
 // The same inline picture exercises an initial build, its repair and hunk
 // helper, and reopening the finished HTML as a saved tool input.
 const icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-const game = originalGame.replace("<script>", '<script>\nconst icon = "' + icon + '";');
+const game = originalGame.replace("<script>", '<script>\nconst icon = "' + icon + '";')
+  .replace('scene = "play";', '{ scene = "play"; if (window.art?.audio) new Audio(window.art.audio).play().catch(()=>{}); }');
+const { emptyWav } = await import(new URL("./audio-ops.mjs", import.meta.resolve("nanoodle")));
+const pulse = emptyWav(8000, 1, 16000);
+for (let i = 1600; i < 4800; i++) pulse.samples[i] = Math.round(15500 * Math.sin(i * .14));
+const sound = "data:audio/wav;base64," + Buffer.from(pulse.bytes).toString("base64");
 const replies = {
   ...fixtureReplies,
   game: [fixtureReplies.game[0].replace(originalGame, game), ...fixtureReplies.game.slice(1)],
@@ -197,7 +202,7 @@ async function assertAnimation(model, result, uploaded) {
   assert.match(block(result, "Result.report"), /clip Lift, 1\.25 s, loops[\s\S]*the end meets the start/);
 }
 
-async function assertOutput(server, type, result, uploaded = false) {
+async function assertOutput(server, type, result, { uploaded = false, withAudio = false } = {}) {
   assert.ok(!result.isError && !result.rpcError, text(result));
   if (type === "motiondirector") {
     const plan = JSON.parse(result.content.find(p => p.text?.startsWith("{")).text);
@@ -212,6 +217,13 @@ async function assertOutput(server, type, result, uploaded = false) {
     assert.match(source, /const goal = 600;/);
     assert.ok(source.includes(icon), "the game kept its original picture");
     assert.doesNotMatch(source, /NANOODLE_MEDIA_/);
+    if (withAudio) {
+      assert.ok(source.includes(sound), "the game kept its complete recording");
+      assert.match(source, /"onsets":\[0\.1\]/);
+      const [build, edit, helper] = server.state.sent.map(request => JSON.stringify(request.messages));
+      for (const turn of [build, edit]) assert.match(turn, /Sound onsets ~0\.1 s/);
+      for (const turn of [build, edit, helper]) assert.ok(!turn.includes(sound.split(",")[1]), "the WAV stayed local");
+    }
     for (const chat of server.state.sent.slice(-2)) {
       const prompt = JSON.stringify(chat.messages);
       assert.match(prompt, /NANOODLE_MEDIA_1__/);
@@ -295,9 +307,13 @@ async function execute(server, workflow, answers) {
 
 async function run(server, type, workflow = graph(type), answers = replies[type]) {
   const { state, call, chain } = server;
+  if (type === "game") {
+    workflow.nodes.unshift({ id: "cue", type: "aupload", fields: { audio: sound } });
+    workflow.links.push({ from: { node: "cue", port: "audio" }, to: { node: "result", port: "audio" } });
+  }
   const uploaded = type === "animated" && workflow.nodes[0].type === "mupload";
   const { args, result } = await execute(server, workflow, answers);
-  await assertOutput(server, type, result, uploaded);
+  await assertOutput(server, type, result, { uploaded, withAudio: type === "game" });
   assert.deepEqual(state.sent.map(r => r.model), type === "game" ? [BUILDER, BUILDER, REPAIR]
     : type === "motiondirector" ? [BUILDER] : [BUILDER, BUILDER]);
   if (type !== "motiondirector") {
