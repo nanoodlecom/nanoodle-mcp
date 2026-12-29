@@ -138,7 +138,7 @@ Serve mode (host your noodles over HTTP instead of stdio):
   --allow-unsafe-graphs  DANGEROUS — free --serve only (refused with --charge-usd, NEAR
                    payments or --nanusd-serve), and only on a network where you trust
                    every caller. By default, HTTP listeners apply the same run_noodle
-                   safety checks as a NEAR-paid server. All 57 node types are supported
+                   safety checks as a NEAR-paid server. All 59 node types are supported
                    with validated media, bounded model requests and opt-in HTTPS
                    endpoints. Use price_noodle to check a graph. This flag disables
                    those checks.

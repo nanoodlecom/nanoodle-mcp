@@ -1121,8 +1121,8 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.17.0 supports all 57 node types
-in `nanoodle` 0.30.0. The server checks fields, typed wires, model
+Hosted `run_noodle` in nanoodle-mcp 0.18.0 supports all 59 node types
+in `nanoodle` 0.31.0. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 
@@ -1154,6 +1154,8 @@ tools and workflows with creator payouts keep their existing terms.
 | `vision` | yes | A picture, a vision model with a known context and a bounded answer. |
 | `game`, `draw2d`, `build3d` | yes | Generate and test code in a sandboxed browser. The quote covers the build, edits and possible repairs. |
 | `animated` | yes | Add a clip to a GLB. The quote includes the requested limit on keyframe corrections. |
+| `facerig` | yes | Fit a GLB in one Patchling call. Review the pose sheet before reusing the fitted model. |
+| `lipsync3d` | yes | Use a fitted face and speech to generate a GLB with an animation. No model charge. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
 | `image`, `edit` | yes | NanoGPT image models. |
 | `inpaint` | yes | A picture, a mask and a priceable inpainting model. |
@@ -1229,6 +1231,7 @@ available. Examples of matching wires follow.
 | --- | --- |
 | A smaller QR code | `qr.image` → `resize.image` |
 | An animated drawing | `draw2d.sheet` → `animate2d.image` and `draw2d.layout` → `animate2d.layout` |
+| A speaking character | `build3d.model` → `facerig.mesh`, `facerig.model` → `lipsync3d.mesh`, `aupload.audio` → `lipsync3d.audio` |
 | A new 3D motion | `build3d.model` → `animated.mesh`, then `animated.model` → `render3d.model` |
 | A crossfade | Two `transitionimage.video` outputs → `transitionvideo.video` and `transitionvideo.video2` |
 | A sprite preview | `build3d.model` → `slice-3d.model`, then `slice-3d.sheet` → `sprite-stack-render.sheet` |
@@ -1289,7 +1292,11 @@ outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 | --- | ---: | ---: | ---: |
 | `game` | 0–8 | 3 | 32,768 |
 | `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
-| `motiondirector` | — | — | 4,096 |
+| `motiondirector`, `facerig` | — | — | 4,096 |
+
+[Face Rig and Lip Sync 3D](hosted-execution.md#face-rig-and-lip-sync-3d)
+each take a single GLB. With a saved rig and a recording, a custom
+Lip Sync 3D workflow can run free. Check `price_noodle` first.
 
 Animated requires a GLB on `mesh` and a motion `prompt`. The quote checks
 the active inline GLB for a scene and embedded model data. A linked GLB

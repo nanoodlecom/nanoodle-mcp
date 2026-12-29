@@ -76,6 +76,7 @@ test("all hosted media profiles check their own tools, including modes or looks 
   assert.equal((await makerRefusals(chain))[0].code, encoder);
   await check(null, "combine", { dedup: false });
   await check(null, "lipsync", {}, { audio: "trim" });
+  await check(unavailable, "lipsync3d");
   await check(null, "lipsync", {}, { audio: "tts", audio2: "tts" });
   for (const type of ["qr", "lettering"]) await check(drawing, type);
   await check(drawing, "qr", { look: "plain", codeColor: "#112233" });
