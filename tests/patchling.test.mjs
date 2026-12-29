@@ -14,11 +14,16 @@ import { setTimeout as delay } from "node:timers/promises";
 import { freePort, mcpClient, stopServerChild } from "../scripts/near-simulate.mjs";
 import { parseNearToYocto } from "../src/near/amount.mjs";
 import { createFakeChain, throwawayNearKey, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
-import { BUILDER, REPAIR, animatedMesh, animatedUpload, animationEdits, chat, diff, game,
+import { BUILDER, REPAIR, animatedMesh, animatedUpload, animationEdits, chat, diff, game as originalGame,
   graph as fixtureGraph, replies as fixtureReplies } from "./fixtures/patchling.mjs";
 
+// The same inline picture exercises an initial build, its repair and hunk
+// helper, and reopening the finished HTML as a saved tool input.
+const icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const game = originalGame.replace("<script>", '<script>\nconst icon = "' + icon + '";');
 const replies = {
   ...fixtureReplies,
+  game: [fixtureReplies.game[0].replace(originalGame, game), ...fixtureReplies.game.slice(1)],
   animated: [
     fixtureReplies.build3d[0],
     '--- a/motion.json\n+++ b/motion.json\n@@ -1,3 +1,3 @@\n {\n-  "move": {}\n+  "move": {"whole":{"turn":[[0,[0,0,0]],[1,[28,0,0]]]}}\n }',
@@ -203,7 +208,15 @@ async function assertOutput(server, type, result, uploaded = false) {
   assert.match(block(result, "Result.report"), /^finished: every check holds/);
   const file = (key, extension) => readArtifact(server, result, "Result" + key, extension);
   if (type === "game") {
-    assert.match((await file("", "html")).toString(), /const goal = 600;/);
+    const source = (await file("", "html")).toString();
+    assert.match(source, /const goal = 600;/);
+    assert.ok(source.includes(icon), "the game kept its original picture");
+    assert.doesNotMatch(source, /NANOODLE_MEDIA_/);
+    for (const chat of server.state.sent.slice(-2)) {
+      const prompt = JSON.stringify(chat.messages);
+      assert.match(prompt, /NANOODLE_MEDIA_1__/);
+      assert.ok(!prompt.includes(icon), "inline picture did not reach a repair or its hunk helper");
+    }
     for (const key of [".image", ".map", ".cast"]) assert.equal((await file(key, "jpg")).readUInt16BE(), 0xffd8);
     return;
   }
@@ -295,6 +308,7 @@ async function run(server, type, workflow = graph(type), answers = replies[type]
       const prompt = JSON.stringify(request.messages);
       assert.match(prompt, /motion\.json/);
       assert.match(prompt, /Kite/);
+      assert.match(prompt, /Rest bounds XYZ min/);
       assert.doesNotMatch(prompt, /data:model|local-mesh-only/);
       assert.ok(!prompt.includes(animatedMesh().split(",")[1]), "the mesh remains local");
     }
