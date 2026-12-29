@@ -9,7 +9,8 @@ import { inlineVoice, missingMediaFeature, nativeAudio, probeMediaProgram } from
 import { abortable, sharedHostedCheck } from "./hosted-run.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
-const MAKERS = new Set(["game", "draw2d", "build3d", "animated"]);
+const GLB_STEPS = new Set(["build3d", "animated", "facerig", "lipsync3d"]);
+const MAKERS = new Set(["game", "draw2d", ...GLB_STEPS]);
 const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type));
 const needsHost = graph => hasMaker(graph) || graph.nodes.some(n => isHostedMediaType(n?.type));
 
@@ -107,7 +108,7 @@ function mayNeedJpeg(from, nodes, inbound, drawnQr) {
     seen.add(from.node);
     const source = nodes.get(from.node), wires = inbound.get(from.node);
     if (!source) return false;
-    if (source.type === "build3d" || source.type === "animated") return from.port === "sheet";
+    if (GLB_STEPS.has(source.type)) return from.port === "sheet";
     if (source.type === "lettering") {
       return wires?.has("background") || wires?.has("backing")
         || String(source.fields?.backing).trim().toLowerCase() !== "transparent";
@@ -155,7 +156,7 @@ async function requirements(graph, { catalog, inputs } = {}) {
     if (!MAKERS.has(type) && !isHostedMediaType(type)) continue;
     const wires = inbound.get(id) ?? new Map();
     const ports = new Map([...wires.keys()].map(port => [port, true]));
-    if (MAKERS.has(type)) need.sandbox.add(type === "build3d" || type === "animated" ||
+    if (MAKERS.has(type)) need.sandbox.add(GLB_STEPS.has(type) ||
       (type === "game" && [...ports.keys()].some(port => /^mesh\d*$/.test(port))));
     const settings = { ...fields };
     if (type === "render3d" && ports.has("mode")) settings.mode = "video";

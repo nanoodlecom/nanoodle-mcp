@@ -128,7 +128,7 @@ draw and read back a pixel. It runs a fixed local page without a model call.
 
 HTTP and Agent Market check required tools before quoting or running a graph,
 even for steps on a conditional branch. The sandbox probe uses a fixed
-test page. It checks Canvas 2D and, for Build 3D, Animated or a mesh wired to Game,
+test page. It checks Canvas 2D and, for Build 3D, Animated, Face Rig, Lip Sync 3D or a mesh wired to Game,
 WebGL 2. Each probe has a 12-second deadline. Concurrent checks share
 results for 30 seconds. Stdio uses the SDK’s own preflight.
 
@@ -136,6 +136,21 @@ Motion Director edits JSON without a browser. Use `animate2d` as the target
 for Animate 2D. For Transition image, use the effect name `particlemorph`
 or `inktransition`. Return the JSON alone or [wire it to a renderer](../README.md#local-animation-and-transitions)
 in the same hosted workflow.
+
+## Face Rig and Lip Sync 3D
+
+The two steps use a sandboxed WebGL 2 browser. Provide a self-contained
+GLB up to 16 MiB. A quote checks the effective inline model against the
+connected step. For a public link, the check runs after download and before
+model requests. Face Rig needs a neutral mesh or suitable face shape keys.
+Its single Patchling chat request carries part names and placement notes.
+Vision models also see one sheet of four views.
+
+Lip Sync 3D needs a GLB from Face Rig and one recording of 0.05 to 60
+seconds up to 12 MiB. The combined upload limit remains 20 MiB. The
+browser checks decoding and duration at run time. Use clear English,
+or supply an explicit cue track. The [example and port guide](../README.md#give-a-3d-face-a-voice)
+show how to send the animated model and audio to Game.
 
 ## Media processing
 

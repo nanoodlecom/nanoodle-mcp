@@ -32,10 +32,10 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.17.0**
-uses [`nanoodle` 0.30.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.18.0**
+uses [`nanoodle` 0.31.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D, Animated and Motion Director](#game-draw-2d-build-3d-animated-and-motion-director),
-[transitions](#make-a-transition) and the other steps. It loads
+[talking faces](#give-a-3d-face-a-voice), [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
 signing Nano blocks only on the x402 paths. See
 [Licensing](#licensing). Your NanoGPT API key goes straight from your
@@ -1293,6 +1293,8 @@ can spend your configured model balance. The final step determines the result.
 | `draw2d` | `image`, PNG drawing | `sheet` PNG, `layout` JSON text, `report` |
 | `build3d` | `model`, GLB | `image` preview, `sheet` of poses, `report` |
 | `animated` | `model`, GLB with a new clip | `image` preview, `sheet` of poses, `report` |
+| `facerig` | `model`, reusable GLB | `controls`, `image`, `sheet`, `report` |
+| `lipsync3d` | `model`, speaking GLB | `audio`, `cues`, `controls`, `image`, `sheet`, `report` |
 | `motiondirector` | `text`, edited motion plan as JSON | |
 
 **Animate a 3D model.** Ask `noodle_guide` for `{"node_type":"animated"}`.
@@ -1367,6 +1369,30 @@ Transition video takes a clip effect and overlap directly. It has no plan
 input. Keep pictures and framing on the renderer. A hosted graph can
 return the edited JSON alone or render it in the same run. The director
 is paid and the render adds no charge.
+
+#### Give a 3D face a voice
+
+[Play Moon Scout](https://nanoodle.com/examples/motion/moon-scout/) or
+[replay all five steps](https://nanoodle.com/examples/motion/moon-scout/workflow/)
+with recorded replies. In MCP, ask `noodle_guide` for
+`{"node_type":"lipsync3d"}`. Send its `minimalExample` to `price_noodle`.
+If `free` is true, send the same object to `run_noodle` to animate Pip’s
+fitted GLB with the sample recording. Change `expression` to `worried`
+or pick another `take` from 1 to 8.
+
+For a new character, connect `mupload.model` or `build3d.model` to
+`facerig.mesh`. Check the quoted cost of the single Patchling edit. Review
+the pose sheet and keep the fitted GLB for later lines. Connect it to
+`lipsync3d.mesh`, and the recording to `lipsync3d.audio`. For clear English
+speech you can supply the spoken words in `dialogue` or edit `cues` in
+seconds. Explicit cues take priority. Use `lipsync3d.model` on `game.mesh`
+and `lipsync3d.audio` on `game.audio`. Game generation costs extra.
+
+Hosted runs send your files to the server. The fitting model sees a list
+of parts and, when it supports vision, four views of the face. For these
+two wires the Game model gets just the face control interface. The game
+includes the GLB and recording. The learned weights stay on the runner.
+[Check the file limits](docs/hosted-execution.md#face-rig-and-lip-sync-3d).
 
 ### Local animation and transitions
 
@@ -1782,7 +1808,7 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.17.0 supports **all 57 executor node types**
+Hosted `run_noodle` in nanoodle-mcp 0.18.0 supports **all 59 executor node types**
 for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
@@ -1793,10 +1819,10 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Custom service | `endpoint` |
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
-| Patchling models | `game`, `draw2d`, `build3d`, `animated`, `motiondirector` |
+| Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `motiondirector` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
 | Pictures and lettering | `qr`, `lettering`, `mask`, `resize`, `composite` |
-| Depth and 3D | `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
+| Depth and 3D | `lipsync3d`, `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
 | Audio and video | `extractaudio`, `mixaudio`, `soundtrack`, `trim`, `trimvideo`, `overlayvideo`, `vframes`, `vlettering`, `combine` |
 
 **When a run is free.** A valid graph you supply to `run_noodle` can run
@@ -2036,7 +2062,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows `nanoodle` 0.30.0.** Stdio supports all 57 SDK
+- **Local coverage follows `nanoodle` 0.31.0.** Stdio supports all 59 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).

@@ -12,6 +12,10 @@ const [{ headerSize }, { unpackGlb }, { optionalNode }, { animationSource }] = a
   ["picture-size", "gltf-scene", "graph", "animated"].map(sdk)
 );
 
+const [{ faceFile }, { proposal }, { readRig }] = await Promise.all(
+  ["face/file", "face/fit", "face/rig"].map(sdk)
+);
+
 const SOURCES = new Map([
   ["upload", { image: "image" }],
   ["aupload", { audio: "audio" }],
@@ -85,7 +89,7 @@ const invalid = message => { throw new Error(message); };
 
 // A GLB must be self-contained. Do not hand an embedded reference to a
 // renderer, even if its host would normally disallow external downloads.
-function checkMesh(bytes, animate) {
+function checkMesh(bytes, { animate, fit, sync }) {
   let contents;
   try {
     contents = unpackGlb(bytes);
@@ -104,16 +108,23 @@ function checkMesh(bytes, animate) {
     }
   } catch { invalid("Use a self-contained GLB v2 file with embedded buffers and images."); }
   if (animate) animationSource(contents);
+  if (fit || sync) {
+    const file = faceFile(bytes);
+    if (fit) proposal(file);
+    if (sync) readRig(file);
+  }
 }
 
-export function hostedMediaType(bytes, kind, declared, { animate = false } = {}) {
+export function hostedMediaType(bytes, kind, declared, checks = {}) {
   if (!bytes.length || bytes.length > MAX_BYTES[kind]) invalid("The uploaded file is empty or too large.");
   const type = callerMediaType(bytes, kind);
   if (!type || (kind !== "model3d" && !type.startsWith(kind + "/")))
     invalid("The file is not a supported " + kind + " container. Check the actual file type.");
   if (declared && declared !== "application/octet-stream" && (ALIASES.get(declared) ?? declared) !== type)
     invalid("The declared media type does not match the file.");
-  if (kind === "model3d") checkMesh(bytes, animate);
+  if (kind === "model3d") checkMesh(bytes, checks);
+  if (kind === "audio" && checks.sync && bytes.length > 12 * MiB)
+    invalid("Give Lip Sync 3D a voice recording up to 12 MiB.");
   if (kind === "image" && type !== "image/heic" && type !== "image/avif") {
     const size = headerSize(bytes);
     if (!size || size.w > 16384 || size.h > 16384 || size.w * size.h > 32 * 1024 * 1024)
@@ -137,7 +148,7 @@ function documentType(bytes, type) {
 
 // Validate before decode, including base64 padding. Node's permissive
 // decoder skips malformed bytes that the SDK or another client may reject.
-function source(value, kind, { urlField = false, animate = false } = {}) {
+function source(value, kind, { urlField = false, ...checks } = {}) {
   if (value == null) return null;
   if (typeof value !== "string") invalid("An upload must be a string.");
   const raw = value.trim();
@@ -155,7 +166,7 @@ function source(value, kind, { urlField = false, animate = false } = {}) {
   if (!bytes.length || bytes.length > MAX_BYTES[kind] || bytes.toString("base64") !== encoded)
     invalid("Use a complete, non-empty file with standard base64 encoding.");
   const declared = header[1].toLowerCase();
-  const mime = kind === "document" ? documentType(bytes, declared) : hostedMediaType(bytes, kind, declared, { animate });
+  const mime = kind === "document" ? documentType(bytes, declared) : hostedMediaType(bytes, kind, declared, checks);
   let name = "";
   if (kind === "document" && header[2]) {
     let decoded;
@@ -207,10 +218,23 @@ function plan(graph, { inputs = {} } = {}) {
   catch {
     return { refusals: [{ code: "BAD_INPUTS", message: "Check the uploaded file inputs for conflicting names or values." }] };
   }
-  // Only the effective file connected to Animated must have a scene and embedded model data.
-  const animated = new Set(graph.nodes.filter(n => n.type === "animated").map(n => n.id));
-  const meshes = new Set(graph.links?.filter(l =>
-    l?.from?.port === "model" && l.to?.port === "mesh" && animated.has(l.to.node)).map(l => l.from.node));
+  // Validate the effective file against every connected consumer before any
+  // paid step. An unwired upload or an overridden default only needs to be a valid container.
+  const types = new Map(graph.nodes.map(n => [n.id, n.type]));
+  const checksBySource = new Map();
+  for (const link of graph.links ?? []) {
+    const { from, to } = link ?? {};
+    if (!from || !to) continue;
+    const model = types.get(from.node) === "mupload" && from.port === "model" && to.port === "mesh";
+    const audio = types.get(from.node) === "aupload" && from.port === "audio" && to.port === "audio";
+    if (!model && !audio) continue;
+    const checks = checksBySource.get(from.node) ?? {};
+    const target = types.get(to.node);
+    if (model && target === "animated") checks.animate = true;
+    if (model && target === "facerig") checks.fit = true;
+    if (target === "lipsync3d") checks.sync = true;
+    checksBySource.set(from.node, checks);
+  }
   let total = 0;
   for (const node of graph.nodes) {
     const { id, type, fields = {} } = node;
@@ -221,11 +245,11 @@ function plan(graph, { inputs = {} } = {}) {
         // Validate defaults even when overridden. Resolve only the effective
         // input: an unused saved link must never trigger a download.
         const fallback = linkField(type) ? source(fields.url, kind, { urlField: true }) : null;
-        const animate = type === "mupload" && meshes.has(id);
+        const checks = checksBySource.get(id);
         if (suppliedField && typeof suppliedField.value !== "string") invalid("An upload must be a string.");
-        const override = suppliedField && source(suppliedField.value, kind, { animate });
+        const override = suppliedField && source(suppliedField.value, kind, checks);
         const useSaved = !override && !(suppliedField && optionalNode(node));
-        const saved = source(fields[field], kind, { animate: animate && useSaved }) ?? fallback;
+        const saved = source(fields[field], kind, useSaved ? checks : undefined) ?? fallback;
         const active = useSaved ? saved : override;
         const wired = type === "inpaint" && graph.links?.some(l => l.to.node === id && l.to.port === field);
         if (!active && !wired && (type === "inpaint" || !optionalNode(node))) {
@@ -236,7 +260,7 @@ function plan(graph, { inputs = {} } = {}) {
         if (active?.mime === "application/pdf" && graph.links?.some(link => link.from.node === id))
           invalid("Return a PDF as a file only. For a downstream step use a TXT, Markdown or CSV document.");
         total += active?.size ?? 0;
-        uploads.push({ id, field, kind, type, active, animate, keys: suppliedField?.keys ?? [] });
+        uploads.push({ id, field, kind, type, active, checks, keys: suppliedField?.keys ?? [] });
       } catch (error) {
         refusals.push({ code: "UNSAFE_FIELD", nodeId: id, type, message: type + "." + field + " — " + error.message });
       }
@@ -263,7 +287,7 @@ export async function hydrateHostedInputs(graph, { inputs = {}, signal, hostedTr
   const args = new Map(Object.entries(inputs));
   const downloads = new Map();
   let room = TOTAL - total;
-  for (const { id, field, kind, type, active, animate, keys } of uploads) {
+  for (const { id, field, kind, type, active, checks, keys } of uploads) {
     signal?.throwIfAborted();
     const fields = byId.get(id).fields;
     if (linkField(type)) delete fields.url;
@@ -278,7 +302,7 @@ export async function hydrateHostedInputs(graph, { inputs = {}, signal, hostedTr
         downloads.set(active.url, result);
       }
       const { bytes, contentType } = downloads.get(active.url);
-      const mime = hostedMediaType(bytes, kind, contentType, { animate });
+      const mime = hostedMediaType(bytes, kind, contentType, checks);
       room -= bytes.length;
       if (room < 0) invalid("Uploaded files together may contain up to 20 MiB.");
       value = "data:" + mime + ";base64," + bytes.toString("base64");

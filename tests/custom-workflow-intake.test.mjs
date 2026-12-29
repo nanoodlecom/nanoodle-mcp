@@ -293,7 +293,8 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
 const DECIDED_TEXT_PORTS = {
-  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"], motiondirector: ["prompt", "plan"],
+  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
+  facerig: ["prompt"], lipsync3d: ["take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
   text: [], choice: [], comment: [], join: ["a", "b"], llm: ["prompt", "system"], decide: ["text", "question", "options", "levels"],
   split: ["text"], compare: ["text", "value"], endpoint: ["text", "prompt"],
   upload: [], aupload: [], vupload: [], mupload: [], dupload: [],
@@ -331,7 +332,7 @@ const DECIDED_MEDIA_PORTS = {
     "sprite-stack-render": /^sheet$/, transitionimage: /^image2?$/, vlettering: /^(?:material|background)$/,
   },
   audio: {
-    game: /^audio$/, lipsync: /^audio2?$/, mixaudio: /^audio\d*$/, soundtrack: /^audio$/, trim: /^audio$/, vlettering: /^audio$/,
+    game: /^audio$/, lipsync3d: /^audio$/, lipsync: /^audio2?$/, mixaudio: /^audio\d*$/, soundtrack: /^audio$/, trim: /^audio$/, vlettering: /^audio$/,
     splitsong: /^audio$/, remix: /^audio$/, transcribe: /^audio$/, cleanvoice: /^audio$/, tts: /^audio$/,
   },
   video: {
@@ -339,12 +340,12 @@ const DECIDED_MEDIA_PORTS = {
     game: /^vid\d*$/, combine: /^(?:vid|clip)\d*$/, extractaudio: /^video$/, overlayvideo: /^(?:video|top)$/,
     soundtrack: /^video$/, transitionvideo: /^video2?$/, trimvideo: /^video$/, vframes: /^video$/, vlettering: /^video$/,
   },
-  model: { game: /^mesh\d*$/, build3d: /^mesh$/, animated: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
+  model: { game: /^mesh\d*$/, build3d: /^mesh$/, animated: /^mesh$/, facerig: /^mesh$/, lipsync3d: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
 };
 
 /** A node of `type` that would pass on its own, so only the probed wire decides. */
 const MODEL = {
-  game: "chat", draw2d: "chat", build3d: "chat", animated: "chat", motiondirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
+  game: "chat", draw2d: "chat", build3d: "chat", animated: "chat", facerig: "chat", motiondirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
   image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d",
   vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting", vedit: "grok-imagine-video-edit",
   videosound: "mmaudio-v2", splitsong: "demucs", remix: "yue2-3b/music-to-music",
@@ -359,7 +360,7 @@ const SOURCES = [{ id: "src", type: "image", fields: { ...IMG, prompt: "a cat" }
 // Use generated inputs throughout. A missing first frame, track or model must
 // not mask the result of a probe on another port of the same step.
 const MEDIA_INPUTS = {
-  animated: { mesh: "model" },
+  animated: { mesh: "model" }, facerig: { mesh: "model" }, lipsync3d: { mesh: "model", audio: "audio" },
   edit: { image: "image" }, ivideo: { image: "image" },
   vision: { image: "image" }, inpaint: { image: "image", mask: "image" },
   vedit: { video: "video" }, videosound: { video: "video" }, splitsong: { audio: "audio" },
@@ -619,7 +620,7 @@ test("3D views take one typed picture per port and need a matching catalog entry
 });
 
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {
-  // nanoodle 0.30.0. A difference means the engine changed: decide whether a wire may feed the new
+  // nanoodle 0.31.0. A difference means the engine changed: decide whether a wire may feed the new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
   const KNOWN = {
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "runIf", "sep", "timeoutMs"], comment: [],
@@ -641,6 +642,8 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     game: ["audio", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs", "vid", "vid<n>"],
     draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    facerig: ["mesh", "model", "prompt", "reasoningEffort", "runIf", "timeoutMs"],
+    lipsync3d: ["audio", "blink", "cues", "dialogue", "expression", "mesh", "runIf", "strength", "take", "timeoutMs"],
     animated: ["clip", "duration", "image", "image<n>", "loop", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     motiondirector: ["model", "plan", "prompt", "runIf", "timeoutMs"],
     image: ["aspect", "customCivitaiAir", "guidance", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "promptExpansion", "runIf", "seed", "sel", "size", "steps", "timeoutMs", "variations"],
