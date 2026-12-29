@@ -58,6 +58,34 @@ test("a quote checks only definite link-only ports and requires a configured pub
   assert.deepEqual(hostedStagingProblems(branch), []);
 });
 
+test("quoted 3D processors stage active meshes and leave dynamic model choices alone", () => {
+  const fields = { model: "tripo3d/segment" };
+  const catalog = { model3d: [{ id: fields.model, architecture: { input_modalities: ["3d"] },
+    supported_parameters: { parameters: { model_url: { description: "Public HTTPS link to a GLB" } } } }] };
+  const needsOrigin = g => hostedStagingProblems(g, { catalog, publicBase: null });
+  for (const source of ["mupload", "build3d", "model3d"]) {
+    const g = graph("model3d", source, fields, "model");
+    assert.match(needsOrigin(g)[0], message);
+    assert.deepEqual(hostedStagingProblems(g, { catalog, publicBase }), []);
+    assert.deepEqual(hostedStagingProblems(g, { catalog: {} }), []);
+    assert.deepEqual(hostedStagingProblems(g, { catalog: { model3d: [{ id: fields.model,
+      supported_parameters: { model_url: { description: "Public HTTPS link or data URL" } } }] } }), []);
+  }
+  for (const source of ["text", "choice", "split"]) {
+    const g = graph("model3d", source, fields, "model");
+    g.links[0].from.port = source === "split" ? "model" : "text";
+    assert.deepEqual(needsOrigin(g), []);
+  }
+  const g = graph("model3d", "mupload", fields, "model");
+  g.nodes[0].name = "Object";
+  g.nodes[0].fields = { optional: true, url: "https://assets.example.test/item.glb" };
+  assert.match(needsOrigin(g)[0], message);
+  assert.deepEqual(hostedStagingProblems(g, { catalog, inputs: { Object: "" } }), []);
+  delete g.nodes[0].fields.url;
+  assert.deepEqual(needsOrigin(g), []);
+  assert.match(hostedStagingProblems(g, { catalog, inputs: { Object: "https://assets.example.test/item.glb" } })[0], message);
+});
+
 test("only exact active capabilities serve immutable bytes, including HEAD and single media ranges", async t => {
   const { get, log } = await server(t), other = await server(t, "https://other.example.test");
   const staging = store(t), url = await staging.hostMedia(clean);

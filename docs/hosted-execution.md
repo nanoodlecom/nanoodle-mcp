@@ -206,6 +206,28 @@ read the file while it is live. Trim the input first if the provider
 should hear only part of it. The server removes the link at the end of
 the run, including when the run fails.
 
+## Multiple views of one object
+
+Starting with 0.16.3, hosted MCP can submit several views to a 3D model
+as one generation. Ask `noodle_guide` for `{"node_type":"model3d"}`. Try
+the two-view example with `price_noodle` before you run it.
+
+1. Replace the two example links with your own pictures of the same
+   object. You can also use named Image input steps. Supply each picture
+   separately, using a supported inline image or a direct public HTTPS URL.
+2. Connect the first picture to `image` and a second one to `image2`.
+   Connect further views to the numbered ports the model supports.
+   Follow the model’s view order. A model with named sides may assign
+   a different side to each port.
+3. Use the default model settings. Each view must have a single source
+   and be available when the step runs. Supply any optional image used
+   for a view. A list of images, a texture reference or a view produced
+   only on a conditional branch cannot be used as a numbered view.
+4. Check the price with the actual inputs. The server uses the catalog’s
+   multi-view rate when it has one. A model with different rates for text
+   and pictures needs an explicit rate for multiple views. The normal
+   deposit limit still applies.
+
 ## Temporary media links
 
 Some model ports require a URL. For example, Clean voice, Split song
@@ -219,6 +241,13 @@ The host holds a checked copy in memory. It removes the copy when the
 run finishes, fails, stops or times out. Links last at most 30 minutes.
 A file returned to the caller as a workflow output has its own `/out/`
 link and [retention period](../README.md#privacy--what-your-server-keeps).
+
+Some 3D processors such as Tripo Segment read a mesh from a link. The
+host checks a supplied GLB and serves it on its own temporary link, even
+when you supplied a URL. Starting with 0.16.3, the host checks its public
+address before offering a quote when that delivery method is required.
+A processor that can read the GLB directly needs no public address.
+The host checks conditional inputs again when the selected branch runs.
 
 **For operators.** Set the listener’s public URL to a reachable HTTPS
 origin, such as `--public-url https://noodles.example.com`. Route

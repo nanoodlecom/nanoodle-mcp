@@ -6,7 +6,7 @@ import { checkedMediaSeconds } from "./hosted-duration.mjs";
 import { hostedUrl } from "./hosted-https.mjs";
 
 const ROUTES = {
-  vision: "chat", inpaint: "image", transcribe: "transcribe", cleanvoice: "audio",
+  vision: "chat", inpaint: "image", model3d: "video", transcribe: "transcribe", cleanvoice: "audio",
   splitsong: "audio", remix: "audio", videosound: "audio", vedit: "video",
 };
 const owns = (object, key) => Object.hasOwn(object, key);
@@ -35,6 +35,35 @@ export function unbilledPost(path, raw) {
     const job = JSON.parse(raw);
     return only(job, JOB_FIELDS) && !!job.runId;
   } catch { return false; }
+}
+
+// Inputs plus the mesh export settings written by the SDK for downstream readers.
+const SINGLE_3D = new Set(["model", "prompt", "imageDataUrl", "model_url", "input_mode",
+  "format", "output_format", "geometry_file_format", "target_formats"]);
+function model3dFits(limit, body) {
+  const plan = limit.views;
+  if ((owns(body, "imageDataUrl") && !text(body.imageDataUrl)) ||
+      (owns(body, "model_url") && !text(body.model_url)) ||
+      (owns(body, "prompt") && typeof body.prompt !== "string")) return false;
+  // A single-view limit on this same model must not cover a multi-view job.
+  if (!plan) {
+    if (limit.t3Options) return ordinaryFits("video", body); // t3Matches checks its full set of options.
+    const image = owns(body, "imageDataUrl");
+    return only(body, SINGLE_3D) && (!image || picture(body.imageDataUrl)) &&
+      (!limit.input || (image ? "image" : "text") === limit.input);
+  }
+  const { key, sides, front, mesh, prompt } = plan;
+  const fields = new Set(["model", key]);
+  if (prompt) fields.add("prompt");
+  if (front) fields.add("imageDataUrl");
+  if (mesh) fields.add("model_url");
+  const views = body[key];
+  if (!only(body, fields) || (owns(body, "prompt") && !text(body.prompt)) || (front && !picture(body.imageDataUrl)) ||
+      !Array.isArray(views) || views.length !== sides.length) return false;
+  if (mesh && !(link(body.model_url) || (text(body.model_url) &&
+      /^data:(?:application\/octet-stream|model\/gltf-binary);base64,.+/i.test(body.model_url)))) return false;
+  return views.every((v, i) => sides[i] === null ? picture(v)
+    : only(v, new Set(["view", "image_url"])) && v.view === sides[i] && picture(v.image_url));
 }
 
 const VISION = new Set(["model", "messages", "max_tokens", "temperature", "stream", "stream_options"]);
@@ -169,7 +198,9 @@ export async function fittingRequests(candidates, body, options) {
       continue;
     }
     if (l.endpoint !== ROUTES[l.type]) continue;
-    if (l.type === "vision") {
+    if (l.type === "model3d") {
+      if (model3dFits(l, body)) matches.add(l);
+    } else if (l.type === "vision") {
       if (visionFits(l, body)) matches.add(l);
     } else if (l.type === "inpaint") {
       if (inpaintFits(l, body)) matches.add(l);
