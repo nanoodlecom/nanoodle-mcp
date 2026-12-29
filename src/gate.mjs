@@ -38,7 +38,7 @@ import { performance } from "node:perf_hooks";
 import { checkAddress } from "nanocurrency";
 import { rawToXno, authorAddress } from "./wallet.mjs";
 import { knownUsd, parseUsdNano } from "./usd.mjs";
-import { fmtDur, formatCostUsd, ParamsError, computePrice, priceNoodleResult, NOODLE_GUIDE_NAME, PRICE_NOODLE_NAME, savedPatchling } from "./tools.mjs";
+import { fmtDur, formatCostUsd, ParamsError, computePrice, priceNoodleResult, NOODLE_GUIDE_NAME, PRICE_NOODLE_NAME, savedNeedsQuote } from "./tools.mjs";
 import { savedPatchlingDeposit } from "./sale/saved-patchling.mjs";
 import { freeMediaPrice } from "./free-media.mjs";
 import { observedQuoteHighWater } from "./cost-sidecar.mjs";
@@ -2280,7 +2280,7 @@ export function createChargeGate({
      * and callTool enforces quote → pay → run-once → replay.
      */
     wrapRegistry(registry, { runNoodleName = "run_noodle" } = {}) {
-      const patchling = new Set(registry.tools.filter(savedPatchling).map(t => t.name));
+      const perCall = new Set(registry.tools.filter(savedNeedsQuote).map(t => t.name));
       const pinned = new Map(registry.tools.map((t) => {
         const v = t.x402 ? knownUsd(t.x402.usd) : null;
         return [t.name, v != null && v > 0 ? v : null];
@@ -2448,7 +2448,7 @@ export function createChargeGate({
             // for the call is the amount collected. No payment rail in this line:
             // it is the text agents show before a quote exists. A tool may bring
             // its own depositNote; humanize-comment uses the sentence below.
-            const depositLine = patchling.has(t.name)
+            const depositLine = perCall.has(t.name)
               ? "a deposit is quoted from the workflow inputs and the maximum number of model calls, including repairs. It settles at actual model cost + 20%, with change returned"
               : full && full.pricedPerRequest
               ? (full.depositNote || "a deposit is quoted for each request from its length and maxChars and caps what the customer pays; it settles at the lesser of the metered cost plus 20% and that deposit, and any difference is returned; the operator absorbs any overrun. When a writer's fallback model runs, both calls are charged. This refund and cap apply to hosted payments. Direct-wallet spending has no cap")
@@ -2650,7 +2650,7 @@ export function createChargeGate({
           // the arguments the caller will pay for.
           await registry.refreshCosts?.();
           const forecast = priceFor(name, args);
-          const price = patchling.has(name)
+          const price = perCall.has(name)
             ? await savedPatchlingDeposit(registry, name, args, { forecast, pin: pinned.get(name), maxDepositUsd: SALE_LIMITS.maxDepositUsd })
             : forecast;
           const etaMs = etaOf(name);
@@ -2750,7 +2750,7 @@ export function createChargeGate({
                 try {
                   return await registry.callTool({ name, arguments: args }, {
                     ...ctx, xnoUsd: rateDisplay(q.pair), ...(budget && { fundedMaxUsd: budget.maxUsd, keepRunResult: true }),
-                    ...(patchling.has(name) && { savedPatchlingMaxUsd: q.usd ?? 0 }),
+                    ...(perCall.has(name) && { savedPatchlingMaxUsd: q.usd ?? 0 }),
                   });
                 } finally {
                   // What the wallet paid the provider, read inside the run's funding scope.

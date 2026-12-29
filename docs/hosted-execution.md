@@ -178,6 +178,34 @@ responses and HTTP content compression are refused. For a media download,
 return HTTP 200 with the complete file within 20 seconds, including DNS
 lookup. The server checks the actual media type and size before use.
 
+## Speech samples
+
+Hosted MCP 0.16.2 can send a recording to a Speech model in place of its
+named voice. Use a voice you have permission to use and share with the provider.
+
+1. Call `noodle_guide` with `{"node_type":"tts"}`. Look for a model with
+   `voiceSample`. Its `required` flag tells you whether you can leave the
+   recording out. Its `delivery` tells you how the provider will read it.
+2. Connect `aupload.audio` to `tts.audio`. To choose a shorter passage,
+   connect `aupload.audio` to `trim.audio`, then `trim.audio` to `tts.audio`.
+   Supply the recording as the Audio input's named value. Use a base64
+   audio data URL or a direct public HTTPS link.
+3. Call `price_noodle` with the actual workflow and inputs. Checking a price
+   does not fetch your file or send it to the model. The price covers the
+   spoken text or a fixed generation. The sample bytes and link do not
+   count as spoken characters. Trim adds no fee.
+
+Voxtral Mini TTS accepts inline audio. A short MP3 or WAV that fits the
+request can stay in its original format. The runner converts longer,
+oversized or other supported recordings to mono WAV, using up to the
+first 30 seconds. Compressed input may need FFmpeg and ffprobe.
+
+F5 TTS requires a recording. The server gives it a
+[temporary HTTPS link](#temporary-media-links). Anyone with the link can
+read the file while it is live. Trim the input first if the provider
+should hear only part of it. The server removes the link at the end of
+the run, including when the run fails.
+
 ## Temporary media links
 
 Some model ports require a URL. For example, Clean voice, Split song

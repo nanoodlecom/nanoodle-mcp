@@ -32,7 +32,7 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.1**
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.16.2**
 uses [`nanoodle` 0.28.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D and Motion Director](#game-draw-2d-build-3d-and-motion-director),
 [transitions](#make-a-transition) and the other steps. It loads
@@ -1780,6 +1780,13 @@ video and self-contained GLB models can use a base64 `data:` URL or
 a direct public HTTPS link. Documents must use a base64 `data:` URL.
 Hosted calls cannot read a local path. Some model inputs require a
 [temporary public HTTPS link](docs/hosted-execution.md#temporary-media-links).
+
+**Use a voice sample.** Since 0.16.2, you can connect an Audio input
+or the output of Trim to `tts.audio` on hosted MCP. Ask `noodle_guide`
+for `node_type: "tts"` and choose a model with a `voiceSample` entry.
+It tells you whether a sample is required and how the provider receives it.
+Use a recording you have permission to share. [Check the sample and price](docs/hosted-execution.md#speech-samples)
+before running.
 
 **Check the destination.** A [Custom endpoint](docs/hosted-execution.md#custom-endpoints)
 can send its input to an outside service that explicitly accepts the

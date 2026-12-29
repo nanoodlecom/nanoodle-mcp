@@ -27,7 +27,7 @@ import { guardCostReports, createSpendMeter } from "./provider-costs.mjs";
 import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
 import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
-import { assertMakerHost, makerRefusals, withMakerSlot } from "./maker-host.mjs";
+import { assertMakerHost, hasSpeechSample, makerRefusals, withMakerSlot } from "./maker-host.mjs";
 import { freeMediaPrice, isFreeMediaGraph } from "./free-media.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 import { callerMediaType, hydrateHostedInputs, isHostedSource } from "./hosted-inputs.mjs";
@@ -41,7 +41,7 @@ import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, guardBilledErrors, withPricedPromptCaps } from "./custom-workflow.mjs";
 import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, hasSavedGame, savedGameRefusal, directorTargetRefusal, patchlingChat, pricedLines } from "./custom-workflow.mjs";
-import { estUsd, exactUsd } from "./custom-workflow.mjs";
+import { estUsd, exactUsd, speechRefusals } from "./custom-workflow.mjs";
 import { gunzipSync } from "node:zlib";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NanoodleError, dataUrlBytes } from "nanoodle";
@@ -856,6 +856,7 @@ export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze(["text", "choice", "join"
  */
 export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
   inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio\d*$/,
+  tts: /^audio$/, // an inline voice sample may need probing and conversion
   game: /^/, draw2d: /^/, build3d: /^/, splitsong: /^audio$/, videosound: /^video$/,
   ...(NODE_TYPES.animated && { animated: /^/ }),
 });
@@ -864,7 +865,7 @@ export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
  * image they inline is shrunk only when it already came inline).
  */
 export const PROVIDER_STEPS_SENDING_MEDIA = Object.freeze(["llm", "vision", "image", "edit", "tvideo", "ivideo", "vedit", "model3d",
-  "music", "remix", "tts", "transcribe", "cleanvoice", "motiondirector", "endpoint"]);
+  "music", "remix", "transcribe", "cleanvoice", "motiondirector", "endpoint"]);
 
 /**
  * Node types that read media on this machine, each with the input ports it
@@ -1774,9 +1775,9 @@ export async function withHostedMedia({ publicBase, hostedTransport }, execute) 
 // A detached catalog estimate has no serving configuration. A registry
 // always supplies its actual media origin (null when it has none), which
 // may differ from the payment page's origin on a secondary listener.
-export function stagingRefusals(graph, catalog, publicBase) {
+export function stagingRefusals(graph, catalog, publicBase, inputs) {
   if (publicBase === undefined) return [];
-  return hostedStagingProblems(graph, { catalog, publicBase })
+  return hostedStagingProblems(graph, { catalog, publicBase, inputs })
     .map(message => ({ code: "MEDIA_STAGING_UNAVAILABLE", message }));
 }
 
@@ -1875,7 +1876,9 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
     const problems = hostedEndpointProblems(wf.graph, { baseUrl });
     if (problems.length) throw new GraphRefusedError(problems);
   }
-  if (server) await assertMakerHost(wf.graph);
+  // The Speech model determines whether its sample needs conversion or a link.
+  const sampled = server && hasSpeechSample(wf.graph);
+  if (server && !sampled) await assertMakerHost(wf.graph, { inputs: r.inputs });
   // The graph is a stranger's, so the catalog matters MOST here: it's what
   // clamps variations to the model's real max_output_images and refs to
   // max_input_images before anything is billed. Cached, timeout-bounded and
@@ -1894,9 +1897,11 @@ export async function prepareRunNoodle(args, { apiKey, payment, baseUrl = NANOGP
   // A quote uses this same entry point. No remote file, endpoint or public
   // staging link is opened until an actual run has been requested.
   if (checked) {
-    const problems = stagingRefusals(wf.graph, catalogs, publicBase);
+    const problems = speechRefusals(wf.graph, catalogs, r.inputs);
+    if (!problems.length) problems.push(...stagingRefusals(wf.graph, catalogs, publicBase, r.inputs));
     if (problems.length) throw new GraphRefusedError(problems);
   }
+  if (sampled) await assertMakerHost(wf.graph, { catalog: catalogs, inputs: r.inputs });
   if (checked && executing) {
     ({ wf, inputs } = await checkedRun(wf.graph, r.inputs, { label, client, catalog: catalogs, executionFetch, hostedTransport, openStaging }));
   } else wf.catalog = catalogs;
@@ -2073,8 +2078,9 @@ function inputRefusals(workflowGraph, given, { remote = false, hosted = false, c
   return limitRefusals(out, unknown.length - shown.length);
 }
 
-/** Saved workflows that need the per-call pricing and repair allowances. */
-export const savedPatchling = tool => tool?.wf?.graph?.nodes?.some(n => patchlingChat(n?.type)) ?? false;
+/** Recheck each call's repair allowances or provider-facing voice sample. */
+export const savedNeedsQuote = tool => !!tool?.wf?.graph &&
+  (tool.wf.graph.nodes?.some(n => patchlingChat(n?.type)) || hasSpeechSample(tool.wf.graph));
 
 /** Price an operator-installed graph from public catalogs without running it. */
 export async function priceSavedWorkflow(graph, { inputs, baseUrl, fetch, log, catalogTimeoutMs, catalogMaxAgeMs } = {}) {
@@ -2116,7 +2122,6 @@ export async function computePrice(args, { baseUrl, publicBase, fetch = globalTh
   if (!check.workflowGraph) return { read, safety: { ok: false, refusals }, pricing: null, catalogs: {} };
   refusals.push(...inputRefusals(check.workflowGraph, read.inputs, { remote: hosted, hosted, checkedUploads: hosted }));
   if (hosted && !refusals.length) refusals.push(...hostedEndpointProblems(check.workflowGraph, { baseUrl }));
-  if (hosted && !refusals.length) refusals.push(...await makerRefusals(check.workflowGraph));
   const catalogs = await fetchCatalogs(graphModelKinds(check.workflowGraph), {
     baseUrl: baseUrl || undefined,
     fetch,
@@ -2127,7 +2132,8 @@ export async function computePrice(args, { baseUrl, publicBase, fetch = globalTh
     consequence: ", so price_noodle cannot price those nodes",
   });
   const pricing = priceGraph(check.workflowGraph, catalogs, { inputs: read.inputs });
-  if (hosted && !refusals.length) refusals.push(...stagingRefusals(check.workflowGraph, catalogs, publicBase));
+  if (hosted && !refusals.length) refusals.push(...await makerRefusals(check.workflowGraph, { catalog: catalogs, inputs: read.inputs }));
+  if (hosted && !refusals.length) refusals.push(...stagingRefusals(check.workflowGraph, catalogs, publicBase, read.inputs));
   // What would stop a quote: live-priced models, unpriced nodes, a deposit over the cap.
   refusals.push(...refusalsForQuote(pricing, { maxDepositUsd: { ...DEFAULT_LIMITS, ...(limits || {}) }.maxDepositUsd }));
   return { read, safety: { ok: refusals.length === 0, refusals }, pricing, catalogs, workflowGraph: check.workflowGraph };
@@ -2227,8 +2233,10 @@ async function freePriceResult(computed, { remote, checked, hosted, baseUrl, pub
   const note = (remote ? FREE_PRICE_NOTE : LOCAL_PRICE_NOTE) + (remote && !checked ? UNCHECKED_NOTE : "");
   const { pricing, safety, read } = computed;
   const stoppers = read ? runStoppers(read, { checked, remote, hosted, baseUrl }) : safety.refusals;
-  if (checked && read && !stoppers.length) stoppers.push(...stagingRefusals(computed.workflowGraph ?? read.graph, computed.catalogs, publicBase));
-  if (hosted && read && !stoppers.length) stoppers.push(...await makerRefusals(computed.workflowGraph ?? read.graph));
+  const graph = computed.workflowGraph ?? read?.graph;
+  if (checked && read && !stoppers.length) stoppers.push(...speechRefusals(graph, computed.catalogs, read.inputs));
+  if (checked && read && !stoppers.length) stoppers.push(...stagingRefusals(graph, computed.catalogs, publicBase, read.inputs));
+  if (hosted && read && !stoppers.length) stoppers.push(...await makerRefusals(graph, { catalog: computed.catalogs, inputs: read.inputs }));
   const mediaPrice = !stoppers.length && freeMediaPrice(computed);
   if (mediaPrice) {
     mediaPrice.structuredContent.thisServer = { summary: mediaPrice.structuredContent.pricing.summary, ok: true, refusals: [] };
@@ -2540,9 +2548,9 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
   const byName = new Map(tools.map((t) => [t.name, t]));
 
   // Legacy saved-tool checkouts do not go through the custom workflow sale.
-  // A maker can call its main and repair models several times, so price the
-  // actual inputs and apply the same bounds as a custom graph on both paths.
-  async function priceSavedPatchling(tool, inputs, fresh = false) {
+  // A maker can call a repair model several times. A voice sample changes
+  // the payload and may need a temporary link. Check the actual inputs.
+  async function priceSavedInputs(tool, inputs, fresh = false) {
     if (tool.humanize) throw new ParamsError("The specialized writing tool cannot run Patchling steps.");
     const graph = tool.wf.graph;
     const check = checkGraphSafety(graph, { inputs });
@@ -2553,7 +2561,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       inputs, baseUrl, fetch: runtimeFetch, log, catalogTimeoutMs, ...(fresh && { catalogMaxAgeMs: 0 }),
     });
     const refusals = refusalsForQuote(priced.pricing);
-    refusals.push(...stagingRefusals(graph, priced.catalogs, publicBase));
+    refusals.push(...stagingRefusals(graph, priced.catalogs, publicBase, inputs));
     if (refusals.length) throw new ParamsError(refusals[0].message);
     return priced;
   }
@@ -2724,16 +2732,31 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         return { tool, inputs: null };
       }
       if (tool.humanize) checkHumanizeInputs(args);
-      const inputs = await resolveInputs(tool.wf, tool.humanize ? humanizeGraphArgs(args) : args, `tool "${tool.name}"`, { remote: remote || asHosted, hosted: !local });
-      if (!local || asHosted) await assertMakerHost(tool.wf.graph);
+      const graph = tool.wf.graph, given = tool.humanize ? humanizeGraphArgs(args) : args;
+      // A hosted voice sample follows the same typed upload and staging rules
+      // as a custom graph, including when a saved tool takes a public link.
+      const checkedUploads = (checkCallerGraphs || asHosted || hosted) && hasSpeechSample(graph);
+      if (checkedUploads) assertGraphSafe(graph, { inputs: given });
+      const inputs = await resolveInputs(tool.wf, given, `tool "${tool.name}"`, {
+        remote: remote || asHosted, hosted: !local, checkedUploads,
+      });
+      if (!local || asHosted) {
+        // Saved tools without a recording keep their regular deposit. Reject
+        // a missing mandatory reference before an ordinary quote can open.
+        if (!hasSpeechSample(graph)) {
+          const problems = speechRefusals(graph, registry.catalogs, inputs);
+          if (problems.length) throw new ParamsError(problems[0].message);
+        }
+        await assertMakerHost(graph, { catalog: registry.catalogs, inputs });
+      }
       return { tool, inputs };
     },
 
-    /** A per-call quote for a saved Patchling workflow on the direct payment rails. */
+    /** A per-call quote for a saved workflow on the direct payment rails. */
     async priceSavedCall(params) {
-      if (!savedPatchling(byName.get(params?.name))) return null;
+      if (!savedNeedsQuote(byName.get(params?.name))) return null;
       const { tool, inputs } = await registry.prepareCall(params, { asHosted: true });
-      return priceSavedPatchling(tool, inputs);
+      return priceSavedInputs(tool, inputs);
     },
 
     /**
@@ -2880,10 +2903,10 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
         // humanize-comment: a per-run Workflow whose fetch adds the writer fallback,
         // dash fix and near-copy re-ask (src/humanize.mjs); everything else is unchanged.
         let runWf = tool.wf, runInputs = inputs, hf = null, savedSpend, savedLimits;
-        if (savedPatchling(tool) && (hosted || ctx?.savedPatchlingMaxUsd != null || ctx?.fundedMaxUsd != null)) {
+        if (savedNeedsQuote(tool) && (hosted || ctx?.savedPatchlingMaxUsd != null || ctx?.fundedMaxUsd != null)) {
           const deposit = ctx?.savedPatchlingMaxUsd == null ? null : parseUsdNano(ctx.savedPatchlingMaxUsd);
           const funding = ctx?.fundedMaxUsd == null ? null : parseUsdNano(ctx.fundedMaxUsd);
-          const { pricing, catalogs } = await priceSavedPatchling(tool, inputs, true);
+          const { pricing, catalogs } = await priceSavedInputs(tool, inputs, true);
           // Use the same rounded lines as the quote. Re-rounding the float
           // total can reject a deposit that covers the exact price.
           const { estimateNano } = saleEstimate(pricedLines(pricing));
@@ -2900,6 +2923,11 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
             label: `tool "${tool.name}"`, client: { apiKey: apiKey ?? null, payment, baseUrl, quiet: true },
             catalog, executionFetch, hostedTransport, openStaging,
           }));
+        } else if (checkCallerGraphs && hasSpeechSample(tool.wf.graph)) {
+          // A direct named call on a listener without a payment rail still
+          // needs upload validation, endpoint consent and temporary links.
+          ({ wf: runWf, inputs: runInputs } = await registry.prepareRunNoodle(
+            { graph: tool.wf.graph, inputs }, { executing: true, openStaging, allowShortLinks: false }));
         } else if (ctx?.fundedMaxUsd && !tool.humanize) {
           const { pricing, catalogs: fresh } = await priceSavedWorkflow(tool.wf.graph, {
             inputs, baseUrl, fetch: runtimeFetch, log, catalogTimeoutMs, catalogMaxAgeMs: 0,

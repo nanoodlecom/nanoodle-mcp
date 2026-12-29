@@ -90,6 +90,10 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   Only stdio reads local paths.
 - Some models receive a temporary public HTTPS link to a file. Anyone
   with that link can read the file during the run. Keep it private.
+- Since 0.16.2, use `noodle_guide` with `{"node_type":"tts"}` to find
+  Speech models with `voiceSample`. Check `required` and `delivery`
+  before wiring a recording to `tts.audio`. Use a recording you have
+  permission to share with the provider.
 - A Custom endpoint sends data to a separate service. Check the
   destination and what will be sent. Use a fixed public HTTPS URL,
   no credentials and a service that explicitly accepts the POST.

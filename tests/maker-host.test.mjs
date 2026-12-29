@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cacheBrowserProbe, makerRefusals, withMakerSlot } from "../src/maker-host.mjs";
+import { cacheBrowserProbe, hasSpeechSample, makerRefusals, withMakerSlot } from "../src/maker-host.mjs";
 import { MEDIA_TEXT_PORTS } from "../src/media-policy.mjs";
 import { withHostedRun } from "../src/hosted-run.mjs";
 import { loadTools, computePrice } from "../src/tools.mjs";
@@ -87,6 +87,51 @@ test("all hosted media profiles check their own tools, including modes or looks 
   assert.deepEqual(seen, new Set(Object.keys(MEDIA_TEXT_PORTS)));
 });
 
+test("Speech checks sample conversion only for inline voices and audio the SDK cannot cut itself", async t => {
+  setEnv(t, { PATH: "", HOME: await scratch(t) });
+  const model = "voxtral-mini-tts-3-0";
+  const catalog = { audio: [
+    { id: "heygen/heygen-voice", supported_parameters: { reference_audio_url: {} } },
+    { id: "inline", supported_parameters: { reference_audio: {} } },
+  ] };
+  const sample = media("tts", { model }, { audio: "aupload" });
+  assert.equal(hasSpeechSample(undefined), false);
+  assert.equal(hasSpeechSample(media("trim", {}, { audio: "tts" })), false);
+  assert.equal(hasSpeechSample(sample), true);
+  sample.nodes[1].name = "Voice sample";
+  const wav = await readFile(new URL("./fixtures/sdk/nn-tone.wav", import.meta.url));
+  const pcm = "data:audio/wav;base64," + wav.toString("base64");
+  const compressed = "data:audio/ogg;base64,T2dnUw==";
+  const check = async (graph, inputs) => (await makerRefusals(graph, { inputs, catalog })).map(r => r.code);
+  assert.deepEqual(await check(media("tts", { model })), []);
+  for (const model of ["f5-tts", "heygen/heygen-voice"]) {
+    assert.deepEqual(await check(media("tts", { model }, { audio: "music" })), []);
+  }
+  assert.deepEqual(await check(media("tts", { model: "inline" }, { audio: "music" })), [encoder]);
+  assert.deepEqual(await check(sample, { Voice_sample: pcm }), []);
+  const { emptyWav } = await import(new URL("./audio-ops.mjs", import.meta.resolve("nanoodle")));
+  const longPcm = Buffer.from(emptyWav(31 * 8000, 1, 8000).bytes).toString("base64");
+  assert.deepEqual(await check(sample, { Voice_sample: "data:audio/wav;base64," + longPcm }), []);
+  assert.deepEqual(await check(sample, { Voice_sample: compressed }), [encoder]);
+  sample.nodes[1].fields.audio = pcm;
+  assert.deepEqual(await check(sample), []);
+  assert.deepEqual(await check(sample, { "Voice sample": "https://media.example.test/clip.wav" }), [encoder]);
+  assert.equal(sample.nodes[1].fields.audio, pcm);
+  sample.nodes[1].fields = { optional: true, audio: compressed };
+  assert.deepEqual(await check(sample, { Voice_sample: "" }), []);
+  assert.deepEqual(await check(sample, { Voice_sample: "  " }), []);
+  sample.nodes[1].fields = { audio: pcm };
+  // Trim supplies PCM, but its own input still needs a decoder when compressed.
+  sample.nodes.push({ id: "cut", type: "trim", fields: { length: 1 } });
+  sample.links[0].from.node = "cut";
+  sample.links.push({ from: { node: "audio", port: "audio" }, to: { node: "cut", port: "audio" } });
+  assert.deepEqual(await check(sample), []);
+  assert.deepEqual(await check(sample, { Voice_sample: compressed }), [encoder]);
+  // A WAV wrapper with an unsupported codec is not proof of PCM.
+  wav.writeUInt16LE(6, wav.indexOf("fmt ") + 8);
+  assert.deepEqual(await check(sample, { Voice_sample: "data:audio/wav;base64," + wav.toString("base64") }), [encoder]);
+});
+
 test("a hosted price and sale refuse a failed local renderer before starting any provider call", async t => {
   setEnv(t, { PATH: "", HOME: await scratch(t), NANOODLE_CHROME: undefined, CHROME_PATH: undefined });
   let requests = 0;
@@ -145,11 +190,14 @@ esac
   assert.ok(results.every(r => !r.length));
   assert.deepEqual((await readFile(starts, "utf8")).trim().split("\n"), ["-filters", "-encoders"]);
   assert.match((await check("vframes"))[0].message, /ffprobe/);
+  const speech = () => check("tts", { model: "voxtral-mini-tts-3-0" }, { audio: "music" });
+  assert.match((await speech())[0].message, /ffprobe/);
   const ffprobe = join(dir, "ffprobe");
   await writeFile(ffprobe, "#!/bin/sh\necho PRIVATE\n", { mode: 0o700 });
   assert.match((await check("vframes"))[0].message, /ffprobe/);
   await writeFile(ffprobe, "#!/bin/sh\necho 'ffprobe version 7.0.2'\n");
   await utimes(ffprobe, 1, 1);
+  assert.deepEqual(await speech(), []);
   assert.deepEqual(await check("vframes"), []);
   assert.match((await check("transitionvideo"))[0].message, /xfade/);
   assert.match((await check("mixaudio"))[0].message, /pcm_f32le/);
@@ -166,6 +214,8 @@ esac
   assert.match((await check("vlettering", { finish: "patch" }))[0].message, /Canvas 2D/);
   assert.match((await check("vlettering", { finish: "neon" }))[0].message, /WebGL 2/);
   assert.match((await check("vlettering", {}, { finish: "text" }))[0].message, /WebGL 2/);
+  await writeFile(program, (await readFile(program, "utf8")).replace("pcm_s16le", "aac"));
+  assert.match((await speech())[0].message, /pcm_s16le encoder/);
 });
 
 test("no hosted maker can opt out of its sandbox, including on trusted HTTP listeners", async t => {

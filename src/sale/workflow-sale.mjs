@@ -576,11 +576,11 @@ export function createWorkflowSale({ limits = DEFAULT_LIMITS, catalogsFor, runLi
       catalogs = await catalogsFor(graph);
       // A saved tool skips prepareRunNoodle at quote time. Check the same
       // serving origin before asking for payment for a link-only input.
-      const problems = stagingRefusals(graph, catalogs, registry.publicBase);
+      const problems = stagingRefusals(graph, catalogs, registry.publicBase, inputs);
       if (problems.length) throw new GraphRefusedError(problems);
       metadata = tool.x402;
     }
-    await assertMakerHost(graph);
+    await assertMakerHost(graph, { catalog: catalogs, inputs });
     graph = withCatalogDefaults(graph, defaults);
     const pricing = priceGraph(graph, catalogs, { inputs });
     // Only the first call for a caller's own graph can execute immediately.

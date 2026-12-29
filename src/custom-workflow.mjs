@@ -54,6 +54,7 @@ import { hostedOutputType, inspectHostedLogic } from "./hosted-logic.mjs";
 import { hostedInputRefusals, hostedInputKeys, isHostedSource } from "./hosted-inputs.mjs";
 import { hostedEndpointProblems } from "./hosted-endpoint.mjs";
 import { hostedAudioModelId, hostedAudioPrice } from "./hosted-audio-price.mjs";
+import { filterSpeechRequests, hasSpeechRecording, knownSamplePrice, sampleKey, speechProblem } from "./hosted-speech.mjs";
 import { hostedVideoPrice, VIDEO_SOUND_MODEL } from "./hosted-video-price.mjs";
 import { sourceSecondsCap } from "./hosted-duration.mjs";
 import { visionPrice, inpaintPrice } from "./hosted-image-price.mjs";
@@ -516,6 +517,7 @@ const MEDIA_WIRE_PORTS = {
   inpaint: [[/^(?:image|mask)$/, "image"]],
   vedit: [[/^video$/, "video"]], videosound: [[/^video$/, "video"]],
   transcribe: [[/^audio$/, "audio"]], remix: [[/^audio$/, "audio"]], splitsong: [[/^audio$/, "audio"]],
+  tts: [[/^audio$/, "audio"]],
   cleanvoice: [[/^audio$/, "audio"], [/^video$/, "video"]],
   endpoint: [[/^image$/, "image"], [/^audio$/, "audio"], [/^video$/, "video"]],
   game: [[/^image\d*$/, "image"], [/^mesh\d*$/, "model3d"], [/^vid\d*$/, "video"], [/^audio$/, "audio"], [/^game$/, "game"]],
@@ -1054,6 +1056,16 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       try { checkMedia(n); }
       catch (error) { cannotRun(error.message); }
     }
+    if (n.type === "tts") {
+      if (wiredInto(g, n.id, /^audio$/) > 1) {
+        refusals.push({ code: "UNSAFE_WIRING", nodeId: n.id, type: n.type,
+          message: `${label(n)} takes a single voice sample. Keep only one wire into audio.` });
+      }
+      if (hasSpeechRecording(f)) {
+        refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: `${label(n)} needs a wire into audio for a voice sample. Use an Audio input or an earlier recording.` });
+      }
+    }
     for (const k of TEXT_FIELDS.get(n.type) || []) {
       if (f[k] == null || typeof f[k] !== "object" || wired.has(k)) continue;
       refusals.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type,
@@ -1388,6 +1400,33 @@ function catalogEntry(catalogs, kind, id) {
   return arr.find((m) => m && String(m.id) === id) || null;
 }
 
+// Binding can run before callers supply the upload. A quote or a prepared
+// run knows its inputs, including an explicitly omitted optional recording.
+function speechWires(graph, catalogs, inputs) {
+  if (!graph.nodes.some(n => n.type === "tts")) return [];
+  const g = inputs && Object.keys(inputs).length ? applyInputs(graph, inputs) : graph;
+  const carries = inputs === undefined ? () => true : effectiveWire(g);
+  const audio = new Set((g.links || []).filter(l => l.to.port === "audio" && carries(l)).map(l => l.to.node));
+  return g.nodes.filter(n => n.type === "tts").map(n => {
+    const model = modelIdOf(n.fields?.model);
+    return { n, model, entry: catalogEntry(catalogs, "audio", model), wired: audio.has(n.id) };
+  });
+}
+
+export function speechRefusals(graph, catalogs, inputs) {
+  const problems = [];
+  for (const { n, model, entry, wired } of speechWires(graph, catalogs, inputs)) {
+    const problem = speechProblem(model, entry, wired);
+    if (problem) problems.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
+      message: `${label(n)}. ${problem}` });
+  }
+  return problems;
+}
+
+export function speechNeedsStaging(graph, catalogs, inputs = {}) {
+  return speechWires(graph, catalogs, inputs).some(({ wired, model, entry }) => wired && sampleKey(model, entry)?.link);
+}
+
 function videoSeconds(pricing, fields) {
   const p = pricing || {}, raw = (p.raw && typeof p.raw === "object") ? p.raw : {};
   const f = parseFloat(fields && fields.duration);
@@ -1529,7 +1568,7 @@ function textOnly3d(entry) {
  * wired to a model that the catalog says takes none (the engine refuses that run).
  * Pure; returns a new graph.
  */
-export function bindPaidGraph(workflowGraph, catalogs) {
+export function bindPaidGraph(workflowGraph, catalogs, inputs) {
   const g = structuredClone(workflowGraph);
   const refusals = [];
   for (const n of g.nodes) {
@@ -1627,6 +1666,7 @@ export function bindPaidGraph(workflowGraph, catalogs) {
       }
     }
   }
+  refusals.push(...speechRefusals(g, catalogs, inputs));
   return { graph: g, refusals };
 }
 
@@ -2467,7 +2507,7 @@ const AUDIO_TEXT_FIELDS = Object.freeze({ tts: ["instructions"], music: ["lyrics
  * which the run sends). A tts model billed by the length of the speech it produces is
  * refused: that length is not bounded by the catalog.
  */
-function audioPrice(n, entry) {
+function audioPrice(n, entry, g) {
   const p = entry.pricing || {}, sp = entry.supported_parameters || {}, f = n.fields || {};
   assertKnownTerms(p, (k) => AUDIO_TERMS.has(k));
   const prompt = textLen(f.prompt) || 600; // an empty prompt never runs; the estimator's own allowance
@@ -2492,6 +2532,14 @@ function audioPrice(n, entry) {
     request.samples = samples;
   }
   const perChar = p.per_thousand_chars != null || p.per_prompt_char_block != null;
+  if (n.type === "tts" && g.links.some(l => l.to.node === n.id && l.to.port === "audio" && effectiveWire(g)(l))) {
+    const sample = sampleKey(entry.id, entry);
+    if (!sample || !knownSamplePrice(p)) throw new Unpriced("a voice sample needs a known USD price per character, text block or generation");
+    request.type = "tts";
+    request.voiceSample = { key: sample.key, link: sample.link };
+    return { usd: Math.max(usd, num(p.minimum) ?? 0), request,
+      basis: `${perChar ? `up to ${chars} characters` : "one generation"} with a voice sample${sample.link ? " by temporary HTTPS link" : ""}` };
+  }
   return { usd, request, ...(perChar ? { basis: `up to ${chars} characters at catalog price` } : {}) };
 }
 
@@ -2556,7 +2604,7 @@ function serverPrice(n, kind, entry, g, estimate, catalogs) {
     if (kind === "image") return imagePrice(n, entry, g);
     if (n.type === "lipsync") return avatarPrice(n, entry, g, catalogs);
     if (n.type === "tvideo" || n.type === "ivideo") return videoPrice(n, entry, g);
-    if (n.type === "tts" || n.type === "music") return audioPrice(n, entry);
+    if (n.type === "tts" || n.type === "music") return audioPrice(n, entry, g);
     if (kind === "model3d") return model3dPrice(n, entry, g, estimate);
   } catch (e) {
     if (e instanceof Unpriced) return { reason: e.message, ...(e.fix ? { fix: e.fix } : {}) };
@@ -2590,12 +2638,13 @@ function nodeSlice(g, n) {
  */
 export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   const cats = catalogs || {};
-  const bound = bindPaidGraph(workflowGraph, cats);
+  const bound = bindPaidGraph(workflowGraph, cats, inputs);
   const g = pricingCopy(bound.graph, inputs, cats);
   const items = [], unpriced = [], requestLimits = [], lines = [];
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
+    if (n.type === "tts" && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
     const kind = KIND_OF(n);
     const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
@@ -2738,7 +2787,7 @@ const UNBILLED_AUDIO_KEYS = new Set(["model", "voice", "response_format", "outpu
 const MEASURE_UNIT = { tokens: "output tokens (max_tokens)", images: "images", seconds: "seconds", duration: "seconds", chars: "characters" };
 
 /** How much of a limit's measure a request body carries. Anything that cannot be read as such counts as too much. */
-function requestSize(measure, body) {
+function requestSize(measure, body, sampleKey) {
   const whole = (v, absent) => (v == null ? absent : Number.isSafeInteger(v) && v >= 1 ? v : Infinity);
   if (measure === "tokens") return whole(body.max_tokens, Infinity); // a request with no limit is unbounded
   if (measure === "images") return whole(body.n, 1);
@@ -2755,7 +2804,7 @@ function requestSize(measure, body) {
   if (measure === "chars") {
     let c = 0;
     for (const [k, v] of Object.entries(body)) {
-      if (UNBILLED_AUDIO_KEYS.has(k) || v == null || typeof v === "number" || typeof v === "boolean") continue;
+      if (k === sampleKey || UNBILLED_AUDIO_KEYS.has(k) || v == null || typeof v === "number" || typeof v === "boolean") continue;
       c += typeof v === "string" ? v.length : (JSON.stringify(v) ?? "").length;
     }
     return c;
@@ -2926,7 +2975,7 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
         continue;
       }
       if (l.t3Options && !t3Matches(body, l.t3Options)) { t3Mismatch = true; continue; }
-      const size = needsOutputLimit(l) && !Object.hasOwn(body, "max_tokens") ? l.limit : requestSize(l.measure, body);
+      const size = needsOutputLimit(l) && !Object.hasOwn(body, "max_tokens") ? l.limit : requestSize(l.measure, body, l.voiceSample?.key);
       const limit = l.measure ? l.limit : 0;
       if (size <= limit) {
         if (!best || limit < best.limit || (limit === best.limit && l.inputTokens < best.inputTokens)) best = l;
@@ -2989,6 +3038,7 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
     let limit = reserved?.limit;
     if (!limit) {
       const fitting = await fittingRequests(open.filter(eligible), body, { type, resolveMedia, signal: init.signal });
+      if (billed[1] === "audio") await filterSpeechRequests(fitting, body, { type, resolveMedia, signal: init.signal });
       // Checking a recording can yield to another step. Claim the slot in
       // the live set only now, without an await between selection and use.
       limit = take(billed[1], model, body, nodeId, voices, fitting);
@@ -3528,7 +3578,7 @@ const KEY_FIELDS = {
   decide: ["model", "mode", "question", "options", "levels"],
   image: ["model", "prompt", "size", "variations"], edit: ["model", "prompt", "size", "variations"],
   tvideo: ["model", "prompt", "duration", "resolution", "aspect"], ivideo: ["model", "prompt", "duration", "resolution", "aspect"],
-  music: ["model", "prompt", "duration"], tts: ["model", "prompt", "voice"],
+  music: ["model", "prompt", "duration"], tts: ["model", "prompt", "voice", "language", "speed", "instructions"],
   model3d: ["model", "prompt", "modelOpts"],
 };
 
@@ -3558,7 +3608,12 @@ const GUIDE_PORTS = {
   tvideo: { media: "ref1, ref2, ... (reference images)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
   ivideo: { media: "image (first frame), endframe (last frame)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
   music: { fields: "model (an audio model), duration (seconds)" },
-  tts: { fields: "model (an audio model), voice" },
+  tts: { media: "audio (one voice sample on compatible models)", fields: [
+    "Set model and prompt. Optional settings include voice, language, speed and instructions.",
+    "For a model listed with voiceSample, wire aupload.audio or trim.audio into tts.audio. The recording replaces voice.",
+    "Use voxtral-mini-tts-3-0 for an optional inline sample of up to 30 seconds. F5 requires a sample. Both HeyGen voices accept an optional sample.",
+    "F5 and HeyGen use a temporary public HTTPS link. Check the model listing and price_noodle before running.",
+  ].join(" ") },
   lipsync: { media: "audio, image (portrait if required), audio2 (second speaker if supported)", fields: [
     "Choose an avatar video model. Lip sync is a paid model step. For example, wire tts.audio to trim.audio, set trim.fields.length to 3 seconds, then wire trim.audio to lipsync.audio.",
     "For per-second prices, give each trim or extractaudio a fixed positive length unless the catalog caps billable seconds. A flat clip price also works. Use audio2 only for a two-speaker model. Wire an upstream picture to image if the model needs a portrait.",
@@ -3771,19 +3826,26 @@ const GUIDE_CAPABILITIES = {
 // Use the same graph for discovery and the copyable example. Pricing is a
 // local calculation. It never downloads an example file or calls a model.
 const SAMPLE_MODELS = {
+  tts: "voxtral-mini-tts-3-0",
   vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting",
   vedit: "grok-imagine-video-edit", videosound: VIDEO_SOUND_MODEL,
   splitsong: hostedAudioModelId({ type: "splitsong" }), remix: "yue2-3b/music-to-music",
   transcribe: "whisper-1", cleanvoice: hostedAudioModelId({ type: "cleanvoice" }),
 };
 
-function hostedExample(type, model = SAMPLE_MODELS[type]) {
+function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
   const graph = { v: 1, nodes: [], links: [] };
   const add = (id, type, fields) => graph.nodes.push({ id, type, fields });
   const wire = (node, port, to, input = port) => graph.links.push({
     id: "l" + (graph.links.length + 1), from: { node, port }, to: { node: to, port: input },
   });
-  if (type === "text" || type === "comment") {
+  if (type === "tts") {
+    add("model", "tts", { model, prompt: "Welcome to the workshop." });
+    if (withSample) {
+      add("source", "aupload", { url: "https://media.example.com/sample.wav" });
+      wire("source", "audio", "model");
+    }
+  } else if (type === "text" || type === "comment") {
     add("greeting", "text", { text: "Hello" });
     if (type === "comment") add("note", "comment", { text: "Edit the greeting to change the message." });
   } else if (type === "choice" || type === "join") {
@@ -3846,6 +3908,12 @@ import { supportsVision, supportsInpainting } from "./hosted-image-price.mjs";
 import { supportsHostedAudio } from "./hosted-audio-price.mjs";
 import { hostedVideoModel } from "./hosted-video-price.mjs";
 
+function guideVoiceSample(entry) {
+  const sample = sampleKey(entry.id, entry);
+  return sample && entry.pricing && knownSamplePrice(entry.pricing)
+    ? { required: sample.only === true, delivery: sample.link ? "temporary HTTPS link" : "inline audio" } : null;
+}
+
 /** Probe baseline pricing without making an inference call or creating a quote. */
 function guideCapNano(type, kind, entry) {
   if (type === "vision" && !supportsVision(entry)) return null;
@@ -3862,7 +3930,7 @@ function guideCapNano(type, kind, entry) {
   if (type === "image" && Array.isArray(media) && media.length && !media.includes("text")) return null;
   if ((type === "tvideo" || type === "ivideo") && Array.isArray(media) && media.includes("video") && entry.pricing?.input_video_per_second != null) return null;
   const complete = Object.hasOwn(SAMPLE_MODELS, type);
-  const graph = complete ? hostedExample(type, String(entry.id)) : {
+  const graph = complete ? hostedExample(type, String(entry.id), type === "tts" && !!guideVoiceSample(entry)) : {
     nodes: [{ id: "model", type, fields: { model: String(entry.id), prompt: "Make a small sample.", ...(type === "llm" ? { maxTokens: 64 } : isMaker(type) ? { rounds: 0 } : {}) } }],
     links: [],
   };
@@ -4049,15 +4117,16 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
       // Some video rows have separate prices for ordinary clips and avatars.
       const avatarOnly = nodeTypes.length === 1 && nodeTypes[0] === "lipsync";
       const s = modelSummary(k, avatarOnly ? videoJobRow("lipsync", m, {}) : m, nodeTypes);
-      pool.push({ kind: k, id, unitPrice: s.unitPrice, nodeTypes, aboveDefaultCap, _sort: s.sort });
+      const voiceSample = nodeTypes.includes("tts") && guideVoiceSample(m);
+      pool.push({ kind: k, id, unitPrice: s.unitPrice, nodeTypes, aboveDefaultCap, ...(voiceSample && { voiceSample }), _sort: s.sort });
     }
   }
   pool.sort((a, b) => Number(a.aboveDefaultCap) - Number(b.aboveDefaultCap) ||
     (a._sort == null) - (b._sort == null) || (a._sort ?? 0) - (b._sort ?? 0) || a.id.localeCompare(b.id));
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
-  const hosted = nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType);
-  const minimalExample = hosted ? { graph: hostedExample(nodeType, models[0]?.id), inputs: {} } : mediaOnly ? {
+  const hosted = nodeType === "tts" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
+  const minimalExample = hosted ? { graph: hostedExample(nodeType, models[0]?.id, !!models[0]?.voiceSample), inputs: {} } : mediaOnly ? {
     graph: {
       v: 1,
       nodes: [
@@ -4124,6 +4193,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
       nodeType && GUIDE_NODE_MODEL_KIND[nodeType] === null ? [`${nodeType} runs on the server or locally without a model catalog.`] : formatOnly ? ["Models omitted by request. Remove format_only to list models."] : [
       `Priced models${nodeType ? ` for ${nodeType}` : kind ? ` (${kind})` : ""}. Examples within the default $${DEFAULT_LIMITS.maxDepositUsd} cap appear first.`,
       ...(models.length ? models.map(m => `- ${m.kind} ${m.id} [${m.nodeTypes.join(", ")}]: ${m.unitPrice}` +
+        (m.voiceSample ? ` (${m.voiceSample.required ? "required" : "optional"} voice sample by ${m.voiceSample.delivery})` : "") +
         (m.aboveDefaultCap ? ` (above the default $${DEFAULT_LIMITS.maxDepositUsd} cap for ${m.nodeTypes.length > 1 ? "all listed examples" : "this example"})` : "")) :
         ["- none matched (the catalog may be unavailable; try another filter)"]),
       "These are catalog rates. The aboveDefaultCap flag means every listed example for this model exceeds the default limit, including the service fee. Filter by node_type to check a single use. Check price_noodle for your settings and the server's spending limit.",
