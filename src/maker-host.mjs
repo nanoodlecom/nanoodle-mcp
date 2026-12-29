@@ -4,14 +4,22 @@
  * pages use separate hosts. Local stdio keeps the SDK's own preflight.
  */
 import { stat } from "node:fs/promises";
-import { GraphRefusedError } from "./custom-workflow.mjs";
-import { missingMediaFeature, probeMediaProgram } from "./ffmpeg-check.mjs";
+import { applyInputs, GraphRefusedError } from "./custom-workflow.mjs";
+import { inlineVoice, missingMediaFeature, nativeAudio, probeMediaProgram } from "./ffmpeg-check.mjs";
 import { abortable, sharedHostedCheck } from "./hosted-run.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
 const MAKERS = new Set(["game", "draw2d", "build3d"]);
 const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type));
 const needsHost = graph => hasMaker(graph) || graph.nodes.some(n => isHostedMediaType(n?.type));
+
+/** An audio wire into Speech needs the model catalog to choose between an inline file and a staged link. */
+export function hasSpeechSample(graph) {
+  if (!graph?.links?.length) return false;
+  const speech = new Set((graph.nodes ?? []).filter(n => n?.type === "tts").map(n => n.id));
+  return graph.links.some(l => l?.to?.port === "audio" && speech.has(l.to.node));
+}
+
 const SDK = import.meta.resolve("nanoodle");
 const unavailable = () => ({
   code: "MAKER_HOST_UNAVAILABLE",
@@ -115,8 +123,10 @@ function mayNeedJpeg(from, nodes, inbound, drawnQr) {
 
 // Use the same per-step requirements as the SDK. Wires into settings can
 // change a mode after the quote, so check the more demanding path then.
-async function requirements(graph) {
+async function requirements(graph, { catalog, inputs } = {}) {
   const { neededTools } = await import(new URL("./tools.mjs", SDK));
+  if (inputs && Object.keys(inputs).length && graph.nodes.some(n => n.type === "aupload")
+    && graph.nodes.some(n => n.type === "tts" || n.type === "trim")) graph = applyInputs(graph, inputs);
   const nodes = new Map(graph.nodes.map(n => [n.id, n]));
   const inbound = new Map();
   for (const { from, to } of graph.links ?? []) {
@@ -125,9 +135,23 @@ async function requirements(graph) {
     inbound.get(to.node).set(to.port, from);
   }
   const source = from => nodes.get(from?.node)?.type;
+  // A single upload can feed several steps. Read its WAV header only once.
+  const decodable = new Map();
+  const needsDecoder = from => {
+    if (!decodable.has(from.node)) decodable.set(from.node, nativeAudio(nodes.get(from.node)));
+    return !decodable.get(from.node);
+  };
   const drawnQr = new Set(), pictures = [];
   const need = { programs: [], sandbox: new Set() };
   for (const { id, type, fields = {} } of graph.nodes) {
+    if (type === "tts") {
+      const audio = inbound.get(id)?.get("audio");
+      if (audio && inlineVoice(nodes.get(id), catalog) && needsDecoder(audio)) {
+        need.programs.push({ type });
+        need.ffprobe = true;
+      }
+      continue;
+    }
     if (!MAKERS.has(type) && !isHostedMediaType(type)) continue;
     const wires = inbound.get(id) ?? new Map();
     const ports = new Map([...wires.keys()].map(port => [port, true]));
@@ -142,8 +166,8 @@ async function requirements(graph) {
     }
     // Generated audio may arrive compressed. Trim and the single-voice
     // lipsync retry can cut PCM WAV themselves. Two voices are never cut.
-    const shrinks = (type === "trim" || (type === "lipsync" && !ports.has("audio2")))
-      && ports.has("audio") && !["trim", "mixaudio", "extractaudio"].includes(source(wires.get("audio")));
+    const shrinks = ports.has("audio") && (type === "trim" ? needsDecoder(wires.get("audio"))
+      : type === "lipsync" && !ports.has("audio2") && !["trim", "mixaudio", "extractaudio"].includes(source(wires.get("audio"))));
     const tools = neededTools(type, settings, { ports, shrinks });
     if (type === "qr" && tools.includes("chromium")) drawnQr.add(id);
     else if ((type === "qr" || type === "resize") && ports.has("image")) pictures.push({ type, from: wires.get("image") });
@@ -187,12 +211,13 @@ async function missingProgram(need) {
   return null;
 }
 
-export async function makerRefusals(graph) {
-  if (!needsHost(graph)) return [];
+export async function makerRefusals(graph, options) {
+  const host = needsHost(graph);
+  if (!host && !hasSpeechSample(graph)) return [];
   if (hasMaker(graph) && process.env.NANOODLE_CHROME_NO_SANDBOX === "1") return [unavailable()];
-  if (waiting.length >= MAX_WAITERS) return [busy()];
+  if (host && waiting.length >= MAX_WAITERS) return [busy()];
   return sharedHostedCheck(async () => {
-    const need = await requirements(graph);
+    const need = await requirements(graph, options);
     if (need.programs.length) {
       const missing = await missingProgram(need).catch(() => "working media tools");
       if (missing) return [{
@@ -211,8 +236,8 @@ export async function makerRefusals(graph) {
   });
 }
 
-export async function assertMakerHost(graph) {
-  const refusals = await makerRefusals(graph);
+export async function assertMakerHost(graph, options) {
+  const refusals = await makerRefusals(graph, options);
   if (refusals.length) throw new GraphRefusedError(refusals);
 }
 

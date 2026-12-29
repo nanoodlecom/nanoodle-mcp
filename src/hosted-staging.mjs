@@ -8,6 +8,7 @@ import { NODE_TYPES } from "nanoodle";
 import { hostedProviderGet, hostedUrl } from "./hosted-https.mjs";
 import { hostedMediaType } from "./hosted-inputs.mjs";
 import { DEFAULT_HOSTED_RUN_MS } from "./hosted-run.mjs";
+import { speechNeedsStaging } from "./custom-workflow.mjs";
 
 const sdk = name => import(new URL("./" + name + ".mjs", import.meta.resolve("nanoodle")));
 const [{ optionalNode }, { checkRequirements }] = await Promise.all([sdk("graph"), sdk("requirements")]);
@@ -54,8 +55,12 @@ export function needsHostedStaging(graph) {
 
 /** Without a public origin, refuse a known active link-only input before
  * charging. Conditional and optional paths still check at the actual wire. */
-export function hostedStagingProblems(graph, { catalog, publicBase } = {}) {
+export function hostedStagingProblems(graph, { catalog, publicBase, inputs } = {}) {
   if (stageOrigin(publicBase) || !needsHostedStaging(graph)) return [];
+  // An optional Audio input actually supplied for this call still needs a
+  // public link when the selected Speech model can only read one.
+  const required = "This workflow needs a public HTTPS server origin for a link-only media input.";
+  if (speechNeedsStaging(graph, catalog, inputs)) return [required];
   const nodes = new Map(graph.nodes.map(n => [n.id, n])), inbound = new Map();
   for (const wire of graph.links) {
     if (!inbound.has(wire.to.node)) inbound.set(wire.to.node, []);
@@ -77,7 +82,7 @@ export function hostedStagingProblems(graph, { catalog, publicBase } = {}) {
     try {
       checkRequirements(node.type, node, { ports, catalog, hostPort: () => { needsLink = true; } });
     } catch { /* the regular preflight reports missing fields and features */ }
-    if (needsLink) return ["This workflow needs a public HTTPS server origin for a link-only media input."];
+    if (needsLink) return [required];
   }
   return [];
 }

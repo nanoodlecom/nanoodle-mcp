@@ -12,7 +12,9 @@
  * Startup only scans PATH. Before a hosted quote we also check that the
  * executables run and have the features needed for the requested steps.
  */
-const PROGRAMS = new URL("./ffmpeg.mjs", import.meta.resolve("nanoodle"));
+const sdk = name => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
+const [{ sampleKey }, { catItem, modelId }, { dataUrlBytes, isDataUrl, sniffMime }, { parseWav }, { optionalNode }] =
+  await Promise.all(["voice-sample", "catalog", "media", "sound-length", "graph"].map(sdk));
 
 /**
  * Node types whose runner can fall back to ffmpeg/ffprobe. Kept in sync with
@@ -35,9 +37,33 @@ export const LOCAL_MEDIA_TYPES = new Set([
 // resized, and video inputs to Game are decoded for their stills.
 const MAKER_MEDIA = new Set(["game", "draw2d", "build3d"]);
 
+// A link-only voice gets its sample through staging. Only an inline model
+// may need the SDK's local cutter, including for generated audio.
+export function inlineVoice(node, catalog) {
+  const model = modelId(node);
+  return sampleKey(model, catItem(catalog, "audio", model))?.link === false;
+}
+
+// The SDK can measure and cut ordinary WAVs itself, even over the sample
+// limit. Check the actual format, never a file extension or MIME alone.
+export function nativeAudio(source) {
+  if (source?.type !== "aupload") return ["trim", "mixaudio", "extractaudio"].includes(source?.type);
+  const value = source.fields?.audio;
+  if (value != null && typeof value !== "string") return false;
+  const audio = value?.trim();
+  if (!audio && !String(source.fields?.url ?? "").trim() && optionalNode(source)) return true;
+  if (!isDataUrl(audio)) return false;
+  try {
+    const { bytes } = dataUrlBytes(audio);
+    if (sniffMime(bytes) !== "audio/wav") return false;
+    const wav = parseWav(bytes);
+    return wav?.count > 0 && wav.channels <= 2;
+  } catch { return false; }
+}
+
 /** Resolve which of ffprobe/ffmpeg are present. */
 export async function detectFfmpeg() {
-  const { findProgram } = await import(PROGRAMS);
+  const { findProgram } = await sdk("ffmpeg");
   const [ffprobe, ffmpeg] = await Promise.all([findProgram("ffprobe"), findProgram("ffmpeg")]);
   return { ffprobe: !!ffprobe, ffmpeg: !!ffmpeg, ok: !!ffprobe && !!ffmpeg };
 }
@@ -46,7 +72,7 @@ export async function detectFfmpeg() {
 // real frame with each candidate H.264 encoder, including hardware encoders
 // that may be listed but unusable on this host.
 export async function probeMediaProgram(mode, signal, binary) {
-  const { runProgram, h264Args } = await import(PROGRAMS);
+  const { runProgram, h264Args } = await sdk("ffmpeg");
   if (mode === "h264") { await h264Args({}, { signal }); return true; }
   if (mode === "ffprobe") return /^ffprobe version /i.test(await runProgram(binary, ["-version"], { signal }));
   const list = async flag => {
@@ -70,7 +96,7 @@ const FILTERS = {
 };
 const ENCODERS = {
   game: "mjpeg", vframes: "mjpeg", qr: "mjpeg", resize: "mjpeg", soundtrack: "aac", mixaudio: "pcm_f32le",
-  trim: "pcm_s16le", lipsync: "pcm_s16le", extractaudio: "pcm_s16le",
+  trim: "pcm_s16le", tts: "pcm_s16le", lipsync: "pcm_s16le", extractaudio: "pcm_s16le",
 };
 
 /** Report only server-known names, never subprocess output or paths. */
@@ -95,6 +121,8 @@ export function toolsNeedingFfmpeg(tools) {
       || (n.type === "render3d" && (n.fields?.mode === "video" || links.some(l => l.to?.node === n.id && l.to.port === "mode")))
       || (n.type === "qr" && links.some(l => l.to?.node === n.id && l.to.port === "image"))
       || (n.type === "lipsync" && links.some(l => l.to?.node === n.id && l.to.port === "audio"))
+      || (n.type === "tts" && inlineVoice(n, t.wf.catalog) && links.some(l => l.to?.node === n.id && l.to.port === "audio"
+        && !nativeAudio(nodes.find(source => source.id === l.from?.node))))
       || (MAKER_MEDIA.has(n.type) && links.some(l => l.to?.node === n.id && /^(?:image|vid)\d*$/.test(l.to.port))))) names.push(t.name);
   }
   return names;
