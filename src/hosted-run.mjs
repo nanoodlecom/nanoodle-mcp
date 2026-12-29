@@ -130,17 +130,37 @@ function boundedResponse(response, signal) {
   return metadata(result);
 }
 
+// Carry dispatch evidence through our own adapters only. The SDK, caller
+// request and final fetch never receive the callback, even as a property.
+const transports = new WeakMap();
+export function wrapHostedFetch(send) {
+  const fetch = (input, init) => send(input, init);
+  transports.set(fetch, send);
+  return fetch;
+}
+
+export function dispatchFetch(fetch, input, init, dispatched) {
+  const send = transports.get(fetch);
+  if (send) return send(input, init, dispatched);
+  dispatched?.();
+  return fetch(input, init);
+}
+
 /** Runtime transport retains streaming and request signals. Outside a hosted
  * scope (stdio/pricing), it is the original fetch. */
 export function hostedRunFetch(fetch = globalThis.fetch) {
-  return async (input, init = {}) => {
+  return wrapHostedFetch(async (input, init = {}, dispatched) => {
     const scope = context.getStore();
-    if (!scope) return fetch(input, init);
+    if (!scope) return dispatchFetch(fetch, input, init, dispatched);
     assertOpen(scope);
     const outer = init.signal || (input instanceof Request ? input.signal : null);
     const signal = outer ? AbortSignal.any([outer, scope.controller.signal]) : scope.controller.signal;
     signal.throwIfAborted();
-    const pending = Promise.resolve().then(() => { assertOpen(scope); signal.throwIfAborted(); return fetch(input, { ...init, signal }); });
+    const pending = Promise.resolve().then(() => {
+      assertOpen(scope);
+      signal.throwIfAborted();
+      return dispatchFetch(fetch, input, { ...init, signal }, dispatched);
+    });
     let response;
     try {
       response = await abortable(pending, signal);
@@ -151,5 +171,5 @@ export function hostedRunFetch(fetch = globalThis.fetch) {
       if (signal.aborted) pending.then(res => res.body?.cancel()).catch(() => {});
       throw error;
     }
-  };
+  });
 }

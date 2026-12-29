@@ -33,6 +33,13 @@ export const providerDispatches = record => dispatches.get(record)
 export const currentProviderStep = () => request.getStore()?.nodeId ?? null;
 export const currentProviderType = () => request.getStore()?.type ?? null;
 
+// An SDK onSend can precede the hosted deadline check. For a guarded
+// maker attempt, zero is evidence; absence means no guard was installed.
+export function preparePricedDispatch() {
+  const { call } = request.getStore() ?? {};
+  if (call) call.dispatches ??= 0;
+}
+
 /** A redirect or payment replay is still the same call, with a single quoted allowance. */
 export function recordPricedRequest(limit) {
   const { call, step } = request.getStore() ?? {};

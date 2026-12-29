@@ -1,3 +1,4 @@
+import { dispatchFetch, wrapHostedFetch } from "./hosted-run.mjs";
 import { knownUsd } from "./usd.mjs";
 
 // These requests carry replayable bodies and return their result directly.
@@ -40,18 +41,20 @@ export function nanoGptBackupFetch({ baseUrl, key, authorize, fetch = globalThis
     || base.username || base.password || (base.protocol !== "https:" && !loopback)) {
     throw new TypeError("NanoGPT backup requires a key, provider origin and wallet run budget");
   }
-  return async (input, init = {}) => {
+  return wrapHostedFetch(async (input, init = {}, dispatched) => {
     const url = typeof input === "string" || input instanceof URL ? URL.parse(input) : null;
     if (url?.origin !== base.origin || url.username || url.password || !supported.has(url.pathname)
-      || init.method !== "POST" || typeof init.body !== "string") return fetch(input, init);
+      || init.method !== "POST" || typeof init.body !== "string") return dispatchFetch(fetch, input, init, dispatched);
     const headers = new Headers(init.headers);
-    if (headers.get("x-x402") !== "true" || proofHeaders.some(header => headers.has(header))) return fetch(input, init);
-    const response = await fetch(input, { ...init, redirect: "error" });
+    if (headers.get("x-x402") !== "true" || proofHeaders.some(header => headers.has(header))) return dispatchFetch(fetch, input, init, dispatched);
+    let challenge;
+    const response = await dispatchFetch(fetch, input, { ...init, redirect: "error" }, () => { challenge = dispatched?.(); });
     if (response.status !== 402 || response.redirected) return response;
     const invoice = pricedQuote(await response.clone().json().catch(() => null));
     if (!invoice) return response;
     // This 402 is the original, unsigned challenge. No wallet callback can
     // have run yet. Debit the quote before posting the same body with the key.
+    challenge?.(); // Only the keyed retry can incur a charge, and only after it leaves.
     response.body?.cancel().catch(() => {});
     try {
       await authorize(invoice, init.signal);
@@ -68,7 +71,7 @@ export function nanoGptBackupFetch({ baseUrl, key, authorize, fetch = globalThis
     headers.set("x-api-key", key);
     let retry;
     try {
-      retry = await fetch(input, { ...init, headers, redirect: "error" });
+      retry = await dispatchFetch(fetch, input, { ...init, headers, redirect: "error" }, dispatched);
     } catch {
       throw backupError("NanoGPT backup request did not return a result. Its charge could be pending.", { possibleCharge: true });
     }
@@ -81,5 +84,5 @@ export function nanoGptBackupFetch({ baseUrl, key, authorize, fetch = globalThis
     throw backupError("NanoGPT backup failed because " + detail + ".", {
       possibleCharge: ![401, 402, 403, 429].includes(status), status,
     });
-  };
+  });
 }

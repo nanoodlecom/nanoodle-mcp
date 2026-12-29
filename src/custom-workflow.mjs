@@ -49,7 +49,8 @@ import {
 } from "nanoodle";
 import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
-import { DEFAULT_CHAT_OUTPUT_TOKENS, currentProviderStep, recordPricedRequest, singleSpeechModels } from "./provider-costs.mjs";
+import { dispatchFetch } from "./hosted-run.mjs";
+import { DEFAULT_CHAT_OUTPUT_TOKENS, currentProviderStep, preparePricedDispatch, recordPricedRequest, singleSpeechModels } from "./provider-costs.mjs";
 import { hostedOutputType, inspectHostedLogic } from "./hosted-logic.mjs";
 import { hostedInputRefusals, hostedInputKeys, isHostedSource } from "./hosted-inputs.mjs";
 import { hostedEndpointProblems } from "./hosted-endpoint.mjs";
@@ -3078,6 +3079,7 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
       }
       return fetch(input, init);
     }
+    preparePricedDispatch();
     // The SDK sends multipart only for transcription. Keep the measured
     // copy separate from the caller's mutable FormData across any awaits.
     init = { ...init };
@@ -3117,17 +3119,39 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
     if (inject) body.max_tokens = limit.limit;
     if (inject || (!form && limit.type)) init.body = JSON.stringify(body);
     init.signal?.throwIfAborted();
-    // Counted as it leaves, before any answer: a request that fails in transit may still have arrived.
-    if (sent) sent.count = (sent.count || 0) + 1;
-    const uncount = recordPricedRequest(limit);
-    const response = await fetch(input, init);
+    // Count at transport handoff, after hosted deadline checks. In-flight
+    // failures still count. A redirect or refused challenge restores its slot.
+    let uncount;
+    const dispatched = () => {
+      if (uncount) return uncount;
+      if (sent) sent.count = (sent.count || 0) + 1;
+      const remove = recordPricedRequest(limit);
+      const undo = () => {
+        if (uncount !== undo) return;
+        uncount = null;
+        if (sent) sent.count--;
+        remove?.();
+      };
+      uncount = undo;
+      return undo;
+    };
+    let response;
+    try {
+      response = await dispatchFetch(fetch, input, init, dispatched);
+    } catch (error) {
+      // The SDK records only the error code for settlement. Treat definite
+      // backup refusals like other HTTP refusals, preserving uncertain charges.
+      if (error?.code === "x402-backup" && error.backupChargePossible === false && Number.isInteger(error.status)) {
+        throw Object.assign(new Error(error.message, { cause: error }), { code: "http", status: error.status });
+      }
+      throw error;
+    }
     if (!replay && response && response.status === 402) {
       if (!awaitingReplay.has(original)) awaitingReplay.set(original, []);
       awaitingReplay.get(original).push({ limit, fields: form?.fields });
     } else if (response && (response.status === 307 || response.status === 308)) {
       redirected.add(limit);
       if (reserved) held.unshift(reserved); else open.push(limit);
-      if (sent) sent.count--;
       uncount?.();
     }
     if (!(response?.status >= 400)) return response;
@@ -3138,7 +3162,6 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
       const retry = shorterVoice(limit, body, response, text, error);
       if (retry) {
         open.push(retry);
-        if (sent) sent.count--;
         uncount?.();
       }
     });
