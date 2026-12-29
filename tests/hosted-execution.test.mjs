@@ -191,3 +191,17 @@ test("Video Edit publishes distinct video ports once and omits the provider asse
   result.nodes.out.out.cutout = "data:video/mp4;base64,Ag==";
   assert.deepEqual([...resultPorts(wf, result)].map(o => o.key), ["Clip", "Clip.matte", "Clip.cutout"]);
 });
+
+test("a provider POST refused by the caller-media adapter is not counted as dispatched", async t => {
+  const graph = maker("motiondirector");
+  graph.nodes.push({ id: "photo", type: "upload", name: "Photo", fields: {} });
+  const { registry, calls, models, baseUrl } = await setup(t, { saved: graph, submit: () => assert.fail("local refusal expected") });
+  const params = { name: "custom", arguments: { Photo: baseUrl + "/api/v1/chat/completions" } };
+  await registry.priceSavedCall(params);
+  assert.deepEqual(calls, []);
+  const requestsSent = { count: 0 };
+  await assert.rejects(registry.callTool(params, { savedPatchlingMaxUsd: 1, requestsSent }), /only reads a caller's media URL/);
+  assert.deepEqual(calls.map(c => c[0]), ["DNS", "GET"]);
+  assert.deepEqual(models, []);
+  assert.equal(requestsSent.count, 0);
+});

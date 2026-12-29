@@ -26,7 +26,7 @@ import { capNanoOf, saleEstimate } from "./sale/terms.mjs";
 import { guardCostReports, createSpendMeter } from "./provider-costs.mjs";
 import { urlOrigins } from "./redact.mjs";
 import { FundingError } from "./run-funding.mjs";
-import { withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
+import { dispatchFetch, wrapHostedFetch, withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
 import { assertMakerHost, hasSpeechSample, makerRefusals, withMakerSlot } from "./maker-host.mjs";
 import { freeMediaPrice, isFreeMediaGraph } from "./free-media.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
@@ -918,10 +918,10 @@ function reachesLocalMedia(graph, id) {
  * (tests inject its lookup and request).
  */
 export function callerMediaFetch(fetch = globalThis.fetch, opts = {}) {
-  return async (input, init = {}) => {
+  return wrapHostedFetch(async (input, init = {}, dispatched) => {
     const urls = callerMediaUrls.getStore();
     const href = urls && urls.size ? hrefOf(input) : null;
-    if (!href || !urls.has(href)) return fetch(input, init);
+    if (!href || !urls.has(href)) return dispatchFetch(fetch, input, init, dispatched);
     const method = String(init.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method !== "GET") throw new NanoodleError("couldn't download media: this server only reads a caller's media URL, it does not send to it");
     const signal = init.signal || (input instanceof Request ? input.signal : null);
@@ -959,7 +959,7 @@ export function callerMediaFetch(fetch = globalThis.fetch, opts = {}) {
         "It does not pass on anything else, such as a playlist, SVG, HTML or text.");
     }
     return new Response(body, { status: 200, headers: { "content-type": type } });
-  };
+  });
 }
 
 /** A saved page can contain executable code. Even operator-saved tools and
