@@ -620,7 +620,7 @@ test("3D views take one typed picture per port and need a matching catalog entry
 });
 
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {
-  // nanoodle 0.31.0. A difference means the engine changed: decide whether a wire may feed the new
+  // nanoodle 0.32.0. A difference means the engine changed: decide whether a wire may feed the new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
   const KNOWN = {
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "runIf", "sep", "timeoutMs"], comment: [],

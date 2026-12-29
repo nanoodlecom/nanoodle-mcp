@@ -499,7 +499,6 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
 test("Face Rig makes one placement edit and Lip Sync 3D reuses the rig for free", browserTest, async t => {
   const server = await start(t, "paid HTTP");
   const { state, call } = server;
-  const { emptyWav } = await import(new URL("./audio-ops.mjs", import.meta.resolve("nanoodle")));
   const { unpackGlb } = await import(new URL("./gltf-scene.mjs", import.meta.resolve("nanoodle")));
   const model = animatedMesh({ jaw: true });
   const neutral = { id: "head", type: "mupload", fields: { model } };

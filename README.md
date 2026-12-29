@@ -32,8 +32,8 @@ agents can pay to run your noodles with no account anywhere — or
 
 No middleman server, no telemetry — and with [wallet mode](#wallet-mode--no-account-no-api-key-x402),
 no account either. The MCP implementation here is hand-rolled (stdio +
-streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.18.0**
-uses [`nanoodle` 0.31.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
+streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp 0.18.1**
+uses [`nanoodle` 0.32.0](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D, Animated and Motion Director](#game-draw-2d-build-3d-animated-and-motion-director),
 [talking faces](#give-a-3d-face-a-voice), [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
@@ -1297,6 +1297,21 @@ can spend your configured model balance. The final step determines the result.
 | `lipsync3d` | `model`, speaking GLB | `audio`, `cues`, `controls`, `image`, `sheet`, `report` |
 | `motiondirector` | `text`, edited motion plan as JSON | |
 
+**Use assets in Game.** Connect the files to their input ports. In the prompt,
+refer to a clip by name or ask for an action at a particular sound cue. For
+example, wire `draw2d.sheet` to `game.image` and ask for the jump clip on
+takeoff. The saved HTML keeps the playable files in `window.art`. Look in
+`window.artInfo` under the same names for sprite timing, visible image bounds,
+3D bounds and clips, WAV cue points, estimated sound onsets and changes
+between video frames. Fields depend on the file. Prefer authored cues for
+precise timing.
+
+The [asset reference guide](https://github.com/nanoodlecom/nanoodle-js/blob/main/docs/DESIGN.md#asset-references)
+explains which measurements and pictures reach each model. Hosted runs still
+send the original inputs to the server. A vision model can receive the full
+prepared picture when a smaller preview is unavailable. A model that needs to
+process a file directly still receives the required input.
+
 **Animate a 3D model.** Ask `noodle_guide` for `{"node_type":"animated"}`.
 The example makes a knight bow once. Replace its URL with a link to
 your own self-contained GLB or connect
@@ -1808,7 +1823,7 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.18.0 supports **all 59 executor node types**
+Hosted `run_noodle` in nanoodle-mcp 0.18.1 supports **all 59 executor node types**
 for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
@@ -2062,7 +2077,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows `nanoodle` 0.31.0.** Stdio supports all 59 SDK
+- **Local coverage follows `nanoodle` 0.32.0.** Stdio supports all 59 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).
