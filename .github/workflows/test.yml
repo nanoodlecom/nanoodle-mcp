@@ -220,7 +220,8 @@ jobs:
           NANOODLE_CHROME: /opt/google/chrome/chrome
         run: |
           test -x "$NANOODLE_CHROME"
-          npm test
+          # Leave room for sandboxed Chrome to start inside the 12 s WebGL probe.
+          npm test -- --test-concurrency=2
       - name: Simulate Market hires with local stand-ins
         run: npm run simulate:market
 
