@@ -6,6 +6,7 @@
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { NODE_TYPES } from "nanoodle";
 import { readdirSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -134,7 +135,7 @@ test("noodle_guide lists the allowed node types, the wiring rules, an example an
   const r = await registry.callTool({ name: "noodle_guide", arguments: { kind: "chat" } });
   const g = r.structuredContent;
   const allowed = g.nodeTypes.filter((t) => t.allowed).map((t) => t.type);
-  assert.equal(allowed.length, 56);
+  assert.deepEqual(allowed.sort(), Object.keys(NODE_TYPES).sort());
   for (const t of [
     "text", "llm", "image", "tvideo", "tts", "resize", "lipsync",
     "upload", "aupload", "mupload", "vupload", "dupload", "split", "compare", "endpoint",

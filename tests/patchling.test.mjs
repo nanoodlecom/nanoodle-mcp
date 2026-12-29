@@ -2,6 +2,7 @@
 // NEAR chain. Only the chat replies are scripted. Chromium plays the game,
 // renders the drawings and models, and checks the patched versions.
 import { test } from "node:test";
+import { NODE_TYPES } from "nanoodle";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -15,7 +16,22 @@ import { setTimeout as delay } from "node:timers/promises";
 import { freePort, mcpClient, stopServerChild } from "../scripts/near-simulate.mjs";
 import { parseNearToYocto } from "../src/near/amount.mjs";
 import { createFakeChain, throwawayNearKey, nanoGptMock } from "./fixtures/near-fake-chain.mjs";
-import { BUILDER, REPAIR, chat, diff, game, graph, replies } from "./fixtures/patchling.mjs";
+import { BUILDER, REPAIR, chat, diff, game, graph as fixtureGraph, replies as fixtureReplies } from "./fixtures/patchling.mjs";
+
+const replies = {
+  ...fixtureReplies,
+  animated: [
+    fixtureReplies.build3d[0],
+    '--- a/motion.json\n+++ b/motion.json\n@@ -1,3 +1,3 @@\n {\n-  "move": {}\n+  "move": {"whole":{"turn":[[0,[0,0,0]],[1,[28,0,0]]]}}\n }',
+  ],
+};
+function graph(type, fields) {
+  if (type !== "animated") return fixtureGraph(type, fields);
+  const base = fixtureGraph("build3d", { rounds: 0 }).nodes[0];
+  const result = fixtureGraph(type, { prompt: "Tip forward", rounds: 0, clip: "Tip", loop: false, ...fields }).nodes[0];
+  return { v: 1, nodes: [{ ...base, id: "tower", name: "Tower" }, result],
+    links: [{ id: "model", from: { node: "tower", port: "model" }, to: { node: "result", port: "mesh" } }] };
+}
 
 const chrome = process.env.NANOODLE_CHROME || process.env.CHROME_PATH ||
   ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
@@ -161,7 +177,14 @@ async function assertOutput(server, type, result) {
   }
   const model = await file("", "glb");
   assert.equal(model.toString("ascii", 0, 4), "glTF");
-  assert.ok(model.includes("#2244cc"), "the GLB contains the revised model");
+  if (type === "animated") {
+    const json = JSON.parse(model.subarray(20, 20 + model.readUInt32LE(12)).toString());
+    assert.equal(json.animations[0].name, "Tip");
+    assert.equal(json.animations[0].extras.loop, false);
+    assert.match(block(result, "Result.report"), /plays once/);
+  } else {
+    assert.ok(model.includes("#2244cc"), "the GLB contains the revised model");
+  }
   assert.equal((await file(".image", "png")).readUInt32BE(), 0x89504e47);
   assert.equal((await file(".sheet", "jpg")).readUInt16BE(), 0xffd8);
 }
@@ -221,7 +244,7 @@ async function run(server, type) {
   const receipt = result.structuredContent.receipt;
   assert.equal(receipt.outcome, "succeeded");
   assert.equal(Number(receipt.actualCost.usd), cost);
-  const outputCap = { game: 32768, draw2d: 12288, build3d: 12288, motiondirector: 4096 };
+  const outputCap = { game: 32768, draw2d: 12288, build3d: 12288, animated: 12288, motiondirector: 4096 };
   for (const r of state.sent) {
     const cap = r.model === REPAIR ? 8192 : outputCap[type];
     assert.ok(Number.isSafeInteger(r.max_tokens) && r.max_tokens > 0 && r.max_tokens <= cap,
@@ -236,7 +259,7 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
   test(`Patchling through ${mode}`, { timeout: 240000 }, async t => {
     const server = await start(t, mode);
     const { call, state } = server;
-    for (const type of ["motiondirector", "game", "draw2d", "build3d"]) {
+    for (const type of ["motiondirector", "game", "draw2d", "build3d", ...(NODE_TYPES.animated ? ["animated"] : [])]) {
       const options = type === "motiondirector" ? {} : browserTest;
       await t.test(`${type} guide and free estimate`, options, () => checkPricing(server, type));
       await t.test(`${type} execution`, options, () => run(server, type));

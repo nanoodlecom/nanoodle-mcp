@@ -1277,6 +1277,17 @@ can spend your configured model balance. The final step determines the result.
 | `build3d` | `model`, GLB | `image` preview, `sheet` of poses, `report` |
 | `motiondirector` | `text`, edited motion plan as JSON | |
 
+**Animate a 3D model.** Check that `noodle_guide` lists `animated`. The
+server enables it only with a compatible engine. Connect a GLB from
+`mupload.model`, `build3d.model` or another 3D step to `mesh`. Set
+`prompt` to the movement, for example “Dip the head, then stand tall”.
+`clip` names the motion and `duration` is in seconds. Set `loop` to
+`false` to play once and hold the last pose. The new clip comes first
+in the returned GLB on `model`. The other outputs are a preview on
+`image`, a pose sheet on `sheet` and a text `report`.
+A quote covers one chat request plus up to `rounds` corrections by the
+same model (default 2). Set `rounds` to 0 for one request.
+
 Stdio returns paths under `--out` for files and text blocks for reports
 and plans. To edit a saved game locally, save the inner `graph` above as
 `regatta.json` in `--graphs`. Call `regatta` with

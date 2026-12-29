@@ -17,7 +17,6 @@ test("noodle_guide exposes local film settings without reading a catalog", async
   assert.match(registry.listTools().find(t => t.name === "price_noodle").description, /check thisServer\.ok/);
   const schema = registry.listTools().find(tool => tool.name === "noodle_guide").inputSchema;
   const all = await noodleGuide({ format_only: true }, options);
-  assert.equal(all.structuredContent.nodeTypes.length, 56);
   assert.deepEqual(all.structuredContent.nodeTypes.map(n => n.type), Object.keys(NODE_TYPES));
   for (const alias of transitions) {
     assert.ok(!schema.properties.node_type.enum.includes(alias));

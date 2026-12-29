@@ -293,7 +293,7 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
 const DECIDED_TEXT_PORTS = {
-  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], motiondirector: ["prompt", "plan"],
+  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"], motiondirector: ["prompt", "plan"],
   text: [], choice: [], comment: [], join: ["a", "b"], llm: ["prompt", "system"], decide: ["text", "question", "options", "levels"],
   split: ["text"], compare: ["text", "value"], endpoint: ["text", "prompt"],
   upload: [], aupload: [], vupload: [], mupload: [], dupload: [],
@@ -322,7 +322,7 @@ const DECIDED_TEXT_PORTS = {
 /** The ports that accept an upstream generator's output, per media type. */
 const DECIDED_MEDIA_PORTS = {
   image: {
-    game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/,
+    game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/, animated: /^image\d*$/,
     vision: /^image$/, inpaint: /^(?:image|mask)$/,
     llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^image$/,
     animate2d: /^(?:image|background)$/, composite: /^image\d*$/, depthshift: /^(?:image|depth)$/,
@@ -339,12 +339,12 @@ const DECIDED_MEDIA_PORTS = {
     game: /^vid\d*$/, combine: /^(?:vid|clip)\d*$/, extractaudio: /^video$/, overlayvideo: /^(?:video|top)$/,
     soundtrack: /^video$/, transitionvideo: /^video2?$/, trimvideo: /^video$/, vframes: /^video$/, vlettering: /^video$/,
   },
-  model: { game: /^mesh\d*$/, build3d: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
+  model: { game: /^mesh\d*$/, build3d: /^mesh$/, animated: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
 };
 
 /** A node of `type` that would pass on its own, so only the probed wire decides. */
 const MODEL = {
-  game: "chat", draw2d: "chat", build3d: "chat", motiondirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
+  game: "chat", draw2d: "chat", build3d: "chat", animated: "chat", motiondirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
   image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d",
   vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting", vedit: "grok-imagine-video-edit",
   videosound: "mmaudio-v2", splitsong: "demucs", remix: "yue2-3b/music-to-music",
@@ -359,6 +359,7 @@ const SOURCES = [{ id: "src", type: "image", fields: { ...IMG, prompt: "a cat" }
 // Use generated inputs throughout. A missing first frame, track or model must
 // not mask the result of a probe on another port of the same step.
 const MEDIA_INPUTS = {
+  animated: { mesh: "model" },
   edit: { image: "image" }, ivideo: { image: "image" },
   vision: { image: "image" }, inpaint: { image: "image", mask: "image" },
   vedit: { video: "video" }, videosound: { video: "video" }, splitsong: { audio: "audio" },
@@ -382,6 +383,7 @@ const GENERATED = {
   sheet: { id: "slices", type: "slice-3d", fields: {} },
 };
 const SAMPLE_FIELDS = {
+  animated: { prompt: "turn slowly" },
   qr: { text: "Nanoodle" }, lettering: { text: "Sky" }, vlettering: { text: "Clouds" },
   resize: { width: 256 }, lipsync: { model: "avatar" },
   split: { names: "score" }, compare: { op: "contains", value: "score" },
@@ -416,7 +418,7 @@ function probeGraph(type, port, source, output = "text") {
   return g;
 }
 
-test("all 56 hosted steps have a valid baseline for wire checks, including numbered tracks, clips and a Slice 3D sheet", () => {
+test("all hosted steps have a valid baseline for wire checks, including numbered tracks, clips and a Slice 3D sheet", () => {
   for (const type of ALLOWED) {
     const check = checkGraphSafety(sampleGraph(type), { paid: true });
     assert.deepEqual(check.refusals, [], type);
@@ -633,6 +635,7 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     game: ["audio", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs", "vid", "vid<n>"],
     draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    ...(NODE_TYPES.animated && { animated: ["clip", "duration", "image", "image<n>", "loop", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"] }),
     motiondirector: ["model", "plan", "prompt", "runIf", "timeoutMs"],
     image: ["aspect", "customCivitaiAir", "guidance", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "promptExpansion", "runIf", "seed", "sel", "size", "steps", "timeoutMs", "variations"],
     edit: ["aspect", "customCivitaiAir", "image", "image<n>", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "runIf", "seed", "size", "timeoutMs", "variations"],
@@ -665,7 +668,6 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     vframes: ["dir", "endSec", "frames", "gap", "runIf", "startSec", "stride", "timeoutMs", "video"],
     vlettering: ["aspect", "audio", "background", "backgroundColor", "color", "duration", "ending", "finish", "font", "material", "place", "runIf", "size", "start", "text", "timeoutMs", "video", "x", "y"],
   };
-  assert.equal(ALLOWED.length, 56);
   assert.deepEqual(ALLOWED.slice().sort(), Object.keys(NODE_TYPES).sort());
   assert.deepEqual(ALLOWED.slice().sort(), Object.keys(KNOWN).sort());
   for (const type of ALLOWED) assert.deepEqual([...new Set(engineWireablePorts(type).map(p => family(type, p)))].sort(), KNOWN[type], type);

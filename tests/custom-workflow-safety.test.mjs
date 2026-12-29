@@ -27,9 +27,9 @@ test("NODE_POLICY covers every engine node type, and nothing else", () => {
 const NEW_METERED = ["cleanvoice", "inpaint", "remix", "splitsong", "transcribe", "vedit", "videosound", "vision"];
 const NEW_FREE = ["aupload", "compare", "dupload", "endpoint", "mupload", "split", "upload", "vupload"];
 
-test("the hosted policy supports all 56 executor types", () => {
+test("the hosted policy supports all executor types", () => {
   const types = Object.keys(NODE_POLICY).sort();
-  assert.equal(types.length, 56);
+  assert.deepEqual(types, Object.keys(NODE_TYPES).sort());
   assert.deepEqual(types.filter(t => NODE_POLICY[t].allowed), types);
 });
 

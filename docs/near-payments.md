@@ -1289,6 +1289,13 @@ outputs](../README.md#game-draw-2d-build-3d-and-motion-director).
 | `draw2d`, `build3d` | 0–6 | 2 | 12,288 |
 | `motiondirector` | — | — | 4,096 |
 
+When the installed engine lists `animated`, the server can add a motion
+to a GLB. A quote covers one Patchling edit and up to `rounds` corrections
+by the same chat model (0–6, default 2). Each call allows 12,288 output
+tokens by default. Set `rounds: 0` for a single call. The host checks the
+GLB and the edited keyframes in a sandboxed browser. A check can trigger
+a correction. A provider failure ends the step.
+
 Motion Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
 directly to `animate2d`, `particlemorph` or `inktransition`. Omit the field
 for Animate 2D. A null, blank or unknown target prevents a quote.
@@ -1301,7 +1308,7 @@ effect, `particlemorph` or `inktransition`. Older nodes named for these
 effects load as `transitionimage`. The separate `transitionvideo` step joins
 two video clips and has no motion plan.
 
-The other three take `prompt` and optional upstream media.
+Game, Draw 2D and Build 3D take `prompt` and optional upstream media.
 Use a vision-capable chat model for pictures on `image`, `image2` and so on.
 
 - Game accepts another Game's `game`, GLB models on `mesh`, `mesh2` and so

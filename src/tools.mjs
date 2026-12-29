@@ -458,6 +458,7 @@ export const CHIP_KINDS = {
   text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
   llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
+  ...(NODE_TYPES.animated && { animated: "image" }),
   composite: "image", mask: "image", qr: "image", lettering: "image",
   animate2d: "video", particles: "video", transitionimage: "video", transitionvideo: "video",
   depthshift: "video", vlettering: "video", trimvideo: "video", overlayvideo: "video",
@@ -515,6 +516,7 @@ const MULTI_PORT_RESULTS = new Map([
   ["game", "a playable HTML game, available screenshots (start, map and cast) and a playtest report"],
   ["draw2d", "a PNG drawing, sprite sheet, JSON layout and report"],
   ["build3d", "a GLB model, preview, pose sheet and report"],
+  ["animated", "a GLB with a new animation clip, preview, pose sheet and report"],
   ["dupload", "a document and its text when available"],
   ["split", "split text"],
   ["compare", "text and the comparison decision"],
@@ -855,6 +857,7 @@ export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze(["text", "choice", "join"
 export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
   inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio\d*$/,
   game: /^/, draw2d: /^/, build3d: /^/, splitsong: /^audio$/, videosound: /^video$/,
+  ...(NODE_TYPES.animated && { animated: /^/ }),
 });
 /**
  * Provider steps that send their media on as it came: a URL by reference (an

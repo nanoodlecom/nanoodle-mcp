@@ -33,7 +33,7 @@ export const LOCAL_MEDIA_TYPES = new Set([
 
 // A standalone maker needs a browser. Its reference pictures may need to be
 // resized, and video inputs to Game are decoded for their stills.
-const MAKER_MEDIA = new Set(["game", "draw2d", "build3d"]);
+const MAKER_MEDIA = new Set(["game", "draw2d", "build3d", "animated"]);
 
 /** Resolve which of ffprobe/ffmpeg are present. */
 export async function detectFfmpeg() {
