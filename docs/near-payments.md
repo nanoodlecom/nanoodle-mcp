@@ -1121,8 +1121,8 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.16.0 supports all 56 node types
-in `nanoodle` 0.29.0. The server checks fields, typed wires, model
+Hosted `run_noodle` in nanoodle-mcp 0.17.0 supports all 57 node types
+in `nanoodle` 0.30.0. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 
@@ -1153,6 +1153,7 @@ tools and workflows with creator payouts keep their existing terms.
 | `llm`, `decide` | yes | NanoGPT chat and decision models. |
 | `vision` | yes | A picture, a vision model with a known context and a bounded answer. |
 | `game`, `draw2d`, `build3d` | yes | Generate and test code in a sandboxed browser. The quote covers the build, edits and possible repairs. |
+| `animated` | yes | Add a clip to a GLB. The quote includes the requested limit on keyframe corrections. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
 | `image`, `edit` | yes | NanoGPT image models. |
 | `inpaint` | yes | A picture, a mask and a priceable inpainting model. |
@@ -1228,6 +1229,7 @@ available. Examples of matching wires follow.
 | --- | --- |
 | A smaller QR code | `qr.image` → `resize.image` |
 | An animated drawing | `draw2d.sheet` → `animate2d.image` and `draw2d.layout` → `animate2d.layout` |
+| A new 3D motion | `build3d.model` → `animated.mesh`, then `animated.model` → `render3d.model` |
 | A crossfade | Two `transitionimage.video` outputs → `transitionvideo.video` and `transitionvideo.video2` |
 | A sprite preview | `build3d.model` → `slice-3d.model`, then `slice-3d.sheet` → `sprite-stack-render.sheet` |
 | A talking portrait | `tts.audio` → `trim.audio` → `lipsync.audio`, plus `image.image` → `lipsync.image` |
@@ -1281,13 +1283,23 @@ Check the model and wiring with `price_noodle`.
 Use `noodle_guide` with `node_type` set to the step ID, then check the
 actual graph with `price_noodle`. Both calls are free. See [browser
 checks](hosted-execution.md#browser-checks) and [example inputs and
-outputs](../README.md#game-draw-2d-build-3d-and-motion-director).
+outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 
 | Step | Allowed `rounds` | Default rounds | Default `maxTokens` per main call |
 | --- | ---: | ---: | ---: |
 | `game` | 0–8 | 3 | 32,768 |
-| `draw2d`, `build3d` | 0–6 | 2 | 12,288 |
+| `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
 | `motiondirector` | — | — | 4,096 |
+
+Animated requires a GLB on `mesh` and a motion `prompt`. The quote checks
+the active inline GLB for a scene and embedded model data. A linked GLB
+is checked when it downloads during the run, before any animation chat.
+The quote covers one Patchling edit and up to `rounds` corrections
+by the same chat model (0–6, default 2). Each call allows 12,288 output
+tokens by default. Set `rounds: 0` for a single call. The host checks the
+GLB and the edited keyframes in a sandboxed browser. A check can trigger
+a correction. A provider failure ends the step. Vision models see the GLB
+preview even without pose references and need a listed context length.
 
 Motion Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
 directly to `animate2d`, `particlemorph` or `inktransition`. Omit the field
@@ -1301,7 +1313,7 @@ effect, `particlemorph` or `inktransition`. Older nodes named for these
 effects load as `transitionimage`. The separate `transitionvideo` step joins
 two video clips and has no motion plan.
 
-The other three take `prompt` and optional upstream media.
+Game, Draw 2D and Build 3D take `prompt` and optional upstream media.
 Use a vision-capable chat model for pictures on `image`, `image2` and so on.
 
 - Game accepts another Game's `game`, GLB models on `mesh`, `mesh2` and so
@@ -1321,8 +1333,8 @@ one round on a new Game reserves two main calls and one possible repair.
 Both models must be priceable whenever a repair is possible.
 
 The server lowers default output limits to the model's catalog maximum
-and refuses an explicit `maxTokens` above it. Repairs allow up to 8,192
-output tokens, also subject to that maximum. The initial text allowance
+and refuses an explicit `maxTokens` above it. Repairs by `tencent/hy4-flash`
+allow up to 8,192 output tokens, also subject to that maximum. The initial text allowance
 is 16,384 tokens plus prompt bytes for a build or Animate 2D plan. A
 Particle morph or Ink transition plan allows 4,096 tokens plus prompt bytes.
 Code and repair requests allow up to

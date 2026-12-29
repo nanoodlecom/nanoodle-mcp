@@ -308,6 +308,7 @@ test("free readiness checks share a launch and never expose its diagnostics", { 
   assert.equal(await readFile(hits, "utf8"), "start\n");
   // A 3D step uses different flags and needs its own check.
   assert.equal((await makerRefusals(graph("build3d")))[0].code, unavailable);
+  assert.equal((await makerRefusals(graph("animated")))[0].code, unavailable);
   const game3d = graph("game");
   game3d.links.push({ from: { node: "model", port: "model" }, to: { node: "result", port: "mesh2" } });
   assert.equal((await makerRefusals(game3d))[0].code, unavailable);

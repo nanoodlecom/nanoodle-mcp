@@ -102,8 +102,8 @@ const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
   { GAME_ROUNDS, CRAFT_ROUNDS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
   { imageSettings, videoSettings, samplesOf }, { audioSettings }, { knownText },
-  { fieldValue }, { checkMotionTargets },
-] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires"].map(sdk));
+  { fieldValue }, { checkMotionTargets }, { animationSettings },
+] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires", "animation-settings"].map(sdk));
 
 // Only an omitted target selects the old Animate 2D default. Keep malformed
 // values through binding so a second pass cannot turn them into a paid edit.
@@ -132,6 +132,7 @@ const MAKER = Object.freeze({
   game: { rounds: GAME_ROUNDS, maxRounds: GAME_ROUNDS_MAX, output: 32768, change: "game" },
   draw2d: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288, change: "drawing" },
   build3d: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288, change: "mesh" },
+  animated: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288 },
 });
 const isMaker = (type) => Object.hasOwn(MAKER, type);
 export const patchlingChat = (type) => isMaker(type) || type === "motiondirector";
@@ -171,7 +172,9 @@ export const NODE_POLICY = Object.freeze({
   text: allow(WHY.text), choice: allow(WHY.text), join: allow(WHY.text),
   comment: allow(WHY.comment),
   llm: allow(WHY.chat), decide: allow(WHY.chat),
-  game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker), motiondirector: allow(WHY.director),
+  game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker),
+  animated: allow("Adds one GLB animation with Patchling. The quote includes the requested repair limit on the same chat model."),
+  motiondirector: allow(WHY.director),
   vision: allow(WHY.vision),
   split: allow(WHY.branching), compare: allow(WHY.branching),
   image: allow(WHY.image), edit: allow(WHY.image),
@@ -494,7 +497,7 @@ export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   vedit: ["prompt"], videosound: ["prompt"],
   join: ["a", "b"],
   llm: ["prompt", "system"],
-  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], motiondirector: ["prompt", "plan"],
+  game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"], motiondirector: ["prompt", "plan"],
   decide: ["text", "question", "options", "levels"],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
   music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
@@ -517,6 +520,7 @@ const MEDIA_WIRE_PORTS = {
   game: [[/^image\d*$/, "image"], [/^mesh\d*$/, "model3d"], [/^vid\d*$/, "video"], [/^audio$/, "audio"], [/^game$/, "game"]],
   draw2d: [[/^image\d*$/, "image"], [/^drawing$/, "image"]],
   build3d: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
+  animated: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
   llm: [[/^img\d+$/, "image"]],
   decide: [[/^img\d+$/, "image"]],
   edit: [[/^image\d*$/, "image"]],
@@ -606,7 +610,7 @@ const modelIdOf = (v) => String(v || "").trim();
 // These runners can supply defaults. A non-text value must never silently
 // select a different model when the graph is bound for a paid run.
 function badHostedModel(n) {
-  if ((RECORDING_TYPES.has(n.type) || n.type === "vision" || n.type === "inpaint") &&
+  if ((RECORDING_TYPES.has(n.type) || n.type === "animated" || n.type === "vision" || n.type === "inpaint") &&
       n.fields?.model != null && typeof n.fields.model !== "string") {
     return { code: "BAD_FIELD", nodeId: n.id, type: n.type,
       message: `${label(n)}: fields.model must be a model ID supplied as text.` };
@@ -999,7 +1003,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   // if some input supplies one; a video-only render supplies none.
   const hasMedia = g.nodes.some(n => isHostedMediaType(n.type));
   const hasLogic = g.nodes.some(n => n.type === "split" || n.type === "compare");
-  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => n.type === "motiondirector");
+  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => n.type === "motiondirector" || n.type === "animated");
   const bound = isPlainObject(inputs) && (checkInputs || g.nodes.some(n => n.type === "game"))
     ? matchInputs(keyedInputs(wf), inputs) : null;
   const unresolved = new Set(bound?.missing.map(({ inp }) => inp.nodeId));
@@ -1013,6 +1017,21 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   if (hasLogic && validLinks) refusals.push(...inspectHostedLogic(effectiveGraph, unresolved).problems);
   const checkMedia = hasMedia && validLinks
     ? mediaChecks(effectiveGraph, unresolved, carries) : null;
+  // Use the same effective inputs as pricing. Leave missing caller
+  // inputs and generated text for the later check when they are available.
+  function motionInputs(n) {
+    const values = { ...effectiveNodes.get(n.id).fields };
+    const known = new Set();
+    for (const port of TEXT_WIRE_PORTS[n.type]) {
+      if (g.links.some(l => l.to.node === n.id && l.to.port === port &&
+          (unresolved.has(l.from.node) || !allowedNode(byId.get(l.from.node))))) continue;
+      const value = knownText(n, effectiveGraph, port);
+      if (value === undefined || (value === null && port === "prompt" && unresolved.has(n.id))) continue;
+      if (value !== null) values[port] = value;
+      known.add(port);
+    }
+    return { values, known };
+  }
   for (const n of g.nodes) {
     if (!allowedNode(n)) continue;
     const f = n.fields || {};
@@ -1069,12 +1088,22 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       }
     }
     if (n.type === "vision" && !wired.has("image")) cannotRun("needs an image wired into its image port");
+    if (n.type === "animated") {
+      if (!wired.has("mesh")) cannotRun("needs a GLB connected to mesh");
+      if (Object.keys(f).some(key => mediaPortKind(n.type, key) && !blank(f[key]))) {
+        refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: label(n) + " takes its model file and any reference pictures through wires only." });
+      }
+      const { values, known } = motionInputs(n);
+      known.add("model");
+      known.add("rounds");
+      if (known.has("prompt") && blank(values.prompt)) cannotRun("needs a description of the motion");
+      try { animationSettings(values, field => known.has(field)); }
+      catch (error) { cannotRun(error.message); }
+    }
     if (n.type === "motiondirector") {
-      // Use the same effective inputs as pricing. The SDK can resolve text
-      // and choice wires here. An omitted caller input or generated text
-      // remains unknown until the caller supplies it or the step runs.
-      const direction = { ...effectiveGraph.nodes.find(node => node.id === n.id).fields };
-      const known = new Set(["target"]);
+      const { values: direction, known } = motionInputs(n);
+      known.add("target");
       if (direction.model) known.add("model");
       try {
         direction.target = directorTarget(n);
@@ -1083,14 +1112,6 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
             const source = byId.get(from.node);
             return { ...from, type: source?.type, ...(source?.type === "motiondirector" && { target: directorTarget(source) }) };
           }));
-        for (const port of ["prompt", "plan"]) {
-          if (g.links.some(l => l.to.node === n.id && l.to.port === port
-              && (unresolved.has(l.from.node) || !allowedNode(byId.get(l.from.node))))) continue;
-          const value = knownText(n, effectiveGraph, port);
-          if (value === undefined || (value === null && port === "prompt" && unresolved.has(n.id))) continue;
-          if (value !== null) direction[port] = value;
-          known.add(port);
-        }
         checkDirector(direction, field => known.has(field));
       }
       catch (error) { cannotRun(error.message); }
@@ -1975,6 +1996,20 @@ function patchlingPrice(n, entry, g, catalogs) {
       basis: `one ${DIRECTOR_TARGETS.get(f.target)} plan edit, up to ${request.inputTokens} input + ${request.limit} output tokens` };
   }
 
+  if (n.type === "animated") {
+    // Survey images and the list of joints are part of the very first prompt.
+    // The SDK retries only failed edits. There is no secondary repair model.
+    const sees = !entry.capabilities || !!entry.capabilities.vision;
+    // Reserve for the effective prompt, up to 256 named controls with
+    // transforms and 32 clip labels. Each accepted diff can grow motion.json
+    // by 65,536 characters. The provider's token context is a separate cap.
+    const input = 262144 + textBytes(f.prompt);
+    const requests = Array.from({ length: 1 + f.rounds }, (_, round) =>
+      patchlingRequest(entry, "maker", input + round * 65536, f.maxTokens, sees));
+    const repairs = f.rounds === 0 ? "" : f.rounds === 1 ? " and one possible correction" : ` and up to ${f.rounds} corrections`;
+    return { usd: requests.reduce((sum, r) => sum + r.usd, 0), requests,
+      basis: `one animation plan${repairs}, each up to ${requests.at(-1).inputTokens} input + ${f.maxTokens} output tokens` };
+  }
   const buildInput = BUILD_INSTRUCTIONS + textBytes(f.prompt);
   const change = g.links.some(l => l.to.node === n.id && l.to.port === MAKER[n.type].change)
     || (n.type === "game" && hasSavedGame(f.game));
@@ -2689,7 +2724,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
-    if ((n.type === "tts" || n.type === "model3d") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
+    if ((n.type === "tts" || n.type === "model3d" || n.type === "animated") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
     const kind = KIND_OF(n);
     const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
@@ -3639,6 +3674,7 @@ function legLines(legs, paymentId) {
 
 const KEY_FIELDS = {
   ...Object.fromEntries(Object.keys(MAKER).map(type => [type, ["model", "prompt", "rounds", "reasoningEffort", "maxTokens"]])),
+  animated: ["model", "prompt", "clip", "duration", "loop", "rounds", "reasoningEffort", "maxTokens"],
   motiondirector: ["model", "prompt", "target", "plan", "maxTokens"],
   llm: ["model", "system", "prompt", "maxTokens"],
   decide: ["model", "mode", "question", "options", "levels"],
@@ -3660,6 +3696,8 @@ const GUIDE_PORTS = {
   game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") },
   draw2d: { media: "drawing (change the image output of Draw 2D), image, image2, ... (references)", fields: makerFields("draw2d") },
   build3d: { media: "mesh (GLB to build on), image, image2, ... (references)", fields: makerFields("build3d") },
+  animated: { media: "mesh (one required GLB from build3d.model, model3d.model, mupload.model or animated.model), image, image2, ... (pose references)",
+    fields: `${makerFields("animated")}, clip (name, default Motion), duration (0.25 to 30 seconds, default 2), loop (default true). Describe the movement in prompt. Set loop=false to hold the last pose. Keeps existing clips. Only a rejected edit can request a correction on the same model. Set rounds=0 for one call.` },
   motiondirector: { fields: [
     `model (chat), prompt, target, optional plan, maxTokens (default ${outputDefault("motiondirector")}).`,
     "Set target directly to animate2d, particlemorph or inktransition. Omit target for Animate 2D. Null and blank targets are invalid. Each takes a JSON plan. Only animate2d also accepts a path name.",
@@ -3898,6 +3936,7 @@ const GUIDE_CAPABILITIES = {
 // Use the same graph for discovery and the copyable example. Pricing is a
 // local calculation. It never downloads an example file or calls a model.
 const SAMPLE_MODELS = {
+  animated: "qwen/qwen3-vl-8b-instruct",
   tts: "voxtral-mini-tts-3-0",
   vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting",
   vedit: "grok-imagine-video-edit", videosound: VIDEO_SOUND_MODEL,
@@ -3911,7 +3950,11 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
   const wire = (node, port, to, input = port) => graph.links.push({
     id: "l" + (graph.links.length + 1), from: { node, port }, to: { node: to, port: input },
   });
-  if (type === "tts") {
+  if (type === "animated") {
+    add("source", "mupload", { url: "https://nanoodle.com/examples/gallery/build-a-3d-game/knight.glb" });
+    add("model", "animated", { model, prompt: "Plant both feet, bow from the waist and hold the pose.", clip: "Bow", duration: 1.5, loop: false, rounds: 0 });
+    wire("source", "model", "model", "mesh");
+  } else if (type === "tts") {
     add("model", "tts", { model, prompt: "Welcome to the workshop." });
     if (withSample) {
       add("source", "aupload", { url: "https://media.example.com/sample.wav" });
@@ -4057,6 +4100,7 @@ const WIRING_RULES = [
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
   "A media wire must carry the matching output from an allowed upstream step. For a maker, choose a chat model with vision for wired pictures. A quote for pictures or playtest screenshots requires the model’s context length in the catalog. Wire a generated game into game to change it. Leave fields.game and the saved game input empty.",
   `Game, Draw 2D and Build 3D require a sandboxed browser on the server. Each round can ask the main model for a diff and ${REPAIR_MODEL} for a repair. Both models must have prices. Set rounds to 0 for a build alone. Editing an upstream file can still require one round. The model list tests a build alone. Motion director makes one chat call.`,
+  "Feed a self-contained GLB to animated.mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one. Animated needs a sandboxed browser with WebGL 2. A vision model sees the GLB preview even without pose references and needs a catalog context length for pricing.",
   "Keep model, maxTokens, voice and all other pricing settings fixed in fields. When trim or extractaudio feeds lipsync, set length directly in seconds.",
   "For duration-priced media, wire a bounded clip, for example aupload.audio to trim.audio with length=3 and trim.audio to transcribe.audio. Where offered, fields.maxSourceSeconds sets a positive whole-second limit. A longer source stops before submission. Use trim or trimvideo to shorten the clip.",
   "Some models, including those for cleanvoice, splitsong and videosound, need a temporary public HTTPS link to the source file. Anyone with that link can read the file while the run is active.",
@@ -4204,7 +4248,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     (a._sort == null) - (b._sort == null) || (a._sort ?? 0) - (b._sort ?? 0) || a.id.localeCompare(b.id));
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
-  const hosted = nodeType === "tts" || nodeType === "model3d" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
+  const hosted = nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
   const minimalExample = hosted ? { graph: hostedExample(nodeType, models[0]?.id, !!models[0]?.voiceSample), inputs: {} } : mediaOnly ? {
     graph: {
       v: 1,
@@ -4234,7 +4278,9 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   };
 
   const allowed = nodeTypes.filter((t) => t.allowed);
-  const exampleHeading = hosted
+  const exampleHeading = nodeType === "animated"
+    ? "Minimal example for animated. The knight bows once. Replace the example URL to animate your own GLB. Check with price_noodle first."
+    : hosted
     ? `Minimal example for ${nodeType}. ` + (minimalExample.graph.nodes.some(n => n.fields.url)
       ? (nodeType === "model3d" ? "Replace the two example URLs with your own before running. " : "Replace the example URL with your own before running. ") : "") + "Check with price_noodle first."
     : mediaOnly ? "Free media example (lettering → transitionimage). Pass this object to run_noodle."

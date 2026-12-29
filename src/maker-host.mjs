@@ -9,7 +9,7 @@ import { inlineVoice, missingMediaFeature, nativeAudio, probeMediaProgram } from
 import { abortable, sharedHostedCheck } from "./hosted-run.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
-const MAKERS = new Set(["game", "draw2d", "build3d"]);
+const MAKERS = new Set(["game", "draw2d", "build3d", "animated"]);
 const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type));
 const needsHost = graph => hasMaker(graph) || graph.nodes.some(n => isHostedMediaType(n?.type));
 
@@ -23,7 +23,7 @@ export function hasSpeechSample(graph) {
 const SDK = import.meta.resolve("nanoodle");
 const unavailable = () => ({
   code: "MAKER_HOST_UNAVAILABLE",
-  message: "Game, Draw 2D and Build 3D require a working sandboxed Chromium on this server. Try a local executor or the Nanoodle editor.",
+  message: "This workflow needs a working sandboxed Chromium on this server. Try a local executor or the Nanoodle editor.",
 });
 const busy = () => ({
   code: "MAKER_HOST_BUSY",
@@ -107,7 +107,7 @@ function mayNeedJpeg(from, nodes, inbound, drawnQr) {
     seen.add(from.node);
     const source = nodes.get(from.node), wires = inbound.get(from.node);
     if (!source) return false;
-    if (source.type === "build3d") return from.port === "sheet";
+    if (source.type === "build3d" || source.type === "animated") return from.port === "sheet";
     if (source.type === "lettering") {
       return wires?.has("background") || wires?.has("backing")
         || String(source.fields?.backing).trim().toLowerCase() !== "transparent";
@@ -155,7 +155,7 @@ async function requirements(graph, { catalog, inputs } = {}) {
     if (!MAKERS.has(type) && !isHostedMediaType(type)) continue;
     const wires = inbound.get(id) ?? new Map();
     const ports = new Map([...wires.keys()].map(port => [port, true]));
-    if (MAKERS.has(type)) need.sandbox.add(type === "build3d" ||
+    if (MAKERS.has(type)) need.sandbox.add(type === "build3d" || type === "animated" ||
       (type === "game" && [...ports.keys()].some(port => /^mesh\d*$/.test(port))));
     const settings = { ...fields };
     if (type === "render3d" && ports.has("mode")) settings.mode = "video";

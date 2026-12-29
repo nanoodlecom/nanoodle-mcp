@@ -458,6 +458,7 @@ export const CHIP_KINDS = {
   text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
   llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
+  animated: "image",
   composite: "image", mask: "image", qr: "image", lettering: "image",
   animate2d: "video", particles: "video", transitionimage: "video", transitionvideo: "video",
   depthshift: "video", vlettering: "video", trimvideo: "video", overlayvideo: "video",
@@ -515,6 +516,7 @@ const MULTI_PORT_RESULTS = new Map([
   ["game", "a playable HTML game, available screenshots (start, map and cast) and a playtest report"],
   ["draw2d", "a PNG drawing, sprite sheet, JSON layout and report"],
   ["build3d", "a GLB model, preview, pose sheet and report"],
+  ["animated", "a GLB with a new animation clip, preview, pose sheet and report"],
   ["dupload", "a document and its text when available"],
   ["split", "split text"],
   ["compare", "text and the comparison decision"],
@@ -760,6 +762,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     `nanoodle.com/play.html#a=… app link${remote ? "" : ", or a da.gd/TinyURL short link to one"}) OR a custom ` +
     "workflow graph you composed as `graph`, plus any workflow inputs as `inputs`. Design with " +
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
+    "To add a motion clip to a GLB, wire its model output to Animated (animated.mesh). " +
     (local
       ? `Each NanoGPT model call spends real credit from ${spendSource}. Local steps alone use no model credit. `
       : `Model calls use NanoGPT — every call spends real credit from ${spendSource}. Eligible workflows without models run immediately for free. `) +
@@ -787,6 +790,7 @@ const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
       ? "graph from running. For local workflows, check thisServer.ok. The separate pricing.safety verdict applies to paid hosting. "
       : "graph from running; iterate until pricing.safety.ok is true. ") +
     "It never runs anything and creates no payment. " +
+    "For Animated, include the GLB source and its wire to animated.mesh. Set rounds to 0 for one edit. " +
     (remote ? "Pricing never downloads uploads or contacts custom endpoints. The run checks remote files and endpoint availability. " : "") +
     "Workflow: design with noodle_guide → price_noodle → run_noodle.",
   inputSchema: { type: "object", properties: graphArgProperties({ remote }) },
@@ -800,7 +804,7 @@ const noodleGuideTool = () => ({
   description:
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
-    "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Motion Director, " +
+    "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Motion Director, " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
     "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
     "Eligible workflows without model calls run free. Lip sync uses a paid model. Filter with " +
@@ -856,6 +860,7 @@ export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
   inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio\d*$/,
   tts: /^audio$/, // an inline voice sample may need probing and conversion
   game: /^/, draw2d: /^/, build3d: /^/, splitsong: /^audio$/, videosound: /^video$/,
+  animated: /^/,
 });
 /**
  * Provider steps that send their media on as it came: a URL by reference (an
