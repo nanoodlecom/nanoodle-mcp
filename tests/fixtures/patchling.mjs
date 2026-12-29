@@ -84,3 +84,39 @@ export const graph = (type, fields) => ({
   nodes: [{ id: "result", type, name: "Result", fields: { model: BUILDER, prompt: prompts[type],
     ...(type === "motiondirector" ? { plan: '{"size":18}' } : { rounds: 1 }), ...fields } }],
 });
+
+// A self-contained triangle. Check the original vertices survive the round trip.
+export function animatedMesh({ scene = true, triangles = true } = {}) {
+  const vertices = Buffer.alloc(36);
+  [-1, 0, 0, 1, 0, 0, 0, 1, 0].forEach((value, i) => vertices.writeFloatLE(value, i * 4));
+  const source = JSON.stringify({
+    asset: { version: "2.0", extras: { fixture: "local-mesh-only" } },
+    scene: 0, scenes: [{ nodes: scene ? [0] : [] }], nodes: [{ name: "Kite", mesh: 0 }],
+    meshes: [{ primitives: triangles ? [{ attributes: { POSITION: 0 } }] : [] }],
+    buffers: [{ byteLength: vertices.length }], bufferViews: [{ buffer: 0, byteLength: vertices.length }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [-1, 0, 0], max: [1, 1, 0] }],
+  });
+  const json = Buffer.from(source.padEnd(Math.ceil(source.length / 4) * 4));
+  const header = Buffer.alloc(20), bin = Buffer.alloc(8);
+  header.write("glTF");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(28 + json.length + vertices.length, 8);
+  header.writeUInt32LE(json.length, 12);
+  header.write("JSON", 16);
+  bin.writeUInt32LE(vertices.length);
+  bin.write("BIN", 4);
+  return "data:model/gltf-binary;base64," + Buffer.concat([header, json, bin, vertices]).toString("base64");
+}
+
+const lift = id => diff("motion.json", '  "move": {}',
+  '  "move": ' + JSON.stringify({ [id]: { at: [[0, [0, 0, 0]], [1, [0, 1, 0]]] } }));
+export const animationEdits = [lift("n999"), lift("n0")];
+export const animatedUpload = (fields = {}) => ({
+  v: 1,
+  nodes: [
+    { id: "source", type: "mupload", name: "Kite", fields: { model: animatedMesh() } },
+    { id: "result", type: "animated", name: "Result", fields: { model: BUILDER, prompt: "Lift the kite",
+      clip: "Lift", duration: 1.25, loop: true, rounds: 1, ...fields } },
+  ],
+  links: [{ from: { node: "source", port: "model" }, to: { node: "result", port: "mesh" } }],
+});

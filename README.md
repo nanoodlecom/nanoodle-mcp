@@ -1295,8 +1295,11 @@ can spend your configured model balance. The final step determines the result.
 | `motiondirector` | `text`, edited motion plan as JSON | |
 
 **Animate a 3D model.** Ask `noodle_guide` for `{"node_type":"animated"}`.
-Connect a GLB from
-`mupload.model`, `build3d.model` or another 3D step to `mesh`. Set
+The example makes a knight bow once. Replace its URL with a link to
+your own self-contained GLB or connect
+`mupload.model`, `build3d.model` or another 3D step to `animated.mesh`.
+Choose a chat model in `fields.model`. Optional pose references on
+`image`, `image2` and so on need a vision model. Set
 `prompt` to the movement, for example “Dip the head, then stand tall”.
 `clip` names the motion and `duration` is in seconds (0.25 to 30).
 The motion loops by default. Set `loop` to
@@ -1307,8 +1310,38 @@ in the returned GLB on `model`. Existing clips stay in the file. Wire
 A quote covers one chat request plus up to `rounds` corrections by the
 same model (default 2). Set `rounds` to 0 for one request.
 
+To make a model and animate it in one workflow, pass this object to
+**`price_noodle`**. It checks both steps without generating a model,
+downloading a file or creating a payment.
+
+```json
+{
+  "graph": {
+    "v": 1,
+    "nodes": [
+      {"id": "create", "type": "build3d", "fields": {
+        "model": "qwen/qwen3-vl-8b-instruct", "rounds": 0,
+        "prompt": "Make a red desk lamp with a hinged shade."
+      }},
+      {"id": "nod", "type": "animated", "fields": {
+        "model": "qwen/qwen3-vl-8b-instruct", "rounds": 0,
+        "prompt": "Tilt the shade down and hold it there.",
+        "clip": "Nod", "duration": 1.5, "loop": false
+      }}
+    ],
+    "links": [
+      {"id": "l1", "from": {"node": "create", "port": "model"}, "to": {"node": "nod", "port": "mesh"}}
+    ]
+  }
+}
+```
+
+Running this graph with `run_noodle` costs one build and one motion edit.
+If the model is unavailable, choose a listed chat model for each step
+and check the price again.
+
 Stdio returns paths under `--out` for files and text blocks for reports
-and plans. To edit a saved game locally, save the inner `graph` above as
+and plans. To edit a saved game locally, save the Game example’s inner `graph` as
 `regatta.json` in `--graphs`. Call `regatta` with
 `{"Game_to_change":"~/games/regatta.html","Result":"Add a finish timer."}`.
 The local input also accepts HTML text, an HTTPS URL or a `data:` URL.

@@ -1291,12 +1291,15 @@ outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 | `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
 | `motiondirector` | — | — | 4,096 |
 
-Animated requires a GLB on `mesh` and a motion `prompt`. The quote
-covers one Patchling edit and up to `rounds` corrections
+Animated requires a GLB on `mesh` and a motion `prompt`. The quote checks
+the active inline GLB for a scene and embedded model data. A linked GLB
+is checked when it downloads during the run, before any animation chat.
+The quote covers one Patchling edit and up to `rounds` corrections
 by the same chat model (0–6, default 2). Each call allows 12,288 output
 tokens by default. Set `rounds: 0` for a single call. The host checks the
 GLB and the edited keyframes in a sandboxed browser. A check can trigger
-a correction. A provider failure ends the step.
+a correction. A provider failure ends the step. Vision models see the GLB
+preview even without pose references and need a listed context length.
 
 Motion Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
 directly to `animate2d`, `particlemorph` or `inktransition`. Omit the field
@@ -1330,8 +1333,8 @@ one round on a new Game reserves two main calls and one possible repair.
 Both models must be priceable whenever a repair is possible.
 
 The server lowers default output limits to the model's catalog maximum
-and refuses an explicit `maxTokens` above it. Repairs allow up to 8,192
-output tokens, also subject to that maximum. The initial text allowance
+and refuses an explicit `maxTokens` above it. Repairs by `tencent/hy4-flash`
+allow up to 8,192 output tokens, also subject to that maximum. The initial text allowance
 is 16,384 tokens plus prompt bytes for a build or Animate 2D plan. A
 Particle morph or Ink transition plan allows 4,096 tokens plus prompt bytes.
 Code and repair requests allow up to
