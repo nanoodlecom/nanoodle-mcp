@@ -1121,8 +1121,8 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` in nanoodle-mcp 0.18.0 supports all 59 node types
-in `nanoodle` 0.31.0. The server checks fields, typed wires, model
+Hosted `run_noodle` in nanoodle-mcp 0.18.1 supports all 59 node types
+in `nanoodle` 0.32.0. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 
@@ -1348,6 +1348,9 @@ Code and repair requests allow up to
 131,072 input tokens, capped by the known context length. Calls that can
 include pictures or screenshots reserve the full context and require a
 listed context length. The server checks the actual request before sending.
+Compact previews and asset descriptions can reduce the size of a request.
+The quote still covers the full input allowance where pictures or screenshots
+are possible. Check the receipt for the actual charge.
 
 On exact-1 terms, unused calls cost nothing. A redirect or payment replay
 counts as part of the original attempt. A reported bill still counts if
