@@ -10,7 +10,7 @@ import { abortable, sharedHostedCheck } from "./hosted-run.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
 const JPEG_SHEETS = new Set(["build3d", "animated", "facerig", "lipsync3d"]);
-const GLB_STEPS = new Set([...JPEG_SHEETS, "creaturebreeder", "livingworlds"]);
+const GLB_STEPS = new Set([...JPEG_SHEETS, "livingworlds"]);
 const MAKERS = new Set(["game", "draw2d", "spellforge", ...GLB_STEPS]);
 const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type));
 const needsHost = graph => hasMaker(graph) || graph.nodes.some(n => isHostedMediaType(n?.type));

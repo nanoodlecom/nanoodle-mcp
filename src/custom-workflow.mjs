@@ -110,14 +110,14 @@ const [
 // Only an omitted target selects the director’s default. Keep malformed
 // values through binding so a second pass cannot turn them into a paid edit.
 function directorTarget(n) {
-  const { target = n.type === "artdirector" ? "creaturebreeder" : "animate2d" } = n.fields || {};
+  const { target = n.type === "artdirector" ? "spellforge" : "animate2d" } = n.fields || {};
   return typeof target === "string" ? fieldValue(n, "target", target) ?? target : target;
 }
 // A target identifies a plan format. Both image formats share one renderer.
 const DIRECTOR_TARGETS = new Map([
   ["animate2d", NODE_TYPES.animate2d.title], ["particlemorph", "Particle morph"], ["inktransition", "Ink transition"],
 ]);
-const ART_TARGETS = new Map(["creaturebreeder", "spellforge", "livingworlds"].map(type => [type, NODE_TYPES[type].title]));
+const ART_TARGETS = new Map(["spellforge", "livingworlds"].map(type => [type, NODE_TYPES[type].title]));
 const isDirector = type => type === "motiondirector" || type === "artdirector";
 const targetsOf = n => n.type === "artdirector" ? ART_TARGETS : DIRECTOR_TARGETS;
 const invalidDirectorTarget = n => isDirector(n.type) && !targetsOf(n).has(directorTarget(n));
@@ -128,7 +128,7 @@ export function directorTargetRefusal(graph) {
   if (n) return {
     code: "CANNOT_RUN", nodeId: n.id, type: n.type,
     message: n.type === "artdirector"
-      ? `Set fields.target on ${label(n)} to "creaturebreeder", "spellforge" or "livingworlds", or omit it for Creature Breeder.`
+      ? `Choose Spell Forge or Living Worlds. Set fields.target on ${label(n)} to "spellforge" or "livingworlds", or omit it for Spell Forge.`
       : `Choose Animate 2D, Particle morph or Ink transition for ${label(n)}. Set fields.target to "animate2d", "particlemorph" or "inktransition", or omit it for Animate 2D.`,
   };
 }
@@ -184,8 +184,7 @@ export const NODE_POLICY = Object.freeze({
   facerig: allow("Fits controls to a GLB with one Patchling edit. The model gets part names and, with vision, a sheet of face views."),
   lipsync3d: allow("Animates a fitted face from speech in Chromium. No model request. Use the animated GLB and original audio together."),
   motiondirector: allow(WHY.director),
-  artdirector: allow("One bounded Patchling chat edit returns a JSON design plan for Creature Breeder, Spell Forge or Living Worlds."),
-  creaturebreeder: allow("Breeds a GLB creature from a seed and optional parent DNA in Chromium. No model request."),
+  artdirector: allow("One bounded Patchling chat edit returns a JSON design plan for Spell Forge or Living Worlds."),
   spellforge: allow("Renders a spell sprite sheet and animation layout in Chromium. No model request."),
   livingworlds: allow("Builds a GLB landscape and map in Chromium. No model request."),
   vision: allow(WHY.vision),
@@ -2788,7 +2787,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     let reason = null, fix = null, catalogMissing = false, priced = null;
     if (!e) {
       reason = n.type === "artdirector" ? "the design target is unknown" : "the animation target is unknown";
-      fix = n.type === "artdirector" ? "set fields.target to creaturebreeder, spellforge or livingworlds" : "set fields.target to animate2d, particlemorph or inktransition";
+      fix = n.type === "artdirector" ? "set fields.target to spellforge or livingworlds" : "set fields.target to animate2d, particlemorph or inktransition";
     // The generic SDK forecast cannot see uploaded durations through every
     // path or price a single isolated source-dependent model. These steps
     // use the full graph and a matching per-request guard instead.
@@ -3757,8 +3756,8 @@ const GUIDE_PORTS = {
     fields: `${makerFields("animated")}, clip (name, default Motion), duration (0.25 to 30 seconds, default 2), loop (default true). Describe the movement in prompt. Set loop=false to hold the last pose. Keeps existing clips. Only a rejected edit can request a correction on the same model. Set rounds=0 for one call.` },
   artdirector: { fields: [
     `model (chat), prompt, target, optional plan, maxTokens (default ${outputDefault("artdirector")}).`,
-    "Set target directly to creaturebreeder (default), spellforge or livingworlds. The prompt describes the change. Supply a starting JSON plan to preserve existing settings.",
-    "Art Director makes one text-only Patchling edit. Connect artdirector.plan to plan on the matching asset or another Art Director with the same target. Send palette pictures and DNA directly to the asset.",
+    "Set target directly to spellforge (default) or livingworlds. The prompt describes the change. Supply a starting JSON plan to preserve existing settings.",
+    "Art Director makes one text-only Patchling edit. Connect artdirector.plan to plan on the matching asset or another Art Director with the same target. Send a palette picture directly to the asset.",
   ].join(" ") },
   motiondirector: { fields: [
     `model (chat), prompt, target, optional plan, maxTokens (default ${outputDefault("motiondirector")}).`,
@@ -3959,7 +3958,6 @@ const MOTION_NODE_HELP = {
 // These operations run on the executor's own machine, including a hosted server.
 // Their SDK settings are separate from caller inputs such as the words on a title.
 const MEDIA_NODE_HELP = {
-  creaturebreeder: "Choose a family and seed for a new creature. To breed two, wire their dna outputs to parentA and parentB, then adjust blend, mutation and ears. Use model for a GLB, image for a portrait and sheet for more views.",
   spellforge: "Choose spell, blendWith and blend to mix two effects. Set intensity, duration in seconds and frames (4 to 32). Connect sheet to animate2d.image and layout to animate2d.layout for playback.",
   livingworlds: "Choose a biome and seed. Adjust relief, forest, village and river from 0 to 100. Use model for a GLB and map for the layout of the landscape.",
   lipsync3d: "Wire a fitted GLB to mesh and one recording (0.05 to 60 seconds, up to 12 MiB) to audio. Supply English dialogue or JSON cues for timing. Choose a take from 1 to 8. Connect the model and audio outputs to Game. Timing and gestures run on this machine.",
@@ -4004,6 +4002,7 @@ const GUIDE_CAPABILITIES = {
 // local calculation. It never downloads an example file or calls a model.
 const SAMPLE_MODELS = {
   artdirector: "google/gemini-4-helium",
+  build3d: "google/gemini-4-helium",
   facerig: "qwen/qwen3-vl-8b-instruct",
   animated: "qwen/qwen3-vl-8b-instruct",
   tts: "voxtral-mini-tts-3-0",
@@ -4019,12 +4018,9 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
   const wire = (node, port, to, input = port) => graph.links.push({
     id: "l" + (graph.links.length + 1), from: { node, port }, to: { node: to, port: input },
   });
-  if (type === "creaturebreeder") {
-    add("reef", type, { family: "reef", seed: 18 });
-    add("storm", type, { family: "storm", seed: 72 });
-    add("child", type, { blend: 65, mutation: 12, ears: 80, seed: 42 });
-    wire("reef", "dna", "child", "parentA");
-    wire("storm", "dna", "child", "parentB");
+  if (type === "build3d") {
+    add("model", type, { model, rounds: 0,
+      prompt: "Build a brass courier robot character with a teal scarf, a satchel and a looping Idle clip." });
   } else if (type === "spellforge") {
     add("gate", type, { spell: "portal", blendWith: "lightning", blend: 35, seed: 17, color: "#48c4ab" });
   } else if (type === "livingworlds") {
@@ -4188,7 +4184,8 @@ const MODEL_KINDS_LINE = "Model kinds: " + KINDS.map(kind => {
 const WIRING_RULES = [
   "A text wire replaces the matching field at run time. Use only the text ports listed for that step. An unwired prompt, or a text node's text, becomes a caller input keyed by the node's name.",
   "Check free=true in price_noodle, then call run_noodle with the same graph and inputs for a run without a deposit. Custom workflows without models or creator payouts can use text, choice, join, split, compare, uploads, rendering, processing or endpoint for free on this server. Comments are optional and cannot run alone. In mixed graphs model steps such as Art Director, Motion Director and lipsync cost money and the usual service fee applies.",
-  "Creature Breeder, Spell Forge and Living Worlds run without a model. Set a seed from 0 to 9999 and an optional #RRGGBB color. A JSON plan overrides the corresponding settings. One palette picture on image overrides color. Parent DNA stays outside the plan.",
+  "Spell Forge and Living Worlds run without a model. Set a seed from 0 to 9999 and an optional #RRGGBB color. A JSON plan overrides the corresponding settings. One palette picture on image overrides color.",
+  "For a character, choose Build 3D (build3d) and describe it in prompt. A new build with rounds=0 makes one paid call. Connect build3d.model to game.mesh to use the character in a game.",
   "For example, wire lettering.image to transitionimage.image2 for a free animated title. Use image.picture1 or edit.picture2 for individual generated pictures. Composite accepts an images list. Use a single picture for an asset palette. Other local picture inputs use the first picture. Use single pictures for model steps. A vframes step exposes frame1, frame2, ... as picture outputs.",
   "To select one branch, wire yes and no from compare for a local test, or from decide-branch for a model decision. Give decide-branch the same model and question as Decide. The selected port forwards its text input, or the answer when no text was supplied. Pricing covers all possible model calls.",
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
@@ -4343,11 +4340,12 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     (a._sort == null) - (b._sort == null) || (a._sort ?? 0) - (b._sort ?? 0) || a.id.localeCompare(b.id));
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
-  const hosted = ART_TARGETS.has(nodeType) || nodeType === "artdirector" || nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" ||
+  const hosted = ART_TARGETS.has(nodeType) || nodeType === "artdirector" || nodeType === "build3d" || nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" ||
     nodeType === "facerig" || nodeType === "lipsync3d" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
   // Keep the Helium example when the catalog can price it within the cap,
   // even if a short model list only shows cheaper alternatives.
-  const sample = (nodeType === "artdirector" && pool.find(m => m.id === SAMPLE_MODELS.artdirector && !m.aboveDefaultCap)) || models[0];
+  const sample = (["artdirector", "build3d"].includes(nodeType) &&
+    pool.find(m => m.id === SAMPLE_MODELS[nodeType] && !m.aboveDefaultCap)) || models[0];
   const minimalExample = hosted ? { graph: hostedExample(nodeType, sample?.id, !!sample?.voiceSample), inputs: {} } : mediaOnly ? {
     graph: {
       v: 1,
@@ -4379,6 +4377,8 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   const allowed = nodeTypes.filter((t) => t.allowed);
   const exampleHeading = ART_TARGETS.has(nodeType)
     ? `Free example for ${nodeType}. Pass this object to run_noodle.`
+    : nodeType === "build3d"
+    ? "Build a courier robot character with one paid Build 3D request. Check with price_noodle first."
     : nodeType === "artdirector"
     ? "Edit a portal with one paid Patchling request, then render it in Spell Forge. Check with price_noodle first."
     : nodeType === "facerig"

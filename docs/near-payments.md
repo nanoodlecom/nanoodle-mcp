@@ -1121,7 +1121,7 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` supports all 63 node types
+Hosted `run_noodle` supports all 62 node types
 in the pinned SDK. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
@@ -1158,7 +1158,7 @@ tools and workflows with creator payouts keep their existing terms.
 | `lipsync3d` | yes | Use a fitted face and speech to generate a GLB with an animation. No model charge. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
 | `artdirector` | yes | One bounded Patchling chat edit returns a JSON design plan. |
-| `creaturebreeder`, `spellforge`, `livingworlds` | yes | [Generate game assets](../README.md#make-a-creature-spell-or-world) in a sandboxed browser with no model charge. |
+| `spellforge`, `livingworlds` | yes | [Generate game assets](../README.md#make-a-character-spell-or-world) in a sandboxed browser with no model charge. |
 | `image`, `edit` | yes | NanoGPT image models. |
 | `inpaint` | yes | A picture, a mask and a priceable inpainting model. |
 | `tvideo`, `ivideo` | yes | NanoGPT video models. A LoRA URL goes to the provider. The server never fetches it. |
@@ -1233,7 +1233,7 @@ available. Examples of matching wires follow.
 | --- | --- |
 | A smaller QR code | `qr.image` → `resize.image` |
 | An animated drawing | `draw2d.sheet` → `animate2d.image` and `draw2d.layout` → `animate2d.layout` |
-| A creature with two parents | Each `creaturebreeder.dna` → the child’s `parentA` or `parentB` |
+| A 3D character in a game | `build3d.model` → `game.mesh`. Both steps use paid models. |
 | A directed spell | `artdirector.plan` with target `spellforge` → `spellforge.plan` |
 | An animated spell | `spellforge.sheet` → `animate2d.image`, `spellforge.layout` → `animate2d.layout` |
 | An island in a game | `livingworlds.model` → `game.mesh` |
@@ -1315,10 +1315,11 @@ a correction. A provider failure ends the step. Vision models see the GLB
 preview even without pose references and need a listed context length.
 
 Art Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
-to `creaturebreeder` (default), `spellforge` or `livingworlds`. Use the
+to `spellforge` (default) or `livingworlds`. Use the
 `plan` output on the matching renderer or another Art Director with the
-same target. One edit makes one chat request with no retries. Keep parent
-DNA and palette pictures on the local renderer.
+same target. One edit makes one chat request with no retries. Keep the
+palette picture on the local renderer. For characters, choose `build3d`
+and describe the model in its `prompt`.
 
 Motion Director takes `prompt` and an optional JSON `plan`. Set `fields.target`
 directly to `animate2d`, `particlemorph` or `inktransition`. Omit the field

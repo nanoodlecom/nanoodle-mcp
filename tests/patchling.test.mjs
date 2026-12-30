@@ -563,33 +563,27 @@ test("Face Rig makes one placement edit and Lip Sync 3D reuses the rig for free"
   assert.equal(state.sent.length, 1);
 });
 
-test("Creature Breeder and Living Worlds deliver free hosted assets with a local palette", browserTest, async t => {
+test("Living Worlds delivers a free hosted island with a local palette", browserTest, async t => {
   const server = await start(t, "paid HTTP");
   const { state, call } = server;
-  const assets = [
-    { id: "pet", name: "Pet", type: "creaturebreeder", fields: { family: "reef", seed: 42 } },
+  const graph = { v: 1, nodes: [
     { id: "isle", name: "Isle", type: "livingworlds", fields: { biome: "sakura", seed: 42 } },
-  ];
-  const graph = { v: 1, nodes: [...assets, { id: "palette", type: "qr", fields: { text: "shell", look: "plain" } }],
-    links: assets.map(n => ({ from: { node: "palette", port: "image" }, to: { node: n.id, port: "image" } })) };
+    { id: "palette", type: "qr", fields: { text: "shell", look: "plain" } },
+  ], links: [{ from: { node: "palette", port: "image" }, to: { node: "isle", port: "image" } }] };
   const price = await call("price_noodle", { graph });
   assert.equal(price.structuredContent?.free, true, text(price));
   const result = await call("run_noodle", { graph });
   assert.ok(!result.isError && !result.rpcError, text(result));
   assert.equal(state.sent.length, 0);
-  for (const { name } of assets) {
-    assert.equal((await readArtifact(server, result, name, "glb")).toString("ascii", 0, 4), "glTF");
-    for (const port of ["image", "sheet"]) {
-      assert.equal((await readArtifact(server, result, name + "." + port, "png")).readUInt32BE(), 0x89504e47);
-    }
-    const plan = JSON.parse(block(result, name + ".plan"));
-    assert.equal(plan.seed, 42);
-    assert.match(plan.color, /^#[0-9a-f]{6}$/);
-    assert.ok(block(result, name + ".report").length);
+  assert.equal((await readArtifact(server, result, "Isle", "glb")).toString("ascii", 0, 4), "glTF");
+  for (const port of ["image", "sheet"]) {
+    assert.equal((await readArtifact(server, result, "Isle." + port, "png")).readUInt32BE(), 0x89504e47);
   }
-  const dna = JSON.parse(block(result, "Pet.dna"));
-  assert.equal(dna.kind, "creature");
-  assert.equal(dna.color, JSON.parse(block(result, "Pet.plan")).color);
+  const plan = JSON.parse(block(result, "Isle.plan"));
+  assert.equal(plan.seed, 42);
+  assert.equal(plan.biome, "sakura");
+  assert.match(plan.color, /^#[0-9a-f]{6}$/);
+  assert.ok(block(result, "Isle.report").length);
   assert.ok(JSON.parse(block(result, "Isle.map")).heights.length);
 });
 
@@ -608,7 +602,8 @@ test("Spell Forge renders a free sheet and replays the result of one paid Art Di
   assert.equal(layout.clips.portal.frames, 4);
   assert.equal(sheet.readUInt32BE(16), 4 * layout.cell[0]);
   assert.ok(block(free, "Gate.report").length);
-  const director = { id: "edit", type: "artdirector", fields: { model: BUILDER, target: "spellforge",
+  // With no explicit target the paid edit must still produce a Spell Forge plan.
+  const director = { id: "edit", type: "artdirector", fields: { model: BUILDER,
     plan: block(free, "Gate.plan"), prompt: "Change the seed to 17." } };
   const edited = { v: 1, nodes: [director, spell], links: [{ from: { node: "edit", port: "plan" }, to: { node: "gate", port: "plan" } }] };
   const answer = diff("design.json", '  "seed": 42,', '  "seed": 17,');
