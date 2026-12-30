@@ -92,7 +92,7 @@ Rules (implemented in `src/market/brief.mjs`):
    valid nodes and wiring, [file input limits](near-payments.md#media-sources),
    a known price for every model and the caps on size, nodes and inputs.
    [Game, Draw 2D, Build 3D, Animated, Face Rig and Lip Sync 3D](near-payments.md#patchling-steps)
-   and [Creature Breeder, Spell Forge and Living Worlds](../README.md#make-a-creature-spell-or-world) also require
+   and [Spell Forge and Living Worlds](../README.md#make-a-character-spell-or-world) also require
    a [sandboxed browser](hosted-execution.md#browser-checks) on the worker.
    Art Director and Motion Director can return JSON plans without a browser. The worker
    can also [render them](hosted-execution.md#media-processing) with Chromium

@@ -296,7 +296,6 @@ const DECIDED_TEXT_PORTS = {
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
   facerig: ["prompt"], lipsync3d: ["take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
   artdirector: ["prompt", "plan"],
-  creaturebreeder: ["family", "seed", "parentA", "parentB", "blend", "mutation", "ears", "color", "plan"],
   spellforge: ["spell", "blendWith", "blend", "intensity", "seed", "duration", "frames", "color", "plan"],
   livingworlds: ["biome", "seed", "relief", "forest", "village", "river", "color", "plan"],
   text: [], choice: [], comment: [], join: ["a", "b"], llm: ["prompt", "system"], decide: ["text", "question", "options", "levels"],
@@ -328,7 +327,7 @@ const DECIDED_TEXT_PORTS = {
 const DECIDED_MEDIA_PORTS = {
   image: {
     game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/, animated: /^image\d*$/,
-    creaturebreeder: /^image$/, spellforge: /^image$/, livingworlds: /^image$/,
+    spellforge: /^image$/, livingworlds: /^image$/,
     vision: /^image$/, inpaint: /^(?:image|mask)$/,
     llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^image(?:[2-9]|[1-9]\d+)?$/,
     animate2d: /^(?:image|background)$/, composite: /^image\d*$/, depthshift: /^(?:image|depth)$/,
@@ -365,7 +364,7 @@ const SOURCES = [{ id: "src", type: "image", fields: { ...IMG, prompt: "a cat" }
 // Use generated inputs throughout. A missing first frame, track or model must
 // not mask the result of a probe on another port of the same step.
 const MEDIA_INPUTS = {
-  creaturebreeder: { image: "image" }, spellforge: { image: "image" }, livingworlds: { image: "image" },
+  spellforge: { image: "image" }, livingworlds: { image: "image" },
   animated: { mesh: "model" }, facerig: { mesh: "model" }, lipsync3d: { mesh: "model", audio: "audio" },
   edit: { image: "image" }, ivideo: { image: "image" },
   vision: { image: "image" }, inpaint: { image: "image", mask: "image" },
@@ -390,7 +389,7 @@ const GENERATED = {
   sheet: { id: "slices", type: "slice-3d", fields: {} },
 };
 const SAMPLE_FIELDS = {
-  artdirector: { prompt: "Give it long ears" },
+  artdirector: { prompt: "Mix lightning into the portal" },
   animated: { prompt: "turn slowly" },
   qr: { text: "Nanoodle" }, lettering: { text: "Sky" }, vlettering: { text: "Clouds" },
   resize: { width: 256 }, lipsync: { model: "avatar" },
@@ -655,7 +654,6 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     animated: ["clip", "duration", "image", "image<n>", "loop", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     motiondirector: ["model", "plan", "prompt", "runIf", "timeoutMs"],
     artdirector: ["model", "plan", "prompt", "runIf", "timeoutMs"],
-    creaturebreeder: ["blend", "color", "ears", "family", "image", "mutation", "parentA", "parentB", "plan", "runIf", "seed", "timeoutMs"],
     spellforge: ["blend", "blendWith", "color", "duration", "frames", "image", "intensity", "plan", "runIf", "seed", "spell", "timeoutMs"],
     livingworlds: ["biome", "color", "forest", "image", "plan", "relief", "river", "runIf", "seed", "timeoutMs", "village"],
     image: ["aspect", "customCivitaiAir", "guidance", "loraStrength", "loraUrl", "loras", "model", "modelOpts", "negativePrompt", "prompt", "promptExpansion", "runIf", "seed", "sel", "size", "steps", "timeoutMs", "variations"],

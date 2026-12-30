@@ -29,7 +29,6 @@ function refused(g, pattern, inputs) {
 }
 
 const assets = {
-  creaturebreeder: { family: "storm", ears: 62 },
   spellforge: { spell: "bloom", duration: 1.5 },
   livingworlds: { biome: "lagoon", village: 23 },
 };
@@ -71,7 +70,7 @@ for (const [type, settings] of Object.entries(assets)) {
     const brief = body.messages.map(m => m.content).join("\n");
     assert.ok(brief.includes(prompt) && brief.includes(NODE_TYPES[type].title));
     assert.match(brief, /design\.json/);
-    assert.doesNotMatch(brief, /data:|image_url|parentA|parentB/);
+    assert.doesNotMatch(brief, /data:|image_url/);
     assert.ok(Buffer.byteLength(brief) <= limit.inputBytes);
     const plan = JSON.parse(run.nodes.edit.out.plan);
     assert.deepEqual(plan, { ...plan, ...settings, seed: 17, color: "#4242ff" });
@@ -88,7 +87,7 @@ for (const [type, settings] of Object.entries(assets)) {
     refused(wire(step("photo", "image"), "images", out, "image"), /one palette|picture|image/i);
     refused(wire(step("bad", "text", { text: "test" }), "text", out, "image"), /image|picture/i);
     for (const fields of [{ seed: 10000 }, { seed: 1.2 }, { color: "red" }, { plan: { seed: "1" } },
-      { plan: { parentA: "bad" } }, { plan: '{"seed":2,"seed":7}' }]) {
+      { plan: { model: "bad" } }, { plan: '{"seed":2,"seed":7}' }]) {
       refused(graph([step("bad", type, fields)]), /seed|color|JSON/);
     }
     const input = { ...step("source", "text", { text: "7" }), name: "source" };
@@ -103,21 +102,22 @@ for (const [type, settings] of Object.entries(assets)) {
   });
 }
 
-test("Art Director rejects invalid targets, DNA, malformed starting plans and model overrides before billing", () => {
-  const creature = step("pet", "creaturebreeder");
+test("Art Director defaults to Spell Forge and rejects incompatible targets and inputs before billing", () => {
+  const world = step("isle", "livingworlds");
   const director = edit();
   const pricing = priceGraph(accepted(graph([director])), catalog);
-  assert.equal(pricing.requestLimits[0].target, creature.type);
+  assert.equal(pricing.requestLimits[0].target, "spellforge");
+  accepted(wire(director, "plan", step("gate", "spellforge")));
+  refused(wire(director, "plan", world), /matching/);
   const source = step("source", "text", { text: "spellforge" });
   for (const key of ["target", "model", "maxTokens"]) refused(wire(source, "text", director, key), /wire|target|input/i);
-  for (const key of ["prompt", "plan"]) refused(wire(creature, "dna", director, key), /DNA/);
-  refused(wire(creature, "model", director, "prompt"), /text|media/);
-  refused(wire(edit("creaturebreeder"), "plan", { ...edit("spellforge"), id: "more" }), /matching/);
+  for (const key of ["prompt", "plan"]) refused(wire(world, "model", director, key), /text|media/);
+  refused(wire(director, "plan", { ...edit("livingworlds"), id: "more" }), /matching/);
   refused(graph([edit("spellforge", { plan: { village: 15 } })]), /JSON/);
   refused(graph([edit("livingworlds", { model: {} })]), /model/);
-  for (const target of ["", null, " ", "draw2d", [], false, 0, {}]) {
+  for (const target of ["", null, " ", "draw2d", "build3d", [], false, 0, {}]) {
     const g = graph([edit(target)]);
-    refused(g, /fields\.target/);
+    refused(g, /Choose Spell Forge or Living Worlds\./);
     const p = priceGraph(g, catalog);
     assert.equal(p.unpriced.length, 1);
     assert.deepEqual(p.requestLimits, []);
@@ -132,11 +132,39 @@ test("Art Director discovery offers a priceable Helium example or a catalog fall
     const { nodeTypes, minimalExample } = guide(options);
     const info = nodeTypes.find(n => n.type === "artdirector");
     assert.deepEqual(info.textPorts, ["prompt", "plan"]);
+    const target = info.settings.find(s => s.field === "target");
+    assert.equal(target.def, "spellforge");
+    assert.deepEqual(target.options, ["spellforge", "livingworlds"]);
     assert.deepEqual(info.outputs, [{ name: "plan", type: "text" }]);
     const g = accepted(minimalExample.graph);
     assert.equal(g.nodes[0].fields.model, expected);
     assert.equal(g.nodes[1].type, g.nodes[0].fields.target);
     assert.equal(priceGraph(g, options.catalogs || catalog).requestLimits[0].model, expected);
+  }
+});
+
+test("Build 3D gives characters an explicit paid build, separate from the two free asset examples", () => {
+  const guide = nodeType => authoringGuide({ nodeType, catalogs: catalog }).structured.minimalExample.graph;
+  const character = accepted(guide("build3d"));
+  assert.equal(character.nodes.length, 1);
+  const [node] = character.nodes;
+  assert.equal(node.type, "build3d");
+  assert.match(node.fields.prompt, /character/);
+  assert.equal(node.fields.rounds, 0);
+  assert.equal(isFreeMediaGraph(character), false);
+  const price = priceGraph(character, catalog);
+  assert.deepEqual(refusalsForQuote(price), []);
+  assert.deepEqual(price.requestLimits.map(l => l.model), [model]);
+  assert.ok(price.estimatedCostUsd > 0);
+  const game = step("stage", "game", { model, rounds: 0, prompt: "Let the player steer the courier." });
+  const combined = priceGraph(accepted(wire(node, "model", game, "mesh")), catalog);
+  assert.deepEqual(refusalsForQuote(combined), []);
+  assert.deepEqual(combined.requestLimits.map(l => l.nodeId), [node.id, game.id]);
+  for (const type of Object.keys(assets)) {
+    const local = accepted(guide(type));
+    assert.deepEqual(local.nodes.map(n => n.type), [type]);
+    assert.equal(isFreeMediaGraph(local), true);
+    assert.deepEqual(priceGraph(local, catalog).requestLimits, []);
   }
 });
 
@@ -169,19 +197,19 @@ test("a paid Art Director quote covers one bounded text-only call, including a w
   assert.equal(calls.length, 1);
 });
 
-test("an asset design can be edited again without forwarding any parent data", () => {
+test("a caller can replace a starting plan and chain two matching design edits", () => {
   const source = { ...step("source", "text", { text: '{"color":"red"}' }), name: "Starting plan" };
-  const asset = edit("creaturebreeder");
+  const asset = edit("spellforge");
   const start = wire(source, "text", asset, "plan");
   refused(start, /color/);
-  assert.deepEqual(check(start, { "Starting plan": '{"ears":80}' }).refusals, []);
+  assert.deepEqual(check(start, { "Starting plan": '{"intensity":80}' }).refusals, []);
   const second = { ...asset, id: "again" };
   const replay = accepted(wire(asset, "plan", second));
   assert.deepEqual(priceGraph(replay, catalog).requestLimits.map(l => l.nodeId), ["edit", "again"]);
-  refused(graph([edit("creaturebreeder", { plan: { parentA: "data" } })]), /JSON/);
-  refused(graph([edit("creaturebreeder", { prompt: '{"kind":"creature","traits":[]}' })]), /DNA/);
-  refused(graph([edit("creaturebreeder", { rounds: 2 })]), /rounds/);
-  refused(graph([edit("creaturebreeder", { maxTokens: -1 })]), /maxTokens/);
+  refused(graph([edit("spellforge", { plan: { model: "data" } })]), /JSON/);
+  refused(graph([edit("spellforge", { prompt: "Use blob:palette" })]), /Art Director|text brief/);
+  refused(graph([edit("spellforge", { rounds: 2 })]), /rounds/);
+  refused(graph([edit("spellforge", { maxTokens: -1 })]), /maxTokens/);
 });
 
 test("hosted plan wires cannot mix motion and asset settings", () => {
