@@ -78,7 +78,7 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` supports all 65 executor
+Hosted `run_noodle` supports all 68 executor
 node types. Check the actual model, settings, wires and inputs with
 `price_noodle`. A caller-supplied graph with at least one executable
 step, no model steps and no creator payout can run free. Since 0.16.1,
@@ -101,6 +101,10 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   `target` to `spellforge` (default) or `livingworlds`. Connect
   `artdirector.plan` to the matching step’s `plan`. The director makes
   one paid Patchling request. Keep pictures on the asset step.
+- For Game behaviors, wire `collisionnet.network` to `game.collision`,
+  `effectsnet.network` to `game.effects` or `steeringnet.network` to
+  `game.steering`. Get free examples by asking `noodle_guide` about each
+  network. Each recipe is local. Price the Game build separately.
 - For a standing humanoid, use `mupload.model` → `localskeleton.mesh` →
   `localskeleton.model` → `moveset.mesh`. Use `moves` = `All` for 24 clips
   or a list such as `Idle,Walk@3,Jump,Stagger`. Check the joint sheet first.

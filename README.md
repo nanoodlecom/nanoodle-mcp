@@ -1375,6 +1375,21 @@ HTTP serves the HTML as a download. To edit over HTTP, wire one Game's
 `game` output to the next Game's `game` port. Leave `fields.game` empty
 and omit `Game_to_change`. See [rounds and pricing](docs/near-payments.md#patchling-steps).
 
+To tune how the game plays, connect one or more Network steps. Each step
+returns a JSON recipe on its `network` output. It runs locally without a
+model or browser. Game uses paid chat calls to build and test a page.
+The downloaded page includes the selected networks for offline play.
+
+| Step | Game input | Choices for `fields.style` |
+| --- | --- | --- |
+| `collisionnet` | `collision` | `rubber`, `stone`, `gel` |
+| `effectsnet` | `effects` | `sparks`, `dust`, `bloom` |
+| `steeringnet` | `steering` | `seek`, `orbit`, `evade` |
+
+Call `noodle_guide` with `{"node_type":"collisionnet","format_only":true}`
+and try its free example. Use a whole `strength` from 0 to 100 and a `seed`
+from 0 to 9999. Try all three in [Glimmer Reef](https://nanoodle.com/examples/game-networks/).
+
 Motion Director makes one chat call and returns a complete JSON plan.
 Wire `motiondirector.text` to the renderer’s `plan` input on either server.
 Choose the director’s `fields.target` to match the animation.
@@ -1911,7 +1926,7 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` supports **all 65 executor node types**
+Hosted `run_noodle` supports **all 68 executor node types**
 for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
@@ -1923,6 +1938,7 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
 | Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `skeleton`, `motiondirector`, `artdirector` |
+| Game networks | `collisionnet`, `effectsnet`, `steeringnet` |
 | Local game assets | `spellforge`, `livingworlds` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
 | Pictures and lettering | `qr`, `lettering`, `mask`, `resize`, `composite` |
@@ -2166,7 +2182,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows the pinned SDK.** Stdio supports all 65 SDK
+- **Local coverage follows the pinned SDK.** Stdio supports all 68 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).

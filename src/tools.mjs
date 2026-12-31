@@ -455,6 +455,7 @@ function typeChain(graph) {
  * chip-kinds guard in tests/chip-kinds.test.mjs enforces that.
  */
 export const CHIP_KINDS = {
+  collisionnet: "text", effectsnet: "text", steeringnet: "text",
   text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
   llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm", artdirector: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
@@ -770,6 +771,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     `nanoodle.com/play.html#a=… app link${remote ? "" : ", or a da.gd/TinyURL short link to one"}) OR a custom ` +
     "workflow graph you composed as `graph`, plus any workflow inputs as `inputs`. Design with " +
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
+    "Connect the network output of collisionnet, effectsnet or steeringnet to Game's collision, effects or steering input. " +
     "For a standing humanoid, connect Local Skeleton (localskeleton) or Skeleton (skeleton) to Moveset (moveset), then Game. " +
     "For a talking face, use Face Rig (facerig) once, then Lip Sync 3D (lipsync3d) with a fitted GLB and audio. Reusing a rig avoids new placement charges. " +
     "To add a motion clip to a GLB, wire its model output to Animated (animated.mesh). " +
@@ -801,6 +803,7 @@ const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
       ? "graph from running. For local workflows, check thisServer.ok. The separate pricing.safety verdict applies to paid hosting. "
       : "graph from running; iterate until pricing.safety.ok is true. ") +
     "It never runs anything and creates no payment. " +
+    "Collision, Effects and Steering Network recipes are free. Building a Game uses a paid model. " +
     "Skeleton (skeleton) uses one chat call. Local Skeleton (localskeleton) and Moveset (moveset) run without a provider. " +
     "Face Rig (facerig) makes one chat call. Lip Sync 3D (lipsync3d) can run free with a saved rig and a recording. " +
     "For Animated, include the GLB source and its wire to animated.mesh. Set rounds to 0 for one edit. " +
@@ -819,7 +822,7 @@ const noodleGuideTool = () => ({
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
     "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Skeleton, Local Skeleton (localskeleton), Moveset, Face Rig (facerig), Lip Sync 3D (lipsync3d), Motion Director, " +
-    "Art Director (artdirector), Spell Forge (spellforge), Living Worlds (livingworlds), " +
+    "Game networks (collisionnet, effectsnet, steeringnet), Art Director (artdirector), Spell Forge (spellforge), Living Worlds (livingworlds), " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
     "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
     "Eligible workflows without model calls run free. Lip sync (lipsync) uses a paid video model. Lip Sync 3D (lipsync3d) animates a fitted GLB without a model call. Filter with " +
