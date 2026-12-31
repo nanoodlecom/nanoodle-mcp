@@ -1,9 +1,13 @@
 // Authoring and admission checks for face controls. No files are downloaded,
 // and pricing never calls a model or starts a rendering job.
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { assertGraphSafe, checkGraphSafety, priceGraph } from "../src/custom-workflow.mjs";
 import { canRenderFree } from "../src/free-media.mjs";
+import { createWorkflowSale, TERMS } from "../src/sale/workflow-sale.mjs";
 import { loadTools, noodleGuide } from "../src/tools.mjs";
 import { chat } from "./fixtures/patchling.mjs";
 
@@ -84,6 +88,10 @@ test("only Voice Network can grant speech to Game, without an audio or mesh wire
   assert.deepEqual(priced.refusals, []);
   assert.equal(priced.items.length, 1);
   assert.equal(canRenderFree(play, priced), false);
+  for (const voice of [null, "", " \uFEFF\t"]) {
+    const checked = assertGraphSafe(withSettings(play, { voice }), { paid: true });
+    assert.deepEqual(priceGraph(checked, catalog).requestLimits, priced.requestLimits);
+  }
   assert.ok(errors(withSettings(play, { voice:"bright" })));
   for (const port of ["audio","game","mesh","image","vid1"]) {
     const bad = structuredClone(play);
@@ -94,6 +102,36 @@ test("only Voice Network can grant speech to Game, without an audio or mesh wire
   fake.nodes[0] = { id:"voice", type:"text", fields:{ text:"warm" } };
   fake.links[0].from.port = "text";
   assert.ok(errors(fake));
+});
+
+test("invalid saved Game voices stop local runs and hosted quotes before any request", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-game-voice-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const game = voice => ({
+    nodes: [{ id: "g", type: "game", fields: { model: id, prompt: "Read the score", rounds: 0, voice } }],
+    links: [],
+  });
+  await writeFile(join(dir, "invalid.json"), JSON.stringify(game([])));
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw Error("unexpected request"); });
+  const sale = createWorkflowSale({ catalogsFor: async () => assert.fail("unexpected catalog lookup") });
+  for (const hosted of [false, true]) {
+    const registry = await loadTools({ dirs: [dir], outDir: dir, hosted, apiKey: null, log() {} });
+    if (hosted) assert.ok(!registry.listTools().some(tool => tool.name === "invalid"));
+    else await assert.rejects(registry.priceSavedCall({ name: "invalid", arguments: {} }), /fields\.voice/);
+    for (const voice of [[], [null], [""], {}, { toString: "3" }, [{ toString: "3" }], false, 0, "bright"]) {
+      const args = { graph: game(voice) };
+      const bound = priceGraph(args.graph, catalog);
+      assert.equal(bound.refusals[0].code, "UNSAFE_FIELD");
+      assert.deepEqual(bound.requestLimits, []);
+      const { structuredContent: result } = await registry.callTool({ name: "price_noodle", arguments: args });
+      assert.equal(result.pricing, null);
+      assert.equal(result.thisServer.ok, false);
+      assert.match(result.thisServer.refusals[0].message, /fields\.voice/);
+      await assert.rejects(registry.prepareRunNoodle(args), /fields\.voice/);
+      await assert.rejects(sale.prepare({ registry, name: "run_noodle", args }, { terms: TERMS.EXACT }), /fields\.voice/);
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("game dialogue uses a single free model input", async () => {
@@ -128,6 +166,11 @@ test("check one GLB and one recording and validate face settings before committi
     for (const fields of [{ take: 0 }, { take: 9 }, { strength: 2 }, { expression: "unknown" },
       { dialogue: "Say 123" }, { cues: "{}" }, { blink: "later" }]) {
       assert.ok(errors(withSettings(graph, fields)), JSON.stringify(fields));
+    }
+    for (const [field, valid] of Object.entries({ mode: "recording", expression: "happy", blink: false, take: 1, strength: 0.75 })) {
+      for (const value of [[], [valid], { toString: "3" }]) {
+        assert.ok(errors(withSettings(graph, { [field]: value })), field);
+      }
     }
   }
 });

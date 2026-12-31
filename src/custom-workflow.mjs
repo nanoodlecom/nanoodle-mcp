@@ -137,6 +137,25 @@ export function directorTargetRefusal(graph) {
   };
 }
 
+function savedNetworkRefusal(n, port) {
+  return { code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+    message: label(n) + ": leave fields." + port + " empty. Connect " + GAME_INPUTS[port] + ".network instead." };
+}
+
+// Only a wire can provide a voice. Coercing a list to text can turn it into a blank.
+function invalidGameVoice(n) {
+  const voice = n.fields?.voice;
+  return n.type === "game" && voice != null && (typeof voice !== "string" || voice.trim() !== "");
+}
+
+/** The SDK checks these saved settings even when hosted graph checks are disabled. */
+export function savedSettingRefusal(graph) {
+  const target = directorTargetRefusal(graph);
+  if (target) return target;
+  const game = graph.nodes.find(invalidGameVoice);
+  if (game) return savedNetworkRefusal(game, "voice");
+}
+
 // One optional diff repair on a second chat model per round. A change
 // forces one round even when the requested number is zero.
 const MAKER = Object.freeze({
@@ -923,9 +942,9 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     return done(null);
   }
   const g = wf.graph;
-  const targetProblem = directorTargetRefusal(g);
-  if (targetProblem) {
-    refusals.push(targetProblem);
+  const settingProblem = savedSettingRefusal(g);
+  if (settingProblem) {
+    refusals.push(settingProblem);
     return done(null);
   }
   const byId = new Map(g.nodes.map((n) => [n.id, n]));
@@ -1138,9 +1157,8 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       catch (error) { cannotRun(error.message); }
     }
     if (n.type === "game") {
-      for (const [port, type] of Object.entries(GAME_INPUTS)) {
-        if (!blank(f[port])) refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
-          message: label(n) + ": leave fields." + port + " empty. Connect " + type + ".network instead." });
+      for (const port of Object.keys(GAME_INPUTS)) {
+        if (port !== "voice" && !blank(f[port])) refusals.push(savedNetworkRefusal(n, port));
         if (g.links.filter(l => l.to.node === n.id && l.to.port === port).length > 1)
           refusals.push({ code: "UNSAFE_WIRING", nodeId: n.id, type: n.type,
             message: label(n) + " takes only one network on " + port + "." });
@@ -1662,6 +1680,10 @@ export function bindPaidGraph(workflowGraph, catalogs, inputs) {
   }
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
+    if (invalidGameVoice(n)) {
+      refusals.push(savedNetworkRefusal(n, "voice"));
+      continue;
+    }
     const f = n.fields = { ...(n.fields || {}) };
     const kind = KIND_OF(n);
     const modelIssue = badHostedModel(n);
@@ -2814,7 +2836,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   const items = [], unpriced = [], requestLimits = [], lines = [];
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
-    if (!isPaidNode(n)) continue;
+    if (!isPaidNode(n) || invalidGameVoice(n)) continue;
     if ((n.type === "tts" || n.type === "model3d" || n.type === "animated" || paidFit(n.type) || n.type === "artdirector") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
     const kind = KIND_OF(n);
     const model = modelIdOf(n.fields && n.fields.model);

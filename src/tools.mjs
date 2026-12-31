@@ -40,7 +40,7 @@ import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, guardBilledErrors, withPricedPromptCaps } from "./custom-workflow.mjs";
-import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, hasSavedGame, savedGameRefusal, directorTargetRefusal, patchlingChat, pricedLines } from "./custom-workflow.mjs";
+import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, hasSavedGame, savedGameRefusal, savedSettingRefusal, patchlingChat, pricedLines } from "./custom-workflow.mjs";
 import { estUsd, exactUsd, speechRefusals } from "./custom-workflow.mjs";
 import { gunzipSync } from "node:zlib";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1056,8 +1056,8 @@ function remoteMediaRefusal(graph, inp, key, value) {
  * playlist), and after the bytes' own type only for inline data.
  */
 async function resolveInputs(wf, args, label, { remote = false, hosted = false, checkedUploads = false } = {}) {
-  const targetProblem = directorTargetRefusal(wf.graph);
-  if (targetProblem) throw new ParamsError(targetProblem.message);
+  const settingProblem = savedSettingRefusal(wf.graph);
+  if (settingProblem) throw new ParamsError(settingProblem.message);
   const blockedGame = (remote || hosted) && remoteGameRefusal(wf.graph);
   if (blockedGame) throw new ParamsError(blockedGame.message);
   const keyed = keyedInputs(wf);
@@ -2229,7 +2229,7 @@ function runStoppers(read, { checked, remote, hosted, baseUrl }) {
   // The loader stops a run before input validation. In particular, a broken
   // wire can make a new required input appear, which goes away once repaired.
   if (wf.warnings.length) return warningRefusals(wf.warnings);
-  const issue = directorTargetRefusal(wf.graph);
+  const issue = savedSettingRefusal(wf.graph);
   if (issue) return [issue];
   return inputRefusals(wf.graph, read.inputs, { remote, hosted });
 }
@@ -2491,7 +2491,7 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
       try {
         text = await readFile(path, "utf8");
         wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: savedFetch });
-        const issue = !local && directorTargetRefusal(wf.graph);
+        const issue = !local && savedSettingRefusal(wf.graph);
         if (issue) throw new ParamsError(issue.message);
         // The library normalizes graphs and drops unknown keys — the hand-added
         // "x402" block (per-graph price / author payout address) rides the raw file.
