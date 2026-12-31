@@ -506,6 +506,59 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
   });
 }
 
+// This is the small standing test mesh from nanoodle-js conformance. The
+// server and Chromium handle the actual GLBs. Only the provider is simulated.
+test("Local Skeleton and Moveset run free, and a paid Skeleton needs just one placement edit", browserTest, async t => {
+  const server = await start(t, "paid HTTP");
+  const { state, call } = server;
+  const { unpackGlb } = await import(new URL("./gltf-scene.mjs", import.meta.resolve("nanoodle")));
+  const bytes = await readFile(new URL("./fixtures/standing.glb", import.meta.url));
+  const model = "data:model/gltf-binary;base64," + bytes.toString("base64");
+  const body = { id: "body", type: "mupload", fields: { model } };
+  const fit = { id: "rig", type: "localskeleton", name: "Rig", fields: {} };
+  const moves = { id: "moves", type: "moveset", name: "Moves", fields: { moves: "Idle,Walk@3,Jump,Stagger" } };
+  const wire = (node, to) => ({ from: { node, port: "model" }, to: { node: to, port: "mesh" } });
+  const graph = { v: 1, nodes: [body, fit, moves], links: [wire("body", "rig"), wire("rig", "moves")] };
+  const price = await call("price_noodle", { graph });
+  assert.equal(price.structuredContent?.free, true, text(price));
+  const performance = await call("run_noodle", { graph });
+  assert.ok(!performance.isError && !performance.rpcError, text(performance).slice(0, 500));
+  assert.equal(state.sent.length, 0);
+  const { json } = unpackGlb(await readArtifact(server, performance, "Moves", "glb"));
+  assert.deepEqual(json.animations.map(a => a.name), ["Idle", "Walk", "Jump", "Stagger"]);
+  assert.equal(json.skins[0].joints.length, 19);
+  assert.ok(json.animations.every(a => a.channels.some(c => c.target.path === "rotation")));
+  assert.equal((await readArtifact(server, performance, "Moves.image", "png")).readUInt32BE(), 0x89504e47);
+  assert.equal((await readArtifact(server, performance, "Moves.sheet", "jpg")).readUInt16BE(), 0xffd8);
+  const paidFit = { ...fit, type: "skeleton", fields: { model: BUILDER, prompt: "Keep the shoulders level." } };
+  const balance = server.chain.balance(payer);
+  for (const fields of [{ take: "-1" }, { speed: [] }]) {
+    const args = { graph: { ...graph, nodes: [body, paidFit, { ...moves, fields }] } };
+    const quote = await call("price_noodle", args);
+    assert.equal(quote.structuredContent?.pricing?.safety.ok, false, text(quote).slice(0, 500));
+    const refused = await call("run_noodle", args);
+    assert.ok(refused.isError || refused.rpcError, text(refused).slice(0, 500));
+    assert.match(text(refused), Object.hasOwn(fields, "take") ? /take/i : /speed/i);
+    assert.equal(refused.structuredContent?.payment, undefined);
+    assert.equal(server.chain.balance(payer), balance);
+    assert.equal(state.sent.length, 0);
+  }
+  const reply = '--- a/motion.json\n+++ b/motion.json\n@@ -1 +1 @@\n-{"fit":null}\n' +
+    '+{"fit":{"facing":"+Z","hips":48,"shoulders":74,"neck":82,"wrists":49,"reach":15}}';
+  const { result } = await execute(server, { v: 1, nodes: [body, paidFit], links: [graph.links[0]] }, [reply]);
+  assert.ok(!result.isError && !result.rpcError, text(result).slice(0, 500));
+  assert.equal(result.structuredContent.receipt.outcome, "succeeded");
+  assert.equal(Number(result.structuredContent.receipt.actualCost.usd), 0.0001);
+  assert.equal(state.sent.length, 1);
+  const messages = JSON.stringify(state.sent[0].messages);
+  assert.match(messages, /Keep the shoulders level/);
+  assert.match(messages, /image_url/);
+  assert.doesNotMatch(messages, /data:model/);
+  assert.ok(!messages.includes(model.split(",")[1]));
+  const rig = await readArtifact(server, result, "Rig", "glb");
+  assert.equal(unpackGlb(rig).json.skins[0].joints.length, 19);
+});
+
 // Fit once on the simulated paid server, then reuse that same GLB without
 // payment or any additional model request. The response files are real.
 test("Face Rig makes one placement edit and Lip Sync 3D reuses the rig for free", browserTest, async t => {

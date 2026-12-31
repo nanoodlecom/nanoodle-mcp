@@ -294,6 +294,7 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
 const DECIDED_TEXT_PORTS = {
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
+  skeleton: ["prompt"], localskeleton: ["prompt"], moveset: ["moves", "take", "speed"],
   facerig: ["prompt"], lipsync3d: ["take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
   artdirector: ["prompt", "plan"],
   spellforge: ["spell", "blendWith", "blend", "intensity", "seed", "duration", "frames", "color", "plan"],
@@ -310,11 +311,11 @@ const DECIDED_TEXT_PORTS = {
   depthshift: ["shiftX", "shiftY", "frames", "fps"], extractaudio: ["start", "length"],
   lettering: ["text", "font", "finish", "x", "y", "color", "backing", "backgroundColor", "shape"],
   lipsync: ["prompt"], mask: ["from", "level", "grow", "invert"], mixaudio: ["mode"],
-  overlayvideo: ["place", "x", "y", "scale", "start", "ending", "sound"],
+  overlayvideo: ["place", "x", "y", "scale", "fitInside", "start", "ending", "sound"],
   particles: ["effect", "density", "cycles", "seed", "aspect", "duration"],
   qr: ["text", "look", "codeTexture", "codeColor", "backTexture", "backColor", "place"],
   render3d: ["mode", "azimuth", "elevation", "distance", "width", "height", "background", "clipAxis", "clipPos", "clipSweep", "explode", "isolate", "animClip", "animTime", "turntable", "duration", "fps"],
-  resize: ["mode", "width", "height"],
+  resize: ["mode", "width", "height", "focusX", "focusY"],
   "slice-3d": ["preset", "clip", "frames", "slices", "resolution", "palette", "outline", "upAxis"],
   soundtrack: ["loop", "keepSound", "videoVolume", "audioVolume"],
   "sprite-stack-render": ["yaw", "pitch", "spacing", "scale", "turntable", "duration", "fps", "yawStart", "yawEnd"],
@@ -344,12 +345,12 @@ const DECIDED_MEDIA_PORTS = {
     game: /^vid\d*$/, combine: /^(?:vid|clip)\d*$/, extractaudio: /^video$/, overlayvideo: /^(?:video|top)$/,
     soundtrack: /^video$/, transitionvideo: /^video2?$/, trimvideo: /^video$/, vframes: /^video$/, vlettering: /^video$/,
   },
-  model: { game: /^mesh\d*$/, build3d: /^mesh$/, animated: /^mesh$/, facerig: /^mesh$/, lipsync3d: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
+  model: { game: /^mesh\d*$/, build3d: /^mesh$/, animated: /^mesh$/, skeleton: /^mesh$/, localskeleton: /^mesh$/, moveset: /^mesh$/, facerig: /^mesh$/, lipsync3d: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
 };
 
 /** A node of `type` that would pass on its own, so only the probed wire decides. */
 const MODEL = {
-  game: "chat", draw2d: "chat", build3d: "chat", animated: "chat", facerig: "chat", motiondirector: "chat", artdirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
+  game: "chat", draw2d: "chat", build3d: "chat", animated: "chat", facerig: "chat", skeleton: "chat", motiondirector: "chat", artdirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
   image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d",
   vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting", vedit: "grok-imagine-video-edit",
   videosound: "mmaudio-v2", splitsong: "demucs", remix: "yue2-3b/music-to-music",
@@ -365,6 +366,7 @@ const SOURCES = [{ id: "src", type: "image", fields: { ...IMG, prompt: "a cat" }
 // not mask the result of a probe on another port of the same step.
 const MEDIA_INPUTS = {
   spellforge: { image: "image" }, livingworlds: { image: "image" },
+  skeleton: { mesh: "model" }, localskeleton: { mesh: "model" }, moveset: { mesh: "model" },
   animated: { mesh: "model" }, facerig: { mesh: "model" }, lipsync3d: { mesh: "model", audio: "audio" },
   edit: { image: "image" }, ivideo: { image: "image" },
   vision: { image: "image" }, inpaint: { image: "image", mask: "image" },
@@ -649,6 +651,9 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     game: ["audio", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs", "vid", "vid<n>"],
     draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    skeleton: ["mesh", "model", "prompt", "runIf", "timeoutMs"],
+    localskeleton: ["mesh", "prompt", "runIf", "timeoutMs"],
+    moveset: ["mesh", "moves", "runIf", "speed", "take", "timeoutMs"],
     facerig: ["mesh", "model", "prompt", "reasoningEffort", "runIf", "timeoutMs"],
     lipsync3d: ["audio", "blink", "cues", "dialogue", "expression", "mesh", "runIf", "strength", "take", "timeoutMs"],
     animated: ["clip", "duration", "image", "image<n>", "loop", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
@@ -672,11 +677,11 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     lipsync: ["aspect", "audio", "audio2", "duration", "fps", "image", "model", "modelOpts", "num_samples", "prompt", "resolution", "runIf", "size", "timeoutMs"],
     mask: ["from", "grow", "image", "invert", "level", "runIf", "timeoutMs"],
     mixaudio: ["audio", "audio<n>", "mode", "runIf", "timeoutMs"],
-    overlayvideo: ["ending", "place", "runIf", "scale", "sound", "start", "timeoutMs", "top", "video", "x", "y"],
+    overlayvideo: ["ending", "fitInside", "place", "runIf", "scale", "sound", "start", "timeoutMs", "top", "video", "x", "y"],
     particles: ["aspect", "background", "cycles", "density", "duration", "effect", "runIf", "seed", "timeoutMs"],
     qr: ["backColor", "backTexture", "background", "codeColor", "codeTexture", "image", "look", "material", "place", "runIf", "text", "timeoutMs"],
     render3d: ["animClip", "animTime", "azimuth", "background", "clipAxis", "clipPos", "clipSweep", "distance", "duration", "elevation", "explode", "fps", "height", "isolate", "mode", "model", "runIf", "timeoutMs", "turntable", "width"],
-    resize: ["height", "image", "mode", "runIf", "timeoutMs", "width"],
+    resize: ["focusX", "focusY", "height", "image", "mode", "runIf", "timeoutMs", "width"],
     "slice-3d": ["clip", "frames", "model", "outline", "palette", "paletteImage", "preset", "resolution", "runIf", "slices", "timeoutMs", "upAxis"],
     soundtrack: ["audio", "audioVolume", "keepSound", "loop", "runIf", "timeoutMs", "video", "videoVolume"],
     "sprite-stack-render": ["duration", "fps", "pitch", "runIf", "scale", "sheet", "spacing", "timeoutMs", "turntable", "yaw", "yawEnd", "yawStart"],

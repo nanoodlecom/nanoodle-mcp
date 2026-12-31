@@ -1121,7 +1121,7 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` supports all 62 node types
+Hosted `run_noodle` supports all 65 node types
 in the pinned SDK. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
@@ -1154,6 +1154,9 @@ tools and workflows with creator payouts keep their existing terms.
 | `vision` | yes | A picture, a vision model with a known context and a bounded answer. |
 | `game`, `draw2d`, `build3d` | yes | Generate and test code in a sandboxed browser. The quote covers the build, edits and possible repairs. |
 | `animated` | yes | Add a clip to a GLB. The quote includes the requested limit on keyframe corrections. |
+| `localskeleton` | yes | Fit a standing humanoid GLB. A small local model directs Patchling with no model charge. Check the joints on the sheet. |
+| `skeleton` | yes | Fit a standing humanoid with one paid Patchling edit. A vision model gets four rendered views. |
+| `moveset` | yes | Use either fitted GLB. Generate up to 24 moves and eight takes each with local ParticleGANs. |
 | `facerig` | yes | Fit a GLB in one Patchling call. Review the pose sheet before reusing the fitted model. |
 | `lipsync3d` | yes | Use a fitted face and speech to generate a GLB with an animation. No model charge. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
@@ -1237,6 +1240,7 @@ available. Examples of matching wires follow.
 | A directed spell | `artdirector.plan` with target `spellforge` → `spellforge.plan` |
 | An animated spell | `spellforge.sheet` → `animate2d.image`, `spellforge.layout` → `animate2d.layout` |
 | An island in a game | `livingworlds.model` → `game.mesh` |
+| A playable character | `mupload.model` → `localskeleton.mesh`, `localskeleton.model` → `moveset.mesh`, `moveset.model` → `game.mesh`. Save the model before Game to reuse the clips. |
 | A speaking character | `build3d.model` → `facerig.mesh`, `facerig.model` → `lipsync3d.mesh`, `aupload.audio` → `lipsync3d.audio` |
 | A new 3D motion | `build3d.model` → `animated.mesh`, then `animated.model` → `render3d.model` |
 | A crossfade | Two `transitionimage.video` outputs → `transitionvideo.video` and `transitionvideo.video2` |
@@ -1298,7 +1302,7 @@ outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 | --- | ---: | ---: | ---: |
 | `game` | 0–8 | 3 | 32,768 |
 | `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
-| `motiondirector`, `artdirector`, `facerig` | — | — | 4,096 |
+| `motiondirector`, `artdirector`, `facerig`, `skeleton` | — | — | 4,096 |
 
 [Face Rig and Lip Sync 3D](hosted-execution.md#face-rig-and-lip-sync-3d)
 each take a single GLB. With a saved rig and a recording, a custom

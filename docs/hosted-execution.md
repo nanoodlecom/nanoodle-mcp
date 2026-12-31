@@ -101,7 +101,10 @@ Nano, NEAR and USDC. No real inference or funds are used in these tests.
 
 Game, Draw 2D and Build 3D run model-written code in a fresh, offline
 Chromium profile. Animated uses the same sandbox to check a GLB and
-render the edited keyframes. Install a browser whose sandbox works for the service
+render the edited keyframes. Local Skeleton, Skeleton and Moveset use
+the sandbox to draw joint views and motion previews. Uploaded bodies are
+checked before requesting a fit. Moveset expects a GLB with the fitted rig
+from one of the two skeleton steps. Install a browser whose sandbox works for the service
 user. Run it as a regular user and set `NANOODLE_CHROME` in the service
 environment if the SDK would otherwise select a different browser.
 On Linux the SDK prefers the installed Google Chrome over a Playwright
@@ -129,7 +132,8 @@ draw and read back a pixel. It runs a fixed local page without a model call.
 HTTP and Agent Market check required tools before quoting or running a graph,
 even for steps on a conditional branch. The sandbox probe uses a fixed
 test page. It checks Canvas 2D for Spell Forge and other makers. Build 3D,
-Animated, Face Rig, Lip Sync 3D, Living Worlds and a mesh
+Animated, Face Rig, Lip Sync 3D, Local Skeleton, Skeleton, Moveset,
+Living Worlds and a mesh
 wired to Game also require WebGL 2. Each probe has a 12-second deadline. Concurrent checks share
 results for 30 seconds. Stdio uses the SDK’s own preflight.
 
