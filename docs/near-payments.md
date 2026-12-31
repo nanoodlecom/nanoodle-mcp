@@ -1121,7 +1121,7 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` supports all 65 node types
+Hosted `run_noodle` supports all 68 node types
 in the pinned SDK. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.

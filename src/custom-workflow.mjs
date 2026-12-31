@@ -98,6 +98,10 @@ export { DEFAULT_CHAT_OUTPUT_TOKENS };
 const sdk = (name) => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
 const [{ isAnswer, takesRunIf }, { documentText }, { optionalNode, sourcesOf }] =
   await Promise.all(["branches", "documents", "graph"].map(sdk));
+const { networkSettings } = await sdk("game-network-settings");
+// A Game input accepts only a recipe produced by its own network step.
+const GAME_INPUTS = Object.freeze({ collision: "collisionnet", effects: "effectsnet", steering: "steeringnet" });
+const gameNetwork = type => Object.values(GAME_INPUTS).includes(type);
 const { faceSettings } = await sdk("face/settings");
 const { checkFitFields } = await sdk("humanoid/catalog");
 const { designSettings, checkDesignSources } = await sdk("atelier/settings");
@@ -182,6 +186,9 @@ export const NODE_POLICY = Object.freeze({
   text: allow(WHY.text), choice: allow(WHY.text), join: allow(WHY.text),
   comment: allow(WHY.comment),
   llm: allow(WHY.chat), decide: allow(WHY.chat),
+  collisionnet: allow("Local collision recipe for Game. No model call."),
+  effectsnet: allow("Local particle burst recipe for Game. No model call."),
+  steeringnet: allow("Local steering recipe for Game. No model call."),
   game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker),
   animated: allow("Adds one GLB animation with Patchling. The quote includes the requested repair limit on the same chat model."),
   skeleton: allow("Fits a standing humanoid GLB with one paid Patchling edit. A vision model also gets four views."),
@@ -515,6 +522,9 @@ export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   vedit: ["prompt"], videosound: ["prompt"],
   join: ["a", "b"],
   llm: ["prompt", "system"],
+  collisionnet: ["style", "strength", "seed"],
+  effectsnet: ["style", "strength", "seed"],
+  steeringnet: ["style", "strength", "seed"],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
   skeleton: ["prompt"], facerig: ["prompt"], motiondirector: ["prompt", "plan"], artdirector: ["prompt", "plan"],
   decide: ["text", "question", "options", "levels"],
@@ -979,6 +989,12 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     // A control wire selects a branch. It never replaces a setting. Reserve
     // both paths in priceGraph, then meter only the requests the SDK made.
     if (port === "runIf" && takesRunIf(D.type) && isAnswer(l, S)) continue;
+    if (D.type === "game" && Object.hasOwn(GAME_INPUTS, port)) {
+      const type = GAME_INPUTS[port];
+      if (S.type !== type || l.from.port !== "network")
+        refusals.push({ ...base, message: label(D) + ": wire " + type + ".network to " + port + "." });
+      continue;
+    }
     const mediaKind = mediaPortKind(D.type, port);
     if (mediaKind) {
       if (srcType !== mediaKind || !canProduceMedia(S)) {
@@ -1027,7 +1043,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   // if some input supplies one; a video-only render supplies none.
   const hasMedia = g.nodes.some(n => isHostedMediaType(n.type));
   const hasLogic = g.nodes.some(n => n.type === "split" || n.type === "compare");
-  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => isDirector(n.type) || n.type === "animated" || paidFit(n.type));
+  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => gameNetwork(n.type) || isDirector(n.type) || n.type === "animated" || paidFit(n.type));
   const bound = isPlainObject(inputs) && (checkInputs || g.nodes.some(n => n.type === "game"))
     ? matchInputs(keyedInputs(wf), inputs) : null;
   const unresolved = new Set(bound?.missing.map(({ inp }) => inp.nodeId));
@@ -1113,6 +1129,20 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
             && g.links.some(l => l.to.node === n.id && l.to.port === key)) {
           cannotRun(`needs a nonempty picture on its ${key} input`);
         }
+      }
+    }
+    if (gameNetwork(n.type) && validLinks) {
+      const { values, known } = makerInputs(n);
+      try { networkSettings(n.type, values, field => known.has(field)); }
+      catch (error) { cannotRun(error.message); }
+    }
+    if (n.type === "game") {
+      for (const [port, type] of Object.entries(GAME_INPUTS)) {
+        if (!blank(f[port])) refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: label(n) + ": leave fields." + port + " empty. Connect " + type + ".network instead." });
+        if (g.links.filter(l => l.to.node === n.id && l.to.port === port).length > 1)
+          refusals.push({ code: "UNSAFE_WIRING", nodeId: n.id, type: n.type,
+            message: label(n) + " takes only one network on " + port + "." });
       }
     }
     if (n.type === "vision" && !wired.has("image")) cannotRun("needs an image wired into its image port");
@@ -3756,7 +3786,7 @@ const makerFields = (type) => {
   return `model (chat), rounds (0 to ${maxRounds}, default ${rounds}), reasoningEffort, maxTokens (per main call, default ${output})`;
 };
 const GUIDE_PORTS = {
-  game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") },
+  game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") + " Connect collisionnet.network to collision, effectsnet.network to effects or steeringnet.network to steering. Use any combination." },
   draw2d: { media: "drawing (change the image output of Draw 2D), image, image2, ... (references)", fields: makerFields("draw2d") },
   build3d: { media: "mesh (GLB to build on), image, image2, ... (references)", fields: makerFields("build3d") },
   skeleton: { media: "mesh (one unrigged standing humanoid GLB from mupload.model or build3d.model)",
@@ -3806,6 +3836,9 @@ const GUIDE_PORTS = {
 // Some editor settings (for example local paths and endpoint credentials)
 // aren't valid on the hosted service. Project only the supported fields.
 const HOSTED_GUIDE = {
+  collisionnet: gameRecipe("collision", "rubber, stone or gel to change how two bodies rebound"),
+  effectsnet: gameRecipe("effects", "sparks, dust or bloom for a burst on impact or pickup"),
+  steeringnet: gameRecipe("steering", "seek, orbit or evade to move a character relative to a target"),
   text: {
     keyFields: ["text"],
     fields: "Set text to the words to return, or leave it empty to make it a caller input named after the node.",
@@ -3894,6 +3927,14 @@ const HOSTED_GUIDE = {
     ].join(" "),
   },
 };
+
+function gameRecipe(port, styles) {
+  return {
+    keyFields: ["style", "strength", "seed"],
+    fields: "Choose " + styles + ". Set strength from 0 to 100 (default 70) and seed from 0 to 9999 (default 1), both whole numbers. " +
+      "Connect the network output to game." + port + ". The JSON recipe runs locally. Building a game uses a paid model.",
+  };
+}
 
 function hostedSettings(type, keys) {
   const specs = [...(INPUT_SPECS[type] || []), ...(SETTING_SPECS[type] || [])];
@@ -4035,6 +4076,9 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
   if (type === "build3d") {
     add("model", type, { model, rounds: 0,
       prompt: "Build a brass courier robot character with a teal scarf, a satchel and a looping Idle clip." });
+  } else if (gameNetwork(type)) {
+    const { kind, style, strength, seed } = networkSettings(type);
+    add(kind, type, { style, strength, seed });
   } else if (type === "spellforge") {
     add("gate", type, { spell: "portal", blendWith: "lightning", blend: 35, seed: 17, color: "#48c4ab" });
   } else if (type === "livingworlds") {
@@ -4211,6 +4255,7 @@ const WIRING_RULES = [
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
   "A media wire must carry the matching output from an allowed upstream step. For a maker, choose a chat model with vision for wired pictures. A quote for pictures or playtest screenshots requires the model’s context length in the catalog. Wire a generated game into game to change it. Leave fields.game and the saved game input empty.",
   `Game, Draw 2D and Build 3D require a sandboxed browser on the server. Each round can ask the main model for a diff and ${REPAIR_MODEL} for a repair. Both models must have prices. Set rounds to 0 for a build alone. Editing an upstream file can still require one round. The model list tests a build alone. Motion director makes one chat call.`,
+  "Connect collisionnet.network to game.collision, effectsnet.network to game.effects or steeringnet.network to game.steering. Each local recipe is free. Only a matching Network step can supply the input.",
   "Wire a standing GLB into localskeleton.mesh for a local fit or skeleton.mesh for a paid chat fit. Feed the fitted model to moveset.mesh. Connect moveset.model to game.mesh. Local steps on hosted MCP run on the server.",
   "Wire a neutral GLB into facerig.mesh for one paid placement edit. Reuse its model output or a saved rig at lipsync3d.mesh, and one recording at lipsync3d.audio. Send lipsync3d.model and lipsync3d.audio to game.mesh and game.audio. Only the face interface reaches Game chat through these wires. The finished game contains the face and recording.",
   "Feed a self-contained GLB to animated.mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one. Animated needs a sandboxed browser with WebGL 2. A vision model sees the GLB preview even without pose references and needs a catalog context length for pricing.",
@@ -4396,7 +4441,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   };
 
   const allowed = nodeTypes.filter((t) => t.allowed);
-  const exampleHeading = ART_TARGETS.has(nodeType)
+  const exampleHeading = ART_TARGETS.has(nodeType) || gameNetwork(nodeType)
     ? `Free example for ${nodeType}. Pass this object to run_noodle.`
     : nodeType === "build3d"
     ? "Build a courier robot character with one paid Build 3D request. Check with price_noodle first."

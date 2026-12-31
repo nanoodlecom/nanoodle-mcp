@@ -99,6 +99,11 @@ Nano, NEAR and USDC. No real inference or funds are used in these tests.
 
 ## Browser checks
 
+Collision Network, Effects Network and Steering Network return local JSON
+recipes. They need no browser or provider. Wire the matching `network`
+output to Game's `collision`, `effects` or `steering` input. The Game build
+still needs a sandbox and a quote covering its model calls.
+
 Game, Draw 2D and Build 3D run model-written code in a fresh, offline
 Chromium profile. Animated uses the same sandbox to check a GLB and
 render the edited keyframes. Local Skeleton, Skeleton and Moveset use

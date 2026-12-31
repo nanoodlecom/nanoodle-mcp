@@ -293,6 +293,7 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
 const DECIDED_TEXT_PORTS = {
+  collisionnet: ["style", "strength", "seed"], effectsnet: ["style", "strength", "seed"], steeringnet: ["style", "strength", "seed"],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
   skeleton: ["prompt"], localskeleton: ["prompt"], moveset: ["moves", "take", "speed"],
   facerig: ["prompt"], lipsync3d: ["take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
@@ -504,7 +505,7 @@ test("only the approved prose and local controls accept text wires on a paid ser
         : type === "split" && port === "text" ? '{"score":94}' : '{"model":"pricey","duration":600}';
       // Leave individual render controls unresolved so local value validation
       // (e.g. a number vs a colour) does not obscure the wiring decision.
-      const source = MEDIA_INPUTS[type] && DECIDED_TEXT_PORTS[type].includes(port)
+      const source = (MEDIA_INPUTS[type] || ["collisionnet", "effectsnet", "steeringnet"].includes(type)) && DECIDED_TEXT_PORTS[type].includes(port)
         ? { id: "t", type: "llm", fields: { model: MODEL.llm, prompt: "choose a value" } }
         : { id: "t", type: "text", fields: { text } };
       const g = probeGraph(type, port, source);
@@ -648,7 +649,10 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     cleanvoice: ["audio", "model", "runIf", "timeoutMs", "url", "video"],
     llm: ["audio", "document", "format", "img", "img<n>", "maxTokens", "model", "prompt", "reasoningEffort", "runIf", "showThinking", "system", "temperature", "timeoutMs", "video"],
     decide: ["gate", "img", "img<n>", "levels", "mode", "model", "options", "question", "runIf", "text", "timeoutMs"],
-    game: ["audio", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs", "vid", "vid<n>"],
+    collisionnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
+    effectsnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
+    steeringnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
+    game: ["audio", "collision", "effects", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "steering", "timeoutMs", "vid", "vid<n>"],
     draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     skeleton: ["mesh", "model", "prompt", "runIf", "timeoutMs"],
