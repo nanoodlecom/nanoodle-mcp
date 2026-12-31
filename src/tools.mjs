@@ -459,7 +459,7 @@ export const CHIP_KINDS = {
   llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm", artdirector: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
   spellforge: "image", livingworlds: "image",
-  animated: "image", facerig: "image", lipsync3d: "image",
+  animated: "image", facerig: "image", lipsync3d: "image", skeleton: "image", localskeleton: "image", moveset: "image",
   composite: "image", mask: "image", qr: "image", lettering: "image",
   animate2d: "video", particles: "video", transitionimage: "video", transitionvideo: "video",
   depthshift: "video", vlettering: "video", trimvideo: "video", overlayvideo: "video",
@@ -518,6 +518,9 @@ const MULTI_PORT_RESULTS = new Map([
   ["draw2d", "a PNG drawing, sprite sheet, JSON layout and report"],
   ["build3d", "a GLB model, preview, pose sheet and report"],
   ["animated", "a GLB with a new animation clip, preview, pose sheet and report"],
+  ["localskeleton", "a fitted humanoid GLB, joint views and report"],
+  ["skeleton", "a fitted humanoid GLB, joint views and report"],
+  ["moveset", "an animated GLB, pose sheet, preview and clip list"],
   ["facerig", "a fitted GLB, controls, preview, pose sheet and report"],
   ["spellforge", "a transparent PNG, sprite sheet, JSON layout, design plan and report"],
   ["livingworlds", "an animated island GLB, preview, sheet, map, design plan and report"],
@@ -767,6 +770,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     `nanoodle.com/play.html#a=… app link${remote ? "" : ", or a da.gd/TinyURL short link to one"}) OR a custom ` +
     "workflow graph you composed as `graph`, plus any workflow inputs as `inputs`. Design with " +
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
+    "For a standing humanoid, connect Local Skeleton (localskeleton) or Skeleton (skeleton) to Moveset (moveset), then Game. " +
     "For a talking face, use Face Rig (facerig) once, then Lip Sync 3D (lipsync3d) with a fitted GLB and audio. Reusing a rig avoids new placement charges. " +
     "To add a motion clip to a GLB, wire its model output to Animated (animated.mesh). " +
     "Use Build 3D (build3d) for a paid character model. Spell Forge and Living Worlds render locally. Art Director adds one optional paid edit. " +
@@ -797,6 +801,7 @@ const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
       ? "graph from running. For local workflows, check thisServer.ok. The separate pricing.safety verdict applies to paid hosting. "
       : "graph from running; iterate until pricing.safety.ok is true. ") +
     "It never runs anything and creates no payment. " +
+    "Skeleton (skeleton) uses one chat call. Local Skeleton (localskeleton) and Moveset (moveset) run without a provider. " +
     "Face Rig (facerig) makes one chat call. Lip Sync 3D (lipsync3d) can run free with a saved rig and a recording. " +
     "For Animated, include the GLB source and its wire to animated.mesh. Set rounds to 0 for one edit. " +
     "Spell Forge and Living Worlds use no model credit. Art Director adds a single chat call. " +
@@ -813,7 +818,7 @@ const noodleGuideTool = () => ({
   description:
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
-    "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Face Rig (facerig), Lip Sync 3D (lipsync3d), Motion Director, " +
+    "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Skeleton, Local Skeleton (localskeleton), Moveset, Face Rig (facerig), Lip Sync 3D (lipsync3d), Motion Director, " +
     "Art Director (artdirector), Spell Forge (spellforge), Living Worlds (livingworlds), " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
     "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
@@ -870,7 +875,7 @@ export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
   inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio\d*$/,
   tts: /^audio$/, // an inline voice sample may need probing and conversion
   game: /^/, draw2d: /^/, build3d: /^/, splitsong: /^audio$/, videosound: /^video$/,
-  animated: /^/, facerig: /^mesh$/,
+  animated: /^/, facerig: /^mesh$/, skeleton: /^mesh$/,
 });
 /**
  * Provider steps that send their media on as it came: a URL by reference (an

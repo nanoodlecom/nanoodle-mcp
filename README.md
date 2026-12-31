@@ -240,7 +240,7 @@ To run paid model steps, set `NANOGPT_API_KEY` to your
 [wallet mode](#wallet-mode--no-account-no-api-key-x402).
 
 **Browser and media tools.** Game, Draw 2D, Build 3D, Animated, Face Rig,
-Lip Sync 3D, Spell Forge and Living Worlds need Chrome
+Lip Sync 3D, Local Skeleton, Skeleton, Moveset, Spell Forge and Living Worlds need Chrome
 or Chromium with its sandbox enabled. Run as a regular user. Set `NANOODLE_CHROME`
 to the executable to choose a specific browser. An unusable path stops the
 workflow before any model request. Otherwise the SDK checks
@@ -1294,6 +1294,8 @@ can spend your configured model balance. The final step determines the result.
 | `draw2d` | `image`, PNG drawing | `sheet` PNG, `layout` JSON text, `report` |
 | `build3d` | `model`, GLB | `image` preview, `sheet` of poses, `report` |
 | `animated` | `model`, GLB with a new clip | `image` preview, `sheet` of poses, `report` |
+| `localskeleton`, `skeleton` | `model`, fitted humanoid GLB | `image`, `sheet`, `report` |
+| `moveset` | `model`, animated GLB | `image`, `sheet`, `report` |
 | `facerig` | `model`, reusable GLB | `controls`, `image`, `sheet`, `report` |
 | `lipsync3d` | `model`, speaking GLB | `audio`, `cues`, `controls`, `image`, `sheet`, `report` |
 | `motiondirector` | `text`, edited motion plan as JSON | |
@@ -1448,6 +1450,28 @@ starting plan and prompt with a matching pair.
 
 You can also connect the renderer’s `plan` output to a second Art Director
 with the same target to revise the result.
+
+#### Give a standing character 24 moves
+
+Ask `noodle_guide` for `{"node_type":"moveset"}`. Send its `minimalExample`
+to `price_noodle`. If `free` is true, send the same object to `run_noodle`.
+The example uses [Bracken’s fitted GLB](https://nanoodle.com/examples/humanoid/bracken-skeleton.glb)
+and the Starter pack. Set `moves` to `All` for 24 named clips. Pick a take
+from 1 to 8 or use 0 for every take. For a smaller selection use a list
+such as `Idle,Walk@3,Jump,Stagger` and keep the default take at 1.
+
+For your own mesh, start with a standing humanoid in a self-contained GLB.
+Keep the feet apart and hands clear of the hips. Wire `mupload.model` to
+`localskeleton.mesh` for an on-machine Patchling fit. Check the joint sheet.
+Connect `localskeleton.model` to `moveset.mesh`. Both steps run on the
+machine hosting the executor. Hosted MCP receives the mesh. To keep it on
+your device use the [editor](https://nanoodle.com/) or the local CLI.
+
+For a fit directed by a chat model, use `skeleton` in place of
+`localskeleton`. This makes one paid edit. A vision model also receives
+four rendered views. Save the fitted GLB to reuse it in Moveset. To play
+the clips in a game, connect `moveset.model` to `game.mesh` and name the
+moves you want to use. Game generation has a separate price.
 
 #### Give a 3D face a voice
 
@@ -1887,7 +1911,7 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` supports **all 62 executor node types**
+Hosted `run_noodle` supports **all 65 executor node types**
 for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
@@ -1898,11 +1922,11 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Custom service | `endpoint` |
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
-| Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `motiondirector`, `artdirector` |
+| Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `skeleton`, `motiondirector`, `artdirector` |
 | Local game assets | `spellforge`, `livingworlds` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
 | Pictures and lettering | `qr`, `lettering`, `mask`, `resize`, `composite` |
-| Depth and 3D | `lipsync3d`, `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
+| Depth and 3D | `localskeleton`, `moveset`, `lipsync3d`, `depthshift`, `render3d`, `slice-3d`, `sprite-stack-render` |
 | Audio and video | `extractaudio`, `mixaudio`, `soundtrack`, `trim`, `trimvideo`, `overlayvideo`, `vframes`, `vlettering`, `combine` |
 
 **When a run is free.** A valid graph you supply to `run_noodle` can run
@@ -2142,7 +2166,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows the pinned SDK.** Stdio supports all 62 SDK
+- **Local coverage follows the pinned SDK.** Stdio supports all 65 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).
