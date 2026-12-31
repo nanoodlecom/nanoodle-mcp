@@ -14,6 +14,21 @@ const registry = 'https://registry.modelcontextprotocol.io/v0.1/servers/' +
   encodeURIComponent(serverName) + '/versions/';
 const tagFor = (version) => version.includes('-') ? 'next' : 'latest';
 
+// The registration job runs without installing dependencies. Compare only
+// canonical stable versions, leaving prereleases on the strict path.
+function stableParts(value) {
+  if (typeof value !== 'string' || !/^\d+\.\d+\.\d+$/.test(value)) return null;
+  const parts = value.split('.').map(Number);
+  return parts.every(Number.isSafeInteger) && parts.join('.') === value ? parts : null;
+}
+
+function newerStable(candidate, previous) {
+  const a = stableParts(candidate), b = stableParts(previous);
+  if (!a || !b) return false;
+  const first = a.findIndex((n, index) => n !== b[index]);
+  return first >= 0 && a[first] > b[first];
+}
+
 async function getJson(url) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -42,8 +57,9 @@ async function rollingOut(repo, get, now) {
 
 export async function checkReleaseSync({
   pkg = read('package.json'), sdkLock = read('package-lock.json').packages['node_modules/nanoodle'],
-  get = getJson, allowRollout = false, now = Date.now(),
+  get = getJson, allowRollout = false, registration = false, now = Date.now(),
 } = {}) {
+  if (registration && allowRollout) throw new Error('Registration checks cannot use the scheduled grace period');
   const tag = tagFor(pkg.version);
   const [source, sdk, mcp, entry, ...hosted] = await Promise.all([
     get('https://raw.githubusercontent.com/nanoodlecom/nanoodle-js/main/package.json'),
@@ -52,10 +68,10 @@ export async function checkReleaseSync({
     get(registry + (tag === 'latest' ? 'latest' : pkg.version)),
     ...hosts.map((host) => get('https://' + host + '/version')),
   ]);
-  const issues = [];
-  function expect(repo, label, actual, expected) {
+  const issues = [], sdkUpdates = [];
+  function expect(repo, label, actual, expected, findings = issues) {
     if (expected === undefined || actual !== expected) {
-      issues.push({ repo, label, expected, actual: actual ?? null });
+      findings.push({ repo, label, expected, actual: actual ?? null });
     }
   }
   const pin = pkg.dependencies.nanoodle;
@@ -63,11 +79,26 @@ export async function checkReleaseSync({
   const sdkLatest = sdk['dist-tags']?.latest;
   const mcpVersion = mcp['dist-tags']?.[tag];
   const published = mcp.versions?.[mcpVersion];
+  // The next SDK can merge or publish while this exact MCP release is
+  // registering. Report forward movement separately only in that job.
+  // Scheduled and manual checks still require the latest SDK on main.
+  const latest = sdk.versions?.[sdkLatest];
+  const newerPublished = newerStable(sdkLatest, pin) && latest?.name === 'nanoodle' && latest.version === sdkLatest;
+  const advances = registration && tag === 'latest' && sdkTag === 'latest'
+    && (sdkLatest === pin || newerPublished)
+    && (source.version === sdkLatest || newerStable(source.version, sdkLatest));
+  const currency = advances ? sdkUpdates : issues;
   expect(sdkRepo, 'SDK package on main', source.name, 'nanoodle');
-  expect(sdkRepo, 'nanoodle@' + sdkTag, sdk['dist-tags']?.[sdkTag], source.version);
-  expect(sdkRepo, 'MCP dependency on the stable SDK', pin, sdkLatest);
+  expect(sdkRepo, 'nanoodle@' + sdkTag, sdk['dist-tags']?.[sdkTag], source.version, currency);
+  expect(sdkRepo, 'MCP dependency on the stable SDK', pin, sdkLatest, currency);
+  const pinned = sdk.versions?.[pin];
+  if (registration) {
+    expect(mcpRepo, 'Pinned SDK name', pinned?.name, 'nanoodle');
+    expect(mcpRepo, 'Pinned SDK version', pinned?.version, pin);
+    expect(mcpRepo, 'SDK archive URL', pinned?.dist?.tarball, sdkLock.resolved);
+  }
   expect(mcpRepo, 'SDK lockfile', sdkLock.version, pin);
-  expect(mcpRepo, 'SDK archive', sdk.versions?.[pin]?.dist?.integrity, sdkLock.integrity);
+  expect(mcpRepo, 'SDK archive', pinned?.dist?.integrity, sdkLock.integrity);
   expect(mcpRepo, 'nanoodle-mcp@' + tag, mcpVersion, pkg.version);
   expect(mcpRepo, 'Published package name', published?.name, pkg.name);
   expect(mcpRepo, 'Published MCP manifest', published?.version, pkg.version);
@@ -96,14 +127,19 @@ export async function checkReleaseSync({
   return {
     npm: { nanoodle: sdkLatest, 'nanoodle-mcp': mcpVersion }, pin,
     registry: entry.server?.version, hosted: hosted.map((server) => server.version),
+    ...(registration && { sdkUpdates }),
     errors: issues.filter((issue) => !pending.has(issue.repo)),
     rollingOut: issues.filter((issue) => pending.has(issue.repo)),
   };
 }
 
 if (import.meta.main) {
-  const report = await checkReleaseSync({ allowRollout: process.env.GITHUB_EVENT_NAME === 'schedule' });
+  const report = await checkReleaseSync({
+    allowRollout: process.env.GITHUB_EVENT_NAME === 'schedule',
+    registration: process.argv.includes('--registration'),
+  });
   console.log(JSON.stringify(report));
+  if (report.sdkUpdates?.length) console.log('::warning::A newer SDK is in progress. The scheduled release check tracks the latest SDK separately.');
   if (report.rollingOut.length) console.log('::warning::Release still propagating. The grace period ends 30 minutes after the manifest change.');
   if (report.errors.length) {
     console.error('::error::Release drift detected. Check the publish runs, SDK pin and Registry steps in PUBLISHING.md.');

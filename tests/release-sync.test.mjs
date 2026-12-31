@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { checkReleaseSync } from '../scripts/check-release-sync.mjs';
 
 const version = '0.9.0', pin = '0.16.0';
@@ -9,8 +10,11 @@ const now = Date.parse('2026-12-19T18:00:00Z');
 
 function fixture() {
   const pkg = { name, version, mcpName, dependencies: { nanoodle: pin } };
-  const sdkLock = { version: pin, integrity: 'sha512-expected' };
-  const sdk = { 'dist-tags': { latest: pin }, versions: { [pin]: { dist: { integrity: sdkLock.integrity } } } };
+  const sdkLock = { version: pin, integrity: 'sha512-expected',
+    resolved: 'https://registry.npmjs.org/nanoodle/-/nanoodle-' + pin + '.tgz' };
+  const sdk = { 'dist-tags': { latest: pin }, versions: { [pin]: {
+    name: 'nanoodle', version: pin, dist: { integrity: sdkLock.integrity, tarball: sdkLock.resolved },
+  } } };
   const source = { name: 'nanoodle', version: pin };
   const mcp = { 'dist-tags': { latest: version }, versions: { [version]: structuredClone(pkg) } };
   const cli = {
@@ -34,7 +38,7 @@ function fixture() {
   }
   const run = (options) => checkReleaseSync({ pkg, sdkLock, get, now, ...options });
   const errors = async () => (await run()).errors.map((issue) => issue.label);
-  return { run, errors, pkg, source, sdk, mcp, server, cli, responses };
+  return { run, errors, pkg, source, sdk, sdkLock, mcp, server, cli, responses };
 }
 
 test('published releases, exact SDK and all three hosted versions agree', async () => {
@@ -116,4 +120,72 @@ test('a deliberate prerelease follows next and checks its own registration', asy
   delete responses[registry + 'latest'];
   for (const host of ['near', 'nano', 'mcp']) responses['https://' + host + '.nanoodle.com/version'].version = pkg.version;
   assert.deepEqual((await run()).errors, []);
+});
+
+test('registration verifies the published pin while the next SDK is being built or has just shipped', async () => {
+  const { run, source, sdk, responses } = fixture();
+  source.version = '0.17.0';
+  responses['https://api.github.com/repos/nanoodlecom/nanoodle-js/commits?sha=main&path=package.json&per_page=1'] =
+    [{ commit: { committer: { date: new Date(now - 31 * 60_000).toISOString() } } }];
+  for (const published of [false, true]) {
+    if (published) {
+      sdk['dist-tags'].latest = source.version;
+      sdk.versions[source.version] = { name: 'nanoodle', version: source.version };
+    }
+    const label = published ? 'MCP dependency on the stable SDK' : 'nanoodle@latest';
+    const registration = await run({ registration: true });
+    assert.deepEqual(registration.errors, []);
+    assert.deepEqual(registration.sdkUpdates.map(x => x.label), [label]);
+    for (const options of [{}, { allowRollout: true }]) {
+      assert.deepEqual((await run(options)).errors.map(x => x.label), [label]);
+    }
+  }
+});
+
+test('an SDK update cannot hide a wrong published dependency, archive, lock, host or Registry entry', async () => {
+  const { run, source, sdk, sdkLock, mcp, server, responses } = fixture();
+  source.version = '0.17.0';
+  mcp.versions[version].dependencies.nanoodle = source.version;
+  sdkLock.version = '0.15.0';
+  const archive = sdk.versions[pin];
+  archive.name = 'unrelated';
+  archive.version = source.version;
+  archive.dist.tarball = 'https://example.invalid/other.tgz';
+  archive.dist.integrity = 'wrong';
+  server.version = '0.8.0';
+  responses['https://near.nanoodle.com/version'].version = '0.8.0';
+  const result = await run({ registration: true });
+  assert.deepEqual(result.errors.map(x => x.label).sort(), [
+    'Pinned SDK name', 'Pinned SDK version', 'SDK archive URL', 'SDK lockfile', 'SDK archive',
+    'Published SDK dependency', 'MCP Registry version', 'near.nanoodle.com version',
+  ].sort());
+  assert.deepEqual(result.rollingOut, []);
+});
+
+test('a later published SDK cannot substitute for an absent pinned archive', async () => {
+  const { source, sdk, run } = fixture();
+  source.version = sdk['dist-tags'].latest = '0.100.0';
+  sdk.versions[source.version] = { ...sdk.versions[pin], version: source.version };
+  delete sdk.versions[pin];
+  const { errors, sdkUpdates } = await run({ registration: true });
+  assert.deepEqual(sdkUpdates.map(x => x.label), ['MCP dependency on the stable SDK']);
+  assert.ok(errors.some(x => x.label === 'SDK archive'));
+});
+
+test('registration refuses missing, malformed or regressing SDK tags and unverified advances', async () => {
+  const { run, source, sdk } = fixture();
+  for (const [main, latest] of [['0.17.0', undefined], ['0.17.0', '0.9.0'], ['0.17.0', '0.16.bad'],
+    ['0.17.0', '0.17.0'], ['0.15.0', pin], ['0.16.00', pin], ['0.17.0-rc.1', pin]]) {
+    source.version = main;
+    sdk['dist-tags'].latest = latest;
+    assert.ok((await run({ registration: true })).errors.length, main + '/' + latest);
+  }
+  await assert.rejects(run({ registration: true, allowRollout: true }), /registration/i);
+});
+
+test('only the Registry verification job selects registration mode', () => {
+  const workflow = name => readFileSync(new URL('../.github/workflows/' + name, import.meta.url), 'utf8');
+  assert.match(workflow('publish-mcp-registry.yml'), /node scripts\/check-release-sync\.mjs --registration /);
+  assert.match(workflow('public-check.yml'), /node scripts\/check-release-sync\.mjs \|/);
+  assert.doesNotMatch(workflow('public-check.yml'), /--registration/);
 });
