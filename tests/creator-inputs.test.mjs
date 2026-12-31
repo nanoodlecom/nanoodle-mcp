@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHostedWorkflows } from "../src/hosted-workflows.mjs";
+import { creatorProbe } from "../src/creator-probe.mjs";
 import { creatorPage } from "../src/creator-site.mjs";
 import { serveHttp } from "../src/http.mjs";
 import { computePrice, prepareRunNoodle } from "../src/tools.mjs";
@@ -301,6 +302,58 @@ test("no saved files, file names or private inputs appear in creator schemas", a
   const bad = structuredClone(graph);
   bad.nodes[0].fields.image = "/local/file.png";
   await assert.rejects(creators.submit(body(bad)), /file path/);
+  assert.deepEqual(calls, []);
+});
+
+for (const [type, style] of Object.entries({ collisionnet: "gel", effectsnet: "dust", steeringnet: "evade" })) {
+  for (const [port, value] of Object.entries({ style, strength: "0", seed: "9999" })) {
+    test(`creator registration samples ${type}.${port} and preserves the caller's value`, async t => {
+      const { creators, calls } = privateHost(t);
+      const graph = sourceGraph("text", "text", { id: "recipe", type, fields: {} }, port);
+      const hosted = await creators.submit(body(graph));
+      assert.deepEqual(hosted.schema.required, ["Your_file"]);
+      await creators.callTool(hosted.id, invoke("price_workflow", { Your_file: value }));
+      assert.deepEqual(calls[0].params.arguments.inputs, { "Your file": value });
+    });
+  }
+}
+
+test("a shared Game control fits every destination in either wire order", async t => {
+  const { creators, calls } = privateHost(t);
+  for (const [first, second, value] of [
+    [["particles", "duration", 2], ["collisionnet", "strength", 70], "3"],
+    [["collisionnet", "strength", 70], ["effectsnet", "seed", 9999], "0"],
+    [["collisionnet", "style", "stone"], ["collisionnet", "style", "invalid"], "gel"],
+  ]) {
+    for (const pair of [[first, second], [second, first]]) {
+      const graph = {
+        nodes: [{ id: "input", type: "text", name: "Control", fields: {} },
+          ...pair.map(([type, port, def], i) => ({ id: "n" + i, type, fields: { [port]: def } }))],
+        links: pair.map(([, port], i) => link("link" + i, "input", "n" + i, port)),
+      };
+      const hosted = await creators.submit(body(graph));
+      await creators.callTool(hosted.id, invoke("price_workflow", { Control: value }));
+      assert.deepEqual(calls.at(-1).params.arguments.inputs, { Control: value });
+    }
+  }
+});
+
+test("a switch and a Game strength share zero or one in the catalog sample", () => {
+  const graph = sourceGraph("text", "text", { id: "recipe", type: "effectsnet", fields: {} }, "strength");
+  graph.nodes.push({ id: "mask", type: "mask", fields: {} });
+  graph.links.push(link("also", "input", "mask", "invert"));
+  const inputs = [{ inp: { nodeId: "input", key: "control" } }];
+  for (const links of [graph.links, [...graph.links].reverse()]) {
+    const sample = creatorProbe({ ...graph, links }, inputs, null, { maxTotalInputChars: 20000 });
+    assert.match(sample.control, /^[01]$/);
+  }
+});
+
+test("a shared Game control cannot mix style names and numbers", async t => {
+  const { creators, calls } = privateHost(t);
+  const graph = sourceGraph("text", "text", { id: "recipe", type: "effectsnet", fields: {} }, "style");
+  graph.links.push(link("also", "input", "recipe", "seed"));
+  await assert.rejects(creators.submit(body(graph)), /Effects Network/);
   assert.deepEqual(calls, []);
 });
 

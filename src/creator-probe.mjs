@@ -4,8 +4,8 @@ import { PROBE_BRIEF } from "./market/catalog.mjs";
 import { isHostedMediaType } from "./media-policy.mjs";
 
 const sdk = name => import(new URL("./" + name + ".mjs", import.meta.resolve("nanoodle")));
-const [{ emptyWav }, { splitNames }, { deriveSettings }] = await Promise.all(
-  ["audio-ops", "split-text", "io"].map(sdk)
+const [{ emptyWav }, { splitNames }, { deriveSettings }, { GAME_NETWORK_STEPS }] = await Promise.all(
+  ["audio-ops", "split-text", "io", "io-specs"].map(sdk)
 );
 
 export const isCreatorUpload = type => ["upload", "aupload", "vupload", "mupload", "dupload"].includes(type);
@@ -20,9 +20,30 @@ const files = {
   model3d: "data:model/gltf-binary;base64,Z2xURgIAAABIAAAANAAAAEpTT057ImFzc2V0Ijp7InZlcnNpb24iOiIyLjAifSwic2NlbmUiOjAsInNjZW5lcyI6W3t9XX0g",
 };
 
+// One Text can drive several settings. Prefer the existing sample when
+// it fits, then try the SDK choices and shared whole-number range. The
+// normal registration check still rejects incompatible destinations.
+function networkExample(controls, preferred) {
+  const choices = controls.filter(s => s.options && !s.open);
+  const numbers = controls.filter(s => s.kind === "number");
+  const hasSwitch = controls.some(s => s.kind === "boolean");
+  const min = Math.ceil(Math.max(0, ...numbers.map(s => s.min ?? 0)));
+  const max = Math.min(...numbers.map(s => s.max ?? Infinity));
+  const candidates = [preferred, ...controls.map(s => s.def), ...(choices[0]?.options ?? []), Math.max(1, min), min];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" && typeof candidate !== "number") continue;
+    const value = String(candidate).trim();
+    if (!value || choices.some(s => !s.options.includes(value))) continue;
+    if (hasSwitch && value !== "0" && value !== "1") continue;
+    if (numbers.length && (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max)) continue;
+    return value;
+  }
+  return preferred ?? "1";
+}
+
 function textExample(graph, nodeId, nodes, settings) {
-  const fields = new Set();
-  let scalar;
+  const fields = new Set(), controls = [];
+  let scalar, network = false;
   for (const { from, to } of graph.links) {
     if (from.node !== nodeId) continue;
     const target = nodes.get(to.node);
@@ -31,15 +52,20 @@ function textExample(graph, nodeId, nodes, settings) {
       for (const name of splitNames(target.fields)) fields.add(name);
     } else if (target.type === "compare") scalar = "1";
     else if (to.port === "plan") scalar = "{}";
-    else if (isHostedMediaType(target.type)) {
+    else if (isHostedMediaType(target.type) || GAME_NETWORK_STEPS.includes(target.type)) {
       const s = settings.find(s => s.nodeId === target.id && s.field === to.port);
+      if (s) controls.push(s);
+      if (GAME_NETWORK_STEPS.includes(target.type)) {
+        network = true;
+        continue;
+      }
       const fallback = s?.options?.[0] ?? (s?.kind === "number" ? s.min ?? 1 : "Example");
       scalar = String(s?.def ?? "").trim() || String(fallback);
     }
   }
   // A literal JSON key also covers line numbers and dotted Split names.
   if (fields.size) return JSON.stringify(Object.fromEntries([...fields].map(key => [key, 1])));
-  return scalar;
+  return network ? networkExample(controls, scalar) : scalar;
 }
 
 export function creatorProbe(graph, inputs, legacyName, limits) {
