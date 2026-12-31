@@ -46,7 +46,8 @@ import { selectNanoCheckpoint } from "../src/nano-checkpoint.mjs";
 import { FUNDING_REPORT_INTERVAL_MS, FUNDING_REPORT_MAX_AGE_MS, fundingReportFailure, selectFundingPause } from "../src/funding-report.mjs";
 import { nearFundingNeed, nearRefundClaims, nearRefundFinalHeight, readNearFunding, readNearTransferFunding } from "../src/near/funding.mjs";
 import { RAW_PER_XNO, parseSpreadBps, spreadPair } from "../src/near/rates.mjs";
-import { exactUsd } from "../src/custom-workflow.mjs";
+import { Workflow, estimateGraphCost } from "nanoodle";
+import { exactUsd, forecastGraphCost, SERVICE_FEE_RATE } from "../src/custom-workflow.mjs";
 import { nearRunFundingBudget } from "../src/funding-liabilities.mjs";
 import { runFundingBudget } from "../src/run-funding.mjs";
 import { atomicJson, canonicalCanaryOutput, checkGraph, DEFAULT_CHECK_MAX_NEAR, isCanarySample } from "./near-check.mjs";
@@ -293,6 +294,26 @@ export function isMarketWorkerAlive(lock, appDirectory = fileURLToPath(new URL("
   }
 }
 
+const INCIDENT_REMINDER_MS = 6 * 3_600_000;
+
+// Keep every observation in the report. A different endpoint timing out
+// should not reopen the same incident. Group only known RPC diagnostics.
+// The owned Nano node, quorum checks, discovery as a whole, conflicting
+// evidence, insufficient funds and any admission failure stay distinct.
+function transientRpcDiagnostic({ stage, code, domains }) {
+  if (!Array.isArray(domains) || domains.length) return false;
+  if (/^nano-(?:node|payment-read-peer)-[1-9]\d*$/.test(stage)) {
+    return /^http-5\d\d$/.test(code) || code === "nano-rpc-rate-limited" || code === "request-timeout";
+  }
+  if (/^near-discovery-peer-\d+$/.test(stage)) {
+    return code === "UNKNOWN_TRANSACTION" || /^near-discovery-(?:transaction|block|account-changes|receipt-lookup)-timeout$/.test(code);
+  }
+  const funding = /^(near|usdc)-funding-peer-\d+$/.exec(stage);
+  if (funding) return code === `${funding[1]}-funding-peer-proof-unavailable`;
+  return code === "RPC_TIMEOUT" && (stage === "near-canary-payer-funding"
+    || /^near-(?:node|access-key-peer|token-metadata-peer|token-registration-peer)-\d+$/.test(stage));
+}
+
 export function finishOperationalReport(stateDir, checks, now = Date.now(), {
   fundingPause = null, nearBackfilling = null, nanoLedgerSync = null, nanoPaymentReadPeers = null, invocationId = null,
 } = {}) {
@@ -319,11 +340,23 @@ export function finishOperationalReport(stateDir, checks, now = Date.now(), {
   }
   const failed = checks.filter(c => !c.ok);
   const admission = Object.fromEntries(ALL.map(asset => [asset, !failed.some(c => c.domains?.includes(asset))]));
-  const fingerprint = createHash("sha256").update(JSON.stringify([failed.map(c => [c.stage, c.code]).sort(), admission])).digest("hex");
-  const firstSeenAt = previous?.fingerprint === fingerprint && previous.ok === false ? previous.firstSeenAt : now;
-  const reminder = Math.floor((now - firstSeenAt) / (6 * 3_600_000));
+  const causes = failed.filter(c => !transientRpcDiagnostic(c));
+  const fingerprint = createHash("sha256").update(JSON.stringify([causes.map(c => [c.stage, c.code]).sort(), admission])).digest("hex");
+  // Preserve a peer-only reminder window across passing samples. No stale
+  // failure or admission state carries over. A different cause still has
+  // its own first-seen time and can alert immediately.
+  const prior = previous?.peerAdvisorySince;
+  let peerAdvisorySince = Number.isSafeInteger(prior) && prior > 0 && prior <= now && now - prior < INCIDENT_REMINDER_MS
+    ? prior : null;
+  const peersOnly = failed.length > 0 && causes.length === 0;
+  if (peersOnly) peerAdvisorySince ??= now;
+  const firstSeenAt = peersOnly ? peerAdvisorySince
+    : previous?.fingerprint === fingerprint && previous.ok === false ? previous.firstSeenAt : now;
+  const reminder = Math.floor((now - firstSeenAt) / INCIDENT_REMINDER_MS);
   const incidentId = createHash("sha256").update(`${fingerprint}:${firstSeenAt}:${reminder}`).digest("hex").slice(0, 32);
-  const report = { v: 1, ok: failed.length === 0, checkedAt: new Date(now).toISOString(), stage: failed[0]?.stage || "complete",
+  const report = { v: 1, ok: failed.length === 0, checkedAt: new Date(now).toISOString(),
+    stage: causes[0]?.stage || failed[0]?.stage || "complete",
+    ...(peerAdvisorySince !== null && { peerAdvisorySince }),
     admission, checks, ...(/^[a-f0-9]{32}$/.test(invocationId || "") && { invocationId }),
     ...(failed.length ? { fingerprint, firstSeenAt, incidentId } : {}), ...(fundingPause && { fundingPause }),
     ...(nearBackfillSince !== null && { nearBackfillSince }), ...(nanoLedgerSync && { nanoLedgerSync }),
@@ -363,7 +396,6 @@ export async function runOperationalCheck(config, deps = {}) {
   const timeoutMs = config.timeoutMs || 12_000;
   const request = createProbeFetch({ fetch: deps.fetch || globalThis.fetch, timeoutMs });
   const priceWorkflow = deps.computePrice || computePrice;
-  const pricePublishedWorkflow = deps.priceSavedWorkflow || priceSavedWorkflow;
   const providerUsesWallet = config.providerUsesWallet !== false;
   const marketUsesWallet = providerUsesWallet && !config.marketProviderKeyFile;
   const providerReserveUsd = config.providerReserveUsd || (providerUsesWallet ? "2" : "0");
@@ -462,11 +494,18 @@ export async function runOperationalCheck(config, deps = {}) {
       const fresh = graph.then(async published => {
         if (depositOnly) return null;
         if (!savedOnly) return freshCharge({ graph: published });
-        // Operator-installed graphs can use nodes outside the custom graph allowlist.
-        const { pricing } = await pricePublishedWorkflow(published, { fetch: request, baseUrl: config.nanoGptBase });
-        const charge = pricing.likelyChargeUsd;
-        need(pricing.unpriced.length === 0 && pricing.refusals.length === 0 && Number.isFinite(charge) && charge >= 0,
-          "workflow-provider-pricing-unavailable");
+        // Installed tools quote from attachEstimates and check the bound
+        // graph again before a funded run. A custom graph's maximum audio
+        // length or prompt requirements do not describe that saved quote.
+        const { pricing, catalogs } = await priceSavedWorkflow(published, { fetch: request, baseUrl: config.nanoGptBase });
+        const { graph } = new Workflow(published, { quiet: true });
+        const cold = estimateGraphCost(graph, catalogs);
+        const run = forecastGraphCost(graph, catalogs);
+        const charge = Math.max(cold.usd, run.usd) * (1 + SERVICE_FEE_RATE);
+        need(pricing.refusals.length === 0 && !pricing.unpriced.some(item => item.catalogMissing)
+          && [cold, run].every(estimate => estimate.unpriced === 0 && estimate.priced > 0
+            && estimate.items.every(item => Number.isFinite(item.usd) && item.usd > 0))
+          && Number.isFinite(charge), "workflow-provider-pricing-unavailable");
         return parseUsdNano(exactUsd(charge));
       });
       await Promise.all(assets.map(asset => check(`saved-workflow-${asset}-${name}`, async () => {
@@ -880,12 +919,20 @@ export async function runOperationalCheck(config, deps = {}) {
   const nearNodes = (await Promise.all(config.nearRpcUrls.map((url, index) => check(`near-node-${index}`, async () => {
     // Keep peers independent for comparison and honor a refusal throughout
     // this check, even if a later stage tries the same peer.
-    const rpc = createNearRpcPool({ urls: [url], fetch: request, now,
-      timeoutMs: Math.min(timeoutMs, NEAR_PROBE_TIMEOUT_MS) });
+    // A peer taking five seconds per request can appear freshest after
+    // ten seconds, then delay every subsequent read past the wallet proof.
+    // Share the initial deadline across both requests and any retries.
+    const limit = Math.min(timeoutMs, NEAR_PROBE_TIMEOUT_MS);
+    let deadline = AbortSignal.timeout(limit);
+    const rpc = createNearRpcPool({ urls: [url], now, timeoutMs: limit,
+      fetch: (input, init) => request(input, deadline
+        ? { ...init, signal: AbortSignal.any([deadline, init.signal]) } : init) });
     const status = await rpc.status();
     need(status.chain_id === config.network, "near-wrong-network");
     need(status.sync_info?.syncing === false, "near-node-syncing");
     const block = await rpc.block({ finality: "final" });
+    need(!deadline.aborted, "RPC_TIMEOUT");
+    deadline = null;
     try { assertFreshBlock(block, { now: now() }); }
     catch (error) { throw new CheckError(error.code === "RPC_STALE" ? "near-finalized-head-stale" : "near-block-invalid"); }
     return { index, rpc, block, identity: nearBlockIdentity(block) };

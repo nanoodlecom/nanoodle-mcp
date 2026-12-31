@@ -742,6 +742,11 @@ test("saved workflow probes flag thin Nano deposits, invalid USDC previews and m
 
 test("fixed Nano workflows discovered outside the showcase are watched for underpricing", async t => {
   const f = fixture(({ url, body }) => {
+    if (url.pathname === "/graph/extra-fixed.json") return Response.json({ v: 1, name: "extra-fixed", links: [],
+      nodes: [{ id: "art", type: "image", fields: { model: "portrait", size: "1:1", prompt: "A portrait" } }] });
+    if (url.pathname === "/api/v1/image-models") return Response.json({ data: [
+      { id: "portrait", pricing: { per_image: { "1:1": 0.01 } } },
+    ] });
     if (url.hostname !== "nano-site.example" || url.pathname !== "/mcp" || body?.method !== "tools/list") return null;
     return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [
       ...toolsList().map(tool => tool.name === "run_noodle" ? { ...tool, inputSchema: { properties: { _payment_id: {} } } } : tool),
@@ -750,10 +755,7 @@ test("fixed Nano workflows discovered outside the showcase are watched for under
     ] } });
   });
   t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
-  f.deps.priceSavedWorkflow = async graph => {
-    assert.equal(graph.name, "extra-fixed");
-    return { pricing: { likelyChargeUsd: 0.012, unpriced: [], refusals: [] } };
-  };
+  f.config.nanoGptBase = "https://saved-underpriced.example";
   const report = await runOperationalCheck(f.config, f.deps);
   assert.deepEqual(report.checks.find(c => c.stage === "saved-workflow-nano-extra-fixed"), {
     stage: "saved-workflow-nano-extra-fixed", ok: false, code: "saved-nano-deposit-too-low", domains: [],
@@ -762,6 +764,53 @@ test("fixed Nano workflows discovered outside the showcase are watched for under
   assert.ok(f.calls.some(call => call.url.pathname === "/graph/extra-fixed.json"));
   assert.ok(f.calls.every(call => call.body?.params?.arguments?.graph?.name !== "extra-fixed"));
   assert.ok(f.calls.every(call => !["/graph/variable.json", "/graph/run_noodle.json"].includes(call.url.pathname)));
+});
+
+test("fixed Nano tools use their saved forecasts, including variable speech length and promptless foley", async t => {
+  const link = (from, port) => ({ id: from, from: { node: from, port }, to: { node: "movie", port } });
+  const avatar = { v: 1, nodes: [
+    { id: "face", type: "image", fields: { model: "portrait", prompt: "portrait", size: "1:1" } },
+    { id: "speech", type: "tts", fields: { model: "voice", prompt: "Hello" } },
+    { id: "movie", type: "lipsync", fields: { model: "longcat-avatar-1.5", resolution: "480p" } },
+  ], links: [link("face", "image"), link("speech", "audio")] };
+  const foley = { v: 1, nodes: [
+    { id: "source", type: "tvideo", fields: { model: "clip", duration: "5", prompt: "A river" } },
+    { id: "movie", type: "vedit", fields: { model: "mirelo-ai/sfx1.6/video-to-video", duration: "5", prompt: "" } },
+  ], links: [link("source", "video")] };
+  for (const mode of ["normal", "increased", "missing", "zero"]) {
+    const graphs = { avatar, foley };
+    const rate = mode === "increased" ? 0.50 : mode === "zero" ? 0 : 0.04;
+    const catalogs = {
+      image: [{ id: "portrait", pricing: { per_image: { "1:1": 0.011 } } }],
+      audio: [{ id: "voice", pricing: { per_thousand_chars: 0.1 } }],
+      video: mode === "missing" ? [] : [
+        { id: "longcat-avatar-1.5", pricing: { per_second_by_resolution: { "480p": rate },
+          minimum_billable_duration: 3, maximum_billable_duration: 30, default_duration: 5, default_resolution: "480p" } },
+        { id: "clip", pricing: { per_second: 0.04 } },
+        { id: "mirelo-ai/sfx1.6/video-to-video", pricing: { per_second: rate / 4 } },
+      ],
+    };
+    const f = fixture(({ url, body }) => {
+      if (url.hostname === "nano-site.example" && body?.method === "tools/list") {
+        return Response.json({ result: { tools: [...toolsList(), ...Object.keys(graphs).map(name => ({
+          name, description: toolsList(name === "avatar" ? "1.14" : "0.63")[0].description,
+        }))] } });
+      }
+      for (const [name, graph] of Object.entries(graphs)) if (url.pathname === `/graph/${name}.json`) return Response.json(graph);
+      const kind = /^\/api\/v1\/(image|audio|video)-models$/.exec(url.pathname)?.[1];
+      if (kind) return Response.json({ data: catalogs[kind] });
+    });
+    f.config.nanoGptBase = `https://saved-${mode}.example`;
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    const report = await runOperationalCheck(f.config, f.deps);
+    for (const name of Object.keys(graphs)) {
+      const result = report.checks.find(c => c.stage === `saved-workflow-nano-${name}`);
+      assert.equal(result.ok, mode === "normal", `${name} ${mode}: ${result.code}`);
+      if (!result.ok) assert.equal(result.code,
+        mode === "increased" ? "saved-nano-deposit-too-low" : "workflow-provider-pricing-unavailable");
+    }
+    assert.equal(report.admission.nano, true);
+  }
 });
 
 test("fixed Nano workflows need working capital at their advertised deposit and the sampled rate", async t => {
@@ -2891,6 +2940,93 @@ test("unchanged incidents retain one identity; six-hour reminders, recovery and 
   assert.notEqual(advisory.incidentId, scoped.incidentId, "an admission impact change opens a new incident");
 });
 
+test("intermittent RPC diagnostics do not restart a backup advisory or hide a new problem", t => {
+  const dir = mkdtempSync(join(tmpdir(), "operational-advisory-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const issue = (stage, code, domains = []) => ({ stage, code, domains, ok: false });
+  const backup = issue("backup-copy-freshness", "backup-copy-overdue");
+  const peer = issue("near-node-2", "RPC_TIMEOUT");
+  const sale = issue("saved-workflow-nano-example", "saved-nano-deposit-too-low");
+  const check = (minutes, ...checks) => finishOperationalReport(dir, checks, NOW + minutes * 60_000);
+  const first = check(0, backup, peer);
+  const next = check(5, issue("nano-node-2", "http-502"), backup, issue("near-discovery-peer-1", "UNKNOWN_TRANSACTION"));
+  assert.equal(next.incidentId, first.incidentId);
+  assert.equal(next.stage, backup.stage);
+  assert.deepEqual(next.checks.map(c => c.code), ["http-502", "backup-copy-overdue", "UNKNOWN_TRANSACTION"]);
+  assert.equal(check(10, backup).incidentId, first.incidentId);
+  const changed = check(15, backup, sale);
+  assert.notEqual(changed.incidentId, first.incidentId);
+  const partial = check(20, sale, issue("near-funding-peer-0", "near-funding-peer-proof-unavailable"), backup,
+    issue("near-access-key-peer-2", "RPC_TIMEOUT"), issue("near-canary-payer-funding", "RPC_TIMEOUT"));
+  assert.equal(partial.incidentId, changed.incidentId);
+  const reminder = check(375, sale, backup, peer);
+  assert.notEqual(reminder.incidentId, changed.incidentId);
+  const failure = check(380, sale, backup, peer, issue("near-rpc-ready", "near-no-fresh-node", ["near", "usdc"]));
+  assert.equal(failure.admission.near, false);
+  assert.notEqual(failure.incidentId, reminder.incidentId);
+  assert.equal(check(385, sale, backup, issue("near-rpc-ready", "near-no-fresh-node", ["near", "usdc"])).incidentId,
+    failure.incidentId);
+  assert.notEqual(check(390, peer, sale, backup).incidentId, reminder.incidentId);
+});
+
+test("peer-only transport flaps share one outbox message until the six-hour reminder", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "operational-peer-alert-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = { stateDir: dir, operationalReportFile: join(dir, "latest.json"), conversation: "test", sender: "monitor" };
+  const sent = [];
+  async function run(minutes, stage, code) {
+    const at = NOW + minutes * 60_000, invocationId = String(minutes).padStart(32, "0");
+    const checks = stage ? [{ stage, code, ok: false, domains: [] }] : [];
+    const report = finishOperationalReport(dir, checks, at, { invocationId });
+    assert.equal(report.ok, !stage);
+    assert.deepEqual(report.checks, checks);
+    if (!stage) return;
+    const env = { MONITOR_UNIT: "nanoodle-operational-check.service", MONITOR_INVOCATION_ID: invocationId,
+      MONITOR_SERVICE_RESULT: "exit-code", MONITOR_EXIT_CODE: "exited", MONITOR_EXIT_STATUS: "1" };
+    const call = async (_name, args) => {
+      sent.push(args);
+      return { message: { id: args.message_id, recipient: EMBER, source: config.sender, status: "queued" } };
+    };
+    await deliverAlerts(config, { env, now: () => at, call, enqueueOnly: true });
+    await deliverAlerts(config, { env, now: () => at, call });
+  }
+  await run(0, "near-node-2", "RPC_TIMEOUT");
+  await run(5);
+  await run(10, "near-discovery-peer-1", "UNKNOWN_TRANSACTION");
+  await run(15, "nano-payment-read-peer-2", "http-525");
+  await run(355, "near-discovery-peer-2", "near-discovery-transaction-timeout");
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /near-node-2=RPC_TIMEOUT/);
+  await run(360, "nano-node-2", "http-502");
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[1].message_id, sent[0].message_id);
+  await run(365, "near-payment-discovery", "near-payment-discovery-unverified");
+  assert.equal(sent.length, 3);
+  await run(370);
+  await run(375, "near-payment-discovery", "near-payment-discovery-unverified");
+  assert.equal(sent.length, 4, "a real recurrence after recovery must alert again");
+});
+
+test("new primary, integrity, funding and admission failures always get their own incident", t => {
+  const dir = mkdtempSync(join(tmpdir(), "operational-escalation-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let time = NOW;
+  const issue = (stage, code, domains = []) => ({ stage, code, domains, ok: false });
+  const prior = issue("backup-copy-freshness", "backup-copy-overdue");
+  for (const changed of [
+    issue("nano-node-0", "http-502"), issue("near-node-2", "near-wrong-network"),
+    issue("near-discovery-peer-1", "near-discovery-canary-receipt-mismatch"),
+    issue("near-canary-payer-funding", "near-canary-payer-insufficient"),
+    issue("near-node-1", "RPC_TIMEOUT", ["near"]), issue("nano-fallback-frontier", "nano-read-quorum-unavailable"),
+    issue("near-funding-peer-1", "near-funding-peers-disagree", ["near", "usdc"]),
+    issue("paid-workflow-execution", "paid-workflow-failures-repeated"),
+  ]) {
+    const baseline = finishOperationalReport(dir, [prior], time += 300_000);
+    const update = finishOperationalReport(dir, [prior, changed], time += 300_000);
+    assert.notEqual(update.incidentId, baseline.incidentId, changed.stage);
+  }
+});
+
 test("a Nano confirmation stall opens a distinct advisory while an old backlog warning remains active", t => {
   const dir = mkdtempSync(join(tmpdir(), "operational-nano-progress-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -3086,6 +3222,42 @@ test("a slow NEAR node times out before it can become the reference for later pr
     assert.deepEqual(f.calls.filter(c => c.url.hostname === "near-1.example").map(c => c.body.method), ["status"]);
     assert.equal(stage("near-rpc-ready").ok, !all);
     assert.deepEqual(report.admission, { nano: true, near: !all, usdc: !all, market: true });
+  }
+});
+
+test("NEAR status and finalized block must fit one deadline, later reads get fresh deadlines", async t => {
+  // Expire only the deadlines which were running during status. Each
+  // request by itself could finish on time, but their sum exceeds six seconds.
+  const timers = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms !== 6_000) return timeout(ms);
+    const controller = new AbortController();
+    timers.push(controller);
+    return controller.signal;
+  });
+  for (const late of [true, false]) {
+    let duringStatus, expired = false;
+    const f = fixture(({ url, body, init }) => {
+      if (url.hostname !== "near-0.example") return;
+      if (body.method === "status") duringStatus = timers.slice();
+      else if (!expired && (late || body.method !== "block")) {
+        expired = true;
+        for (const timer of duringStatus) timer.abort(new DOMException("timeout", "TimeoutError"));
+      }
+      init.signal.throwIfAborted();
+    });
+    t.after(() => rmSync(f.config.stateDir, { recursive: true, force: true }));
+    f.config.nearRpcUrls = ["https://near-0.example"];
+    const report = await runScheduledOperationalCheck(f.config, f.deps);
+    assert.ok(expired);
+    const node = report.checks.find(c => c.stage === "near-node-0");
+    assert.equal(node.ok, !late);
+    if (late) {
+      assert.equal(node.code, "RPC_TIMEOUT");
+      assert.deepEqual(f.calls.filter(c => c.url.hostname === "near-0.example").map(c => c.body.method), ["status", "block"]);
+    }
+    assert.deepEqual(report.admission, { nano: true, near: !late, usdc: !late, market: true });
   }
 });
 
