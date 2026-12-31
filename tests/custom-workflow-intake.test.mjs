@@ -311,7 +311,7 @@ const DECIDED_TEXT_PORTS = {
   depthshift: ["shiftX", "shiftY", "frames", "fps"], extractaudio: ["start", "length"],
   lettering: ["text", "font", "finish", "x", "y", "color", "backing", "backgroundColor", "shape"],
   lipsync: ["prompt"], mask: ["from", "level", "grow", "invert"], mixaudio: ["mode"],
-  overlayvideo: ["place", "x", "y", "scale", "fitInside", "start", "ending", "sound"],
+  overlayvideo: ["place", "x", "y", "scale", "start", "ending", "sound", "fitInside"],
   particles: ["effect", "density", "cycles", "seed", "aspect", "duration"],
   qr: ["text", "look", "codeTexture", "codeColor", "backTexture", "backColor", "place"],
   render3d: ["mode", "azimuth", "elevation", "distance", "width", "height", "background", "clipAxis", "clipPos", "clipSweep", "explode", "isolate", "animClip", "animTime", "turntable", "duration", "fps"],

@@ -14,7 +14,7 @@ export const MEDIA_TEXT_PORTS = Object.freeze({
   vlettering: ["text", "finish", "font", "place", "ending", "size", "start", "x", "y", "aspect", "duration", "color", "backgroundColor"],
   mixaudio: ["mode"],
   trimvideo: ["start", "length", "size"],
-  overlayvideo: ["place", "x", "y", "scale", "fitInside", "start", "ending", "sound"],
+  overlayvideo: ["place", "x", "y", "scale", "start", "ending", "sound", "fitInside"],
   lipsync: ["prompt"],
   spellforge: ["spell", "blendWith", "blend", "intensity", "seed", "duration", "frames", "color", "plan"],
   livingworlds: ["biome", "seed", "relief", "forest", "village", "river", "color", "plan"],

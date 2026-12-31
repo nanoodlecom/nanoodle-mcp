@@ -89,6 +89,25 @@ test("a QR link is encoded as pixels in a real SDK run without looking it up", a
   refused(graph([step("a", "text", { text: link })]), "UNSAFE_FIELD", /URLs or inline data/);
 });
 
+test("crop focus and video fitting accept only their local controls and add no priced requests", () => {
+  const resize = step("r", "resize", { mode: "fill", width: 64, height: 48 });
+  const crop = (port, text) => graph([qr, step("t", "text", { text }), resize],
+    [wire("q", "image", "r", "image"), wire("t", "text", "r", port)]);
+  const inset = port => graph([video, step("t", "text", { text: "true" }), step("o", "overlayvideo")],
+    [wire("v", "video", "o", "video"), wire("v", "video", "o", "top"), wire("t", "text", "o", port)]);
+  for (const g of [crop("focusX", "0x20"), crop("focusY", "100"), inset("fitInside")]) {
+    accepted(g);
+    const price = priceGraph(g, {});
+    assert.deepEqual(price.refusals, []);
+    assert.deepEqual(price.requestLimits, []);
+    assert.equal(price.estimatedCostUsd, 0);
+  }
+  refused(crop("focusX", "101"), "CANNOT_RUN", /focusX/);
+  refused(crop("focusY", "25px"), "CANNOT_RUN", /focusY/);
+  refused(crop("focusZ", "50"), "UNSAFE_WIRING", /focusZ/);
+  refused(inset("fitOutside"), "UNSAFE_WIRING", /fitOutside/);
+});
+
 test("known and caller-overridden text follows SDK control parsing and picture constraints", () => {
   const source = { ...step("w", "text", { text: "9999" }), name: "Width" };
   const g = graph([qr, source, step("r", "resize")], [wire("q", "image", "r", "image"), wire("w", "text", "r", "width")]);
