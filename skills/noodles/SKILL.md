@@ -78,7 +78,7 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` supports all 68 executor
+Hosted `run_noodle` supports all 69 executor
 node types. Check the actual model, settings, wires and inputs with
 `price_noodle`. A caller-supplied graph with at least one executable
 step, no model steps and no creator payout can run free. Since 0.16.1,
@@ -111,11 +111,17 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   Both steps use local models on the executor. Hosted MCP receives the GLB.
   Use `skeleton` for one paid chat-directed fit. Game generation costs extra.
   Wire `moveset.model` to `game.mesh` and refer to the clips by name.
+- For local English speech in a game, check that `noodle_guide` lists
+  `voicenet`. Wire `voicenet.network` to `game.voice`. Describe
+  the words and the trigger in the Game prompt. No character or sound
+  file is required. Repeat the voice wire on edits that should speak.
 - To give a 3D face a voice, ask `noodle_guide` for `{"node_type":"lipsync3d"}`.
-  Reuse a fitted GLB on `mesh` and wire a recording to `audio`. Check
-  `price_noodle` for a free run. Fitting a new model with `facerig` costs one
-  chat call. For a game wire `lipsync3d.model` to `game.mesh` and
-  `lipsync3d.audio` to `game.audio`. Hosted runs upload both files.
+  Reuse a fitted GLB on `mesh`. Fitting a new face costs one chat call.
+  Choose `mode=game` for interactive English dialogue.
+  Connect `lipsync3d.model` to `game.mesh` for the mouth and Voice Network
+  to `game.voice` for sound. For recorded lines, keep the default, supply `audio`
+  and connect both `model` and `audio` to Game. Check `price_noodle` before
+  running. Hosted runs upload the connected files.
 - For Game, wire assets to their ports and describe the desired action in
   words. Wire `draw2d.sheet` to `game.image` to play a sprite clip by name.
   Use `window.artInfo` in saved HTML for bounds, clip times and audio cues

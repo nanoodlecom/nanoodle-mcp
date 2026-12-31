@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { createGzip, gzipSync } from "node:zlib";
-import { NODE_TYPES, materialize } from "nanoodle";
+import { NODE_TYPES, SETTING_SPECS, materialize } from "nanoodle";
 import * as cw from "../src/custom-workflow.mjs";
 import { loadTools, computePrice, priceNoodleResult } from "../src/tools.mjs";
 import { createNearGate } from "../src/near-gate.mjs";
@@ -294,9 +294,10 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
 const DECIDED_TEXT_PORTS = {
   collisionnet: ["style", "strength", "seed"], effectsnet: ["style", "strength", "seed"], steeringnet: ["style", "strength", "seed"],
+  voicenet: ["speaker", "delivery", "pace", "pronunciations"],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
   skeleton: ["prompt"], localskeleton: ["prompt"], moveset: ["moves", "take", "speed"],
-  facerig: ["prompt"], lipsync3d: ["take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
+  facerig: ["prompt"], lipsync3d: ["mode", "take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
   artdirector: ["prompt", "plan"],
   spellforge: ["spell", "blendWith", "blend", "intensity", "seed", "duration", "frames", "color", "plan"],
   livingworlds: ["biome", "seed", "relief", "forest", "village", "river", "color", "plan"],
@@ -505,7 +506,7 @@ test("only the approved prose and local controls accept text wires on a paid ser
         : type === "split" && port === "text" ? '{"score":94}' : '{"model":"pricey","duration":600}';
       // Leave individual render controls unresolved so local value validation
       // (e.g. a number vs a colour) does not obscure the wiring decision.
-      const source = (MEDIA_INPUTS[type] || ["collisionnet", "effectsnet", "steeringnet"].includes(type)) && DECIDED_TEXT_PORTS[type].includes(port)
+      const source = (MEDIA_INPUTS[type] || ["collisionnet", "effectsnet", "steeringnet", "voicenet"].includes(type)) && DECIDED_TEXT_PORTS[type].includes(port)
         ? { id: "t", type: "llm", fields: { model: MODEL.llm, prompt: "choose a value" } }
         : { id: "t", type: "text", fields: { text } };
       const g = probeGraph(type, port, source);
@@ -632,7 +633,9 @@ test("3D views take one typed picture per port and need a matching catalog entry
 test("the engine's wireable ports are the ones this server has decided on (a new port is denied until someone decides)", () => {
   // A difference means the engine changed: decide whether a wire may feed the new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
+  // These additional SDK controls stay closed to paid text wires on both SDK versions.
   const KNOWN = {
+    voicenet: ["delivery", "pace", "pronunciations", "runIf", "speaker", "timeoutMs"],
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "runIf", "sep", "timeoutMs"], comment: [],
     split: ["missing", "runIf", "text", "timeoutMs"], compare: ["runIf", "text", "timeoutMs", "value"],
     upload: ["image", "optional", "timeoutMs"], aupload: ["audio", "optional", "timeoutMs"],
@@ -652,14 +655,14 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     collisionnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
     effectsnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
     steeringnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
-    game: ["audio", "collision", "effects", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "steering", "timeoutMs", "vid", "vid<n>"],
+    game: ["audio", "collision", "effects", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "steering", "timeoutMs", "vid", "vid<n>", "voice"],
     draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     skeleton: ["mesh", "model", "prompt", "runIf", "timeoutMs"],
     localskeleton: ["mesh", "prompt", "runIf", "timeoutMs"],
     moveset: ["mesh", "moves", "runIf", "speed", "take", "timeoutMs"],
     facerig: ["mesh", "model", "prompt", "reasoningEffort", "runIf", "timeoutMs"],
-    lipsync3d: ["audio", "blink", "cues", "dialogue", "expression", "mesh", "runIf", "strength", "take", "timeoutMs"],
+    lipsync3d: ["audio", "blink", "cues", "dialogue", "expression", "mesh", "mode", "runIf", "strength", "take", "timeoutMs"],
     animated: ["clip", "duration", "image", "image<n>", "loop", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     motiondirector: ["model", "plan", "prompt", "runIf", "timeoutMs"],
     artdirector: ["model", "plan", "prompt", "runIf", "timeoutMs"],

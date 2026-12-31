@@ -1,8 +1,8 @@
 import { NODE_TYPES } from "nanoodle";
 import { NODE_POLICY, pricingVocabulary } from "./custom-workflow.mjs";
-import { isHostedMediaType } from "./media-policy.mjs";
+import { GAME_INPUTS, isHostedMediaType } from "./media-policy.mjs";
 
-const INPUTS_AND_LOGIC = new Set(["text", "choice", "join", "split", "compare", "collisionnet", "effectsnet", "steeringnet", "upload", "aupload", "vupload", "mupload", "dupload"]);
+const INPUTS_AND_LOGIC = new Set(["text", "choice", "join", "split", "compare", ...Object.values(GAME_INPUTS), "upload", "aupload", "vupload", "mupload", "dupload"]);
 
 /**
  * Only a checked workflow of known unmetered operations can skip a sale.

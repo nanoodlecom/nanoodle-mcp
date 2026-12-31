@@ -9,7 +9,7 @@ import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cacheBrowserProbe, hasSpeechSample, makerRefusals, withMakerSlot } from "../src/maker-host.mjs";
-import { MEDIA_TEXT_PORTS } from "../src/media-policy.mjs";
+import { MEDIA_TEXT_PORTS, GAME_INPUTS } from "../src/media-policy.mjs";
 import { withHostedRun } from "../src/hosted-run.mjs";
 import { loadTools, computePrice } from "../src/tools.mjs";
 import { GraphRefusedError } from "../src/custom-workflow.mjs";
@@ -94,6 +94,7 @@ test("all hosted media profiles check their own tools, including modes or looks 
   for (const type of ["particles", "animate2d", "transitionimage", "transitionvideo", "vlettering", "mixaudio",
     "trimvideo", "overlayvideo", "vframes", "combine", "depthshift", "soundtrack", "extractaudio"]) await check(encoder, type);
   assert.deepEqual(seen, new Set(Object.keys(MEDIA_TEXT_PORTS)));
+  for (const type of Object.values(GAME_INPUTS)) await check(null, type);
   await check(unavailable, "skeleton");
 });
 

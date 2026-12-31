@@ -613,6 +613,17 @@ test("Face Rig makes one placement edit and Lip Sync 3D reuses the rig for free"
   assert.ok((await readArtifact(server, performance, "Speech.audio", "wav")).equals(Buffer.from(bytes)));
   const { json } = unpackGlb(await readArtifact(server, performance, "Speech", "glb"));
   assert.ok(json.animations.some(a => a.name === api.clip && a.channels.some(c => c.target.path === "weights")));
+  {
+    const graph = { v: 1, nodes: [speech.nodes[0], { ...speech.nodes[2], fields: { mode: "game" } }], links: [speech.links[0]] };
+    const quote = await call("price_noodle", { graph });
+    assert.equal(quote.structuredContent?.free, true, text(quote));
+    const dialogue = await call("run_noodle", { graph });
+    assert.ok(!dialogue.isError && !dialogue.rpcError, text(dialogue));
+    const live = JSON.parse(block(dialogue, "Speech.controls"));
+    assert.equal(live.dialogue, true);
+    assert.ok(!live.clip && !live.seconds);
+    assert.doesNotMatch(text(dialogue), /Speech\.(audio|cues)/);
+  }
   assert.equal(state.sent.length, 1);
 });
 

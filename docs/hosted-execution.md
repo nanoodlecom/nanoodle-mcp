@@ -99,9 +99,9 @@ Nano, NEAR and USDC. No real inference or funds are used in these tests.
 
 ## Browser checks
 
-Collision Network, Effects Network and Steering Network return local JSON
+Collision, Effects, Steering and Voice Network nodes return local JSON
 recipes. They need no browser or provider. Wire the matching `network`
-output to Game's `collision`, `effects` or `steering` input. The Game build
+output to Game’s `collision`, `effects`, `steering` or `voice` input. The Game build
 still needs a sandbox and a quote covering its model calls.
 
 Game, Draw 2D and Build 3D run model-written code in a fresh, offline
@@ -162,8 +162,13 @@ model requests. Face Rig needs a neutral mesh or suitable face shape keys.
 Its single Patchling chat request carries part names and placement notes.
 Vision models also see one sheet of four views.
 
-Lip Sync 3D needs a GLB from Face Rig and one recording of 0.05 to 60
-seconds up to 12 MiB. The combined upload limit remains 20 MiB. The
+For a narrator, connect `voicenet.network` to `game.voice`. To add live mouth
+motion, send a fitted GLB to Lip Sync 3D with `mode=game` and connect
+`lipsync3d.model` to `game.mesh`. Keep the Voice Network wire for sound.
+The game can play other sounds through its audio port.
+
+The default recording mode also needs one clip of 0.05 to 60 seconds,
+up to 12 MiB. The combined upload limit remains 20 MiB. The
 browser checks decoding and duration at run time. Use clear English,
 or supply an explicit cue track. The [example and port guide](../README.md#give-a-3d-face-a-voice)
 show how to send the animated model and audio to Game.

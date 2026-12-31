@@ -10,9 +10,10 @@ import { noodleGuide } from "../src/tools.mjs";
 const noCatalog = { fetch: async () => assert.fail("unexpected catalog read") };
 const media = Object.keys(MEDIA_TEXT_PORTS);
 
-test("the guide lists the hosted text ports, media and SDK settings for all 28 media steps", async () => {
+test("the guide lists the hosted text ports, media and SDK settings for every media step", async () => {
   const { content, structuredContent } = await noodleGuide({ format_only: true }, noCatalog);
   assert.equal(media.length, 28);
+  assert.equal(media.includes("voicenet"), false);
   for (const type of media) {
     const item = structuredContent.nodeTypes.find(n => n.type === type);
     assert.equal(item.allowed, true, type);

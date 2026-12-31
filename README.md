@@ -1297,6 +1297,7 @@ can spend your configured model balance. The final step determines the result.
 | `localskeleton`, `skeleton` | `model`, fitted humanoid GLB | `image`, `sheet`, `report` |
 | `moveset` | `model`, animated GLB | `image`, `sheet`, `report` |
 | `facerig` | `model`, reusable GLB | `controls`, `image`, `sheet`, `report` |
+| `voicenet` | `voice`, local settings for Game | — |
 | `lipsync3d` | `model`, speaking GLB | `audio`, `cues`, `controls`, `image`, `sheet`, `report` |
 | `motiondirector` | `text`, edited motion plan as JSON | |
 | `artdirector` | `plan`, edited asset settings as JSON | |
@@ -1380,15 +1381,22 @@ returns a JSON recipe on its `network` output. It runs locally without a
 model or browser. Game uses paid chat calls to build and test a page.
 The downloaded page includes the selected networks for offline play.
 
-| Step | Game input | Choices for `fields.style` |
+| Step | Game input | Options |
 | --- | --- | --- |
 | `collisionnet` | `collision` | `rubber`, `stone`, `gel` |
 | `effectsnet` | `effects` | `sparks`, `dust`, `bloom` |
 | `steeringnet` | `steering` | `seek`, `orbit`, `evade` |
+| `voicenet` | `voice` | `speaker`, `delivery`, `pace`, `pronunciations` |
 
 Call `noodle_guide` with `{"node_type":"collisionnet","format_only":true}`
-and try its free example. Use a whole `strength` from 0 to 100 and a `seed`
-from 0 to 9999. Try all three in [Glimmer Reef](https://nanoodle.com/examples/game-networks/).
+and try its free example. For Collision, Effects and Steering, choose a `style`
+from the table, a whole `strength` from 0 to 100 and a `seed` from 0 to 9999.
+
+[Echo Steps](https://nanoodle.com/examples/face/echo-steps/) uses just Voice Network and Game.
+[Glimmer Reef](https://nanoodle.com/examples/game-networks/) combines all four Networks.
+For live speech, connect `voicenet.network` to `game.voice`
+and ask for a line and a trigger. A Game edit keeps the behavior recipes.
+Give the edit its own voice wire to keep speech enabled.
 
 Motion Director makes one chat call and returns a complete JSON plan.
 Wire `motiondirector.text` to the renderer’s `plan` input on either server.
@@ -1500,7 +1508,22 @@ or pick another `take` from 1 to 8.
 
 For a new character, connect `mupload.model` or `build3d.model` to
 `facerig.mesh`. Check the quoted cost of the single Patchling edit. Review
-the pose sheet and keep the fitted GLB for later lines. Connect it to
+the pose sheet and keep the fitted GLB for later lines.
+
+For live speech, ask `noodle_guide` for `voicenet`. Wire
+`voicenet.network` to `game.voice`. For an unusual name, pass an optional
+`pronunciations` setting such as `Nyx = nicks` on Voice Network. Ask Game to announce the new score
+after each catch. This works for a narrator without a 3D character. Set
+`speaker` to `bright` or `warm`, `delivery` to `natural`, `upbeat` or `gentle`
+and `pace` to 75–125 percent. A voice step alone needs no paid call.
+
+For a speaking face, also choose `mode=game`, connect the fitted GLB to
+`lipsync3d.mesh` and send `lipsync3d.model` to the same `game.mesh`.
+The player uses the built-in ParticleGAN voice for new English lines.
+Other sounds can use the Game audio input. Earlier SDKs omit the voice
+node and its port from the guide. Check the server before sending a graph.
+
+For a recording, keep the default mode. Connect the rig to
 `lipsync3d.mesh`, and the recording to `lipsync3d.audio`. For clear English
 speech you can supply the spoken words in `dialogue` or edit `cues` in
 seconds. Explicit cues take priority. Use `lipsync3d.model` on `game.mesh`
@@ -1508,8 +1531,8 @@ and `lipsync3d.audio` on `game.audio`. Game generation costs extra.
 
 Hosted runs send your files to the server. The fitting model sees a list
 of parts and, when it supports vision, four views of the face. For these
-two wires the Game model gets just the face control interface. The game
-includes the GLB and recording. The learned weights stay on the runner.
+two wires the Game model gets just the face control interface. The recorded
+game includes the GLB and recording. Fitting and recording analysis stay on the runner.
 [Check the file limits](docs/hosted-execution.md#face-rig-and-lip-sync-3d).
 
 ### Local animation and transitions
@@ -1926,8 +1949,7 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` supports **all 68 executor node types**
-for custom workflows. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
+Hosted `run_noodle` supports **all 69 executor node types** in the pinned SDK. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
 | What runs | Node types |
@@ -1938,7 +1960,7 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
 | Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `skeleton`, `motiondirector`, `artdirector` |
-| Game networks | `collisionnet`, `effectsnet`, `steeringnet` |
+| Game networks | `collisionnet`, `effectsnet`, `steeringnet`, `voicenet` |
 | Local game assets | `spellforge`, `livingworlds` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
 | Pictures and lettering | `qr`, `lettering`, `mask`, `resize`, `composite` |
@@ -2182,7 +2204,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows the pinned SDK.** Stdio supports all 68 SDK
+- **Local coverage follows the pinned SDK.** Stdio supports all 69 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).
