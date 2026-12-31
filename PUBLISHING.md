@@ -35,11 +35,18 @@ another release lands first.
 
 Run `node scripts/check-release-sync.mjs` on current main after a release.
 It checks both npm tags, the SDK pin and integrity, the official Registry
-entry and all three hosted versions. Publication runs this check after
-registration. The existing [public availability workflow](https://github.com/nanoodlecom/nanoodle-mcp/actions/workflows/public-check.yml)
+entry and all three hosted versions. The [public availability workflow](https://github.com/nanoodlecom/nanoodle-mcp/actions/workflows/public-check.yml)
 also checks between releases. Scheduled checks show a warning for discrepancies
 during the first 30 minutes after the affected package manifest changes. Later
 discrepancies fail the check. Manual checks are strict immediately.
+
+After registration, the publisher runs `node scripts/check-release-sync.mjs --registration`
+against the tested MCP revision. It checks the published SDK dependency and
+the pinned archive's name, version, URL and integrity. A later stable SDK
+can reach main or npm during registration. This job lists that change under
+`sdkUpdates` and emits a warning. An older or missing tag, a different
+published pin, and mismatched archives, Registry entries or hosted versions
+still fail immediately. The scheduled check keeps tracking the latest SDK.
 
 - If npm serves an old version, inspect the main test run and release jobs.
   An accepted archive may take several minutes to appear. Rerun the failed
