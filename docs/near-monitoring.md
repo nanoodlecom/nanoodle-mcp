@@ -360,8 +360,13 @@ Coverage:
 - Free pricing for the five saved workflows shown on both sites, the paid 3D
   template, and up to eight more fixed-deposit workflows discovered on the Nano
   site. It checks NEAR/USDC denomination and compares advertised Nano deposits
-  with the current estimated charge for the published graphs. It reports
-  partial coverage if more than eight additional tools are listed. These
+  with the current estimated charge for the published graphs. For the extra
+  fixed-deposit tools, it checks the larger of the opening catalog forecast
+  and the saved run's default-input forecast, including the service fee.
+  These estimates can vary with inputs. A custom graph can have different
+  prompt requirements and duration limits. A missing catalog, an incomplete
+  estimate, a zero price for a paid step or a binding refusal still fails
+  the check. It reports partial coverage above eight additional tools. These
   warnings preserve admission for other workflows. Before running a paid saved
   workflow on its Nano wallet, the server also checks the known model estimate
   for the actual inputs against the quote's wallet budget, with any creator
@@ -433,10 +438,21 @@ This catches pauses between probes while preserving the current admission
 status. The existing alert retry timer queues one recovery notice per observed
 pause for Ember, even when the readiness probe succeeds.
 
-Failures use the existing sender/outbox/Ember route. An unchanged incident has
-one message ID across timer invocations, with a new reminder after six hours;
-recovery followed by another failure is a new incident. Hook delivery retries
-remain separate from probe execution. Test the real hook without an outage:
+Failures use the existing sender, outbox and Ember route. An unchanged incident
+keeps one message ID across timer invocations. A reminder follows after six
+hours. A new cause or a change in admission opens a new incident.
+
+The report keeps each failed RPC check. Temporary failures of individual
+redundant endpoints, missing corroboration, and timeouts reading the canary
+payer balance add context to the current incident. When these are the only
+warnings, they share one message per six hours, even across passing samples.
+Each sample still reports its own result. Failures of the owned Nano node,
+loss of quorum, conflicting proofs, insufficient funding and failures of
+payment discovery as a whole remain distinct. Recovery followed by another
+such failure alerts again.
+
+Hook delivery retries remain separate from probe execution. To test the real
+hook without an outage, run the following command.
 
 ```sh
 systemd-run --unit=nanoodle-operational-check-alert-test \

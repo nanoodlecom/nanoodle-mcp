@@ -31,10 +31,11 @@ material remaining limits rather than treating a green public GET as proof.
 
 ## Slow providers during the five-minute check
 
-The monitor gives each NEAR RPC request at most six seconds. A slow reply to
-the initial status or finalized block probe removes that peer from this pass
-and raises an advisory. A late answer can otherwise make the slowest peer
-look like the freshest and delay every subsequent request. The monitor
+The monitor gives each NEAR peer six seconds total to return its status
+and a finalized block. Later requests each have their own six-second limit.
+A peer that takes five seconds for each initial call can appear freshest
+after ten seconds and delay every subsequent read. Missing the shared
+deadline removes that peer from this pass and raises an advisory. The monitor
 requires a fresh peer and agreement at the overlapping finalized heights.
 If all peers time out, NEAR and USDC readiness fail.
 
