@@ -309,11 +309,14 @@ for (const [type, style] of Object.entries({ collisionnet: "gel", effectsnet: "d
   for (const [port, value] of Object.entries({ style, strength: "0", seed: "9999" })) {
     test(`creator registration samples ${type}.${port} and preserves the caller's value`, async t => {
       const { creators, calls } = privateHost(t);
-      const graph = sourceGraph("text", "text", { id: "recipe", type, fields: {} }, port);
-      const hosted = await creators.submit(body(graph));
-      assert.deepEqual(hosted.schema.required, ["Your_file"]);
-      await creators.callTool(hosted.id, invoke("price_workflow", { Your_file: value }));
-      assert.deepEqual(calls[0].params.arguments.inputs, { "Your file": value });
+      for (const input of ["text", "dupload"]) {
+        const graph = sourceGraph(input, "text", { id: "recipe", type, fields: {} }, port);
+        const hosted = await creators.submit(body(graph));
+        assert.deepEqual(hosted.schema.required, ["Your_file"]);
+        const supplied = input === "text" ? value : "data:text/plain;base64," + Buffer.from(value).toString("base64");
+        await creators.callTool(hosted.id, invoke("price_workflow", { Your_file: supplied }));
+        assert.deepEqual(calls.at(-1).params.arguments.inputs, { "Your file": supplied });
+      }
     });
   }
 }
