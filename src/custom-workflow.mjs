@@ -99,6 +99,7 @@ const sdk = (name) => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoo
 const [{ isAnswer, takesRunIf }, { documentText }, { optionalNode, sourcesOf }] =
   await Promise.all(["branches", "documents", "graph"].map(sdk));
 const { faceSettings } = await sdk("face/settings");
+const { checkFitFields } = await sdk("humanoid/catalog");
 const { designSettings, checkDesignSources } = await sdk("atelier/settings");
 const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
@@ -142,7 +143,9 @@ const MAKER = Object.freeze({
   animated: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288 },
 });
 const isMaker = (type) => Object.hasOwn(MAKER, type);
-export const patchlingChat = (type) => isMaker(type) || isDirector(type) || type === "facerig";
+const paidFit = (type) => type === "facerig" || type === "skeleton";
+const bodyStep = (type) => type === "skeleton" || type === "localskeleton" || type === "moveset";
+export const patchlingChat = (type) => isMaker(type) || isDirector(type) || paidFit(type);
 const outputDefault = (type) => isMaker(type) ? MAKER[type].output : patchlingChat(type) ? 4096 : DEFAULT_CHAT_OUTPUT_TOKENS;
 
 // ---------------------------------------------------------------------------
@@ -181,6 +184,9 @@ export const NODE_POLICY = Object.freeze({
   llm: allow(WHY.chat), decide: allow(WHY.chat),
   game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker),
   animated: allow("Adds one GLB animation with Patchling. The quote includes the requested repair limit on the same chat model."),
+  skeleton: allow("Fits a standing humanoid GLB with one paid Patchling edit. A vision model also gets four views."),
+  localskeleton: allow("Fits a standing humanoid GLB with one local Patchling edit. No provider call."),
+  moveset: allow("Generates animation clips for a Skeleton or Local Skeleton rig with three local ParticleGANs."),
   facerig: allow("Fits controls to a GLB with one Patchling edit. The model gets part names and, with vision, a sheet of face views."),
   lipsync3d: allow("Animates a fitted face from speech in Chromium. No model request. Use the animated GLB and original audio together."),
   motiondirector: allow(WHY.director),
@@ -510,7 +516,7 @@ export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   join: ["a", "b"],
   llm: ["prompt", "system"],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
-  facerig: ["prompt"], motiondirector: ["prompt", "plan"], artdirector: ["prompt", "plan"],
+  skeleton: ["prompt"], facerig: ["prompt"], motiondirector: ["prompt", "plan"], artdirector: ["prompt", "plan"],
   decide: ["text", "question", "options", "levels"],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
   music: ["prompt", "lyrics", "negative_prompt"], tts: ["prompt"], model3d: ["prompt"],
@@ -534,6 +540,7 @@ const MEDIA_WIRE_PORTS = {
   draw2d: [[/^image\d*$/, "image"], [/^drawing$/, "image"]],
   build3d: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
   animated: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
+  skeleton: [[/^mesh$/, "model3d"]],
   facerig: [[/^mesh$/, "model3d"]],
   llm: [[/^img\d+$/, "image"]],
   decide: [[/^img\d+$/, "image"]],
@@ -625,7 +632,7 @@ const modelIdOf = (v) => String(v || "").trim();
 // These runners can supply defaults. A non-text value must never silently
 // select a different model when the graph is bound for a paid run.
 function badHostedModel(n) {
-  if ((RECORDING_TYPES.has(n.type) || n.type === "artdirector" || n.type === "animated" || n.type === "facerig" || n.type === "vision" || n.type === "inpaint") &&
+  if ((RECORDING_TYPES.has(n.type) || n.type === "artdirector" || n.type === "animated" || paidFit(n.type) || n.type === "vision" || n.type === "inpaint") &&
       n.fields?.model != null && typeof n.fields.model !== "string") {
     return { code: "BAD_FIELD", nodeId: n.id, type: n.type,
       message: `${label(n)}: fields.model must be a model ID supplied as text.` };
@@ -981,7 +988,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
         refusals.push({ ...base, message: `${label(D)} takes one palette picture. Connect image or picture1 instead of images.` });
       } else if (D.type === "draw2d" && port === "drawing" && !(S.type === "draw2d" && l.from.port === "image")) {
         refusals.push({ ...base, message: `${label(D)}: "drawing" requires the editable image output of another Draw 2D step. Wire a reference picture into "image".` });
-      } else if ((isMaker(D.type) || D.type === "facerig" || D.type === "lipsync3d") && mediaKind === "model3d" && l.from.port !== "model") {
+      } else if ((isMaker(D.type) || D.type === "facerig" || D.type === "lipsync3d" || bodyStep(D.type)) && mediaKind === "model3d" && l.from.port !== "model") {
         refusals.push({ ...base, message: `${label(D)}: "${port}" requires a GLB file. Wire the model output of an upstream 3D step.` });
       }
       continue;
@@ -1020,7 +1027,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   // if some input supplies one; a video-only render supplies none.
   const hasMedia = g.nodes.some(n => isHostedMediaType(n.type));
   const hasLogic = g.nodes.some(n => n.type === "split" || n.type === "compare");
-  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => isDirector(n.type) || n.type === "animated" || n.type === "facerig");
+  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => isDirector(n.type) || n.type === "animated" || paidFit(n.type));
   const bound = isPlainObject(inputs) && (checkInputs || g.nodes.some(n => n.type === "game"))
     ? matchInputs(keyedInputs(wf), inputs) : null;
   const unresolved = new Set(bound?.missing.map(({ inp }) => inp.nodeId));
@@ -1109,21 +1116,22 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       }
     }
     if (n.type === "vision" && !wired.has("image")) cannotRun("needs an image wired into its image port");
-    if (n.type === "facerig" || n.type === "lipsync3d") {
-      for (const port of n.type === "facerig" ? ["mesh"] : ["mesh", "audio"]) {
+    if (n.type === "facerig" || n.type === "lipsync3d" || bodyStep(n.type)) {
+      for (const port of n.type === "lipsync3d" ? ["mesh", "audio"] : ["mesh"]) {
         if (g.links.filter(l => l.to.node === n.id && l.to.port === port).length > 1) {
           refusals.push({ code: "UNSAFE_WIRING", nodeId: n.id, type: n.type,
             message: label(n) + " takes one file on " + port + ". Keep a single wire." });
         }
       }
     }
-    if (n.type === "facerig") {
+    if (paidFit(n.type)) {
       if (!wired.has("mesh")) cannotRun("needs a GLB connected to mesh");
       if (!blank(f.mesh)) cannotRun("takes a GLB through a wire, not a saved mesh field");
       if (!blank(f.rounds) && Number(f.rounds) !== 0) cannotRun("uses one fixed placement edit. Omit rounds");
       const { values, known } = makerInputs(n);
       known.add("model");
-      try { faceSettings(values, field => known.has(field)); }
+      const check = n.type === "skeleton" ? checkFitFields : faceSettings;
+      try { check(values, field => known.has(field)); }
       catch (error) { cannotRun(error.message); }
     }
     if (n.type === "animated") {
@@ -2039,14 +2047,14 @@ function patchlingPrice(n, entry, g, catalogs) {
       basis: `one ${targetsOf(n).get(f.target)} plan edit, up to ${request.inputTokens} input + ${request.limit} output tokens` };
   }
 
-  if (n.type === "facerig") {
-    // One edit, with up to 120 part names of 40 code units, the proposed
-    // binding twice and the instructions. Vision needs the full context
-    // allowance for the contact sheet. No further repair model is used.
+  if (paidFit(n.type)) {
+    // One edit with fitting notes and a measured proposal. A face can add
+    // up to 120 part names. Budget the view sheet only for vision models.
+    const placement = n.type === "skeleton" ? "skeleton" : "face";
     const sees = !entry.capabilities || !!entry.capabilities.vision;
     const request = patchlingRequest(entry, "maker", 65536 + textBytes(f.prompt), f.maxTokens, sees);
     return { usd: request.usd, request,
-      basis: 'one face placement edit, up to ' + request.inputTokens + ' input + ' + request.limit + ' output tokens' };
+      basis: 'one ' + placement + ' placement edit, up to ' + request.inputTokens + ' input + ' + request.limit + ' output tokens' };
   }
   if (n.type === "animated") {
     // Survey images and the list of joints are part of the very first prompt.
@@ -2776,7 +2784,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
     if (!isPaidNode(n)) continue;
-    if ((n.type === "tts" || n.type === "model3d" || n.type === "animated" || n.type === "facerig" || n.type === "artdirector") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
+    if ((n.type === "tts" || n.type === "model3d" || n.type === "animated" || paidFit(n.type) || n.type === "artdirector") && bound.refusals.some(r => r.nodeId === n.id && r.code === "BAD_FIELD")) continue;
     const kind = KIND_OF(n);
     const model = modelIdOf(n.fields && n.fields.model);
     const runs = model || (n.type === "model3d" ? "tripo3d/v2.5" : n.type === "cleanvoice" ? "elevenlabs/audio-isolation" : "");
@@ -3726,6 +3734,7 @@ function legLines(legs, paymentId) {
 
 const KEY_FIELDS = {
   ...Object.fromEntries(Object.keys(MAKER).map(type => [type, ["model", "prompt", "rounds", "reasoningEffort", "maxTokens"]])),
+  skeleton: ["model", "prompt", "reasoningEffort", "maxTokens"],
   facerig: ["model", "prompt", "reasoningEffort", "maxTokens"],
   animated: ["model", "prompt", "clip", "duration", "loop", "rounds", "reasoningEffort", "maxTokens"],
   motiondirector: ["model", "prompt", "target", "plan", "maxTokens"],
@@ -3750,6 +3759,8 @@ const GUIDE_PORTS = {
   game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") },
   draw2d: { media: "drawing (change the image output of Draw 2D), image, image2, ... (references)", fields: makerFields("draw2d") },
   build3d: { media: "mesh (GLB to build on), image, image2, ... (references)", fields: makerFields("build3d") },
+  skeleton: { media: "mesh (one unrigged standing humanoid GLB from mupload.model or build3d.model)",
+    fields: "model (chat), prompt (optional fitting notes), reasoningEffort, maxTokens. One placement edit. Only a vision model gets the four views. Inspect the joints on sheet before reusing model in Moveset." },
   facerig: { media: "mesh (one GLB from mupload.model or build3d.model)",
     fields: "model (chat model), prompt (optional placement notes), reasoningEffort, maxTokens. A vision model also sees four rendered views. One edit with no retries. Reuse the model output for additional lines." },
   animated: { media: "mesh (one required GLB from build3d.model, model3d.model, mupload.model or animated.model), image, image2, ... (pose references)",
@@ -3960,19 +3971,21 @@ const MOTION_NODE_HELP = {
 const MEDIA_NODE_HELP = {
   spellforge: "Choose spell, blendWith and blend to mix two effects. Set intensity, duration in seconds and frames (4 to 32). Connect sheet to animate2d.image and layout to animate2d.layout for playback.",
   livingworlds: "Choose a biome and seed. Adjust relief, forest, village and river from 0 to 100. Use model for a GLB and map for the layout of the landscape.",
+  localskeleton: "Connect a standing GLB with separate feet, clear wrists and no existing skin to mesh. Optionally set prompt to short fitting notes, such as lower wrists 2 points. Check the joint sheet and wire model to moveset.mesh.",
+  moveset: "Connect a GLB from Local Skeleton or Skeleton to mesh. Choose moves (All, Starter, Combat, Reactions or a list such as Walk@3,Jump), take (1 to 8, or 0 for all takes without @ pins) and speed (0.25 to 3). Save the animated GLB or wire model to game.mesh.",
   lipsync3d: "Wire a fitted GLB to mesh and one recording (0.05 to 60 seconds, up to 12 MiB) to audio. Supply English dialogue or JSON cues for timing. Choose a take from 1 to 8. Connect the model and audio outputs to Game. Timing and gestures run on this machine.",
   ...SPRITE_NODE_HELP, ...MOTION_NODE_HELP,
   mask: "Connect a picture to image. Set from to transparency or brightness. Adjust level, grow and invert to refine the mask.",
   qr: "Set fields.text to the content to encode. An HTTP or HTTPS link here becomes QR data. The server never opens it. Use look=plain for a simple QR code. Wire a picture to image to place the code on it, material to texture the code or background to put art behind it.",
   lettering: "Set text to your words. Choose font and finish. Use backing=transparent for a cutout, or wire pictures to material and background.",
   vlettering: "Set text to the title. Add an optional video or still background, audio and a material picture. Without a video, set duration in seconds. Use ending=loop to repeat the lettering.",
-  resize: "Connect image and set width or height in pixels. With both dimensions, fit keeps the whole picture, fill crops to the frame and exact stretches to the specified size.",
+  resize: "Connect image and set width or height in pixels. With both dimensions, fit keeps the whole picture, fill crops to the frame and exact stretches to the specified size. Use focusX and focusY to choose the crop in fill mode.",
   composite: "Wire at least two pictures to image, image2, ... in order, or send an image or edit step’s images list to image. Choose layout over, layer, row or grid. In layer mode, image is the background and x, y and scale place the other pictures.",
   depthshift: "Connect the picture to image and a matching depth map to depth. Use shiftX and shiftY for motion, frames and fps for timing.",
   render3d: "Connect a GLB from model3d.model, build3d.model or mupload.model to model. Use model3d.model2, model3d.model3, ... for additional GLBs. Use mode=image for a still or mode=video for a movie. Set azimuth, elevation and distance to frame the model.",
   vframes: "Connect video. Request 1–48 pictures with frames and choose dir=start or end. Wire frame1, frame2, ... up to the number requested. Use gap in seconds or stride in frames.",
   trimvideo: "Connect video. Set start and length in seconds. Choose size=keep to retain the frame size or size=send to prepare a smaller clip.",
-  overlayvideo: "Connect the lower clip to video and the upper clip to top. Use place or x and y, scale and start to position it. Set sound to below, top or both.",
+  overlayvideo: "Connect the lower clip to video and the upper clip to top. Use place or x and y, scale and start to position it. Use fitInside to keep it inside the frame. Set sound to below, top or both.",
   combine: "Wire at least two clips to vid1, vid2, ... in playback order. The aliases clip1, clip2, ... also work. This makes straight cuts. Use transitionvideo for fades and wipes.",
   soundtrack: "Connect video and audio. Enable keepSound to mix the original sound with the new track. Set loop to repeat the new track.",
   extractaudio: "Connect a video with sound to video. Set start and length in seconds for a shorter audio output.",
@@ -4003,6 +4016,7 @@ const GUIDE_CAPABILITIES = {
 const SAMPLE_MODELS = {
   artdirector: "google/gemini-4-helium",
   build3d: "google/gemini-4-helium",
+  skeleton: "qwen/qwen3-vl-8b-instruct",
   facerig: "qwen/qwen3-vl-8b-instruct",
   animated: "qwen/qwen3-vl-8b-instruct",
   tts: "voxtral-mini-tts-3-0",
@@ -4030,6 +4044,12 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
       prompt: "Mix 35% lightning into this portal and make the accent #48c4ab. Keep the seed." });
     add("gate", "spellforge", {});
     wire("model", "plan", "gate");
+  } else if (bodyStep(type)) {
+    const moving = type === "moveset";
+    const file = moving ? "bracken-skeleton.glb" : "bracken.glb";
+    add("body", "mupload", { url: "https://nanoodle.com/examples/humanoid/" + file });
+    add("model", type, moving ? { moves: "Starter", take: 1, speed: 1 } : type === "skeleton" ? { model } : {});
+    wire("body", "model", "model", "mesh");
   } else if (type === "facerig" || type === "lipsync3d") {
     const files = "https://nanoodle.com/examples/face/";
     const fit = type === "facerig";
@@ -4191,6 +4211,7 @@ const WIRING_RULES = [
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
   "A media wire must carry the matching output from an allowed upstream step. For a maker, choose a chat model with vision for wired pictures. A quote for pictures or playtest screenshots requires the model’s context length in the catalog. Wire a generated game into game to change it. Leave fields.game and the saved game input empty.",
   `Game, Draw 2D and Build 3D require a sandboxed browser on the server. Each round can ask the main model for a diff and ${REPAIR_MODEL} for a repair. Both models must have prices. Set rounds to 0 for a build alone. Editing an upstream file can still require one round. The model list tests a build alone. Motion director makes one chat call.`,
+  "Wire a standing GLB into localskeleton.mesh for a local fit or skeleton.mesh for a paid chat fit. Feed the fitted model to moveset.mesh. Connect moveset.model to game.mesh. Local steps on hosted MCP run on the server.",
   "Wire a neutral GLB into facerig.mesh for one paid placement edit. Reuse its model output or a saved rig at lipsync3d.mesh, and one recording at lipsync3d.audio. Send lipsync3d.model and lipsync3d.audio to game.mesh and game.audio. Only the face interface reaches Game chat through these wires. The finished game contains the face and recording.",
   "Feed a self-contained GLB to animated.mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one. Animated needs a sandboxed browser with WebGL 2. A vision model sees the GLB preview even without pose references and needs a catalog context length for pricing.",
   "Keep model, maxTokens, voice and all other pricing settings fixed in fields. When trim or extractaudio feeds lipsync, set length directly in seconds.",
@@ -4288,7 +4309,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     const gp = pol.allowed ? hosted || GUIDE_PORTS[type] : null;
     const mediaHelp = MEDIA_NODE_HELP[type];
     const settings = hosted ? hostedSettings(type, hosted.keyFields) : isHostedMediaType(type) || patchlingChat(type)
-      ? SETTING_SPECS[type].map(({ f, ...spec }) => ({ field: f, ...spec })) : null;
+      ? (SETTING_SPECS[type] || []).map(({ f, ...spec }) => ({ field: f, ...spec })) : null;
     if (patchlingChat(type)) settings.push({ field: "maxTokens", label: "Output tokens per main call", kind: "number", def: String(outputDefault(type)) });
     const keyFields = isHostedMediaType(type)
       ? [...(INPUT_SPECS[type] || []).map(s => s.f), ...settings.map(s => s.field)] : [...(hosted?.keyFields || KEY_FIELDS[type] || [])];
@@ -4341,7 +4362,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
   const hosted = ART_TARGETS.has(nodeType) || nodeType === "artdirector" || nodeType === "build3d" || nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" ||
-    nodeType === "facerig" || nodeType === "lipsync3d" || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
+    nodeType === "facerig" || nodeType === "lipsync3d" || bodyStep(nodeType) || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
   // Keep the Helium example when the catalog can price it within the cap,
   // even if a short model list only shows cheaper alternatives.
   const sample = (["artdirector", "build3d"].includes(nodeType) &&
@@ -4381,6 +4402,10 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     ? "Build a courier robot character with one paid Build 3D request. Check with price_noodle first."
     : nodeType === "artdirector"
     ? "Edit a portal with one paid Patchling request, then render it in Spell Forge. Check with price_noodle first."
+    : nodeType === "skeleton"
+    ? "Minimal example for skeleton. Fit Bracken with one paid edit. Check with price_noodle first."
+    : nodeType === "localskeleton" || nodeType === "moveset"
+    ? `Free example for ${nodeType}. Reuse Bracken’s ${nodeType === "moveset" ? "fitted rig" : "standing mesh"}. Pass this object to run_noodle.`
     : nodeType === "facerig"
     ? "Minimal example for facerig. Fit Pip with one paid edit. Check with price_noodle first."
     : nodeType === "lipsync3d"

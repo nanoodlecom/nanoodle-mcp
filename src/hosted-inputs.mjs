@@ -16,6 +16,10 @@ const [{ faceFile }, { proposal }, { readRig }] = await Promise.all(
   ["face/file", "face/fit", "face/rig"].map(sdk)
 );
 
+const [{ modelFile }, { survey }, { readRig: readBodyRig }] = await Promise.all(
+  ["humanoid/file", "humanoid/fit", "humanoid/rig"].map(sdk)
+);
+
 const SOURCES = new Map([
   ["upload", { image: "image" }],
   ["aupload", { audio: "audio" }],
@@ -89,7 +93,7 @@ const invalid = message => { throw new Error(message); };
 
 // A GLB must be self-contained. Do not hand an embedded reference to a
 // renderer, even if its host would normally disallow external downloads.
-function checkMesh(bytes, { animate, fit, sync }) {
+function checkMesh(bytes, { animate, fit, sync, standing, bodyRig }) {
   let contents;
   try {
     contents = unpackGlb(bytes);
@@ -108,6 +112,8 @@ function checkMesh(bytes, { animate, fit, sync }) {
     }
   } catch { invalid("Use a self-contained GLB v2 file with embedded buffers and images."); }
   if (animate) animationSource(contents);
+  if (standing) survey(modelFile(bytes));
+  if (bodyRig) readBodyRig(modelFile(bytes, true));
   if (fit || sync) {
     const file = faceFile(bytes);
     if (fit) proposal(file);
@@ -232,6 +238,8 @@ function plan(graph, { inputs = {} } = {}) {
     const target = types.get(to.node);
     if (model && target === "animated") checks.animate = true;
     if (model && target === "facerig") checks.fit = true;
+    if (model && (target === "localskeleton" || target === "skeleton")) checks.standing = true;
+    if (model && target === "moveset") checks.bodyRig = true;
     if (target === "lipsync3d") checks.sync = true;
     checksBySource.set(from.node, checks);
   }

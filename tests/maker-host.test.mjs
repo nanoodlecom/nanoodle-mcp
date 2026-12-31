@@ -77,6 +77,7 @@ test("all hosted media profiles check their own tools, including modes or looks 
   await check(null, "combine", { dedup: false });
   await check(null, "lipsync", {}, { audio: "trim" });
   await check(unavailable, "lipsync3d");
+  for (const type of ["localskeleton", "moveset"]) await check(unavailable, type);
   for (const type of ["spellforge", "livingworlds"]) await check(unavailable, type);
   await check(null, "lipsync", {}, { audio: "tts", audio2: "tts" });
   for (const type of ["qr", "lettering"]) await check(drawing, type);
@@ -93,6 +94,7 @@ test("all hosted media profiles check their own tools, including modes or looks 
   for (const type of ["particles", "animate2d", "transitionimage", "transitionvideo", "vlettering", "mixaudio",
     "trimvideo", "overlayvideo", "vframes", "combine", "depthshift", "soundtrack", "extractaudio"]) await check(encoder, type);
   assert.deepEqual(seen, new Set(Object.keys(MEDIA_TEXT_PORTS)));
+  await check(unavailable, "skeleton");
 });
 
 test("Speech checks sample conversion only for inline voices and audio the SDK cannot cut itself", async t => {

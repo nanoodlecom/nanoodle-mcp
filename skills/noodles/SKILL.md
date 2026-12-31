@@ -59,7 +59,7 @@ remaining budget can cover.
 
 Install `ffmpeg` and `ffprobe` on the server’s PATH for media processing.
 Install Chromium for lettering, 3D renders, Animate 2D and Transition image.
-Game, Draw 2D, Build 3D, Animated, Face Rig, Lip Sync 3D,
+Game, Draw 2D, Build 3D, Animated, Face Rig, Lip Sync 3D, Local Skeleton, Skeleton, Moveset,
 Spell Forge and Living Worlds also require a working browser sandbox.
 Motion Director can return a JSON plan without launching a browser.
 Wire its `text` output to `plan` on the matching renderer to get a film.
@@ -78,7 +78,7 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` supports all 62 executor
+Hosted `run_noodle` supports all 65 executor
 node types. Check the actual model, settings, wires and inputs with
 `price_noodle`. A caller-supplied graph with at least one executable
 step, no model steps and no creator payout can run free. Since 0.16.1,
@@ -101,6 +101,12 @@ are optional notes and cannot run alone. Saved tools keep their own terms.
   `target` to `spellforge` (default) or `livingworlds`. Connect
   `artdirector.plan` to the matching step’s `plan`. The director makes
   one paid Patchling request. Keep pictures on the asset step.
+- For a standing humanoid, use `mupload.model` → `localskeleton.mesh` →
+  `localskeleton.model` → `moveset.mesh`. Use `moves` = `All` for 24 clips
+  or a list such as `Idle,Walk@3,Jump,Stagger`. Check the joint sheet first.
+  Both steps use local models on the executor. Hosted MCP receives the GLB.
+  Use `skeleton` for one paid chat-directed fit. Game generation costs extra.
+  Wire `moveset.model` to `game.mesh` and refer to the clips by name.
 - To give a 3D face a voice, ask `noodle_guide` for `{"node_type":"lipsync3d"}`.
   Reuse a fitted GLB on `mesh` and wire a recording to `audio`. Check
   `price_noodle` for a free run. Fitting a new model with `facerig` costs one

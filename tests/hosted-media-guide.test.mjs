@@ -10,15 +10,15 @@ import { noodleGuide } from "../src/tools.mjs";
 const noCatalog = { fetch: async () => assert.fail("unexpected catalog read") };
 const media = Object.keys(MEDIA_TEXT_PORTS);
 
-test("the guide lists the hosted text ports, media and SDK settings for all 26 media steps", async () => {
+test("the guide lists the hosted text ports, media and SDK settings for all 28 media steps", async () => {
   const { content, structuredContent } = await noodleGuide({ format_only: true }, noCatalog);
-  assert.equal(media.length, 26);
+  assert.equal(media.length, 28);
   for (const type of media) {
     const item = structuredContent.nodeTypes.find(n => n.type === type);
     assert.equal(item.allowed, true, type);
     assert.ok(item.fields && content[0].text.includes(item.fields), type);
     assert.deepEqual(item.textPorts, MEDIA_TEXT_PORTS[type], type);
-    assert.deepEqual(item.settings, SETTING_SPECS[type].map(({ f, ...s }) => ({ field: f, ...s })), type);
+    assert.deepEqual(item.settings, (SETTING_SPECS[type] || []).map(({ f, ...s }) => ({ field: f, ...s })), type);
     for (const field of [...item.textPorts, ...item.settings.map(s => s.field)]) {
       assert.ok(item.keyFields.includes(field), type + "." + field);
     }
@@ -54,6 +54,8 @@ test("all model-free media lookups skip the catalog and give a free runnable exa
     const filled = applyInputs(pricing.boundGraph, inputs);
     if (["spellforge", "livingworlds"].includes(type)) {
       assert.equal(filled.nodes.at(-1).type, type);
+    } else if (type === "localskeleton" || type === "moveset") {
+      assert.deepEqual(filled.nodes.map(n => n.type), ["mupload", type]);
     } else if (type === "lipsync3d") {
       assert.deepEqual(filled.nodes.map(n => n.type), ["mupload", "aupload", "lipsync3d"]);
       assert.deepEqual(filled.links.map(l => l.to.port), ["mesh", "audio"]);
