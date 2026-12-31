@@ -1121,7 +1121,7 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` supports all 68 node types
+Hosted `run_noodle` supports all 69 node types
 in the pinned SDK. The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
@@ -1158,7 +1158,8 @@ tools and workflows with creator payouts keep their existing terms.
 | `skeleton` | yes | Fit a standing humanoid with one paid Patchling edit. A vision model gets four rendered views. |
 | `moveset` | yes | Use either fitted GLB. Generate up to 24 moves and eight takes each with local ParticleGANs. |
 | `facerig` | yes | Fit a GLB in one Patchling call. Review the pose sheet before reusing the fitted model. |
-| `lipsync3d` | yes | Use a fitted face and speech to generate a GLB with an animation. No model charge. |
+| `lipsync3d` | yes | Animate a fitted face from a recording or prepare it for game dialogue with `mode=game`. No model charge. |
+| `collisionnet`, `effectsnet`, `steeringnet`, `voicenet` | yes | Each returns a free local recipe. Building a Game with these recipes uses model credit. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
 | `artdirector` | yes | One bounded Patchling chat edit returns a JSON design plan. |
 | `spellforge`, `livingworlds` | yes | [Generate game assets](../README.md#make-a-character-spell-or-world) in a sandboxed browser with no model charge. |
@@ -1241,7 +1242,9 @@ available. Examples of matching wires follow.
 | An animated spell | `spellforge.sheet` → `animate2d.image`, `spellforge.layout` → `animate2d.layout` |
 | An island in a game | `livingworlds.model` → `game.mesh` |
 | A playable character | `mupload.model` → `localskeleton.mesh`, `localskeleton.model` → `moveset.mesh`, `moveset.model` → `game.mesh`. Save the model before Game to reuse the clips. |
-| A speaking character | `build3d.model` → `facerig.mesh`, `facerig.model` → `lipsync3d.mesh`, `aupload.audio` → `lipsync3d.audio` |
+| A recorded line | `build3d.model` → `facerig.mesh`, `facerig.model` → `lipsync3d.mesh`, `aupload.audio` → `lipsync3d.audio` |
+| A narrator | `voicenet.network` → `game.voice` |
+| Interactive dialogue with a face | Keep the narrator wire. Connect `facerig.model` → `lipsync3d.mesh`, set `mode=game`, then `lipsync3d.model` → `game.mesh`. |
 | A new 3D motion | `build3d.model` → `animated.mesh`, then `animated.model` → `render3d.model` |
 | A crossfade | Two `transitionimage.video` outputs → `transitionvideo.video` and `transitionvideo.video2` |
 | A sprite preview | `build3d.model` → `slice-3d.model`, then `slice-3d.sheet` → `sprite-stack-render.sheet` |

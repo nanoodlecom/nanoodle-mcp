@@ -34,11 +34,12 @@ test("each network guide supplies a free, runnable recipe without fetching a mod
   }
 });
 
-test("Game accepts all seven combinations, with one paid build and no per-recipe charge", () => {
+test("Game accepts all supported network combinations, with one paid build and no per-recipe charge", () => {
   const catalog = { chat: [{ id: model, context_length: 131072, max_output_tokens: 65536, pricing: { prompt: .1, completion: .2, request: .001 } }] };
   const base = priceGraph(assertGraphSafe(graph([make]), { paid: true }), catalog);
-  for (let mask = 1; mask < 8; mask++) {
-    const on = Object.keys(kinds).filter((_, i) => mask & (1 << i));
+  const roles = [...Object.keys(kinds), "voice"];
+  for (let mask = 1; mask < 2 ** roles.length; mask++) {
+    const on = roles.filter((_, i) => mask & (1 << i));
     const g = graph([...on.map(k => node(k, k + "net")), make], on.map(k => wire(k, "network", "play", k)));
     const safe = assertGraphSafe(g, { paid: true });
     const quote = priceGraph(safe, catalog);
@@ -57,6 +58,21 @@ test("a Game recipe must come from one matching Network output", () => {
     graph([a, b, make], [wire("a", "network", "play", "effects"), wire("b", "network", "play", "effects")]),
     graph([{ ...make, fields: { ...make.fields, effects: "{}" } }]),
   ]) assert.equal(check(bad).ok, false, JSON.stringify(bad.links));
+});
+
+test("a voice can accompany every behavior but cannot replace its recipe", () => {
+  const names = Object.keys(kinds);
+  const nodes = [...names.map(k => node(k, k + "net")), node("v", "voicenet"), make];
+  const links = names.map(k => wire(k, "network", "play", k));
+  const withVoice = graph(nodes, [...links, wire("v", "network", "play", "voice")]);
+  assert.equal(check(withVoice).ok, true);
+  for (const k of names) {
+    assert.equal(check(graph(nodes, [wire("v", "network", "play", k)])).ok, false);
+    assert.equal(check(graph(nodes, [wire(k, "network", "play", "voice")])).ok, false);
+  }
+  const catalog = { chat: [{ id: model, context_length: 131072, max_output_tokens: 65536, pricing: { prompt: .1, completion: .2, request: .001 } }] };
+  const quote = g => priceGraph(assertGraphSafe(g, { paid: true }), catalog);
+  assert.deepEqual(quote(withVoice).requestLimits, quote(graph([make])).requestLimits);
 });
 
 test("reject invalid known settings before a paid run and respect a caller's text wire", async () => {

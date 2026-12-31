@@ -3,6 +3,9 @@
  * or a scalar setting read by a particular runner. A new SDK setting or
  * port never becomes a hosted input by accident.
  */
+export const GAME_INPUTS = Object.freeze({
+  collision: "collisionnet", effects: "effectsnet", steering: "steeringnet", voice: "voicenet",
+});
 export const MEDIA_TEXT_PORTS = Object.freeze({
   mask: ["from", "level", "grow", "invert"],
   qr: ["text", "look", "codeTexture", "codeColor", "backTexture", "backColor", "place"],
@@ -20,7 +23,7 @@ export const MEDIA_TEXT_PORTS = Object.freeze({
   livingworlds: ["biome", "seed", "relief", "forest", "village", "river", "color", "plan"],
   localskeleton: ["prompt"],
   moveset: ["moves", "take", "speed"],
-  lipsync3d: ["take", "strength", "expression", "blink", "dialogue", "cues"],
+  lipsync3d: ["mode", "take", "strength", "expression", "blink", "dialogue", "cues"],
   resize: ["mode", "width", "height", "focusX", "focusY"],
   vframes: ["dir", "frames", "gap", "stride", "startSec", "endSec"],
   combine: ["dedup"],
@@ -97,7 +100,9 @@ export function mediaFieldProblems({ type, fields }) {
   const problems = [];
   for (const [key, value] of Object.entries(fields || {})) {
     if (empty(value)) continue;
-    if (MEDIA_INPUT_PORTS[type].some(([pattern]) => pattern.test(key)) || fileField.test(key)) {
+    if (type === "voicenet" && /^(?:audio|voice(?:_?(?:file|url|path))?)$/i.test(key)) {
+      problems.push(`fields.${key} cannot supply a voice or recording. Choose a built-in speaker instead`);
+    } else if (MEDIA_INPUT_PORTS[type]?.some(([pattern]) => pattern.test(key)) || fileField.test(key)) {
       problems.push(`fields.${key} cannot supply a file, link or page. Wire media made by an upstream workflow step instead`);
     }
   }
@@ -112,7 +117,11 @@ export function mediaFieldProblems({ type, fields }) {
 export function mediaChecks(graph, missing, carries) {
   const nodes = new Map(graph.nodes.map(n => [n.id, n]));
   const incoming = new Map(graph.nodes.map(n => [n.id, []]));
-  for (const link of graph.links) incoming.get(link.to.node).push(link);
+  const taken = new Map(graph.nodes.map(n => [n.id, new Set()]));
+  for (const link of graph.links) {
+    incoming.get(link.to.node).push(link);
+    taken.get(link.from.node)?.add(link.from.port);
+  }
   const textOf = ({ from }) => {
     if (missing.has(from.node)) return undefined;
     const source = nodes.get(from.node);
@@ -178,7 +187,7 @@ export function mediaChecks(graph, missing, carries) {
     }
     const { fields, pending } = resolve(id);
     checkRequirements(type, { ...n, fields }, {
-      ports, lists, pending, picture: () => picture(id),
+      ports, lists, pending, taken: taken.get(id), picture: () => picture(id),
       sources: port => sourcesOf(links, port, stepOf, key => stepOf(key).fields),
       surePicture: port => links.some(({ from, to }) => to.port === port && stepOf(from.node).type !== "game"),
     });

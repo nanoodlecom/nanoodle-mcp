@@ -100,7 +100,6 @@ const [{ isAnswer, takesRunIf }, { documentText }, { optionalNode, sourcesOf }] 
   await Promise.all(["branches", "documents", "graph"].map(sdk));
 const { networkSettings } = await sdk("game-network-settings");
 // A Game input accepts only a recipe produced by its own network step.
-const GAME_INPUTS = Object.freeze({ collision: "collisionnet", effects: "effectsnet", steering: "steeringnet" });
 const gameNetwork = type => Object.values(GAME_INPUTS).includes(type);
 const { faceSettings } = await sdk("face/settings");
 const { checkFitFields } = await sdk("humanoid/catalog");
@@ -195,7 +194,8 @@ export const NODE_POLICY = Object.freeze({
   localskeleton: allow("Fits a standing humanoid GLB with one local Patchling edit. No provider call."),
   moveset: allow("Generates animation clips for a Skeleton or Local Skeleton rig with three local ParticleGANs."),
   facerig: allow("Fits controls to a GLB with one Patchling edit. The model gets part names and, with vision, a sheet of face views."),
-  lipsync3d: allow("Animates a fitted face from speech in Chromium. No model request. Use the animated GLB and original audio together."),
+  voicenet: allow("Gives Game a built-in ParticleGAN voice for English lines during play. No model request or recording."),
+  lipsync3d: allow("Prepare a face for game dialogue or animate it from a recording in Chromium. No model request."),
   motiondirector: allow(WHY.director),
   artdirector: allow("One bounded Patchling chat edit returns a JSON design plan for Spell Forge or Living Worlds."),
   spellforge: allow("Renders a spell sprite sheet and animation layout in Chromium. No model request."),
@@ -487,7 +487,7 @@ export async function readGraphArgs(args, { allowShortLinks = true, fetch = glob
 // Safety
 // ---------------------------------------------------------------------------
 
-import { MEDIA_INPUT_PORTS, MEDIA_TEXT_PORTS, isHostedMediaType, mediaChecks, mediaFieldProblems, pictureRefusals, rendersOnlyVideo } from "./media-policy.mjs";
+import { GAME_INPUTS, MEDIA_INPUT_PORTS, MEDIA_TEXT_PORTS, isHostedMediaType, mediaChecks, mediaFieldProblems, pictureRefusals, rendersOnlyVideo } from "./media-policy.mjs";
 
 /** Ports whose value the engine treats as media (it may fetch or inline it). Same set as the engine's run loop. */
 const MEDIA_PORT_RE = /^(?:image|mask|audio|video|model|endframe|mesh|game|drawing)$|^(?:img|image|ref|clip|vid|frame|mesh)\d+$/;
@@ -525,6 +525,7 @@ export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   collisionnet: ["style", "strength", "seed"],
   effectsnet: ["style", "strength", "seed"],
   steeringnet: ["style", "strength", "seed"],
+  voicenet: ["speaker", "delivery", "pace", "pronunciations"],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
   skeleton: ["prompt"], facerig: ["prompt"], motiondirector: ["prompt", "plan"], artdirector: ["prompt", "plan"],
   decide: ["text", "question", "options", "levels"],
@@ -1084,7 +1085,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
         ? `${label(n)}. ${why}`
         : `${label(n)} ${why}; as written the run would fail at this node, after the nodes before it were billed`,
     });
-    if (isHostedMediaType(n.type)) {
+    if (isHostedMediaType(n.type) || gameNetwork(n.type)) {
       for (const problem of mediaFieldProblems(n)) {
         refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type, message: `${label(n)}: ${problem}` });
       }
@@ -3786,7 +3787,7 @@ const makerFields = (type) => {
   return `model (chat), rounds (0 to ${maxRounds}, default ${rounds}), reasoningEffort, maxTokens (per main call, default ${output})`;
 };
 const GUIDE_PORTS = {
-  game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") + " Connect collisionnet.network to collision, effectsnet.network to effects or steeringnet.network to steering. Use any combination." },
+  game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") + " Connect collisionnet.network to collision, effectsnet.network to effects or steeringnet.network to steering. For local dialogue connect voicenet.network to game.voice. Use any combination. Describe the lines and triggers in prompt." },
   draw2d: { media: "drawing (change the image output of Draw 2D), image, image2, ... (references)", fields: makerFields("draw2d") },
   build3d: { media: "mesh (GLB to build on), image, image2, ... (references)", fields: makerFields("build3d") },
   skeleton: { media: "mesh (one unrigged standing humanoid GLB from mupload.model or build3d.model)",
@@ -3839,6 +3840,10 @@ const HOSTED_GUIDE = {
   collisionnet: gameRecipe("collision", "rubber, stone or gel to change how two bodies rebound"),
   effectsnet: gameRecipe("effects", "sparks, dust or bloom for a burst on impact or pickup"),
   steeringnet: gameRecipe("steering", "seek, orbit or evade to move a character relative to a target"),
+  voicenet: {
+    keyFields: ["speaker", "delivery", "pace", "pronunciations"],
+    fields: "Connect the network output to game.voice for local English speech. No mesh or audio required. Set speaker to bright or warm, delivery to natural, upbeat or gentle, and pace to 75–125 percent. Optional pronunciations takes up to eight lines like Nyx = nicks. Game decides when to speak.",
+  },
   text: {
     keyFields: ["text"],
     fields: "Set text to the words to return, or leave it empty to make it a caller input named after the node.",
@@ -4014,7 +4019,10 @@ const MEDIA_NODE_HELP = {
   livingworlds: "Choose a biome and seed. Adjust relief, forest, village and river from 0 to 100. Use model for a GLB and map for the layout of the landscape.",
   localskeleton: "Connect a standing GLB with separate feet, clear wrists and no existing skin to mesh. Optionally set prompt to short fitting notes, such as lower wrists 2 points. Check the joint sheet and wire model to moveset.mesh.",
   moveset: "Connect a GLB from Local Skeleton or Skeleton to mesh. Choose moves (All, Starter, Combat, Reactions or a list such as Walk@3,Jump), take (1 to 8, or 0 for all takes without @ pins) and speed (0.25 to 3). Save the animated GLB or wire model to game.mesh.",
-  lipsync3d: "Wire a fitted GLB to mesh and one recording (0.05 to 60 seconds, up to 12 MiB) to audio. Supply English dialogue or JSON cues for timing. Choose a take from 1 to 8. Connect the model and audio outputs to Game. Timing and gestures run on this machine.",
+
+  lipsync3d: "For live mouth motion set mode to game, connect a fitted face to mesh and send model to game.mesh. "
+    + "Also connect voicenet.network to game.voice for sound. For a fixed line use mode recording. "
+    + "Wire a fitted GLB to mesh and one recording (0.05 to 60 seconds, up to 12 MiB) to audio. Supply English dialogue or JSON cues for timing. Choose a take from 1 to 8. Connect the model and audio outputs to Game. Timing and gestures run on this machine.",
   ...SPRITE_NODE_HELP, ...MOTION_NODE_HELP,
   mask: "Connect a picture to image. Set from to transparency or brightness. Adjust level, grow and invert to refine the mask.",
   qr: "Set fields.text to the content to encode. An HTTP or HTTPS link here becomes QR data. The server never opens it. Use look=plain for a simple QR code. Wire a picture to image to place the code on it, material to texture the code or background to put art behind it.",
@@ -4077,8 +4085,8 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
     add("model", type, { model, rounds: 0,
       prompt: "Build a brass courier robot character with a teal scarf, a satchel and a looping Idle clip." });
   } else if (gameNetwork(type)) {
-    const { kind, style, strength, seed } = networkSettings(type);
-    add(kind, type, { style, strength, seed });
+    const { version, kind, ...settings } = networkSettings(type);
+    add(kind, type, settings);
   } else if (type === "spellforge") {
     add("gate", type, { spell: "portal", blendWith: "lightning", blend: 35, seed: 17, color: "#48c4ab" });
   } else if (type === "livingworlds") {
@@ -4257,7 +4265,8 @@ const WIRING_RULES = [
   `Game, Draw 2D and Build 3D require a sandboxed browser on the server. Each round can ask the main model for a diff and ${REPAIR_MODEL} for a repair. Both models must have prices. Set rounds to 0 for a build alone. Editing an upstream file can still require one round. The model list tests a build alone. Motion director makes one chat call.`,
   "Connect collisionnet.network to game.collision, effectsnet.network to game.effects or steeringnet.network to game.steering. Each local recipe is free. Only a matching Network step can supply the input.",
   "Wire a standing GLB into localskeleton.mesh for a local fit or skeleton.mesh for a paid chat fit. Feed the fitted model to moveset.mesh. Connect moveset.model to game.mesh. Local steps on hosted MCP run on the server.",
-  "Wire a neutral GLB into facerig.mesh for one paid placement edit. Reuse its model output or a saved rig at lipsync3d.mesh, and one recording at lipsync3d.audio. Send lipsync3d.model and lipsync3d.audio to game.mesh and game.audio. Only the face interface reaches Game chat through these wires. The finished game contains the face and recording.",
+  "For English speech during play connect voicenet.network to game.voice. Ask Game to read a changing value like the score with kitNetwork.voice(). For a talking character set lipsync3d.fields.mode to game and wire its model to game.mesh as well. Use kitNetwork.voice(hero) for its mouth. Keep game.audio for independent sound.",
+  "Wire a neutral GLB into facerig.mesh for one paid placement edit. For a recorded line use its model output or a saved rig at lipsync3d.mesh, and one recording at lipsync3d.audio. Send lipsync3d.model and lipsync3d.audio to game.mesh and game.audio. Only the face interface reaches Game chat through these wires. The finished game contains the face and recording.",
   "Feed a self-contained GLB to animated.mesh, then wire animated.model to Render 3D, Game or Slice 3D. The first clip is the new one. Animated needs a sandboxed browser with WebGL 2. A vision model sees the GLB preview even without pose references and needs a catalog context length for pricing.",
   "Keep model, maxTokens, voice and all other pricing settings fixed in fields. When trim or extractaudio feeds lipsync, set length directly in seconds.",
   "For duration-priced media, wire a bounded clip, for example aupload.audio to trim.audio with length=3 and trim.audio to transcribe.audio. Where offered, fields.maxSourceSeconds sets a positive whole-second limit. A longer source stops before submission. Use trim or trimvideo to shorten the clip.",

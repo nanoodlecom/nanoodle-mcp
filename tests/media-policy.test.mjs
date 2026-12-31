@@ -23,6 +23,14 @@ const model = step("m", "model3d", { model: "fixture", prompt: "A tree" });
 test("every hosted media inlet refuses stored files, including bare paths and nested values", () => {
   const types = Object.keys(NODE_TYPES).filter(isHostedMediaType);
   assert.equal(types.length, 28);
+  for (const type of ["collisionnet", "effectsnet", "steeringnet", "voicenet"]) {
+    assert.equal(types.includes(type), false);
+    assert.deepEqual(NODE_TYPES[type].inputs, []);
+    for (const key of ["audio", "file", "url", ...(type === "voicenet" ? ["voice", "voice_file", "voiceUrl"] : [])]) {
+      for (const value of ["../speaker.wav", { path: "speaker" }])
+        refused(graph([step("n", type, { [key]: value })]), "UNSAFE_FIELD", /cannot supply/);
+    }
+  }
   const numbered = { mixaudio: ["audio", "audio3"], composite: ["image", "image4"], combine: ["vid1", "clip2"] };
   for (const type of types) {
     const ports = numbered[type] || NODE_TYPES[type].inputs;

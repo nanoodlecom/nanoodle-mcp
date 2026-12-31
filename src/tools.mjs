@@ -29,7 +29,7 @@ import { FundingError } from "./run-funding.mjs";
 import { dispatchFetch, wrapHostedFetch, withHostedRun, deferHostedResult, hostedRunTimeout, hostedRunOptions, hostedRunFetch, outsideHostedRun } from "./hosted-run.mjs";
 import { assertMakerHost, hasSpeechSample, makerRefusals, withMakerSlot } from "./maker-host.mjs";
 import { freeMediaPrice, isFreeMediaGraph } from "./free-media.mjs";
-import { isHostedMediaType } from "./media-policy.mjs";
+import { GAME_INPUTS, isHostedMediaType } from "./media-policy.mjs";
 import { callerMediaType, hydrateHostedInputs, isHostedSource } from "./hosted-inputs.mjs";
 import { endpointPreflight, hostedEndpointProblems, withHostedEndpoints } from "./hosted-endpoint.mjs";
 import { createHostedStaging, hostedStagingProblems, needsHostedStaging } from "./hosted-staging.mjs";
@@ -455,7 +455,7 @@ function typeChain(graph) {
  * chip-kinds guard in tests/chip-kinds.test.mjs enforces that.
  */
 export const CHIP_KINDS = {
-  collisionnet: "text", effectsnet: "text", steeringnet: "text",
+  ...Object.fromEntries(Object.values(GAME_INPUTS).map(type => [type, "text"])),
   text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
   llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm", artdirector: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
@@ -525,7 +525,7 @@ const MULTI_PORT_RESULTS = new Map([
   ["facerig", "a fitted GLB, controls, preview, pose sheet and report"],
   ["spellforge", "a transparent PNG, sprite sheet, JSON layout, design plan and report"],
   ["livingworlds", "an animated island GLB, preview, sheet, map, design plan and report"],
-  ["lipsync3d", "a speaking GLB, original audio, cues, controls, preview, pose sheet and report"],
+  ["lipsync3d", "a speaking GLB, controls, preview, pose sheet and report, plus original audio and cues for recordings"],
   ["dupload", "a document and its text when available"],
   ["split", "split text"],
   ["compare", "text and the comparison decision"],
@@ -773,7 +773,8 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     "noodle_guide, check the estimated cost with price_noodle (free), then run it here. " +
     "Connect the network output of collisionnet, effectsnet or steeringnet to Game's collision, effects or steering input. " +
     "For a standing humanoid, connect Local Skeleton (localskeleton) or Skeleton (skeleton) to Moveset (moveset), then Game. " +
-    "For a talking face, use Face Rig (facerig) once, then Lip Sync 3D (lipsync3d) with a fitted GLB and audio. Reusing a rig avoids new placement charges. " +
+    "For a recorded line, use Face Rig (facerig) once, then Lip Sync 3D (lipsync3d) with a fitted GLB and audio. " +
+    "For speech during play, connect voicenet.network to game.voice. Reusing a rig avoids new placement charges. " +
     "To add a motion clip to a GLB, wire its model output to Animated (animated.mesh). " +
     "Use Build 3D (build3d) for a paid character model. Spell Forge and Living Worlds render locally. Art Director adds one optional paid edit. " +
     (local
@@ -822,9 +823,10 @@ const noodleGuideTool = () => ({
     "Free, never charged: how to write a custom nanoodle workflow graph for run_noodle — the node " +
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
     "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Skeleton, Local Skeleton (localskeleton), Moveset, Face Rig (facerig), Lip Sync 3D (lipsync3d), Motion Director, " +
-    "Game networks (collisionnet, effectsnet, steeringnet), Art Director (artdirector), Spell Forge (spellforge), Living Worlds (livingworlds), " +
+    "Game networks (collisionnet, effectsnet, steeringnet, voicenet), Art Director (artdirector), Spell Forge (spellforge), Living Worlds (livingworlds), " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
     "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
+    "Voice Network gives Game local English speech without a recording. " +
     "Eligible workflows without model calls run free. Lip sync (lipsync) uses a paid video model. Lip Sync 3D (lipsync3d) animates a fitted GLB without a model call. Filter with " +
     "`kind`, `node_type`, `search` (model ID substring) and `limit`. Use `format_only` to skip catalog reads. " +
     "Then check the estimated cost with price_noodle before calling run_noodle.",
@@ -864,9 +866,9 @@ const CALLER_MEDIA_TYPES = "PNG, JPEG, GIF, WebP, AVIF or HEIC images; WAV, MP3,
 
 /**
  * Node types the engine marks `local` that read no media wired into them: the
- * text steps, a note, and the input nodes, where a caller's media enters.
+ * text steps, Game networks, a note, and the input nodes, where a caller's media enters.
  */
-export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze(["text", "choice", "join", "split", "compare", "comment", "upload", "aupload", "vupload", "mupload", "dupload"]);
+export const LOCAL_STEPS_WITHOUT_MEDIA = Object.freeze([...Object.values(GAME_INPUTS), "text", "choice", "join", "split", "compare", "comment", "upload", "aupload", "vupload", "mupload", "dupload"]);
 /**
  * Provider steps that also read media on this machine, and the input ports it
  * comes through: inpaint composites its mask onto the image (any port), decide

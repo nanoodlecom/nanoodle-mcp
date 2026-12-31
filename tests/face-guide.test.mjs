@@ -25,6 +25,7 @@ test("the tool descriptions and guide distinguish fitting from local speech anim
   for (const name of ["noodle_guide", "price_noodle", "run_noodle"]) {
     assert.match(tools.get(name).description, /Face Rig.*Lip Sync 3D/);
   }
+  assert.match(tools.get("run_noodle").description, /recorded line.*GLB and audio.*speech during play.*connect voicenet\.network to game\.voice/);
   for (const type of ["facerig", "lipsync3d"]) {
     const { nodeTypes, minimalExample: { graph }, wiringRules } = await guide(type);
     const node = nodeTypes.find(n => n.type === type);
@@ -59,6 +60,56 @@ test("the tool descriptions and guide distinguish fitting from local speech anim
     assert.ok(plain.requestLimits[0].inputTokens < bound.inputTokens);
     assert.ok(priceGraph(withSettings(graph, { maxTokens: 999999 }), catalog).refusals.length);
   }
+});
+
+test("only Voice Network can grant speech to Game, without an audio or mesh wire", async () => {
+  const game = await guide("game");
+  const info = game.nodeTypes.find(n => n.type === "game");
+  const { minimalExample: { graph }, nodeTypes, wiringRules } = await guide("voicenet");
+  const node = nodeTypes.find(n => n.type === "voicenet");
+  assert.deepEqual(node.outputs, [{ name:"network", type:"text" }]);
+  assert.deepEqual(node.textPorts, ["speaker","delivery","pace","pronunciations"]);
+  assert.match(wiringRules.join(" "), /voicenet\.network.*game\.voice.*kitNetwork\.voice/);
+  assert.ok(info.inputs.includes("voice"));
+  const checked = assertGraphSafe(graph, { paid:true });
+  assert.ok(canRenderFree(checked, priceGraph(checked, catalog)));
+  for (const setting of [{ speaker:"https://example.com/voice" }, { pace:0 }, { delivery:"robot" }, { pronunciations:"Nyx" }])
+    assert.ok(errors(withSettings(graph, setting)));
+  const play = {
+    nodes:[...graph.nodes, { id:"g", type:"game", fields:{ model:id, prompt:"Read the player's score", rounds:0 } }],
+    links:[{ id:"say", from:{ node:"voice", port:"network" }, to:{ node:"g", port:"voice" } }],
+  };
+  assert.equal(errors(play), "");
+  const priced = priceGraph(assertGraphSafe(play, { paid:true }), catalog);
+  assert.deepEqual(priced.refusals, []);
+  assert.equal(priced.items.length, 1);
+  assert.equal(canRenderFree(play, priced), false);
+  assert.ok(errors(withSettings(play, { voice:"bright" })));
+  for (const port of ["audio","game","mesh","image","vid1"]) {
+    const bad = structuredClone(play);
+    bad.links[0].to.port = port;
+    assert.ok(errors(bad));
+  }
+  const fake = structuredClone(play);
+  fake.nodes[0] = { id:"voice", type:"text", fields:{ text:"warm" } };
+  fake.links[0].from.port = "text";
+  assert.ok(errors(fake));
+});
+
+test("game dialogue uses a single free model input", async () => {
+  const { minimalExample: { graph }, wiringRules } = await guide("lipsync3d");
+  const live = withSettings({
+    ...graph, nodes: [graph.nodes[0], graph.nodes.at(-1)], links: [graph.links[0]],
+  }, { mode: "game" });
+  assert.match(wiringRules.join(" "), /voicenet\.network.*game\.voice.*kitNetwork\.voice/);
+  const checked = assertGraphSafe(live, { paid: true });
+  const price = priceGraph(checked, catalog);
+  assert.deepEqual(price.refusals, []);
+  assert.deepEqual(price.items, []);
+  assert.equal(canRenderFree(checked, price), true);
+  assert.match(errors(withSettings(graph, { mode: "game" })), /recording|audio/i);
+  assert.match(errors(withSettings(live, { mode: "recording" })), /voice|audio/i);
+  assert.ok(errors(withSettings(live, { mode: "other" })));
 });
 
 test("check one GLB and one recording and validate face settings before committing to a run", async () => {
