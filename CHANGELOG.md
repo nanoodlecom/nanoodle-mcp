@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.24.2
+
+- Game, Draw 2D and Build 3D keep more of a model's edit with `nanoodle` 0.38.2. When one part does not fit, every other part that fits still goes in, and the rest is asked for again.
+
 ## 0.24.1
 
 - Saved workflow estimates now honor the limit on billable input tokens in `nanoodle` 0.38.1. Universal Summarizer receives the full prompt even when the forecast caps the input charge at 10,000 tokens.
