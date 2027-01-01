@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.24.1
+
+- Saved workflow estimates now honor the limit on billable input tokens in `nanoodle` 0.38.1. Universal Summarizer receives the full prompt even when the forecast caps the input charge at 10,000 tokens.
+- Custom quotes still require a known upper bound on every fee, including the separate request charge.
+
 ## 0.24.0
 
 - The workflow guide and validator support a named cast with `nanoodle` 0.38.0. Set one assignment per line, such as `Pip = bright` and `Sol = deep`, and connect Voice Network to a Network input on Game.
