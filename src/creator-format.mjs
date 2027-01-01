@@ -14,10 +14,10 @@ export function assertCreatorGraph(graph) {
       (Array.isArray(graph.nodes) && graph.nodes.some(n => object(n) && ("widgets_values" in n || "class_type" in n))) ||
       Object.values(graph).some(n => object(n) && "class_type" in n) ||
       (Array.isArray(graph.links) && graph.links.some(Array.isArray)))) {
-    throw new Error("This is a ComfyUI/OpenArt workflow. Creators runs native Nanoodle workflows only. Open or rebuild the workflow in the Nanoodle editor, then use Save to export noodle-graph.json. Renaming the file will not convert it.");
+    throw new Error("This is a ComfyUI/OpenArt workflow. Creators runs native Nanoodle workflows only. Open or rebuild the workflow in the Nanoodle editor, then use Save to export a .noodle file. Renaming the file will not convert it.");
   }
   if (!object(graph) || !Array.isArray(graph.nodes) || !Array.isArray(graph.links)) {
-    throw new Error("Use a native Nanoodle Save export (noodle-graph.json) with nodes and links arrays.");
+    throw new Error("Use a native Nanoodle Save export (.noodle or .json) with nodes and links arrays.");
   }
   const ids = new Set();
   for (const n of graph.nodes) {

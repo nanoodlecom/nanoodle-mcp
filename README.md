@@ -20,7 +20,7 @@ The [MCP home page](https://mcp.nanoodle.com/) compares the options.
 > command and no setup. This server is for when you've built up a *folder*
 > of saved graphs and want each one exposed to your agent as its own tool.
 
-Point this MCP server at a folder of `noodle-graph.json` saves from the
+Point this MCP server at a folder of `.noodle` or `.json` saves from the
 nanoodle editor and every graph becomes a callable tool with a derived input
 schema — in Claude Code, Grok, Claude Desktop, Cursor, VS Code, Windsurf, or
 anything else that speaks the [Model Context Protocol](https://modelcontextprotocol.io).
@@ -838,7 +838,7 @@ single-input pricing probe and publish their former full input schema. The
 automatic form omits `inputName`; existing hosted records keep their published
 schemas. ComfyUI/OpenArt exports receive a format error before
 pricing or hosting: rebuild or open a supported native graph in the Nanoodle
-editor and use Save to export `noodle-graph.json`. Renaming a foreign JSON file
+editor and use Save to export a `.noodle` file. Renaming a foreign JSON file
 does not convert it. A successful upload returns `/workflows/wf_…` and
 `/workflows/wf_…/mcp`. The endpoint offers `run_workflow` and free
 `price_workflow`, using the same NEAR/USDC gate, execution graph, receipt and
@@ -1037,15 +1037,19 @@ Merging this source is not evidence that external clients are patched.
 
 ```
 ~/noodles/
-  generate-hero-image.json   →  tool "generate-hero-image"
+  generate-hero-image.noodle →  tool "generate-hero-image"
   make-jingle.json           →  tool "make-jingle"
 ```
 
-Every readable `*.json` graph in `--graphs` becomes one MCP tool:
+The server reads saved workflows directly from each `--graphs` folder.
+It accepts `.json` files and visible, regular `.noodle` files. It skips
+hidden `.noodle` files, `.noodle` symlinks and subfolders. Put only workflows
+you intend to offer as tools in these folders. With `--serve`, other people
+can use those tools.
 
 | Tool field | Derived from the graph |
 | --- | --- |
-| `name` | filename minus `.json`, sanitized to `[a-z0-9_-]` (duplicates get `-2`, `-3`, …) |
+| `name` | filename minus `.noodle`, `.json` or `.noodle-graph.json`, sanitized to `[a-z0-9_-]` (duplicates get `-2`, `-3`, …) |
 | `description` | the graph's first comment (if any), its node chain in dependency order with node names (e.g. `text:Feature -> llm -> image:Mockup`), a `returns …` contract (output kinds with the sink's model/size and the saved-to-disk note), a spend warning, and — once the tool has run — its last observed cost (`last run $0.018`) |
 | `inputSchema` | one string property per unwired field, exactly like the nanoodle CLI's `inspect`; dropdown fields become `enum`s; only inputs without a baked-in default are `required` |
 | media inputs | image / audio / video inputs take a **file path or https URL** over stdio — local files ride inline as base64. Over HTTP (`--serve`) they take an **https or data: URL** holding a real image, audio or video file; a path is refused, never read from the server's disk, and a tool that processes the media on the server (ffmpeg) takes it only as a data: URL |
@@ -1117,8 +1121,9 @@ back as a normal tool result with `isError: true`.
 ```
 usage: nanoodle-mcp [--graphs <dir> …] [--out dir] [--key K] [--env-file path] [--nano-rpc url] [--work-rpc url] [--max-usd n]
 
-  --graphs dir   folder of saved workflows (optional over stdio, required with --serve)
-                 repeat for more folders, with earlier folders winning name clashes
+  --graphs dir   folder of .noodle and .json workflows (required with --serve)
+                 repeat for more folders. JSON tools keep their names.
+                 Earlier folders win name clashes within each format.
   --out dir      where media outputs are saved (default ./nanoodle-out)
   --key K        NanoGPT API key (defaults to NANOGPT_API_KEY)
   --env-file p   read NANOGPT_API_KEY / NANO_SEED / NANO_PRIVATE_KEY / NANO_WORK_URL /
@@ -1152,12 +1157,12 @@ global library after it as a fallback:
 nanoodle-mcp --graphs ./noodles --graphs ~/noodles
 ```
 
-Dirs are scanned in the order given, and **the earlier dir wins a name clash**:
-if both folders have a `changelog.json`, the project's becomes `changelog` and
-the shared one becomes `changelog-2`. So a project can override a shared tool
-just by dropping a same-named graph in `./noodles`, while everything else in
-`~/noodles` stays available. An unreadable dir (a typo, a folder that isn't
-there) is a hard startup error naming the offender — no silent half-load.
+The server loads all JSON workflows first so existing tool names stay stable.
+Then it loads `.noodle` files. Each pass follows the folder order you gave.
+If both folders have a `changelog.json`, the project's tool is `changelog`
+and the shared one is `changelog-2`. Adding `changelog.noodle` to the project
+gives you `changelog-3`. In hosted mode an unreadable folder stops startup
+and the error names that folder.
 
 #### Wiring it into your editor
 
@@ -2151,7 +2156,7 @@ The full list is in [docs/near-payments.md](docs/near-payments.md#limitations).
 ## Making graphs
 
 Build and test workflows in the [nanoodle editor](https://nanoodle.com), click
-**Save**, and drop the downloaded `.json` file into your `--graphs` folder (the
+**Save**, and drop the downloaded `.noodle` file into your `--graphs` folder (the
 filename becomes the tool name). A local (stdio) server watches its folders: a
 file saved, changed or removed there shows up in `tools/list` within a few
 seconds, announced with `notifications/tools/list_changed`, no restart needed.
@@ -2314,7 +2319,7 @@ runs graphs on. The sibling projects — [nanoodle-py](https://github.com/nanood
 [nanoodle-skill](https://github.com/nanoodlecom/nanoodle-skill),
 [noodle-skills](https://github.com/nanoodlecom/noodle-skills) — are MIT too.
 
-**Graphs are not covered by any of that.** A `noodle-graph.json` is its
+**Graphs are not covered by any of that.** A saved workflow is its
 author's work. Serving one as a tool, or downloading one from `/graph/<tool>.json`,
 does not place it under this repo's licence. The public library this project
 maintains, [awesome-noodles](https://github.com/nanoodlecom/awesome-noodles), is

@@ -3,7 +3,7 @@
   "name": "io.github.nanoodlecom/nanoodle-mcp",
   "title": "nanoodle",
   "description": "Saved or agent-composed nanoodle workflows as MCP tools: BYOK, pay per call in Nano, or pay in NEAR",
-  "version": "0.23.1",
+  "version": "0.23.2",
   "websiteUrl": "https://nanoodle.com",
   "repository": {
     "url": "https://github.com/nanoodlecom/nanoodle-mcp",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "nanoodle-mcp",
-      "version": "0.23.1",
+      "version": "0.23.2",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -23,7 +23,7 @@
         {
           "type": "named",
           "name": "--graphs",
-          "description": "Folder of saved Nanoodle workflows. Each JSON file becomes a tool. Repeat for more folders. Omit to start with the built-in tools.",
+          "description": "Folder of .noodle and .json workflows to offer as tools. Repeat for more folders. Omit to start with the built-in tools.",
           "isRequired": false
         },
         {

@@ -333,7 +333,7 @@ test("--serve refuses to start when the graphs directory has no runnable graphs"
   const code = await new Promise((r) => child.once("exit", r));
   assert.equal(code, 1);
   assert.match(stderr, /no runnable graphs/);
-  assert.match(stderr, /no \.json files found/);
+  assert.match(stderr, /no \.noodle or \.json files found/);
 });
 
 test("out dir defaults to ./nanoodle-out and media lands there", async () => {
@@ -838,6 +838,56 @@ test("collision across dirs: the first dir wins the bare name, later dirs get a 
   // first dir (per-project) keeps the bare name; the shared library falls back to the suffix
   assert.equal(bare.dir, proj);
   assert.equal(suffixed.dir, shared);
+});
+
+test(".noodle files preserve existing JSON names across directories and respect reserved tools", async (t) => {
+  const { loadTools } = await import("../src/tools.mjs");
+  const a = await mkdtemp(join(tmpdir(), "nanoodle-mcp-first-"));
+  const b = await mkdtemp(join(tmpdir(), "nanoodle-mcp-second-"));
+  t.after(() => Promise.all([a, b].map(dir => rm(dir, { recursive: true, force: true }))));
+  for (const name of ["poster.noodle", "poster.json", "run_noodle.NOODLE"]) await writeGraph(a, name);
+  for (const name of ["Poster.noodle-graph.JSON", "poster.noodle", "project.noodle.json"]) await writeGraph(b, name);
+  for (const remote of [true, false]) {
+    const reg = await loadTools({ dirs: [a, b], apiKey: "test-key", outDir: a, remote });
+    assert.deepEqual(reg.failures, []);
+    assert.deepEqual(reg.tools.filter(tool => tool.wf).map(tool => [tool.name, tool.dir, tool.file]), [
+      ["poster", a, "poster.json"], ["poster-2", b, "Poster.noodle-graph.JSON"],
+      ["project-noodle", b, "project.noodle.json"],
+      ["poster-3", a, "poster.noodle"], ["run_noodle-2", a, "run_noodle.NOODLE"], ["poster-4", b, "poster.noodle"],
+    ]);
+  }
+});
+
+test("only visible .noodle files in --graphs become tools and use the existing JSON route", async (t) => {
+  const { loadTools } = await import("../src/tools.mjs");
+  const { serveHttp } = await import("../src/http.mjs");
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const root = await mkdtemp(join(tmpdir(), "nanoodle-mcp-download-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, "graphs");
+  await mkdir(dir);
+  const saved = await readFile(join(FIXTURES, "downloads", "editor.noodle"));
+  for (const name of ["design.noodle", ".hidden.noodle", "partial.noodle.crdownload", "partial.noodle.tmp"]) {
+    await writeFile(join(dir, name), saved);
+  }
+  await mkdir(join(dir, "folder.noodle"));
+  await writeFile(join(root, "outside.noodle"), saved);
+  if (process.platform !== "win32") await symlink(join(root, "outside.noodle"), join(dir, "alias.noodle"));
+  const bad = { nodes: [{ id: "g", type: "game", fields: { prompt: "Play", voice: [] } }], links: [] };
+  await writeFile(join(dir, "invalid.noodle"), JSON.stringify(bad));
+  const reg = await loadTools({ dirs: [dir], apiKey: "test-key", outDir: root, remote: true });
+  assert.deepEqual(reg.tools.filter(tool => tool.wf).map(tool => tool.name), ["design"]);
+  assert.deepEqual(reg.failures.map(f => f.file), ["invalid.noodle"]);
+  assert.match(reg.failures[0].reason, /voice/i);
+  const server = await serveHttp({ port: 0, name: "nanoodle-mcp", version: "0.0.0", toolInfo: reg.tools,
+    listTools: reg.listTools, callTool: reg.callTool });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = "http://127.0.0.1:" + server.address().port;
+  const graph = await fetch(base + "/graph/design.json");
+  assert.equal(graph.status, 200);
+  assert.match(graph.headers.get("content-type"), /application\/json/);
+  assert.deepEqual(Buffer.from(await graph.arrayBuffer()), saved);
+  assert.equal((await fetch(base + "/graph/design.noodle")).status, 404);
 });
 
 test("single --graphs dir behaves exactly as before (bare names, no suffixes)", async () => {

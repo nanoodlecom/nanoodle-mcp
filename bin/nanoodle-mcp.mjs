@@ -19,9 +19,9 @@
  * whatever the run did not use (docs/near-payments.md). The refund key comes from
  * --near-key-file or NEAR_PRIVATE_KEY (env or --env-file) — never from argv.
  *
- * Every *.json noodle-graph save in a --graphs dir becomes one MCP tool. --graphs
+ * Every .json or .noodle workflow in a --graphs dir becomes one MCP tool. --graphs
  * may be repeated to serve several dirs (e.g. a per-project ./noodles plus a shared
- * ~/noodles); dirs are scanned in order, so on a name clash the earlier one wins.
+ * ~/noodles); JSON tools keep their names, then .noodle files load in directory order.
  * Each tools/call
  * runs the workflow on the NanoGPT API and SPENDS from your key's balance — or, in
  * wallet mode, pays each call's x402 invoice in Nano from your own wallet.
@@ -88,8 +88,8 @@ function usage(code = 1) {
                [--near-rate-max-age-min n] [--near-quotes-per-client n]
   nanoodle-mcp --version
 
-  --graphs dir   directory of noodle-graph.json saves — each becomes an MCP tool (repeat to serve
-                 several dirs — scanned in order, so an earlier dir wins name clashes). Required
+  --graphs dir   directory of .noodle and .json workflows, one tool per file. Repeat for more
+                 directories. JSON tools keep their names. Directory order breaks ties. Required
                  with --serve. Over stdio the server also starts with none, or with an empty or
                  missing dir (it makes a missing one when its parent exists), and loads
                  workflows saved there later without a restart
@@ -224,7 +224,7 @@ let serviceLifecycle = null, finishStartup = () => {};
 
 async function main() {
   const argv = process.argv.slice(2);
-  const graphDirs = []; // --graphs is repeatable; order = precedence on name clashes
+  const graphDirs = []; // Repeatable. Order breaks ties within each format.
   let outDir = null, keyFlag = null, envFile = null, nanoRpcFlag = null, workRpcFlag = null, maxUsdFlag = null, outTtlFlag = null;
   let serveSpec = null, chargeUsdFlag = null, publicUrlFlag = null, nanoWsFlag = null, xnoUsdFlag = null, noLocalWork = false;
   let nearMerchantFlag = null, nearNetworkFlag = null, nearRpcFlag = null, nearKeyFile = null, nearUsdFlag = null, nearMaxDepositFlag = null;
@@ -690,7 +690,7 @@ async function main() {
     if (serveSpec === null) {
       for (const dir of graphDirs) {
         const state = await prepareGraphDir(dir);
-        if (state === "created") console.error(`nanoodle-mcp: created ${resolve(dir)} — save workflows there from the nanoodle editor (Save downloads a .json file)`);
+        if (state === "created") console.error(`nanoodle-mcp: created ${resolve(dir)} — save workflows there from the nanoodle editor (Save downloads a .noodle file)`);
         else if (state === "missing") console.error(`nanoodle-mcp: --graphs ${resolve(dir)} does not exist and its parent folder does not either; serving the built-in tools until it appears`);
         else if (state.startsWith("cannot create")) console.error(`nanoodle-mcp: --graphs ${resolve(dir)} does not exist and ${state}; serving the built-in tools until it appears`);
         else if (state !== "exists") console.error(`nanoodle-mcp: cannot read --graphs ${resolve(dir)} (${state}); serving the built-in tools until it can be read`);
@@ -729,8 +729,8 @@ async function main() {
     if (!registry.tools.length && !nearMode && serveSpec !== null) {
       console.error(`nanoodle-mcp: no runnable graphs in ${dirList} — ` +
         (registry.failures.length
-          ? "every .json file was skipped (reasons above)."
-          : "no .json files found. Save workflows into that directory from the nanoodle editor (its Save button downloads a .json file)."));
+          ? "every .noodle or .json file was skipped (reasons above)."
+          : "no .noodle or .json files found. Save workflows into that directory from the nanoodle editor (Save downloads a .noodle file)."));
       process.exit(1);
     }
     if (!apiKey && !wallet) {
@@ -813,7 +813,7 @@ async function main() {
           "Add --graphs <dir> (e.g. --graphs ~/noodles) to serve saved workflows as tools.");
       } else if (!graphTools()) {
         console.error(`nanoodle-mcp: no saved workflows in ${dirList} yet — save one there from the nanoodle editor ` +
-          "(Save downloads a .json file); it becomes a tool without a restart");
+          "(Save downloads a .noodle file); it becomes a tool without a restart");
       }
       // What the agent is told at initialize: only what is missing right now, in the words it can act on.
       const instructions = () => {
@@ -821,10 +821,10 @@ async function main() {
         if (!graphDirs.length) {
           lines.push("This nanoodle-mcp server was started without --graphs, so none of the user's saved workflows are tools here. " +
             "To add them, add `--graphs <folder>` to this server's command (for example `npx -y nanoodle-mcp --graphs ~/noodles`) " +
-            "and save workflows into that folder from the nanoodle.com editor (its Save button downloads a .json file).");
+            "and save workflows into that folder from the nanoodle.com editor (Save downloads a .noodle file).");
         } else if (!graphTools()) {
           lines.push(`No saved workflows are loaded yet from ${dirList}. To add one, open a workflow in the nanoodle.com editor, ` +
-            "click Save, and put the downloaded .json file in that folder: it becomes a tool here within a few seconds, with no restart.");
+            "click Save, and put the downloaded .noodle file in that folder. It becomes a tool within a few seconds, with no restart.");
         }
         if (registry.failures.length) {
           const cut = (t) => (t.length > 160 ? t.slice(0, 157) + "..." : t);

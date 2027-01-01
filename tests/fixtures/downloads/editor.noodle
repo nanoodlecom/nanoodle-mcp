@@ -1,0 +1,78 @@
+{
+  "v": 1,
+  "nodes": [
+    {
+      "id": "source",
+      "type": "text",
+      "x": 0,
+      "y": 50,
+      "fields": {
+        "text": "{\"first\":\"amber\",\"second\":\"blue\"}"
+      },
+      "name": "source"
+    },
+    {
+      "id": "parts",
+      "type": "split",
+      "x": 420,
+      "y": 50,
+      "fields": {
+        "names": "first\nsecond"
+      },
+      "name": "parts"
+    },
+    {
+      "id": "finish",
+      "type": "join",
+      "x": 840,
+      "y": 50,
+      "fields": {
+        "sep": " / "
+      },
+      "name": "finish"
+    }
+  ],
+  "links": [
+    {
+      "id": "1",
+      "from": {
+        "node": "source",
+        "port": "text"
+      },
+      "to": {
+        "node": "parts",
+        "port": "text"
+      }
+    },
+    {
+      "id": "2",
+      "from": {
+        "node": "parts",
+        "port": "second"
+      },
+      "to": {
+        "node": "finish",
+        "port": "a"
+      }
+    },
+    {
+      "id": "3",
+      "from": {
+        "node": "parts",
+        "port": "first"
+      },
+      "to": {
+        "node": "finish",
+        "port": "b"
+      }
+    }
+  ],
+  "nid": 1,
+  "lid": 1,
+  "view": {
+    "panX": 0,
+    "panY": 0,
+    "scale": 1
+  },
+  "name": "Århus edit"
+}
