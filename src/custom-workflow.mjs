@@ -531,8 +531,7 @@ const MEDIA_OUT_TYPES = new Set(["image", "audio", "video", "model3d", "game"]);
  * tests/custom-workflow-intake.test.mjs checks this against every port the
  * engine accepts, and checks that the workflows this repo ships still pass.
  */
-const hasVoiceCast = SETTING_SPECS.voicenet.some(spec => spec.f === "cast");
-const voiceNetworkFields = ["speaker", "delivery", "pace", "pronunciations", ...(hasVoiceCast ? ["cast"] : [])];
+const voiceNetworkFields = ["speaker", "delivery", "pace", "pronunciations", "cast"];
 
 export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   ...MEDIA_TEXT_PORTS,
@@ -3868,9 +3867,7 @@ const HOSTED_GUIDE = {
   voicenet: {
     keyFields: voiceNetworkFields,
     fields: "Connect the network output to game.voice for local English speech. No mesh or audio required. Set delivery to natural, upbeat or gentle and pace to 75–125 percent. Optional pronunciations takes up to eight lines like Nyx = nicks. "
-      + (hasVoiceCast
-        ? 'Set speaker to bright, warm, clear or deep. Use cast to assign up to four characters, one per line, like Pip = bright and Sol = deep. Ask the Game to use kitNetwork.voice("Pip") each time Pip speaks.'
-        : "Set speaker to bright or warm."),
+      + 'Set speaker to bright, warm, clear or deep. Use cast to assign up to four characters, one per line, like Pip = bright and Sol = deep. Ask the Game to use kitNetwork.voice("Pip") each time Pip speaks.',
   },
   text: {
     keyFields: ["text"],

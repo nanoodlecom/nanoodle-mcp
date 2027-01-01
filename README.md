@@ -1391,13 +1391,13 @@ The downloaded page includes the selected networks for offline play.
 | `collisionnet` | `collision` | `rubber`, `stone`, `gel` |
 | `effectsnet` | `effects` | `sparks`, `dust`, `bloom` |
 | `steeringnet` | `steering` | `seek`, `orbit`, `evade` |
-| `voicenet` | `voice` | `speaker`, `delivery`, `pace`, `pronunciations`, `cast` when available |
+| `voicenet` | `voice` | `speaker`, `delivery`, `pace`, `pronunciations`, `cast` |
 
 Call `noodle_guide` with `{"node_type":"collisionnet","format_only":true}`
 and try its free example. For Collision, Effects and Steering, choose a `style`
 from the table, a whole `strength` from 0 to 100 and a `seed` from 0 to 9999.
 
-If `noodle_guide` lists `cast` for `voicenet`, assign up to four stable speakers on the same node. Each line pairs a name with `bright`, `warm`, `clear` or `deep`. For example, set `"cast": "Pip = bright\nSol = deep"` and ask Game to use `kitNetwork.voice("Pip")` and `kitNetwork.voice("Sol")`. Their lines, mouth movements and captions can overlap.
+Use `cast` on `voicenet` to assign up to four stable speakers on the same node. Each line pairs a name with `bright`, `warm`, `clear` or `deep`. For example, set `"cast": "Pip = bright\nSol = deep"` and ask Game to use `kitNetwork.voice("Pip")` and `kitNetwork.voice("Sol")`. Their lines, mouth movements and captions can overlap.
 
 [Echo Steps](https://nanoodle.com/examples/face/echo-steps/) uses just Voice Network and Game.
 [Glimmer Reef](https://nanoodle.com/examples/game-networks/) combines all four Networks.

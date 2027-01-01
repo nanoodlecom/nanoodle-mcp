@@ -2,7 +2,7 @@
 
 ## 0.24.0
 
-- The workflow guide and validator support a named cast when the installed Voice Network provides it. Set one assignment per line, such as `Pip = bright` and `Sol = deep`, and connect the network to Game’s Voice input.
+- The workflow guide and validator support a named cast with `nanoodle` 0.38.0. Set one assignment per line, such as `Pip = bright` and `Sol = deep`, and connect Voice Network to a Network input on Game.
 
 ## 0.23.2
 
