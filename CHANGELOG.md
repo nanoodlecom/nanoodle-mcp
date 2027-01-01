@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.24.0
+
+- The workflow guide and validator support a named cast with `nanoodle` 0.38.0. Set one assignment per line, such as `Pip = bright` and `Sol = deep`, and connect Voice Network to a Network input on Game.
+
 ## 0.23.2
 
 - Load the editor's `.noodle` downloads in configured graph folders. Stdio detects additions, edits and removals without a restart. The creator upload form also accepts these files.

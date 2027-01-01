@@ -72,7 +72,12 @@ test("only Voice Network can grant speech to Game, without an audio or mesh wire
   const { minimalExample: { graph }, nodeTypes, wiringRules } = await guide("voicenet");
   const node = nodeTypes.find(n => n.type === "voicenet");
   assert.deepEqual(node.outputs, [{ name:"network", type:"text" }]);
-  assert.deepEqual(node.textPorts, ["speaker","delivery","pace","pronunciations"]);
+  assert.deepEqual(node.textPorts, ["speaker","delivery","pace","pronunciations","cast"]);
+  const group = withSettings(graph, { speaker:"clear", cast:"Pip = bright\nSol = deep" });
+  assert.match(JSON.stringify(node), /Pip = bright/);
+  assert.equal(errors(group), "");
+  for (const cast of ["Pip = missing", "Pip = clear\nPIP = warm", "https://example.com", ["Pip = clear"]])
+    assert.ok(errors(withSettings(graph, { cast })));
   assert.match(wiringRules.join(" "), /voicenet\.network.*game\.voice.*kitNetwork\.voice/);
   assert.ok(info.inputs.includes("voice"));
   const checked = assertGraphSafe(graph, { paid:true });
