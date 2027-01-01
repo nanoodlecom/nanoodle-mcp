@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, mkdir, readFile, writeFile, symlink, link, stat, readdir } from "node:fs/promises";
+import { chmod, mkdtemp, rm, mkdir, readFile, writeFile, symlink, link, stat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writePrivateStateSync } from "../src/private-state.mjs";
@@ -32,7 +32,11 @@ for (const kind of ["near", "market", "bid"]) test(`${kind} writer exposes a fai
 for (const [kind, makeLink] of [["symlink", symlink], ["hardlink", link]]) test(`private state staging refuses ${kind}s before truncation or chmod`, async t => {
   const dir = await mkdtemp(join(tmpdir(), "financial-staging-link-")); t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "state.json"), target = join(dir, "private-target"), temporary = join(dir, "staging");
-  await writeFile(target, "KEEP", { mode: 0o640 }); await makeLink(target, temporary);
+  // A restrictive umask can remove group read at creation. The target must
+  // start with a mode distinguishable from the writer's private 0600.
+  await writeFile(target, "KEEP", { mode: 0o600 });
+  await chmod(target, 0o640);
+  await makeLink(target, temporary);
   assert.throws(() => writePrivateStateSync(file, "new state", { temporary }));
   assert.equal(await readFile(target, "utf8"), "KEEP");
   assert.equal((await stat(target)).mode & 0o777, 0o640);
