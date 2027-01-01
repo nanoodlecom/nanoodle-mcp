@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.25.0
+
+- Game uses `nanoodle` 0.39.0 for local English speech. Connect a Voice Network and ask for up to four readings of a line per character. Each speaker keeps the same voice, with the mouth and captions following the chosen take. Saved games work offline.
+
 ## 0.24.3
 
 - Game, Draw 2D and Build 3D use `nanoodle` 0.38.3. When a change fits more than one place, the tools ask for a clearer edit. Repeating the same numbered change in a reply leaves the other copies alone.
