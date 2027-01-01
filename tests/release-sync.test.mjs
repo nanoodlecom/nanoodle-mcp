@@ -7,6 +7,8 @@ const version = '0.9.0', pin = '0.16.0';
 const name = 'nanoodle-mcp', mcpName = 'io.github.nanoodlecom/nanoodle-mcp';
 const registry = 'https://registry.modelcontextprotocol.io/v0.1/servers/' + encodeURIComponent(mcpName) + '/versions/';
 const now = Date.parse('2026-12-19T18:00:00Z');
+const historyUrl = repo => 'https://api.github.com/repos/nanoodlecom/' + repo +
+  '/commits?sha=main&path=package.json&per_page=1';
 
 function fixture() {
   const pkg = { name, version, mcpName, dependencies: { nanoodle: pin } };
@@ -90,14 +92,75 @@ test('unreachable registries never count as synchronized', async () => {
   await assert.rejects(run({ allowRollout: true }), /Unavailable/);
 });
 
+test('only scheduled manifest history requests carry the read-only token and redirects are disabled', async t => {
+  const { run, source, mcp, responses } = fixture();
+  source.version = '0.16.1';
+  mcp['dist-tags'].latest = '0.8.0';
+  const history = ['nanoodle-js', 'nanoodle-mcp'].map(historyUrl);
+  const historyToken = 'synthetic-history-token';
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push({ url, init });
+    if (history.includes(url)) return Response.json([{ commit: { committer: { date: new Date(now).toISOString() } } }]);
+    return Response.json(responses[url]);
+  });
+  for (const mode of [{}, { registration: true }, { allowRollout: true }]) {
+    const report = await run({ ...mode, get: undefined, historyToken });
+    const authorized = mode.allowRollout ? history : [];
+    assert.equal(report.rollingOut.length > 0, Boolean(mode.allowRollout));
+    assert.equal(report.errors.length > 0, !mode.allowRollout);
+    assert.ok(!JSON.stringify(report).includes(historyToken));
+    assert.deepEqual(requests.map(r => r.url).sort(), [...Object.keys(responses), ...authorized].sort());
+    for (const { url, init } of requests) {
+      assert.equal(init.redirect, 'error');
+      assert.deepEqual(Object.fromEntries(new Headers(init.headers)), {
+        'cache-control': 'no-cache',
+        ...(authorized.includes(url) && { authorization: 'Bearer ' + historyToken }),
+      });
+    }
+    requests.length = 0;
+  }
+});
+
+test('unavailable GitHub history fails the check without exposing credentials', async t => {
+  const { run, source, responses } = fixture();
+  source.version = '0.16.1';
+  const history = historyUrl('nanoodle-js');
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url !== history) return Response.json(responses[url]);
+    const auth = new Headers(init.headers).get('authorization');
+    if (auth === 'Bearer synthetic-denied') return new Response(auth, { status: 403 });
+    if (auth === 'Bearer synthetic-redirect') return Response.redirect('https://example.invalid/');
+    if (auth === 'Bearer synthetic-json') return new Response(auth);
+    throw new Error('Invalid header ' + auth);
+  });
+  await Promise.all([
+    ['synthetic-denied', 'HTTP 403'],
+    ['synthetic-redirect', 'HTTP 302'],
+    ['synthetic-json', 'history unavailable'],
+    ['synthetic-invalid', 'history unavailable'],
+  ].map(([historyToken, reason]) => assert.rejects(
+    run({ allowRollout: true, get: undefined, historyToken }),
+    { message: 'Could not check ' + history + ' (' + reason + ')' },
+  )));
+});
+
+test('missing or malformed commit dates cannot grant a grace period', async () => {
+  const { run, source, responses } = fixture();
+  source.version = '0.16.1';
+  for (const changes of [[], [{ commit: { committer: { date: 'invalid' } } }]]) {
+    responses[historyUrl('nanoodle-js')] = changes;
+    await assert.rejects(run({ allowRollout: true }), /Missing or invalid manifest commit date for nanoodle-js/);
+  }
+});
+
 test('a scheduled run warns only during the first 30 minutes of the affected manifest change', async () => {
   const { mcp, source, responses, run } = fixture();
   mcp['dist-tags'].latest = '0.8.0';
   source.version = '0.16.1';
   const setAge = (repo, minutes) => {
     const date = new Date(now - minutes * 60_000).toISOString();
-    responses['https://api.github.com/repos/nanoodlecom/' + repo + '/commits?sha=main&path=package.json&per_page=1'] =
-      [{ commit: { committer: { date } } }];
+    responses[historyUrl(repo)] = [{ commit: { committer: { date } } }];
   };
   setAge('nanoodle-mcp', 29);
   setAge('nanoodle-js', 30);
@@ -108,6 +171,8 @@ test('a scheduled run warns only during the first 30 minutes of the affected man
   assert.deepEqual(strict.rollingOut, []);
   assert.ok(strict.errors.some((issue) => issue.label === 'nanoodle-mcp@latest'));
   setAge('nanoodle-mcp', 30);
+  assert.deepEqual((await run({ allowRollout: true })).rollingOut, []);
+  setAge('nanoodle-mcp', -1);
   assert.deepEqual((await run({ allowRollout: true })).rollingOut, []);
 });
 
@@ -125,7 +190,7 @@ test('a deliberate prerelease follows next and checks its own registration', asy
 test('registration verifies the published pin while the next SDK is being built or has just shipped', async () => {
   const { run, source, sdk, responses } = fixture();
   source.version = '0.17.0';
-  responses['https://api.github.com/repos/nanoodlecom/nanoodle-js/commits?sha=main&path=package.json&per_page=1'] =
+  responses[historyUrl('nanoodle-js')] =
     [{ commit: { committer: { date: new Date(now - 31 * 60_000).toISOString() } } }];
   for (const published of [false, true]) {
     if (published) {
@@ -188,4 +253,12 @@ test('only the Registry verification job selects registration mode', () => {
   assert.match(workflow('publish-mcp-registry.yml'), /node scripts\/check-release-sync\.mjs --registration /);
   assert.match(workflow('public-check.yml'), /node scripts\/check-release-sync\.mjs \|/);
   assert.doesNotMatch(workflow('public-check.yml'), /--registration/);
+});
+
+test('only the scheduled comparison step receives the workflow read token', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/public-check.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /^permissions:\n  contents: read\n\n/m);
+  assert.equal(workflow.match(/github\.token/g)?.length, 1);
+  const step = workflow.split('\n      - ').find(s => s.includes('run: node scripts/check-release-sync.mjs'));
+  assert.ok(step.includes("\n        env:\n          RELEASE_HISTORY_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}\n"));
 });

@@ -31,6 +31,28 @@ function page(initial = {}) {
 const file = (name, value, extra = {}) => ({ name, size: 100, text: async () => typeof value === "string" ? value : JSON.stringify(value), ...extra });
 const pending = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 
+test("the creator picker accepts .noodle downloads and removes the suffix from the name", async () => {
+  const { creatorPage } = await import("../src/creator-site.mjs");
+  const html = creatorPage({ publicBase: "https://near.example", creatorScriptUrl: "/creator-site.js" }).body;
+  const accept = html.match(/id="creator-file"[^>]*accept="([^"]+)"/)[1].split(",");
+  for (const token of [".json", ".noodle", "application/json", "application/x-nanoodle"]) assert.ok(accept.includes(token), token);
+  const p = page();
+  await p.file(file("C:\\fakepath\\My.design.NOODLE", graph()));
+  assert.deepEqual(p.values(), ["My.design", "First description"]);
+  await p.file(file("project.noodle.json", graph()));
+  assert.deepEqual(p.values(), ["project.noodle", "First description"]);
+});
+
+test("the shipped creator recognizes every installed executor node when filling in .noodle metadata", async () => {
+  const { NODE_TYPES } = await import("nanoodle/browser");
+  const p = page();
+  for (const type of [...Object.keys(NODE_TYPES), "audio"]) {
+    await p.file(file(type + ".noodle", { nodes: [{ id: "step", type }], links: [] }));
+    assert.equal(p.values()[0], type);
+  }
+  assert.equal(p.requests.length, 0);
+});
+
 test("file defaults use base filename and the first meaningful native comment in saved order", async () => {
   const p = page(), g = graph("  \n ");
   g.nodes.splice(1, 0, { ...comment(42), id: "number" }, { ...comment("  First\nmeaningful comment  "), id: "first", x: 500 }, { ...comment("Later comment"), id: "later", x: 0 });

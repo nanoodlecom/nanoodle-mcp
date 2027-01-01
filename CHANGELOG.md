@@ -4,6 +4,12 @@
 
 - The workflow guide and validator support a named cast when the installed Voice Network provides it. Set one assignment per line, such as `Pip = bright` and `Sol = deep`, and connect the network to Game’s Voice input.
 
+## 0.23.2
+
+- Load the editor's `.noodle` downloads in configured graph folders. Stdio detects additions, edits and removals without a restart. The creator upload form also accepts these files.
+- JSON workflows keep their existing tool names when a new download has the same name. The hosted graph download URL remains `/graph/<tool>.json`.
+- Before upgrading a hosted server, check the folders you pass to `--graphs`. Visible, regular `.noodle` files there now become tools on startup.
+
 ## 0.23.1
 
 - Reject malformed saved Game voices before quoting or running a workflow. Connect a Voice Network to supply a voice. Blank and unset fields still work.

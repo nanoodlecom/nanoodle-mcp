@@ -18,6 +18,7 @@ import { readdir, stat, mkdir, access } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { graphFiles } from "./graph-files.mjs";
 
 /**
  * A leading "~" means the home folder. A shell expands it, but an MCP client's
@@ -77,7 +78,7 @@ export async function graphDirsProblems(dirs) {
 }
 
 /**
- * One string that changes whenever a folder appears or disappears, or a *.json
+ * One string that changes whenever a folder appears or disappears, or a workflow
  * file in it is added, removed or rewritten (size or mtime). Comparing two of
  * these is how the watcher decides to reload. Cheap: one readdir per folder
  * and one stat per graph file.
@@ -86,9 +87,9 @@ export async function graphDirsSignature(dirs) {
   const parts = [];
   for (const dir of dirs) {
     let entries;
-    try { entries = await readdir(dir); }
+    try { entries = await graphFiles(dir); }
     catch (e) { parts.push(`${dir}\0!${e.code || "ERR"}`); continue; }
-    const files = entries.filter((f) => f.toLowerCase().endsWith(".json")).sort();
+    const files = entries.json.concat(entries.noodle);
     parts.push(`${dir}\0${files.length}`);
     for (const f of files) {
       try {

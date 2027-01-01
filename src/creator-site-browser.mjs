@@ -35,7 +35,7 @@ function refreshInputs(filename = "") {
     const graph = JSON.parse(node("creator-graph").value);
     assertCreatorGraph(graph);
     if (!graph.nodes.length || !graph.nodes.every(n => Object.hasOwn(NODE_TYPES, n.type === "audio" ? "tts" : n.type))) return;
-    const name = filename ? filename.split(/[\\/]/).pop().replace(/\.json$/i, "").replace(/\.noodle-graph$/i, "")
+    const name = filename ? filename.split(/[\\/]/).pop().replace(/\.(?:json|noodle)$/i, "").replace(/\.noodle-graph$/i, "")
       : typeof graph.name === "string" ? graph.name.trim() : "";
     const comment = graph.nodes.find(n => n.type === "comment" && typeof n.fields?.text === "string" && n.fields.text.trim());
     defaultMetadata("creator-name", name);

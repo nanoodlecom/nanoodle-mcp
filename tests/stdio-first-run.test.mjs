@@ -108,7 +108,7 @@ test("graphDirsSignature changes when a graph file is added, rewritten or remove
   const dir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-sig-"));
   const s0 = await graphDirsSignature([dir]);
   await writeFile(join(dir, "notes.txt"), "not a graph");
-  assert.equal(await graphDirsSignature([dir]), s0, "only *.json files count");
+  assert.equal(await graphDirsSignature([dir]), s0, "unrelated files do not count");
   await writeFile(join(dir, "a.json"), "{}");
   const s1 = await graphDirsSignature([dir]);
   assert.notEqual(s1, s0);
@@ -199,6 +199,36 @@ test("stdio with a missing ~/noodles makes it, starts, and serves a workflow sav
     const again = await init(srv);
     assert.match(again.result.instructions, /One file in the --graphs folders could not be loaded as workflows: partial\.json/);
   } finally { assert.equal(await srv.close(), 0); }
+});
+
+test("stdio discovers, runs, reloads and removes the editor's .noodle download without restarting", async (t) => {
+  const before = apiRequests.length;
+  const dir = await mkdtemp(join(tmpdir(), "nanoodle-mcp-download-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const srv = start(["--graphs", dir, "--out", join(dir, "out")]);
+  const file = join(dir, "Århus edit.NoOdLe");
+  const bytes = await readFile(join(FIXTURES, "downloads", "editor.noodle"));
+  const call = async () => (await srv.request("tools/call", { name: "rhus-edit", arguments: {} })).result.content;
+  try {
+    const hello = await init(srv);
+    assert.deepEqual(await names(srv), BUILT_INS);
+    await writeFile(file, bytes);
+    assert.ok((await names(srv)).includes("rhus-edit"));
+    assert.match(hello.result.instructions, /\.noodle/);
+    await srv.waitFor(m => m.method === "notifications/tools/list_changed");
+    assert.deepEqual(await call(), [{ type: "text", text: "blue / amber" }, { type: "text", text: "cost: $0.0000" }]);
+    await writeFile(file, bytes.toString().replace("amber", "gold"));
+    await names(srv);
+    assert.equal((await call())[0].text, "blue / gold");
+    await writeFile(file, '{"v":1,');
+    assert.deepEqual(await names(srv), BUILT_INS);
+    assert.match((await init(srv)).result.instructions, /Århus edit\.NoOdLe/);
+    await writeFile(file, bytes);
+    assert.ok((await names(srv)).includes("rhus-edit"));
+    await rm(file);
+    assert.deepEqual(await names(srv), BUILT_INS);
+  } finally { assert.equal(await srv.close(), 0); }
+  assert.deepEqual(apiRequests.slice(before).filter(request => request.startsWith("POST ")), []);
 });
 
 test("stdio with only unusable graph files starts and names them", async () => {

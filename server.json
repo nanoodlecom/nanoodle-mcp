@@ -23,7 +23,7 @@
         {
           "type": "named",
           "name": "--graphs",
-          "description": "Folder of saved Nanoodle workflows. Each JSON file becomes a tool. Repeat for more folders. Omit to start with the built-in tools.",
+          "description": "Folder of .noodle and .json workflows to offer as tools. Repeat for more folders. Omit to start with the built-in tools.",
           "isRequired": false
         },
         {
