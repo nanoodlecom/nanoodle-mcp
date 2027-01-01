@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { Workflow, estimateGraphCost } from "nanoodle";
 import { withHostedRun, hostedRunOptions, hostedRunTimeout, hostedRunFetch } from "../src/hosted-run.mjs";
 import { createRunFunding } from "../src/run-funding.mjs";
-import { loadTools } from "../src/tools.mjs";
+import { attachEstimates, loadTools } from "../src/tools.mjs";
+import { priceGraph, refusalsForQuote } from "../src/custom-workflow.mjs";
 import { serveHttp } from "../src/http.mjs";
 import { createWorkflowRunner } from "../src/market/runner.mjs";
 import { nanoGptMock, WORKED_GRAPH } from "./fixtures/near-fake-chain.mjs";
@@ -198,6 +199,35 @@ test("a funded saved workflow is checked against the forecast its quote came fro
   await assert.rejects(registry.callTool({ name: "poster", arguments: { Idea: "a river" } }, { fundedMaxUsd: "0.009" }),
     { code: "QUOTE_BUDGET_EXCEEDED" });
   assert.equal(nano.runs(), 1);
+});
+
+test("a saved Universal Summarizer caps billed tokens without shortening the prompt or enabling custom quotes", async t => {
+  const { chat } = JSON.parse(await readFile(new URL("./fixtures/pricing/real-catalog-shapes.json", import.meta.url), "utf8"));
+  const model = "universal-summarizer";
+  const catalogs = { chat: chat.filter(row => row.id === model) };
+  // 79,200 characters / 4 plus 200 framing tokens gives 20,000 estimated tokens.
+  // Only 10,000 are billable at $30 per million.
+  const prompt = "a".repeat(79_200);
+  const graph = { v: 1, nodes: [{ id: "l", type: "llm", fields: { model, prompt } }], links: [] };
+  const nano = nanoGptMock({ catalogs }); await nano.listen(); t.after(() => nano.close());
+  const dir = await mkdtemp(join(tmpdir(), "hosted-summarizer-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "digest.json"), JSON.stringify(graph));
+  const registry = await loadTools({ dirs: [dir], apiKey: "fixture", baseUrl: nano.url, outDir: dir, remote: true });
+  const estimates = await attachEstimates(registry, { baseUrl: nano.url });
+  assert.equal(estimates.digest.usd, 0.30);
+  const call = { name: "digest", arguments: {} };
+  await assert.rejects(registry.callTool(call, { fundedMaxUsd: "0.29999" }), { code: "QUOTE_BUDGET_EXCEEDED" });
+  assert.equal(nano.runs(), 0);
+  const result = await registry.callTool(call, { fundedMaxUsd: "0.30" });
+  assert.notEqual(result.isError, true);
+  assert.equal(nano.runs(), 1);
+  assert.equal(nano.chatBodies()[0].messages.at(-1).content.length, prompt.length);
+  // Custom paid quotes still require a bound on every fee.
+  const priced = priceGraph(graph, catalogs);
+  assert.equal(refusalsForQuote(priced)[0].code, "UNPRICED_NODE");
+  assert.match(priced.unpriced[0].reason, /muriel_request/);
+  assert.deepEqual(priced.requestLimits, []);
 });
 
 test("a funded saved workflow is refused before model work when the call's inputs push the forecast past its budget", async t => {
