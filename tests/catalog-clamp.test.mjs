@@ -16,7 +16,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -246,14 +246,28 @@ const graphJson = (variations) => JSON.stringify({
   links: [{ id: "l1", from: { node: "n1", port: "text" }, to: { node: "n2", port: "prompt" } }],
 });
 
-/** Stub NanoGPT: the public image catalog (max_output_images: 1) + image generation. */
+/** Stub the public catalogs and capture what the SDK sends for each model. */
 async function startStub({ catalogStatus = 200, catalogHang = false } = {}) {
-  const stub = { imageRequests: [], catalogHits: 0 };
+  const stub = { imageRequests: [], chatRequests: [], catalogHits: 0 };
   const hung = [];
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
 
+    if (req.method === "GET" && req.url === "/api/v1/models?detailed=true") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "writer", sampling_parameters: {
+        status: "declared", scope: "automatic_routes", supported_parameters: ["temperature"],
+        constraints: { temperature: { minimum: 0, maximum: 1 } },
+      } }] }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/chat/completions") {
+      stub.chatRequests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "done" } }], cost: 0.01 }));
+      return;
+    }
     if (req.method === "GET" && req.url === "/api/v1/image-models") {
       stub.catalogHits++;
       // Accept the connection and never answer — the failure mode a plain
@@ -304,6 +318,26 @@ async function fixture(variations, { catalogTimeoutMs, log, ...stubOpts } = {}) 
   const registry = await loadTools({ dirs: [dir], apiKey: "test-key", baseUrl: stub.url, outDir: dir, catalogTimeoutMs, log });
   return { dir, text, registry, stub };
 }
+
+test("hosted tools and run_noodle both honor the detailed chat temperature limit", async (t) => {
+  const stub = await startStub();
+  t.after(() => stub.close());
+  const dir = await mkdtemp(join(tmpdir(), "nd-chat-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const text = JSON.stringify({ v: 1, links: [], nodes: [
+    { id: "n", type: "llm", fields: { model: "writer", prompt: "Hello", temperature: "1.8", maxTokens: "100" } },
+  ] });
+  await writeFile(join(dir, "ask.json"), text);
+  const registry = await loadTools({ dirs: [dir], apiKey: "test-key", baseUrl: stub.url, outDir: dir });
+  await attachCatalogs(registry, { baseUrl: stub.url });
+  for (const call of [{ name: "ask", arguments: {} }, { name: "run_noodle", arguments: { url: editorShareUrl(text) } }]) {
+    const result = await registry.callTool(call);
+    assert(!result.isError, call.name);
+  }
+  assert.deepEqual(stub.chatRequests.map(r => [r.model, r.temperature, r.max_tokens]), [
+    ["writer", 1, 100], ["writer", 1, 100],
+  ]);
+});
 
 test("hosted graph: variations clamp to the catalog's max_output_images", async (t) => {
   const { registry, stub } = await fixture(4);
