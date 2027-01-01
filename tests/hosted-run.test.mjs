@@ -55,19 +55,62 @@ test("late callbacks cannot start more requests after a successful or cancelled 
   }
 });
 
-test("request and response-body stalls are bounded, including an adapter ignoring abort", async t => {
+// The timer and the monotonic deadline must advance together. Wait for the
+// intended stall before advancing either, even on a busy test host.
+function deadlineClock(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  return ms => { now += ms; t.mock.timers.tick(ms); };
+}
+
+test("request and response-body stalls are bounded", { timeout: 10_000 }, async t => {
+  const tick = deadlineClock(t);
+  const headers = deferred(), body = deferred();
   const base = await server(t, (req, res) => {
+    if (req.url === "/headers") headers.resolve();
     if (req.url === "/body") { res.writeHead(200, { "content-type": "application/json" }); res.write("{"); }
   });
-  for (const path of ["/headers", "/body"]) {
-    await assert.rejects(withHostedRun(async () => {
-      const response = await hostedRunFetch()(base + path); await response.json();
-    }, 100), { code: "HOSTED_RUN_TIMEOUT" });
+  for (const [path, started] of [["/headers", headers], ["/body", body]]) {
+    const run = withHostedRun(async () => {
+      const response = await hostedRunFetch()(base + path);
+      assert.equal(path, "/body");
+      const read = response.json();
+      body.resolve();
+      return read;
+    }, 100);
+    await Promise.race([started.promise, run]);
+    tick(100);
+    await assert.rejects(run, { code: "HOSTED_RUN_TIMEOUT" });
   }
-  let cancelled = false;
-  const request = hostedRunFetch(async () => new Response(new ReadableStream({ cancel() { cancelled = true; } })));
-  await assert.rejects(withHostedRun(async () => (await request(base)).arrayBuffer(), 20), { code: "HOSTED_RUN_TIMEOUT" });
-  assert.equal(cancelled, true);
+});
+
+test("a deadline reached before the queued dispatch starts leaves no stream to cancel", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const send = t.mock.fn(async () => Response.json({}));
+  const request = hostedRunFetch(send);
+  const run = withHostedRun(() => request("https://example.test"), 20);
+  now = 20; // The dispatch microtask runs before the delayed timer callback.
+  await assert.rejects(run, { code: "HOSTED_RUN_TIMEOUT" });
+  assert.equal(send.mock.callCount(), 0);
+});
+
+test("a stalled body is cancelled when the adapter ignores abort", { timeout: 10_000 }, async t => {
+  const tick = deadlineClock(t);
+  const reading = deferred(), cancelled = [];
+  const request = hostedRunFetch(async (_url, { signal }) => new Response(new ReadableStream({
+    pull() { reading.resolve(signal); },
+    cancel(reason) { cancelled.push(reason.code); },
+  }, { highWaterMark: 0 }))); // No prefetch before the wrapper reads the source.
+  const run = withHostedRun(async () => (await request("https://example.test")).arrayBuffer(), 20);
+  const signal = await Promise.race([reading.promise, run]);
+  tick(19);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(cancelled, []);
+  tick(1);
+  await assert.rejects(run, { code: "HOSTED_RUN_TIMEOUT" });
+  assert.deepEqual(cancelled, ["HOSTED_RUN_TIMEOUT"]);
 });
 
 test("streaming responses preserve the final URL, headers and clone semantics", async t => {
