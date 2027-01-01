@@ -1,8 +1,8 @@
 /**
  * Graph directories → MCP tool registry.
  *
- * Each readable noodle-graph.json across the directories becomes one tool:
- *   - name        = filename minus .json, sanitized to [a-z0-9_-]
+ * Each readable .json or .noodle workflow across the directories becomes one tool:
+ *   - name        = filename minus its workflow suffix, sanitized to [a-z0-9_-]
  *   - description = comment intent + node chain + output contract + last observed cost
  *                   ("Draft a tagline. text:Idea -> llm; returns text. Runs on NanoGPT …")
  *   - inputSchema = JSON Schema built from the workflow's derived inputs
@@ -12,7 +12,9 @@
  * is the `nanoodle` library's; this file only adapts it to the MCP tool shape.
  */
 import { NANOGPT_API_ORIGIN, NANOGPT_ALTERNATE_ORIGIN } from "./nanogpt-origin.mjs";
-import { readdir, readFile, mkdir, open, unlink, stat } from "node:fs/promises";
+import { readFile, mkdir, open, unlink, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { graphFiles } from "./graph-files.mjs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -397,8 +399,7 @@ export class ParamsError extends Error {
 }
 
 function sanitizeName(file) {
-  // "poster.noodle-graph.json" (the editor's save name) and "poster.json" both → "poster"
-  const stem = basename(file).replace(/(\.noodle-graph)?\.json$/i, "");
+  const stem = basename(file).replace(/(?:(?:\.noodle-graph)?\.json|\.noodle)$/i, "");
   const name = stem.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
   return name || "graph";
 }
@@ -2475,21 +2476,26 @@ export async function loadTools({ dirs, apiKey, payment, backupKey, authorizeBac
   // Reserve the retired name so no graph can take over its outstanding checkout IDs.
   const usedNames = new Map([[RUN_NOODLE_NAME, 1], [PRICE_NOODLE_NAME, 1], [NOODLE_GUIDE_NAME, 1], ["subnano_comment", 1], [SFW_TOOL, 1]]);
 
+  // Preserve existing tool names even if a new download in an earlier
+  // directory would otherwise take the name of a JSON workflow.
+  const existing = [], downloads = [];
   for (const dir of dirs) {
-    let entries;
     try {
-      entries = await readdir(dir);
+      const { json, noodle } = await graphFiles(dir);
+      existing.push({ dir, files: json });
+      downloads.push({ dir, files: noodle, flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK });
     } catch (e) {
       // An unreadable dir is a hard startup error, naming the specific one — a typo
       // in a merged list must not silently degrade to "some of your graphs loaded".
       throw new Error(`cannot read --graphs directory ${dir}: ${e.message}`);
     }
-    const files = entries.filter((f) => f.toLowerCase().endsWith(".json")).sort();
+  }
+  for (const { dir, files, flag } of existing.concat(downloads)) {
     for (const file of files) {
       const path = join(dir, file);
       let wf, x402 = null, text;
       try {
-        text = await readFile(path, "utf8");
+        text = await readFile(path, { encoding: "utf8", flag });
         wf = Workflow.fromJSON(text, { apiKey, payment, baseUrl, quiet: true, fetch: savedFetch });
         const issue = !local && savedSettingRefusal(wf.graph);
         if (issue) throw new ParamsError(issue.message);
