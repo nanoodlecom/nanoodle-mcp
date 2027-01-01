@@ -221,6 +221,10 @@ async function assertOutput(server, type, result, { uploaded = false, withAudio 
       assert.ok(source.includes(sound), "the game kept its complete recording");
       assert.match(source, /"onsets":\[0\.1\]/);
       const [build, edit, helper] = server.state.sent.map(request => JSON.stringify(request.messages));
+      const widerFlag = "ctx.fillRect(goal, 240, 16, 100);";
+      assert.ok(source.includes(widerFlag) && helper.includes(widerFlag), "the repair starts from the valid edit and keeps it");
+      assert.match(helper, /oldFinishLine/);
+      assert.doesNotMatch(helper, /-  ctx\.fillRect\(goal/);
       for (const turn of [build, edit]) assert.match(turn, /Sound onsets ~0\.1 s/);
       for (const turn of [build, edit, helper]) assert.ok(!turn.includes(sound.split(",")[1]), "the WAV stayed local");
     }
@@ -235,7 +239,9 @@ async function assertOutput(server, type, result, { uploaded = false, withAudio 
   if (type === "draw2d") {
     const image = await file("", "png"), sheet = await file(".sheet", "png");
     assert.equal(image.readUInt32BE(), 0x89504e47);
-    assert.ok(image.includes("#2244cc"), "the PNG contains the revised drawing");
+    const { readNote } = await import(new URL("./png-note.mjs", import.meta.resolve("nanoodle")));
+    const { code } = JSON.parse(readNote(image, "nanoodle"));
+    assert.deepEqual(code.match(/#(?:cc4422|2244cc)/g), ["#cc4422", "#2244cc"], "only the moving square turned blue");
     const layout = JSON.parse(block(result, "Result.layout"));
     assert.deepEqual(layout.cell, [64, 64]);
     assert.equal(layout.clips.bounce.frames, 4);
@@ -314,7 +320,8 @@ async function run(server, type, workflow = graph(type), answers = replies[type]
   const uploaded = type === "animated" && workflow.nodes[0].type === "mupload";
   const { args, result } = await execute(server, workflow, answers);
   await assertOutput(server, type, result, { uploaded, withAudio: type === "game" });
-  assert.deepEqual(state.sent.map(r => r.model), type === "game" ? [BUILDER, BUILDER, REPAIR]
+  const repaired = type === "game" || type === "draw2d";
+  assert.deepEqual(state.sent.map(r => r.model), repaired ? [BUILDER, BUILDER, REPAIR]
     : type === "motiondirector" ? [BUILDER] : [BUILDER, BUILDER]);
   if (type !== "motiondirector") {
     assert.ok(state.sent[1].messages.at(-1).content.some(part => part.type === "image_url"), "review includes a screenshot");
