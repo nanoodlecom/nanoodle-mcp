@@ -327,6 +327,57 @@ test("run_noodle edits the three Motion Director plan formats with one chat each
   assert.equal(requests, 3);
 });
 
+// From motion-answers.json (answers-with-small-mistakes). A wrong line count is
+// repairable only when the closing fence confirms the reply is complete.
+const turn = '   "tilt": 0,\n-  "cycles": 1,\n+  "cycles": 3,';
+const motionDiff = "```diff\n--- a/motion.json\n+++ b/motion.json\n";
+const shortEdit = motionDiff + "@@ -7,3 +7,4 @@\n" + turn;
+const closeFence = "\n```";
+const threeTurns = { path: "drift", x: 50, y: 50, size: 18, travel: 18, tilt: 0, cycles: 3, trail: 0, effect: "none", points: [] };
+for (const [label, answer, expected, points] of [
+  ["keeps the rest of the plan across a blank line", motionDiff + "@@\n" + turn + '\n\n   "trail": 0,' + closeFence, threeTurns],
+  ["accepts a closed edit with an incorrect count", shortEdit + closeFence, threeTurns],
+  ["rejects the same edit cut off before the closing fence", shortEdit, null],
+  // The first point already has x=11. Applying its edit to the next point would damage the path.
+  ["rejects an ambiguous edit instead of changing the next point",
+    motionDiff + "@@ -12,5 +12,5 @@\n ...\n       0,\n-      33.5,\n+      11,\n       50\n     ]," + closeFence,
+    null, [[0, 11, 50], [15, 33.5, 20], [30, 20, 50]]],
+]) for (const name of ["run_noodle", "motion"]) {
+  test(`hosted Motion Director through ${name} ${label} after one chat`, async t => {
+    const dir = await scratch(t);
+    const workflow = graph("motiondirector", points
+      ? { prompt: "Set the first point's x to 11", plan: JSON.stringify({ path: "custom", points }) }
+      : { prompt: "Turn three times" });
+    await writeFile(join(dir, "motion.json"), JSON.stringify(workflow));
+    const requests = [];
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (init?.method !== "POST") return Response.json({ data: chat });
+      const { model, temperature } = JSON.parse(init.body);
+      requests.push([new URL(url).pathname, model, temperature]);
+      return Response.json({ choices: [{ message: { content: answer } }], cost: 0.0001 });
+    });
+    const registry = await loadTools({ dirs: [dir], outDir: dir, remote: true, hosted: true, apiKey: "test-key",
+      baseUrl: "https://motion-edits.invalid", log() {} });
+    const run = () => name === "run_noodle"
+      ? registry.callTool({ name, arguments: { graph: workflow } })
+      : registry.callTool({ name, arguments: {} }, { savedPatchlingMaxUsd: 0.01 });
+    if (expected) {
+      const result = await run();
+      assert.deepEqual(JSON.parse(result.content[0].text), expected);
+      assert.equal(result.costUsd, 0.0001);
+    } else {
+      await assert.rejects(run, error => {
+        assert.equal(error.cause?.code, "empty-result");
+        assert.match(error.message, /Motion director could not apply this edit/);
+        assert.equal(error.cause.result.nodes.result.out, null);
+        assert.equal(error.cause.result.costUsd, 0.0001);
+        return true;
+      });
+    }
+    assert.deepEqual(requests, [["/api/v1/chat/completions", BUILDER, 0]]);
+  });
+}
+
 const serverModes = [{ remote: true }, { hosted: true }, { remote: true, allowUnsafeGraphs: true }];
 
 test("servers accept saved and inline transitions, including older image workflows, without model calls", async t => {
