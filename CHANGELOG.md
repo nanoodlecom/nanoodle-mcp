@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.24.3
+
+- Game, Draw 2D and Build 3D use `nanoodle` 0.38.3. When a change fits more than one place, the tools ask for a clearer edit. Repeating the same numbered change in a reply leaves the other copies alone.
+
 ## 0.24.2
 
 - Game, Draw 2D and Build 3D keep more of a model's edit with `nanoodle` 0.38.2. When one part does not fit, every other part that fits still goes in, and the rest is asked for again.

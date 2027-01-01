@@ -1,6 +1,6 @@
 // Model replies for tests of the MCP tools. The first version of the game
-// stops at the right edge. The first diff misquotes a line, so only the
-// repair model's diff lets the recorded play win.
+// stops at the right edge. One unnumbered hunk widens the flag and the other
+// misquotes the goal. Only the repair model's diff lets the recorded play win.
 export const BUILDER = "fixture/patchling";
 export const REPAIR = "tencent/hy4-flash";
 export const chat = [BUILDER, REPAIR].map(id => ({
@@ -50,12 +50,20 @@ const drawing = `window.drawing = {
   width: 64, height: 64, clips: { bounce: { frames: 4, seconds: 1 } },
   draw(ctx, clip, t) {
     ctx.fillStyle = "#cc4422";
+    ctx.fillRect(4, 4, 8, 8);
+    ctx.fillStyle = "#cc4422";
     const y = 20 + 8 * Math.sin(2 * Math.PI * t);
     ctx.fillRect(20, y, 24, 24);
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(24, y + 4, 4, 4);
   }
 };`;
+
+// The edit fits two squares. The helper repeats the same numbered change to the moving one.
+const red = '    ctx.fillStyle = "#cc4422";';
+const blueEdit = `-${red}\n+    ctx.fillStyle = "#2244cc";`;
+const moving = drawing.split("\n").lastIndexOf(red) + 1;
+const numbered = `@@ -${moving} +${moving} @@\n${blueEdit}`;
 
 const model = `const color = "#cc4422";
 window.sculpture = {
@@ -70,10 +78,21 @@ export const diff = (file, before, after) => fence("diff", `--- a/${file}\n+++ b
 export const replies = {
   game: [
     fence("html", game),
-    diff("index.html", "const oldFinishLine = 2000;", "const goal = 600;"),
+    fence("diff", `--- a/index.html
++++ b/index.html
+@@
+-const oldFinishLine = 2000;
++const goal = 600;
+@@
+-  ctx.fillRect(goal, 240, 8, 100);
++  ctx.fillRect(goal, 240, 16, 100);`),
     diff("index.html", "const goal = 1200;", "const goal = 600;"),
   ],
-  draw2d: [fence("js", drawing), diff("art.js", '    ctx.fillStyle = "#cc4422";', '    ctx.fillStyle = "#2244cc";')],
+  draw2d: [
+    fence("js", drawing),
+    fence("diff", `--- a/art.js\n+++ b/art.js\n@@\n${blueEdit}`),
+    fence("diff", `--- a/art.js\n+++ b/art.js\n${numbered}\n${numbered}`),
+  ],
   build3d: [fence("js", model), diff("art.js", 'const color = "#cc4422";', 'const color = "#2244cc";')],
   motiondirector: [diff("motion.json", '  "path": "drift",', '  "path": "orbit",')],
 };
