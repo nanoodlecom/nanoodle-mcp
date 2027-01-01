@@ -292,9 +292,10 @@ test("argument errors say what is wrong: neither, both, and a #ga= handoff link 
 // ---------------------------------------------------------------------------
 
 /** What this server decided a text wire may feed, per allowed type. Changing it is a pricing decision. */
+const castPort = SETTING_SPECS.voicenet.some(({ f }) => f === "cast") ? ["cast"] : [];
 const DECIDED_TEXT_PORTS = {
   collisionnet: ["style", "strength", "seed"], effectsnet: ["style", "strength", "seed"], steeringnet: ["style", "strength", "seed"],
-  voicenet: ["speaker", "delivery", "pace", "pronunciations"],
+  voicenet: ["speaker", "delivery", "pace", "pronunciations", ...castPort],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
   skeleton: ["prompt"], localskeleton: ["prompt"], moveset: ["moves", "take", "speed"],
   facerig: ["prompt"], lipsync3d: ["mode", "take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
@@ -635,7 +636,7 @@ test("the engine's wireable ports are the ones this server has decided on (a new
   // port on a paid server (TEXT_WIRE_PORTS / MEDIA_WIRE_PORTS in src/custom-workflow.mjs), then update this list.
   // These additional SDK controls stay closed to paid text wires on both SDK versions.
   const KNOWN = {
-    voicenet: ["delivery", "pace", "pronunciations", "runIf", "speaker", "timeoutMs"],
+    voicenet: [...castPort, "delivery", "pace", "pronunciations", "runIf", "speaker", "timeoutMs"],
     text: ["text", "timeoutMs"], choice: ["options", "selected", "timeoutMs"], join: ["a", "b", "runIf", "sep", "timeoutMs"], comment: [],
     split: ["missing", "runIf", "text", "timeoutMs"], compare: ["runIf", "text", "timeoutMs", "value"],
     upload: ["image", "optional", "timeoutMs"], aupload: ["audio", "optional", "timeoutMs"],

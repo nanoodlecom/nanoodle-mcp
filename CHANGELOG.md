@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.24.0
+
+- The workflow guide and validator support a named cast when the installed Voice Network provides it. Set one assignment per line, such as `Pip = bright` and `Sol = deep`, and connect the network to Game’s Voice input.
+
 ## 0.23.1
 
 - Reject malformed saved Game voices before quoting or running a workflow. Connect a Voice Network to supply a voice. Blank and unset fields still work.

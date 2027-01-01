@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { SETTING_SPECS } from "nanoodle";
 import { assertGraphSafe, checkGraphSafety, priceGraph } from "../src/custom-workflow.mjs";
 import { canRenderFree } from "../src/free-media.mjs";
 import { createWorkflowSale, TERMS } from "../src/sale/workflow-sale.mjs";
@@ -72,7 +73,18 @@ test("only Voice Network can grant speech to Game, without an audio or mesh wire
   const { minimalExample: { graph }, nodeTypes, wiringRules } = await guide("voicenet");
   const node = nodeTypes.find(n => n.type === "voicenet");
   assert.deepEqual(node.outputs, [{ name:"network", type:"text" }]);
-  assert.deepEqual(node.textPorts, ["speaker","delivery","pace","pronunciations"]);
+  const hasCast = SETTING_SPECS.voicenet.some(({ f }) => f === "cast");
+  assert.deepEqual(node.textPorts, ["speaker","delivery","pace","pronunciations", ...(hasCast ? ["cast"] : [])]);
+  const group = withSettings(graph, { speaker:"clear", cast:"Pip = bright\nSol = deep" });
+  if (hasCast) {
+    assert.match(JSON.stringify(node), /Pip = bright/);
+    assert.equal(errors(group), "");
+    for (const cast of ["Pip = missing", "Pip = clear\nPIP = warm", "https://example.com", ["Pip = clear"]])
+      assert.ok(errors(withSettings(graph, { cast })));
+  } else {
+    assert.doesNotMatch(JSON.stringify(node), /Pip = bright/);
+    assert.ok(errors(group));
+  }
   assert.match(wiringRules.join(" "), /voicenet\.network.*game\.voice.*kitNetwork\.voice/);
   assert.ok(info.inputs.includes("voice"));
   const checked = assertGraphSafe(graph, { paid:true });
