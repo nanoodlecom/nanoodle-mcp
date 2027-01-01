@@ -207,7 +207,7 @@ test("a saved Universal Summarizer caps billed tokens without shortening the pro
   const catalogs = { chat: chat.filter(row => row.id === model) };
   // 79,200 characters / 4 plus 200 framing tokens gives 20,000 estimated tokens.
   // Only 10,000 are billable at $30 per million.
-  const prompt = "a".repeat(79_200);
+  const prompt = "start " + "a".repeat(79_190) + " end";
   const graph = { v: 1, nodes: [{ id: "l", type: "llm", fields: { model, prompt } }], links: [] };
   const nano = nanoGptMock({ catalogs }); await nano.listen(); t.after(() => nano.close());
   const dir = await mkdtemp(join(tmpdir(), "hosted-summarizer-"));
@@ -222,7 +222,7 @@ test("a saved Universal Summarizer caps billed tokens without shortening the pro
   const result = await registry.callTool(call, { fundedMaxUsd: "0.30" });
   assert.notEqual(result.isError, true);
   assert.equal(nano.runs(), 1);
-  assert.equal(nano.chatBodies()[0].messages.at(-1).content.length, prompt.length);
+  assert.ok(nano.chatBodies()[0].messages.at(-1).content === prompt, "the entire original prompt reaches the model");
   // Custom paid quotes still require a bound on every fee.
   const priced = priceGraph(graph, catalogs);
   assert.equal(refusalsForQuote(priced)[0].code, "UNPRICED_NODE");
