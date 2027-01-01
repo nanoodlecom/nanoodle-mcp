@@ -226,49 +226,67 @@ test("when a DNS lookup outlives its caller no request is sent, even after resol
   assert.equal(request.mock.callCount(), 0);
 });
 
-test("the deadline closes a registered request and any response that arrives late", async () => {
-  const pending = Promise.withResolvers();
+// The transport checks both a timer and a monotonic deadline. Advance them
+// together only after the operation under test has started.
+function deadlineClock(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  return ms => { now += ms; t.mock.timers.tick(ms); };
+}
+
+test("the deadline closes a registered request and any response that arrives late", async t => {
+  const tick = deadlineClock(t);
+  const registered = Promise.withResolvers(), pending = Promise.withResolvers();
   const req = new PassThrough();
   const answer = reply("late", {});
-  const request = async (_url, _ip, opts) => { opts.register(req); return pending.promise; };
-  await assert.rejects(hostedGet(link, { lookup, request, timeoutMs: 25 }), /timed out/);
+  const request = async (_url, _ip, opts) => {
+    opts.register(req);
+    registered.resolve();
+    return pending.promise;
+  };
+  const task = hostedGet(link, { lookup, request, timeoutMs: 25 });
+  await registered.promise;
+  tick(24);
+  assert.equal(req.destroyed, false);
+  tick(1);
+  await assert.rejects(task, /timed out/);
   assert.ok(req.destroyed);
   pending.resolve(answer);
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(answer.stream.destroyed);
 });
 
-test("an explicit cancellation or the enclosing run deadline stops a pending read", async () => {
+test("an explicit cancellation or the enclosing run deadline stops a pending read", async t => {
+  const tick = deadlineClock(t);
   for (const reason of ["caller", "run"]) {
-    const controller = new AbortController(), req = new PassThrough(), stream = new PassThrough();
+    const controller = new AbortController(), req = new PassThrough();
     const started = Promise.withResolvers();
-    const request = async () => {
-      started.resolve();
-      return { status: 200, stream, req };
-    };
+    const stream = new Readable({ read() { started.resolve(); } });
+    const request = async () => ({ status: 200, stream, req });
     const task = () => hostedGet(link, { lookup, request, signal: controller.signal });
-    if (reason === "caller") {
-      const pending = task();
-      await started.promise;
-      await new Promise(resolve => setImmediate(resolve));
-      controller.abort();
-      await assert.rejects(pending, { name: "AbortError" });
-    } else {
-      await assert.rejects(withHostedRun(task, 30), { code: "HOSTED_RUN_TIMEOUT" });
-    }
+    const pending = reason === "caller" ? task() : withHostedRun(task, 30);
+    await started.promise;
+    if (reason === "run") tick(29);
+    assert.equal(req.destroyed, false);
+    assert.equal(stream.destroyed, false);
+    if (reason === "caller") controller.abort();
+    else tick(1);
+    await assert.rejects(pending, reason === "caller" ? { name: "AbortError" } : { code: "HOSTED_RUN_TIMEOUT" });
     assert.ok(req.destroyed);
     assert.ok(stream.destroyed);
   }
 });
 
 test("the pin's cancellation and deadline survive between OPTIONS and POST", async t => {
+  const tick = deadlineClock(t);
   const request = t.mock.fn(() => assert.fail("late POST"));
   for (const reason of ["caller", "timeout"]) {
     const controller = new AbortController();
     const target = await pinHostedUrl(url, { lookup, signal: controller.signal, timeoutMs: 40 });
     await hostedOptions(target, { request: async () => reply(null, grant, 204) });
     if (reason === "caller") controller.abort();
-    else await new Promise(resolve => setTimeout(resolve, 50));
+    else tick(40);
     await assert.rejects(hostedPost(target, { request, body }), reason === "caller" ? { name: "AbortError" } : /timed out/);
   }
   assert.equal(request.mock.callCount(), 0);
