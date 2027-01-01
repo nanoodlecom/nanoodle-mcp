@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.23.1
+
+- Reject malformed saved Game voices before quoting or running a workflow. Connect a Voice Network to supply a voice. Blank and unset fields still work.
+- Updated `nanoodle` to 0.37.1 so the local engine and the MCP tools apply the same check.
+
 ## 0.22.2
 
 - Updated `nanoodle` to 0.36.2. Saved tools and run budget checks now use the catalog’s source, output and minimum rates for Seedance 2.0 Turbo and Mini edits, 2.5 and 2.6, MAGI 2.5, DreamActor V2, 3D to Video, Video Background Remover Pro, Depth Pro 2 and Kandinsky Video SR.
