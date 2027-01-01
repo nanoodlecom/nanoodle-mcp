@@ -62,5 +62,7 @@ jobs:
         with:
           node-version: '24.22.3'
       - name: Compare main, npm tags, SDK archive, MCP Registry and hosted versions
+        env:
+          RELEASE_HISTORY_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
         shell: bash
         run: node scripts/check-release-sync.mjs | tee -a "$GITHUB_STEP_SUMMARY"

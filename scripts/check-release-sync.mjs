@@ -9,6 +9,9 @@ const read = (path) => JSON.parse(readFileSync(new URL('../' + path, import.meta
 const hosts = ['mcp.nanoodle.com', 'nano.nanoodle.com', 'near.nanoodle.com'];
 const sdkRepo = 'nanoodle-js';
 const mcpRepo = 'nanoodle-mcp';
+const historyUrl = (repo) => 'https://api.github.com/repos/nanoodlecom/' + repo +
+  '/commits?sha=main&path=package.json&per_page=1';
+const historyUrls = new Set([sdkRepo, mcpRepo].map(historyUrl));
 const serverName = 'io.github.nanoodlecom/nanoodle-mcp';
 const registry = 'https://registry.modelcontextprotocol.io/v0.1/servers/' +
   encodeURIComponent(serverName) + '/versions/';
@@ -29,18 +32,27 @@ function newerStable(candidate, previous) {
   return first >= 0 && a[first] > b[first];
 }
 
-async function getJson(url) {
+async function getJson(url, historyToken) {
+  const headers = { 'cache-control': 'no-cache' };
+  const authenticated = historyToken && historyUrls.has(url);
+  if (authenticated) headers.authorization = 'Bearer ' + historyToken;
   for (let attempt = 1; ; attempt++) {
+    let httpError;
     try {
       const signal = AbortSignal.timeout(10_000);
-      const response = await fetch(url, { signal, redirect: 'error', headers: { 'cache-control': 'no-cache' } });
+      const response = await fetch(url, { signal, redirect: 'error', headers });
       if (!response.ok) {
+        httpError = 'HTTP ' + response.status;
         await response.body?.cancel();
-        throw new Error('HTTP ' + response.status);
+        throw new Error(httpError);
       }
       return JSON.parse(await readBoundedText(response, 2_000_000, signal));
     } catch (error) {
-      if (attempt === 3) throw new Error('Could not check ' + url + ' (' + error.message + ')');
+      if (attempt === 3) {
+        // Fetch and JSON errors can quote request headers or response text.
+        const reason = authenticated ? httpError ?? 'history unavailable' : error.message;
+        throw new Error('Could not check ' + url + ' (' + reason + ')');
+      }
       await delay(attempt * 1000);
     }
   }
@@ -49,15 +61,18 @@ async function getJson(url) {
 // Scheduled checks can overlap testing, activation and npm propagation. Bound
 // the grace period to the manifest commit, never the latest unrelated push.
 async function rollingOut(repo, get, now) {
-  const [change] = await get('https://api.github.com/repos/nanoodlecom/' + repo +
-    '/commits?sha=main&path=package.json&per_page=1');
-  const age = now - Date.parse(change?.commit?.committer?.date);
+  const changes = await get(historyUrl(repo));
+  const date = Array.isArray(changes) && changes[0]?.commit?.committer?.date;
+  const changedAt = typeof date === 'string' ? Date.parse(date) : NaN;
+  if (!Number.isFinite(changedAt)) throw new Error('Missing or invalid manifest commit date for ' + repo);
+  const age = now - changedAt;
   return age >= 0 && age < 30 * 60_000;
 }
 
 export async function checkReleaseSync({
   pkg = read('package.json'), sdkLock = read('package-lock.json').packages['node_modules/nanoodle'],
-  get = getJson, allowRollout = false, registration = false, now = Date.now(),
+  historyToken, get = (url) => getJson(url, historyToken),
+  allowRollout = false, registration = false, now = Date.now(),
 } = {}) {
   if (registration && allowRollout) throw new Error('Registration checks cannot use the scheduled grace period');
   const tag = tagFor(pkg.version);
@@ -136,6 +151,7 @@ export async function checkReleaseSync({
 if (import.meta.main) {
   const report = await checkReleaseSync({
     allowRollout: process.env.GITHUB_EVENT_NAME === 'schedule',
+    historyToken: process.env.RELEASE_HISTORY_TOKEN,
     registration: process.argv.includes('--registration'),
   });
   console.log(JSON.stringify(report));
