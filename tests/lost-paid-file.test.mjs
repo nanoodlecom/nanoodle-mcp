@@ -168,7 +168,14 @@ async function until(check, what) {
   for (let i = 0; i < 1000; i++) { if (await check()) return; await new Promise((r) => setTimeout(r, 5)); }
   assert.fail(`never happened: ${what}`);
 }
-const scratch = (t) => { const dir = mkdtempSync(join(tmpdir(), "lost-paid-file-")); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+function scratch(t, close) {
+  const dir = mkdtempSync(join(tmpdir(), "lost-paid-file-"));
+  t.after(async () => {
+    try { await close?.(); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  return dir;
+}
 /** Nothing about the lost file's address may be stored or said. */
 const noLink = (...texts) => { for (const s of texts) assert.doesNotMatch(s, new RegExp(`${SECRET}|images/content`)); };
 
@@ -344,7 +351,10 @@ test("the settlement arithmetic: fileLost drops the fee and the author's share o
 let blocks = 0;
 const hash = () => (++blocks).toString(16).toUpperCase().padStart(64, "0");
 async function nanoWorld(t, { wallet = false, author = null, saved, reuse = null, hold = false } = {}) {
-  const dir = reuse?.dir ?? scratch(t), s = reuse?.s ?? await server(dir, { wallet, author, saved });
+  // Node runs after hooks in registration order. Stop every gate sharing this directory before removing it.
+  const gates = reuse?.gates ?? [];
+  const dir = reuse?.dir ?? scratch(t, async () => { for (const gate of gates) await gate.stop(); });
+  const s = reuse?.s ?? await server(dir, { wallet, author, saved });
   const chain = reuse?.chain ?? { receivable: {}, transfers: [] }, stateFile = join(dir, "gate-state.json");
   const gate = createChargeGate({
     address: NANO_GATE, usd: 0.05, xnoUsd: 0.5, publicBase: "http://pay.test", pollMs: 10, waitMs: 300, stateFile,
@@ -355,10 +365,19 @@ async function nanoWorld(t, { wallet = false, author = null, saved, reuse = null
     },
     validate: (p) => s.registry.prepareCall(p), usage: () => {}, log: () => {}, customWorkflows: true, catalogBase: s.baseUrl, ...s.funding,
   });
+  gates.push(gate);
   await gate.resume();
-  t.after(() => gate.stop());
   return { gate, chain, callTool: gate.wrapRegistry(s.registry).callTool, state: () => readFileSync(stateFile, "utf8"),
-    restart: async (edit) => { await gate.stop(); if (edit) writeFileSync(stateFile, JSON.stringify(edit(JSON.parse(readFileSync(stateFile, "utf8"))))); return nanoWorld(t, { wallet, reuse: { dir, s, chain } }); } };
+    restart: async (edit) => { await gate.stop(); if (edit) writeFileSync(stateFile, JSON.stringify(edit(JSON.parse(readFileSync(stateFile, "utf8"))))); return nanoWorld(t, { wallet, reuse: { dir, s, chain, gates } }); } };
+}
+// transferOnce records a send before the gate writes its receipt and clears the debt.
+async function waitForTransfers(w, count = 1) {
+  await until(() => w.chain.transfers.length >= count && !w.gate.persistenceStatus().pendingWrites &&
+    JSON.parse(w.state()).owed.length === 0, "the transfers were recorded on disk");
+  assert.equal(w.chain.transfers.length, count);
+  assert.equal(w.gate.persistenceStatus().ok, true);
+  const receipts = JSON.parse(w.state()).quotes.flatMap(q => Object.values(q.transferReceipts ?? {}));
+  assert.equal(receipts.length, count);
 }
 async function nanoPay(w, name, args) {
   const quoted = await w.callTool({ name, arguments: args });
@@ -377,7 +396,7 @@ for (const wallet of [false, true]) for (const [name, args] of NANO_CALLS) {
     assert.match(text(p.quoted), TERMS_WORDS);
     const res = await w.callTool(p.paid), { costAtomic } = chargeOf(M, XNO_PAIR), change = p.amount - costAtomic;
     assert.ok(!res.isError, text(res));
-    await until(() => w.chain.transfers.length, "the change was sent");
+    await waitForTransfers(w);
     assert.deepEqual(w.chain.transfers, [[NANO_PAYER, String(change), "change:"]], "one send: the change, and nothing to the author");
     assert.match(text(res), WHY);
     assert.doesNotMatch(text(res), /\+ 20%|plus the 20%|author/);
@@ -405,7 +424,7 @@ for (const wallet of [false, true]) for (const [name, args] of NANO_CALLS) {
     assert.equal(JSON.parse(w.state()).quotes.find((x) => x.id === p.id).settled, true);
     assert.equal(w.chain.transfers.length, 0);
     const n = await w.restart(), change = p.amount - chargeOf(M, XNO_PAIR).costAtomic;
-    await until(() => w.chain.transfers.length, "the change was sent");
+    await waitForTransfers(n);
     assert.match(text(await n.callTool(p.paid)), WHY);
     assert.deepEqual([w.chain.transfers, up.runs], [[[NANO_PAYER, String(change), "change:"]], 1]);
   });
@@ -415,7 +434,7 @@ test("nano: any other warning still pays the 20% to the author", async (t) => {
   reset();
   const w = await nanoWorld(t), p = await nanoPay(w, "run_noodle", { graph: { ...clampedSetting(), x402: { author: AUTHOR } }, ...ARGS });
   const res = await w.callTool(p.paid), { feeAtomic } = chargeOf(M, XNO_PAIR);
-  await until(() => w.chain.transfers.length === 2, "both sends");
+  await waitForTransfers(w, 2);
   assert.match(text(res), /guidance "8" is not offered by two\/refs, so "5" is used[\s\S]*plus the 20% service fee/);
   assert.deepEqual(w.chain.transfers.find((x) => x[0] === AUTHOR), [AUTHOR, String(feeAtomic), "author payout:"]);
 });
@@ -428,6 +447,7 @@ test("nano: a cost above what the quote or the deposit allows is charged the cap
     assert.deepEqual([r.take, r.feeWaived], ["0", "paid_file_lost"]);
     if (name === "run_noodle") assert.equal(r.chargedRaw, String(chargeOf(M, XNO_PAIR).chargedAtomic));
     assert.match(text(res), WHY);
+    await waitForTransfers(w, BigInt(r.change) > 0n ? 1 : 0);
     assert.ok(w.chain.transfers.every((x) => x[0] !== AUTHOR));
   }
 });
@@ -436,7 +456,9 @@ test("nano: a cost above what the quote or the deposit allows is charged the cap
 
 const merchantUsd = nanusdAddressForSecret(resolveWalletKey({ seed: "11".repeat(32) })), payerUsd = nanusdAddressForSecret(resolveWalletKey({ seed: "22".repeat(32) }));
 async function usdWorld(t, { saved, wallet = false } = {}) {
-  const dir = scratch(t), { registry, baseUrl, pool } = await server(dir, { saved, wallet }), mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
+  const doors = [];
+  const dir = scratch(t, () => { for (const door of doors) door.close(); });
+  const { registry, baseUrl, pool } = await server(dir, { saved, wallet }), mock = createMockNanusdNode({ hashBlock: hashNanusdBlock });
   const stateDir = await recordedDoorState(mock);
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const control = { hold: false };
@@ -445,7 +467,7 @@ async function usdWorld(t, { saved, wallet = false } = {}) {
     const door = await createNanusdDoor({ registry, transport, baseUrl, stateDir, sweepMs: 0,
       ...(pool && { funding: { run: pool.run, pair: async () => ({ usdNano: XNO_PAIR.usdNano, raw: XNO_PAIR.atomic }), debited: pool.debited, overBudget: pool.overBudget } }),
       config: { serveSpec: "127.0.0.1:0", publicUrl: "https://nanusd.example.test", rpcUrl: null, seed: "11".repeat(32), privateKey: null, merchant: null, enabled: true, openingDepositUsd: "0.50" } });
-    t.after(() => door.close());
+    doors.push(door);
     return door;
   };
   return { open, mock, control, back: () => mock.outbound.filter((o) => o.to === payerUsd).map((o) => o.amountRaw) };
@@ -606,9 +628,9 @@ for (const [bad, wallet, finalCost, said] of FAILURES) for (const name of ["run_
         saysFailed(res, { name, said });
         assert.match(text(res), finalCost ? /\$0\.018, with no service fee/ : /\$0\.009, with no service fee/);
       }
-      if (!crash) await until(() => w.chain.transfers.length, "the change was sent");
+      if (!crash) await waitForTransfers(w);
       w = await w.restart();
-      await until(() => w.chain.transfers.length, "the change was sent");
+      await waitForTransfers(w);
       const later = text(await w.callTool(p.paid));
       assert.ok(later.includes(said.replace(/"Final"/, name === "poster" ? '"Final"' : "Step f").replace(/^Step f \$/, "step f $")) || later.toLowerCase().includes(said.replace(/"Final"/, "step f").toLowerCase()), later);
       assert.deepEqual([w.chain.transfers, up.runs], [[[NANO_PAYER, String(change), "change:"]], 2], "one send, and nothing to the author");
@@ -627,7 +649,7 @@ test("nano saved tool: a quote from before these terms (no failTerms on its reco
   w.chain.receivable[hash()] = { amount: x.amountRaw, source: NANO_PAYER };
   const res = await w.callTool({ name: "poster", arguments: { ...SAVED, _payment_id: x.paymentId } });
   assert.equal(res.isError, true);
-  await until(() => w.chain.transfers.length, "the refund was sent");
+  await waitForTransfers(w);
   assert.deepEqual(w.chain.transfers.map((e) => e.slice(0, 2)), [[NANO_PAYER, x.amountRaw]]);
   assert.match(text(res), /refunded/);
 });
@@ -672,7 +694,7 @@ test("a saved tool's step set to skip on error: billed and lost, or billed and f
     assert.ok(!res.isError, text(res));
     assert.match(text(res), note);
     const xno = chargeOf(DRAFT + extraCost, XNO_PAIR), change = np.amount - xno.costAtomic - (waived ? 0n : xno.feeAtomic);
-    await until(() => n.chain.transfers.length >= (waived ? 1 : 2), "the change was sent");
+    await waitForTransfers(n, waived ? 1 : 2);
     assert.deepEqual(n.chain.transfers.filter((x) => x[0] === NANO_PAYER), [[NANO_PAYER, String(change), "change:"]]);
     assert.equal(n.chain.transfers.some((x) => x[0] === AUTHOR), !waived);
     if (waived) assert.match(text(res), why); else assert.doesNotMatch(text(res), /no service fee\./);
@@ -759,7 +781,7 @@ test("nano and nanusd saved tools: a skipped step whose job the provider failed 
   reset({ job: "FAILED" });
   const w = await nanoWorld(t, { saved: withJob }), p = await nanoPay(w, "poster", SAVED), res = await w.callTool(p.paid);
   assert.match(text(res), REFUNDED_JOB);
-  await until(() => w.chain.transfers.length, "the change was sent");
+  await waitForTransfers(w);
   assert.equal(w.chain.transfers[0][1], String(p.amount - chargeOf(DRAFT, XNO_PAIR).chargedAtomic));
   reset({ job: "FAILED" });
   const u = await usdWorld(t, { saved: withJob }), door = await u.open(), q = await usdPay(door, u.mock, "poster", SAVED), said = await door.wrapped.callTool(q.paid);
@@ -774,7 +796,7 @@ test("nano and nanusd saved tools, wallet: a finished step with no reported pric
   const p = await nanoPay(w, "poster", SAVED), res = await w.callTool(p.paid);
   assert.ok(!res.isError, text(res));
   assert.match(text(res), AT_INVOICE);
-  await until(() => w.chain.transfers.length, "the change was sent");
+  await waitForTransfers(w);
   assert.deepEqual(w.chain.transfers.map((e) => e.slice(0, 2)), [[NANO_PAYER, String(p.amount - chargeOf(M, XNO_PAIR).chargedAtomic)]]);
   w = await w.restart();
   assert.match(text(await w.callTool(p.paid)), AT_INVOICE);
@@ -795,7 +817,7 @@ test("nano and nanusd saved tools, wallet: a skipped step that was paid for and 
   reset({ bad: "unpriced" });
   const w = await nanoWorld(t, { wallet: true, saved: skippable, author: AUTHOR }), p = await nanoPay(w, "poster", SAVED);
   says(await w.callTool(p.paid));
-  await until(() => w.chain.transfers.length, "the change was sent");
+  await waitForTransfers(w);
   assert.deepEqual(w.chain.transfers.map((e) => e.slice(0, 2)), [[NANO_PAYER, String(p.amount - chargeOf(2n * DRAFT, XNO_PAIR).costAtomic)]]);
   reset({ bad: "unpriced" });
   const u = await usdWorld(t, { wallet: true, saved: skippable }), door = await u.open(), q = await usdPay(door, u.mock, "poster", SAVED), res = await door.wrapped.callTool(q.paid);
@@ -810,8 +832,9 @@ test("market: the hire's fixed price is not changed, and the delivery says so be
     reset({ lose });
     const m = createMarketMock({ now: Date.now });
     await m.listen();
-    const dir = scratch(t), store = openMarketState({ dir });
-    t.after(async () => { store.close(); await m.close(); });
+    let store;
+    const dir = scratch(t, async () => { store?.close(); await m.close(); });
+    store = openMarketState({ dir });
     const runner = createWorkflowRunner({ apiKey: "test-key", budgetUsd: 0.5, baseUrl: `https://lost-file-${++worlds}.example` });
     const worker = createMarketWorker({ client: createMarketClient({ baseUrl: m.url, token: MOCK_TOKEN }), store, runner, budgetUsd: 0.5, listingPriceUsd: 1, backoffMs: 0, log: () => {} });
     const id = m.hire({ description: `Please run it.\n\n\`\`\`nanoodle\n${JSON.stringify({ graph: graph(), ...ARGS })}\n\`\`\`\n` });
