@@ -1399,6 +1399,8 @@ from the table, a whole `strength` from 0 to 100 and a `seed` from 0 to 9999.
 
 Use `cast` on `voicenet` to assign up to four stable speakers on the same node. Each line pairs a name with `bright`, `warm`, `clear` or `deep`. For example, set `"cast": "Pip = bright\nSol = deep"` and ask Game to use `kitNetwork.voice("Pip")` and `kitNetwork.voice("Sol")`. Their lines, mouth movements and captions can overlap.
 
+[Try Starport Radio](https://nanoodle.com/examples/face/starport-radio/) to hear the same character deliver a line four ways. Ask Game to use `pip.say("Ready?", { take: 2 })` on the second attempt. Takes range from 1 to 4 and default to 1. A matching `pip.prepare("Ready?", { take: 2 })` during setup can reduce the delay after a tap.
+
 [Echo Steps](https://nanoodle.com/examples/face/echo-steps/) uses just Voice Network and Game.
 [Glimmer Reef](https://nanoodle.com/examples/game-networks/) combines all four Networks.
 For live speech, connect `voicenet.network` to `game.voice`

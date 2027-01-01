@@ -74,7 +74,10 @@ test("only Voice Network can grant speech to Game, without an audio or mesh wire
   assert.deepEqual(node.outputs, [{ name:"network", type:"text" }]);
   assert.deepEqual(node.textPorts, ["speaker","delivery","pace","pronunciations","cast"]);
   const group = withSettings(graph, { speaker:"clear", cast:"Pip = bright\nSol = deep" });
-  assert.match(JSON.stringify(node), /Pip = bright/);
+  assert.match(node.fields, /Pip = bright/);
+  assert.match(node.fields, /kitNetwork\.voice\("Pip"\).*pip\.prepare\(line, \{ take: 2 \}\).*pip\.say\(line, \{ take: 2 \}\)/);
+  assert.match(node.fields, /take 1 to 4 per line, default 1/);
+  assert.match(info.fields, /voicenet\.network to game\.voice.*say\(line, \{ take: 2 \}\)/);
   assert.equal(errors(group), "");
   for (const cast of ["Pip = missing", "Pip = clear\nPIP = warm", "https://example.com", ["Pip = clear"]])
     assert.ok(errors(withSettings(graph, { cast })));

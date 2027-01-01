@@ -3811,7 +3811,7 @@ const makerFields = (type) => {
   return `model (chat), rounds (0 to ${maxRounds}, default ${rounds}), reasoningEffort, maxTokens (per main call, default ${output})`;
 };
 const GUIDE_PORTS = {
-  game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") + " Connect collisionnet.network to collision, effectsnet.network to effects or steeringnet.network to steering. For local dialogue connect voicenet.network to game.voice. Use any combination. Describe the lines and triggers in prompt." },
+  game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") + " Connect collisionnet.network to collision, effectsnet.network to effects or steeringnet.network to steering. For local dialogue connect voicenet.network to game.voice. Use any combination. Describe the lines and triggers in prompt. Ask for a different reading with say(line, { take: 2 })." },
   draw2d: { media: "drawing (change the image output of Draw 2D), image, image2, ... (references)", fields: makerFields("draw2d") },
   build3d: { media: "mesh (GLB to build on), image, image2, ... (references)", fields: makerFields("build3d") },
   skeleton: { media: "mesh (one unrigged standing humanoid GLB from mupload.model or build3d.model)",
@@ -3867,7 +3867,8 @@ const HOSTED_GUIDE = {
   voicenet: {
     keyFields: voiceNetworkFields,
     fields: "Connect the network output to game.voice for local English speech. No mesh or audio required. Set delivery to natural, upbeat or gentle and pace to 75–125 percent. Optional pronunciations takes up to eight lines like Nyx = nicks. "
-      + 'Set speaker to bright, warm, clear or deep. Use cast to assign up to four characters, one per line, like Pip = bright and Sol = deep. Ask the Game to use kitNetwork.voice("Pip") each time Pip speaks.',
+      + 'Set speaker to bright, warm, clear or deep. Use cast to assign up to four characters, one per line, like Pip = bright and Sol = deep. Ask Game to create const pip = kitNetwork.voice("Pip") once. '
+      + 'Use pip.prepare(line, { take: 2 }) during setup and pip.say(line, { take: 2 }) on a tap or key press. Choose take 1 to 4 per line, default 1. The same take repeats the reading.',
   },
   text: {
     keyFields: ["text"],
