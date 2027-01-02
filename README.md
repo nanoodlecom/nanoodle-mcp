@@ -1397,6 +1397,8 @@ Call `noodle_guide` with `{"node_type":"collisionnet","format_only":true}`
 and try its free example. For Collision, Effects and Steering, choose a `style`
 from the table, a whole `strength` from 0 to 100 and a `seed` from 0 to 9999.
 
+Games exported with this version include the [Studio 4 voice](https://github.com/nanoodlecom/nanoodle/blob/main/scripts/voice/README.md#what-is-generated) when the voice wire is connected. Its eleven conditional ParticleGANs share 1.26 MB of model files across the cast. Saved HTML games keep the version they were exported with.
+
 Use `cast` on `voicenet` to assign up to four stable speakers on the same node. Each line pairs a name with `bright`, `warm`, `clear` or `deep`. For example, set `"cast": "Pip = bright\nSol = deep"` and ask Game to use `kitNetwork.voice("Pip")` and `kitNetwork.voice("Sol")`. Their lines, mouth movements and captions can overlap.
 
 [Try Starport Radio](https://nanoodle.com/examples/face/starport-radio/) to hear the same character deliver a line four ways. Ask Game to use `pip.say("Ready?", { take: 2 })` on the second attempt. Takes range from 1 to 4 and default to 1. A matching `pip.prepare("Ready?", { take: 2 })` during setup can reduce the delay after a tap.
