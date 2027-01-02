@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.27.2
+
+- Game, Draw 2D and Build 3D apply an edit that adds lines in two places and ends with blank lines past the end of the file. Such an edit often went to the repair model, which costs a second request.
+- Uses `nanoodle` 0.41.2 for workflow execution and export.
+
 ## 0.27.1
 
 - Hosted Speech checks the selected voice model’s limits and prices the text supplied by wires and saved settings. Qwen Audio 4 counts Han characters twice. Kotoba uses UTF-8 bytes. The server keeps each step within one quoted request.
