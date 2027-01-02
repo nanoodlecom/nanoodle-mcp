@@ -3,6 +3,11 @@
 // misquotes the goal. Only the repair model's diff lets the recorded play win.
 export const BUILDER = "fixture/patchling";
 export const REPAIR = "tencent/hy4-flash";
+export const board = {
+  format: "nanoodle-circuit/1", board: { width: 20, height: 10 }, code: "board", status: "passed", compared: true,
+  parts: [{ ref: "U1", what: "Seeed Studio XIAO RP2040" }, { ref: "D1", what: "LED" }],
+  nets: [{ name: "LIGHT", pins: ["U1.D1", "D1.anode"] }],
+};
 export const chat = [BUILDER, REPAIR].map(id => ({
   id, capabilities: { vision: true }, context_length: 131072, max_output_tokens: 32768,
   pricing: { prompt: 0.1, completion: 0.2, currency: "USD", unit: "per_million_tokens" },

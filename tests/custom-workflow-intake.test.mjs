@@ -18,6 +18,7 @@ import { loadTools, computePrice, priceNoodleResult } from "../src/tools.mjs";
 import { createNearGate } from "../src/near-gate.mjs";
 import { createNearRpc, openNearLedger, createNearUsdRate, createRefunder, parseNearSecretKey, parseNearToYocto } from "../src/near/index.mjs";
 import { createFakeChain, throwawayNearKey, nanoGptMock, WORKED_CATALOGS, WORKED_GRAPH } from "./fixtures/near-fake-chain.mjs";
+import { board } from "./fixtures/patchling.mjs";
 
 const { DEFAULT_LIMITS, NODE_POLICY, GraphArgsError, GraphRefusedError, readGraphArgs, checkGraphSafety } = cw;
 
@@ -296,6 +297,7 @@ const DECIDED_TEXT_PORTS = {
   collisionnet: ["style", "strength", "seed"], effectsnet: ["style", "strength", "seed"], steeringnet: ["style", "strength", "seed"],
   voicenet: ["speaker", "delivery", "pace", "pronunciations", "cast"],
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
+  circuit: ["prompt", "circuit"], case: ["prompt", "circuit"], program: ["prompt", "circuit"],
   skeleton: ["prompt"], localskeleton: ["prompt"], moveset: ["moves", "take", "speed"],
   facerig: ["prompt"], lipsync3d: ["mode", "take", "strength", "expression", "blink", "dialogue", "cues"], motiondirector: ["prompt", "plan"],
   artdirector: ["prompt", "plan"],
@@ -330,6 +332,7 @@ const DECIDED_TEXT_PORTS = {
 const DECIDED_MEDIA_PORTS = {
   image: {
     game: /^image\d*$/, draw2d: /^image\d*$/, build3d: /^image\d*$/, animated: /^image\d*$/,
+    circuit: /^image\d*$/, case: /^image\d*$/, program: /^image\d*$/,
     spellforge: /^image$/, livingworlds: /^image$/,
     vision: /^image$/, inpaint: /^(?:image|mask)$/,
     llm: /^img\d+$/, decide: /^img\d+$/, edit: /^image\d*$/, tvideo: /^ref\d+$/, ivideo: /^(?:image|endframe)$/, model3d: /^image(?:[2-9]|[1-9]\d+)?$/,
@@ -347,11 +350,12 @@ const DECIDED_MEDIA_PORTS = {
     game: /^vid\d*$/, combine: /^(?:vid|clip)\d*$/, extractaudio: /^video$/, overlayvideo: /^(?:video|top)$/,
     soundtrack: /^video$/, transitionvideo: /^video2?$/, trimvideo: /^video$/, vframes: /^video$/, vlettering: /^video$/,
   },
-  model: { game: /^mesh\d*$/, build3d: /^mesh$/, animated: /^mesh$/, skeleton: /^mesh$/, localskeleton: /^mesh$/, moveset: /^mesh$/, facerig: /^mesh$/, lipsync3d: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
+  model: { game: /^mesh\d*$/, build3d: /^mesh$/, case: /^mesh$/, animated: /^mesh$/, skeleton: /^mesh$/, localskeleton: /^mesh$/, moveset: /^mesh$/, facerig: /^mesh$/, lipsync3d: /^mesh$/, model3d: /^model$/, render3d: /^model$/, "slice-3d": /^model$/ },
 };
 
 /** A node of `type` that would pass on its own, so only the probed wire decides. */
 const MODEL = {
+  circuit: "chat", case: "chat", program: "chat",
   game: "chat", draw2d: "chat", build3d: "chat", animated: "chat", facerig: "chat", skeleton: "chat", motiondirector: "chat", artdirector: "chat", llm: "z-ai/glm-5.3-flash", decide: "z-ai/glm-5.3-flash",
   image: IMG.model, edit: IMG.model, tvideo: "vid", ivideo: "vid", music: "mus", tts: "tts", model3d: "m3d",
   vision: "qwen/qwen3-vl-8b-instruct", inpaint: "flux-lora/inpainting", vedit: "grok-imagine-video-edit",
@@ -367,6 +371,7 @@ const SOURCES = [{ id: "src", type: "image", fields: { ...IMG, prompt: "a cat" }
 // Use generated inputs throughout. A missing first frame, track or model must
 // not mask the result of a probe on another port of the same step.
 const MEDIA_INPUTS = {
+  case: { circuit: "circuit" }, program: { circuit: "circuit" },
   spellforge: { image: "image" }, livingworlds: { image: "image" },
   skeleton: { mesh: "model" }, localskeleton: { mesh: "model" }, moveset: { mesh: "model" },
   animated: { mesh: "model" }, facerig: { mesh: "model" }, lipsync3d: { mesh: "model", audio: "audio" },
@@ -386,6 +391,7 @@ const MEDIA_INPUTS = {
   vframes: { video: "video" }, vlettering: { video: "video", audio: "audio", background: "image", material: "image" },
 };
 const GENERATED = {
+  circuit: { id: "board", type: "circuit", fields: { model: MODEL.circuit, prompt: "One LED" } },
   image: SOURCES[0],
   video: { id: "movie", type: "tvideo", fields: { model: MODEL.tvideo, prompt: "clouds" } },
   audio: { id: "speech", type: "tts", fields: { model: MODEL.tts, prompt: "hello" } },
@@ -393,6 +399,7 @@ const GENERATED = {
   sheet: { id: "slices", type: "slice-3d", fields: {} },
 };
 const SAMPLE_FIELDS = {
+  circuit: { prompt: "One LED" }, case: { prompt: "An enclosure" }, program: { prompt: "Blink" },
   artdirector: { prompt: "Mix lightning into the portal" },
   animated: { prompt: "turn slowly" },
   qr: { text: "Nanoodle" }, lettering: { text: "Sky" }, vlettering: { text: "Clouds" },
@@ -506,7 +513,8 @@ test("only the approved prose and local controls accept text wires on a paid ser
         : type === "split" && port === "text" ? '{"score":94}' : '{"model":"pricey","duration":600}';
       // Leave individual render controls unresolved so local value validation
       // (e.g. a number vs a colour) does not obscure the wiring decision.
-      const source = (MEDIA_INPUTS[type] || ["collisionnet", "effectsnet", "steeringnet", "voicenet"].includes(type)) && DECIDED_TEXT_PORTS[type].includes(port)
+      const source = port === "circuit" ? { id: "t", type: "text", fields: { text: JSON.stringify(board) } }
+        : (MEDIA_INPUTS[type] || ["collisionnet", "effectsnet", "steeringnet", "voicenet"].includes(type)) && DECIDED_TEXT_PORTS[type].includes(port)
         ? { id: "t", type: "llm", fields: { model: MODEL.llm, prompt: "choose a value" } }
         : { id: "t", type: "text", fields: { text } };
       const g = probeGraph(type, port, source);
@@ -658,6 +666,9 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     game: ["audio", "collision", "effects", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "steering", "timeoutMs", "vid", "vid<n>", "voice"],
     draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    circuit: ["circuit", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    case: ["circuit", "image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
+    program: ["circuit", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     skeleton: ["mesh", "model", "prompt", "runIf", "timeoutMs"],
     localskeleton: ["mesh", "prompt", "runIf", "timeoutMs"],
     moveset: ["mesh", "moves", "runIf", "speed", "take", "timeoutMs"],

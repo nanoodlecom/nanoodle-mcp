@@ -62,6 +62,9 @@ test("makers use ffmpeg for wired assets, motion films and video renders need it
     withAsset("build3d", "image"), tool("films", ["particles", "animate2d"]),
     tool("pictures", ["transitionimage"]), tool("clips", ["transitionvideo"])];
   assert.deepEqual(toolsNeedingFfmpeg(tools), ["movie", "game", "draw2d", "build3d", "films", "pictures", "clips"]);
+  for (const type of ["circuit", "case", "program"]) {
+    assert.deepEqual(toolsNeedingFfmpeg([tool(type, [type]), withAsset(type, "image2")]), [type]);
+  }
 });
 
 test("detectFfmpeg finds an executable on a scratch PATH", async () => {

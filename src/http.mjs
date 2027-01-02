@@ -122,6 +122,7 @@ const OUT_MIME = {
   glb: "model/gltf-binary",
   html: "text/html; charset=utf-8", pdf: "application/pdf", txt: "text/plain; charset=utf-8",
   md: "text/markdown; charset=utf-8", csv: "text/csv; charset=utf-8",
+  zip: "application/zip",
 };
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));

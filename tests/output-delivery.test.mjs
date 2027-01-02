@@ -32,12 +32,17 @@ async function directory(t) {
   return dir;
 }
 
-test("only Game and Document output ports can create HTML and document downloads", () => {
+test("only matching output ports can create HTML, document and ZIP downloads", () => {
   const html = Buffer.from(game);
   const mime = "text/html; charset=UTF-8";
   assert.equal(extForMedia(html, mime), "bin");
   assert.equal(extForMedia(html, mime, { type: "game", port: "image" }), "bin");
   assert.equal(extForMedia(html, mime, { type: "game", port: "game" }), "html");
+  assert.equal(extForMedia([], "application/zip", { type: "dupload", port: "document" }), "bin");
+  for (const type of ["circuit", "case"]) {
+    assert.equal(extForMedia([], "application/zip", { type, port: "files" }), "zip");
+    assert.equal(extForMedia([], "application/zip", { type, port: "model" }), "bin");
+  }
   for (const [type, ext] of [["application/pdf", "pdf"], ["text/markdown", "md"], ["text/csv", "csv"], ["text/plain", "txt"]]) {
     assert.equal(extForMedia([], type), "bin");
     assert.equal(extForMedia([], type, { type: "dupload", port: "document" }), ext);
@@ -48,9 +53,9 @@ test("only hosted download names are public, with attachment and sandbox headers
   const dir = await directory(t);
   const hosted = "run_noodle-Result-1797544869812-3-a1b2c3d4e5f6.";
   const local = "run_noodle-Result-1797544869812-3.html";
-  const privateFiles = ["index.html", "notes.txt", "sales.csv", "readme.md", "budget.pdf"];
+  const privateFiles = ["index.html", "notes.txt", "sales.csv", "readme.md", "budget.pdf", "other.zip"];
   const linked = "run_noodle-Result-1797544869812-1-a1b2c3d4e5f6.html";
-  const types = { html: "text/html", txt: "text/plain", csv: "text/csv", md: "text/markdown", pdf: "application/pdf" };
+  const types = { html: "text/html", txt: "text/plain", csv: "text/csv", md: "text/markdown", pdf: "application/pdf", zip: "application/zip" };
   for (const file of [...privateFiles, local]) await writeFile(join(dir, file), "private");
   await symlink(join(dir, "notes.txt"), join(dir, linked));
   for (const ext of Object.keys(types)) await writeFile(join(dir, hosted + ext), game);
@@ -74,7 +79,7 @@ test("only hosted download names are public, with attachment and sandbox headers
       assert.doesNotMatch(await r.text(), /private/);
     }
   }
-  assert.equal(await sweepOutDir({ dir, ttlMs: 1, now: () => Date.now() + 1000 }), 6);
+  assert.equal(await sweepOutDir({ dir, ttlMs: 1, now: () => Date.now() + 1000 }), Object.keys(types).length + 1);
   assert.deepEqual((await readdir(dir)).sort(), [...privateFiles, linked].sort());
 });
 
@@ -110,6 +115,7 @@ test("the run view offers a game download and a screenshot preview without embed
   view.render({ result: { content: [
     { type: "text", text: "Result: https://pay.test/out/demo.html" },
     { type: "text", text: "Result.image: https://pay.test/out/demo.jpg" },
+    { type: "text", text: "Board.files: https://pay.test/out/board.zip" },
     { type: "text", text: "Result.report: Two checks passed" },
   ] } });
   assert.deepEqual(elements["test-media"].children.map(el => el.tag), ["img"]);
@@ -117,6 +123,7 @@ test("the run view offers a game download and a screenshot preview without embed
   assert.equal(link.href, "https://pay.test/out/demo.html");
   assert.equal(link.download, "demo.html");
   assert.equal(link.textContent, "Download game");
+  assert.equal(elements["test-output-links"].children.at(-1).textContent, "Download ZIP");
   assert.equal(elements["test-output"].textContent, "Result.report: Two checks passed");
 });
 

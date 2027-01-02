@@ -21,7 +21,7 @@ import { readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 // These can include active content. Only serve generated files, as downloads.
-export const DOWNLOAD_EXTS = new Set(["html", "pdf", "txt", "md", "csv"]);
+export const DOWNLOAD_EXTS = new Set(["html", "pdf", "txt", "md", "csv", "zip"]);
 
 /**
  * Extensions the server itself writes as media, and the ONLY files the sweep may

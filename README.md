@@ -35,6 +35,7 @@ no account either. The MCP implementation here is hand-rolled (stdio +
 streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp**
 uses [`nanoodle`](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D, Animated and Motion Director](#game-draw-2d-build-3d-animated-and-motion-director),
+[Circuit, Case and Program](#circuit-case-and-program),
 [game assets](#make-a-character-spell-or-world), [talking faces](#give-a-3d-face-a-voice), [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
 signing Nano blocks only on the x402 paths. See
@@ -249,6 +250,11 @@ workflow before any model request. Otherwise the SDK checks
 and Motion Director edit plans without a browser.
 See the [hosted browser checks](docs/hosted-execution.md#browser-checks)
 for HTTP and Agent Market.
+
+Circuit and Case also need the [circuit kit](https://github.com/nanoodlecom/nanoodle-js#design-a-circuit-board-and-its-case).
+Install it separately and set `NANOODLE_CIRCUIT_KIT` to its directory
+in the server environment. Program can use saved circuit text without a
+kit or browser.
 
 Install FFmpeg and ffprobe on `PATH` with `apt install ffmpeg` on Debian or
 Ubuntu, or `brew install ffmpeg` on macOS.
@@ -1265,6 +1271,25 @@ For a 3D processor such as Tripo Segment, connect `mupload.model`,
 in `fields.model`. A processor that opens a link to the GLB needs a server
 with a [public HTTPS address](docs/hosted-execution.md#temporary-media-links).
 Call `price_noodle` with the graph and the file inputs before running.
+
+### Circuit, Case and Program
+
+Ask `noodle_guide` for `{"node_type":"circuit"}`, `{"node_type":"case"}`
+or `{"node_type":"program"}` for a complete sample graph. Call
+`price_noodle` first. Each step uses a paid chat model and accepts a
+`prompt` and optional reference pictures on `image`, `image2` and so on.
+
+| Step | Input | Result when used as the final step |
+| --- | --- | --- |
+| `circuit` | Describe a board or wire an existing board to `circuit` to change it | Board preview, schematic, GLB, parts, netlist, reusable `circuit` JSON, report and available ZIP |
+| `case` | Wire `circuit.circuit` to `circuit` and optionally `circuit.model` to `mesh` | Enclosure GLB, preview, report and available ZIP |
+| `program` | Wire `circuit.circuit` to `circuit` for a board with a module and connected digital pins | CircuitPython source and a report of static checks |
+
+To reuse a saved board, send the complete `circuit` JSON through a Text
+node. The downstream step trusts the saved board's check results. Read
+the report before using any files. A failed check can leave a preview
+without a ZIP. The executor never runs the CircuitPython program or tests
+the physical board. See [rounds and pricing](docs/near-payments.md#patchling-steps).
 
 <a id="game-draw-2d-build-3d-and-motion-director"></a>
 

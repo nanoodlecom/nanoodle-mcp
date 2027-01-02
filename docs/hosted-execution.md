@@ -99,6 +99,13 @@ Nano, NEAR and USDC. No real inference or funds are used in these tests.
 
 ## Browser checks
 
+Circuit and Case use the [separate circuit kit](https://github.com/nanoodlecom/nanoodle-js#design-a-circuit-board-and-its-case).
+Set `NANOODLE_CIRCUIT_KIT` to a trusted installation in the service
+environment. The kit runs design code in sandboxed Chromium and may look
+up parts during a run. Before quoting, the server checks the kit for each
+required step, including 3D support for Case. The check sends no board or
+prompt. Program uses static checks and needs no kit or browser.
+
 Collision, Effects, Steering and Voice Network nodes return local JSON
 recipes. They need no browser or provider. Wire the matching `network`
 output to Game’s `collision`, `effects`, `steering` or `voice` input. The Game build
@@ -204,6 +211,7 @@ Check the following on that same account.
 | Refusal | What to check |
 | --- | --- |
 | `MAKER_HOST_UNAVAILABLE` | Check the executable, sandbox and required graphics support. Hosted runs refuse `NANOODLE_CHROME_NO_SANDBOX=1` even on a trusted listener. |
+| `CIRCUIT_KIT_UNAVAILABLE` | Verify the service user's `NANOODLE_CIRCUIT_KIT` installation, kit API version 1 and sandboxed browser. Case also needs 3D support. |
 | `MAKER_VIDEO_UNAVAILABLE` | A video is wired to Game. Put both `ffmpeg` and `ffprobe` on the service user's `PATH`. |
 | `MEDIA_BROWSER_UNAVAILABLE` | Verify Chromium can start and draw with Canvas 2D or WebGL 2 as requested. |
 | `MEDIA_FFMPEG_UNAVAILABLE` | Check the named program, filter or encoder on the service account. |

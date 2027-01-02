@@ -1305,7 +1305,19 @@ outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 | --- | ---: | ---: | ---: |
 | `game` | 0–8 | 3 | 32,768 |
 | `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
+| `circuit`, `case`, `program` | 0–8 | 4 | 12,288 |
 | `motiondirector`, `artdirector`, `facerig`, `skeleton` | — | — | 4,096 |
+
+[Circuit and Case](../README.md#circuit-case-and-program) can make three
+main calls even at zero rounds. The quote covers a plan, a design, up to
+`rounds` edits and a comparison after each design or edit, with at most
+four comparisons overall. Changing a board uses at least one edit in
+place of the initial design. Program covers one code request and up to
+`rounds` edits. Each edit can also use a repair by `tencent/hy4-flash`.
+Main calls allow 262,144 input tokens plus prompt bytes for the kit
+instructions, board, code and checks, capped by the model context.
+With pictures the quote reserves the full context. A vision model can see
+the kit's previews even when the workflow supplies no pictures.
 
 [Face Rig and Lip Sync 3D](hosted-execution.md#face-rig-and-lip-sync-3d)
 each take a single GLB. With a saved rig and a recording, a custom

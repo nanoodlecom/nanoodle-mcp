@@ -4,6 +4,7 @@
  * pages use separate hosts. Local stdio keeps the SDK's own preflight.
  */
 import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import { applyInputs, GraphRefusedError } from "./custom-workflow.mjs";
 import { inlineVoice, missingMediaFeature, nativeAudio, probeMediaProgram } from "./ffmpeg-check.mjs";
 import { abortable, sharedHostedCheck } from "./hosted-run.mjs";
@@ -12,7 +13,8 @@ import { isHostedMediaType } from "./media-policy.mjs";
 const JPEG_SHEETS = new Set(["build3d", "animated", "facerig", "lipsync3d", "skeleton", "localskeleton", "moveset"]);
 const GLB_STEPS = new Set([...JPEG_SHEETS, "livingworlds"]);
 const MAKERS = new Set(["game", "draw2d", "spellforge", ...GLB_STEPS]);
-const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type));
+const needsKit = type => type === "circuit" || type === "case";
+const hasMaker = graph => graph.nodes.some(n => MAKERS.has(n?.type) || needsKit(n?.type));
 const needsHost = graph => hasMaker(graph) || graph.nodes.some(n => isHostedMediaType(n?.type));
 
 /** An audio wire into Speech needs the model catalog to choose between an inline file and a staged link. */
@@ -85,6 +87,19 @@ export { cacheProbe as cacheBrowserProbe };
 
 const checkBrowser = cacheProbe(probe), checkDrawing = cacheProbe(probeDrawing);
 const checkProgram = cacheProbe(probeMediaProgram);
+// Use only the operator-configured kit and its own sandbox check. A case
+// needs 3D support, so a working circuit probe cannot stand in for it.
+const checkKit = cacheProbe(async (type, signal) => {
+  const { missingKit } = await import(new URL("./circuit-host.mjs", SDK));
+  return !await missingKit(type, { signal });
+});
+async function kitReady(type) {
+  const named = process.env.NANOODLE_CIRCUIT_KIT;
+  if (!named) return false;
+  const file = (await stat(named)).isDirectory() ? join(named, "kit.mjs") : named;
+  const info = await stat(file);
+  return info.isFile() && checkKit(type, file, info.mtimeMs);
+}
 // Recheck the executable and sandbox policy each time, including before a run.
 async function ready(three, check = checkBrowser) {
   const { findChromium } = await import(new URL("./chromium.mjs", SDK));
@@ -219,6 +234,12 @@ export async function makerRefusals(graph, options) {
   if (hasMaker(graph) && process.env.NANOODLE_CHROME_NO_SANDBOX === "1") return [unavailable()];
   if (host && waiting.length >= MAX_WAITERS) return [busy()];
   return sharedHostedCheck(async () => {
+    for (const type of new Set(graph.nodes.map(n => n.type).filter(needsKit))) {
+      if (!await kitReady(type).catch(() => false)) return [{
+        code: "CIRCUIT_KIT_UNAVAILABLE",
+        message: `This workflow needs a working circuit kit with sandboxed Chromium${type === "case" ? " and 3D support" : ""} on this server. Try a local executor with NANOODLE_CIRCUIT_KIT configured.`,
+      }];
+    }
     const need = await requirements(graph, options);
     if (need.programs.length) {
       const missing = await missingProgram(need).catch(() => "working media tools");

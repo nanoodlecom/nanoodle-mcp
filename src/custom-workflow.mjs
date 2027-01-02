@@ -105,9 +105,10 @@ const gameNetwork = type => Object.values(GAME_INPUTS).includes(type);
 const { faceSettings } = await sdk("face/settings");
 const { checkFitFields } = await sdk("humanoid/catalog");
 const { designSettings, checkDesignSources } = await sdk("atelier/settings");
+const { readCircuit, refuseFailedBoard } = await sdk("circuit-text");
 const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
-  { GAME_ROUNDS, CRAFT_ROUNDS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
+  { GAME_ROUNDS, CRAFT_ROUNDS, HARDWARE_ROUNDS, HARDWARE_ROUNDS_MAX, HARDWARE_LOOKS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
   { imageSettings, videoSettings, samplesOf }, { audioSettings, extraParams }, { knownText, speechMeasure },
   { fieldValue }, { checkMotionTargets }, { animationSettings },
 ] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires", "animation-settings"].map(sdk));
@@ -159,7 +160,10 @@ export function savedSettingRefusal(graph) {
 
 // One optional diff repair on a second chat model per round. A change
 // forces one round even when the requested number is zero.
+const hardware = { rounds: HARDWARE_ROUNDS, maxRounds: HARDWARE_ROUNDS_MAX, output: 12288 };
+const isHardware = type => type === "circuit" || type === "case" || type === "program";
 const MAKER = Object.freeze({
+  circuit: hardware, case: hardware, program: hardware,
   game: { rounds: GAME_ROUNDS, maxRounds: GAME_ROUNDS_MAX, output: 32768, change: "game" },
   draw2d: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288, change: "drawing" },
   build3d: { rounds: CRAFT_ROUNDS, maxRounds: CRAFT_ROUNDS_MAX, output: 12288, change: "mesh" },
@@ -209,6 +213,9 @@ export const NODE_POLICY = Object.freeze({
   effectsnet: allow("Local particle burst recipe for Game. No model call."),
   steeringnet: allow("Local steering recipe for Game. No model call."),
   game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker),
+  circuit: allow("Designs or changes a circuit board. The server needs the circuit kit with sandboxed Chromium. Check the report before using the files."),
+  case: allow("Designs a printable enclosure around a circuit board. The server needs the circuit kit with sandboxed Chromium and 3D support."),
+  program: allow("Writes CircuitPython for a module on a board. Checks its code against the wiring as text. Never runs the program. No circuit kit needed."),
   animated: allow("Adds one GLB animation with Patchling. The quote includes the requested repair limit on the same chat model."),
   skeleton: allow("Fits a standing humanoid GLB with one paid Patchling edit. A vision model also gets four views."),
   localskeleton: allow("Fits a standing humanoid GLB with one local Patchling edit. No provider call."),
@@ -549,6 +556,7 @@ export const TEXT_WIRE_PORTS = Object.freeze(Object.fromEntries(Object.entries({
   steeringnet: ["style", "strength", "seed"],
   voicenet: voiceNetworkFields,
   game: ["prompt"], draw2d: ["prompt"], build3d: ["prompt"], animated: ["prompt", "clip", "duration", "loop"],
+  circuit: ["prompt", "circuit"], case: ["prompt", "circuit"], program: ["prompt", "circuit"],
   skeleton: ["prompt"], facerig: ["prompt"], motiondirector: ["prompt", "plan"], artdirector: ["prompt", "plan"],
   decide: ["text", "question", "options", "levels"],
   image: ["prompt", "negativePrompt"], edit: ["prompt", "negativePrompt"], tvideo: ["prompt"], ivideo: ["prompt"],
@@ -572,6 +580,9 @@ const MEDIA_WIRE_PORTS = {
   game: [[/^image\d*$/, "image"], [/^mesh\d*$/, "model3d"], [/^vid\d*$/, "video"], [/^audio$/, "audio"], [/^game$/, "game"]],
   draw2d: [[/^image\d*$/, "image"], [/^drawing$/, "image"]],
   build3d: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
+  circuit: [[/^image\d*$/, "image"]],
+  case: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
+  program: [[/^image\d*$/, "image"]],
   animated: [[/^image\d*$/, "image"], [/^mesh$/, "model3d"]],
   skeleton: [[/^mesh$/, "model3d"]],
   facerig: [[/^mesh$/, "model3d"]],
@@ -665,7 +676,7 @@ const modelIdOf = (v) => String(v || "").trim();
 // These runners can supply defaults. A non-text value must never silently
 // select a different model when the graph is bound for a paid run.
 function badHostedModel(n) {
-  if ((RECORDING_TYPES.has(n.type) || n.type === "artdirector" || n.type === "animated" || paidFit(n.type) || n.type === "vision" || n.type === "inpaint") &&
+  if ((RECORDING_TYPES.has(n.type) || n.type === "artdirector" || n.type === "animated" || isHardware(n.type) || paidFit(n.type) || n.type === "vision" || n.type === "inpaint") &&
       n.fields?.model != null && typeof n.fields.model !== "string") {
     return { code: "BAD_FIELD", nodeId: n.id, type: n.type,
       message: `${label(n)}: fields.model must be a model ID supplied as text.` };
@@ -1066,7 +1077,7 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
   // if some input supplies one; a video-only render supplies none.
   const hasMedia = g.nodes.some(n => isHostedMediaType(n.type));
   const hasLogic = g.nodes.some(n => n.type === "split" || n.type === "compare");
-  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => gameNetwork(n.type) || isDirector(n.type) || n.type === "animated" || paidFit(n.type));
+  const checkInputs = hasMedia || hasUploads || hasLogic || g.nodes.some(n => gameNetwork(n.type) || isDirector(n.type) || n.type === "animated" || isHardware(n.type) || paidFit(n.type));
   const bound = isPlainObject(inputs) && (checkInputs || g.nodes.some(n => n.type === "game"))
     ? matchInputs(keyedInputs(wf), inputs) : null;
   const unresolved = new Set(bound?.missing.map(({ inp }) => inp.nodeId));
@@ -1175,6 +1186,31 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
             message: label(n) + " takes one file on " + port + ". Keep a single wire." });
         }
       }
+    }
+    if (isHardware(n.type)) {
+      if (Object.keys(f).some(key => (key === "circuit" || mediaPortKind(n.type, key)) && !blank(f[key]))) {
+        refusals.push({ code: "UNSAFE_FIELD", nodeId: n.id, type: n.type,
+          message: label(n) + " takes a circuit and any files through wires only." });
+      }
+      for (const port of ["circuit", "mesh"]) {
+        if (g.links.filter(l => l.to.node === n.id && l.to.port === port).length > 1) {
+          refusals.push({ code: "UNSAFE_WIRING", nodeId: n.id, type: n.type,
+            message: label(n) + " takes only one wire on " + port + "." });
+        }
+      }
+      const { values, known } = makerInputs(n);
+      const ports = new Map([...wired].map(port => [port, true]));
+      const media = new Map();
+      if (known.has("circuit") && ports.has("circuit")) {
+        ports.set("circuit", !blank(values.circuit));
+        media.set("circuit", values.circuit);
+      }
+      const pending = new Set(known.has("prompt") ? [] : ["prompt"]);
+      try {
+        checkRequirements(n.type, { ...n, fields: values }, { ports, media, pending });
+        const board = media.has("circuit") && readCircuit(media.get("circuit"));
+        if (board && n.type !== "circuit") refuseFailedBoard(board, "Finish the board first");
+      } catch (error) { cannotRun(error.message); }
     }
     if (paidFit(n.type)) {
       if (!wired.has("mesh")) cannotRun("needs a GLB connected to mesh");
@@ -2165,6 +2201,24 @@ function patchlingPrice(n, entry, g, catalogs) {
     return { usd: requests.reduce((sum, r) => sum + r.usd, 0), requests,
       basis: `one animation plan${repairs}, each up to ${requests.at(-1).inputTokens} input + ${f.maxTokens} output tokens` };
   }
+  if (isHardware(n.type)) {
+    const program = n.type === "program";
+    const changing = n.type === "circuit" && wiredInto(g, n.id, /^circuit$/) > 0;
+    // A gated circuit wire may supply nothing. A fresh board then needs a
+    // design and its comparison. Changing one uses an edit instead, even
+    // at rounds=0. Neither path needs more main calls than a fresh design.
+    const looks = program ? 0 : Math.min(HARDWARE_LOOKS, 1 + f.rounds);
+    const uses = (program ? 1 : 2) + looks + f.rounds;
+    const pictures = !program || wiredInto(g, n.id, /^image\d*$/) > 0;
+    const sees = pictures && (!entry.capabilities || !!entry.capabilities.vision);
+    // Include the kit contract, circuit, report and revised source. A
+    // comparison may see a rendered board even with no input pictures.
+    const main = patchlingRequest(entry, "maker", 2 * CODE_INPUT_LIMIT + textBytes(f.prompt), f.maxTokens, sees);
+    const basis = program ? "one program" : `a plan, design or change and up to ${looks} comparisons`;
+    return withDiffRepairs([{ ...main, uses }], [
+      `${basis}, including up to ${f.rounds} further edits (${uses} main calls maximum, each up to ${main.inputTokens} input + ${main.limit} output tokens)`,
+    ], Math.max(f.rounds, changing ? 1 : 0), catalogs);
+  }
   const buildInput = BUILD_INSTRUCTIONS + textBytes(f.prompt);
   const change = g.links.some(l => l.to.node === n.id && l.to.port === MAKER[n.type].change)
     || (n.type === "game" && hasSavedGame(f.game));
@@ -2183,6 +2237,10 @@ function patchlingPrice(n, entry, g, catalogs) {
     requests.push({ ...diff, uses: f.rounds });
     basis.push(`up to ${f.rounds} further edits of ${diff.inputTokens} input + ${diff.limit} output tokens each`);
   }
+  return withDiffRepairs(requests, basis, rounds, catalogs);
+}
+
+function withDiffRepairs(requests, basis, rounds, catalogs) {
   if (rounds > 0) {
     try {
       const repair = catalogEntry(catalogs, "chat", REPAIR_MODEL);
@@ -3881,6 +3939,12 @@ const GUIDE_PORTS = {
   game: { media: "game (change another Game), image, image2, ... (art), mesh, mesh2, ... (GLB), audio, vid1, vid2, ... (videos)", fields: makerFields("game") + " Connect collisionnet.network to collision, effectsnet.network to effects or steeringnet.network to steering. For local dialogue connect voicenet.network to game.voice. Use any combination. Describe the lines and triggers in prompt. Ask for a different reading with say(line, { take: 2 })." },
   draw2d: { media: "drawing (change the image output of Draw 2D), image, image2, ... (references)", fields: makerFields("draw2d") },
   build3d: { media: "mesh (GLB to build on), image, image2, ... (references)", fields: makerFields("build3d") },
+  circuit: { media: "image, image2, ... (references)",
+    fields: makerFields("circuit") + ". Describe the board in prompt. Wire circuit.circuit to circuit to change a board. A change uses at least one edit even at rounds=0." },
+  case: { media: "mesh (optional circuit.model), image, image2, ... (references)",
+    fields: makerFields("case") + ". Describe the enclosure in prompt. Connect circuit.circuit to circuit. Optionally connect the same board's model to mesh." },
+  program: { media: "image, image2, ... (references)",
+    fields: makerFields("program") + ". Describe what the board should do in prompt. Connect circuit.circuit to circuit. The board needs a module with wired digital pins. Read the report before using code.py." },
   skeleton: { media: "mesh (one unrigged standing humanoid GLB from mupload.model or build3d.model)",
     fields: "model (chat), prompt (optional fitting notes), reasoningEffort, maxTokens. One placement edit. Only a vision model gets the four views. Inspect the joints on sheet before reusing model in Moveset." },
   facerig: { media: "mesh (one GLB from mupload.model or build3d.model)",
@@ -4158,6 +4222,7 @@ const GUIDE_CAPABILITIES = {
 const SAMPLE_MODELS = {
   artdirector: "google/gemini-4-helium",
   build3d: "google/gemini-4-helium",
+  circuit: "google/gemini-4-helium", case: "google/gemini-4-helium", program: "google/gemini-4-helium",
   skeleton: "qwen/qwen3-vl-8b-instruct",
   facerig: "qwen/qwen3-vl-8b-instruct",
   animated: "qwen/qwen3-vl-8b-instruct",
@@ -4174,7 +4239,14 @@ function hostedExample(type, model = SAMPLE_MODELS[type], withSample = false) {
   const wire = (node, port, to, input = port) => graph.links.push({
     id: "l" + (graph.links.length + 1), from: { node, port }, to: { node: to, port: input },
   });
-  if (type === "build3d") {
+  if (isHardware(type)) {
+    add("board", "circuit", { model, prompt: "Design a XIAO board with a single indicator LED on pin D1.", rounds: 0 });
+    if (type !== "circuit") {
+      add("model", type, { model, rounds: 0, prompt: type === "case" ? "Make a snap-fit case with a window for the LED." : "Blink the indicator once per second." });
+      wire("board", "circuit", "model");
+      if (type === "case") wire("board", "model", "model", "mesh");
+    }
+  } else if (type === "build3d") {
     add("model", type, { model, rounds: 0,
       prompt: "Build a brass courier robot character with a teal scarf, a satchel and a looping Idle clip." });
   } else if (gameNetwork(type)) {
@@ -4331,7 +4403,9 @@ function guideCapNano(type, kind, entry) {
   // node has no image wired, so it would not run; that is not the question.
   if (!safety.workflowGraph || safety.refusals.some((r) => complete || r.code !== "CANNOT_RUN")) return null;
   const pricing = priceGraph(safety.workflowGraph, { [kind]: [entry] });
-  if (pricing.items.length !== 1 || pricing.refusals.length || pricing.unpriced.length ||
+  // The Case and Program examples also pay for a Circuit step.
+  const paidSteps = type === "case" || type === "program" ? 2 : 1;
+  if (pricing.items.length !== paidSteps || pricing.refusals.length || pricing.unpriced.length ||
       !Number.isFinite(pricing.estimatedCostUsd) || pricing.estimatedCostUsd <= 0) return null;
   // Match sale/terms.mjs exact-1 (it imports this module). Use the priced
   // nano-USD lines and round the 20% fee up once. The legacy deposit adds
@@ -4351,6 +4425,7 @@ const WIRING_RULES = [
   "Check free=true in price_noodle, then call run_noodle with the same graph and inputs for a run without a deposit. Custom workflows without models or creator payouts can use text, choice, join, split, compare, uploads, rendering, processing or endpoint for free on this server. Comments are optional and cannot run alone. In mixed graphs model steps such as Art Director, Motion Director and lipsync cost money and the usual service fee applies.",
   "Spell Forge and Living Worlds run without a model. Set a seed from 0 to 9999 and an optional #RRGGBB color. A JSON plan overrides the corresponding settings. One palette picture on image overrides color.",
   "For a character, choose Build 3D (build3d) and describe it in prompt. A new build with rounds=0 makes one paid call. Connect build3d.model to game.mesh to use the character in a game.",
+  "Wire circuit.circuit to case.circuit or program.circuit. To reuse a saved board, wire its circuit JSON from Text. Circuit and Case need the circuit kit and can pay for a plan, design and comparisons even with rounds=0. Their ZIP files are for download only. Read report for unfinished checks. Program never runs its CircuitPython.",
   "For example, wire lettering.image to transitionimage.image2 for a free animated title. Use image.picture1 or edit.picture2 for individual generated pictures. Composite accepts an images list. Use a single picture for an asset palette. Other local picture inputs use the first picture. Use single pictures for model steps. A vframes step exposes frame1, frame2, ... as picture outputs.",
   "To select one branch, wire yes and no from compare for a local test, or from decide-branch for a model decision. Give decide-branch the same model and question as Decide. The selected port forwards its text input, or the answer when no text was supplied. Pricing covers all possible model calls.",
   `To control a step without changing its input, connect yes or no from compare or decide-branch to runIf. For example, compare.yes can control lettering.runIf while lettering.fields.text stays fixed. The runIf port is unavailable on ${Object.keys(NODE_TYPES).filter(type => !takesRunIf(type)).join(", ")}.`,
@@ -4508,7 +4583,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     (a._sort == null) - (b._sort == null) || (a._sort ?? 0) - (b._sort ?? 0) || a.id.localeCompare(b.id));
   const models = pool.slice(0, cap).map(({ _sort, ...model }) => model);
   const mediaOnly = nodeType && Object.hasOwn(MEDIA_NODE_HELP, nodeType);
-  const hosted = ART_TARGETS.has(nodeType) || nodeType === "artdirector" || nodeType === "build3d" || nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" ||
+  const hosted = ART_TARGETS.has(nodeType) || isHardware(nodeType) || nodeType === "artdirector" || nodeType === "build3d" || nodeType === "tts" || nodeType === "model3d" || nodeType === "animated" ||
     nodeType === "facerig" || nodeType === "lipsync3d" || bodyStep(nodeType) || (nodeType && Object.hasOwn(HOSTED_GUIDE, nodeType));
   // Keep the Helium example when the catalog can price it within the cap,
   // even if a short model list only shows cheaper alternatives.
