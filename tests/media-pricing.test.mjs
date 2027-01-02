@@ -124,6 +124,38 @@ test("Avatar cannot quote video dubbing as an audio-only preset", () => {
   assert.deepEqual(authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models, []);
 });
 
+test("talking-avatar input limits apply to the actual WAV, independently of ordinary clip billing", async () => {
+  for (const [id, min, max, rate] of [
+    ["alibaba/happy-wan", 2, 45, 0.1], ["alibaba/happy-wan/prime", 2, 45, 0.14],
+    ["pruna-ai/p-video-2-pro/text-to-video", 1, 180, 0.035],
+  ]) {
+    const pruna = id.startsWith("pruna-"), mode = pruna ? "generation_mode" : "mode";
+    const resolution = pruna ? "768p" : "720p";
+    const rates = { [resolution]: rate };
+    const cats = catalog(pruna ? {
+      speed_per_second_by_resolution: rates, default_mode: "speed", minimum_billable_duration: 5, maximum_billable_duration: 15,
+    } : {
+      talking_avatar_per_second_by_resolution: rates, minimum_billable_duration: 2, maximum_billable_duration: 45,
+    }, { id, architecture: { input_modalities: ["text", "image", "video", "audio"] },
+      supported_parameters: { parameters: {
+        [mode]: { type: "select", default: "auto", options: [{ value: "auto" }, { value: "talking-avatar" }] },
+        resolution: { type: "select", default: resolution, options: [{ value: resolution }] },
+      } } });
+    assert.match(priceGraph(portrait(min - 0.1, { model: id }), cats).unpriced[0]?.reason ?? "", /at least/);
+    // A long cut is only an upper bound. Its input may be shorter.
+    const p = priceGraph(portrait(max + 1, { model: id }), cats);
+    assert.equal(p.items.at(-1).usd, max * rate);
+    let sent = 0;
+    const fetch = guardPricedRequests(async () => { sent++; return Response.json({ runId: "clip" }); }, p.requestLimits);
+    const send = length => fetch("https://fixture.invalid/api/generate-video", { method: "POST",
+      body: JSON.stringify({ model: id, resolution, [mode]: "talking-avatar", [pruna ? "audio" : "audioDataUrl"]: wav(length) }) });
+    await assert.rejects(send(min - 1 / 8000), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await assert.rejects(send(max + 1 / 8000), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await send(min);
+    assert.equal(sent, 1);
+  }
+});
+
 test("a text-only Decide cannot supply a required avatar portrait, even through another Decide", () => {
   const g = portrait(2);
   const decide = id => node(id, "decide", { model: "judge", mode: "yesno", question: "Use this?" });

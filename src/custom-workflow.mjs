@@ -2640,9 +2640,16 @@ const AVATAR_TERMS = new Set([
 const AVATAR_UNITS = new Set(["per_video", "USD/clip", "per_second", "second", "USD/second",
   "input_audio_second", "USD/input_audio_second", "USD/billed_second", "per_output_second", "USD/output_video_second"]);
 
+// Published driving-audio limits for these talking-avatar jobs. The price
+// table's minimum and maximum may instead describe ordinary video outputs.
+const TALKING_AUDIO_LIMITS = new Map([
+  ["alibaba/happy-wan", { min: 2, max: 45 }], ["alibaba/happy-wan/prime", { min: 2, max: 45 }],
+  ["pruna-ai/p-video-2-pro/text-to-video", { min: 1, max: 180 }],
+]);
+
 /** Only a cut to a known length produces a bounded WAV. A Speech prompt,
  * Music duration or the avatar's own duration field is no such guarantee. */
-function voiceBound(g, n, port) {
+function voiceBound(g, n, port, { min = 0, max = Infinity } = {}) {
   const links = g.links.filter(l => l.to.node === n.id && l.to.port === port);
   if (!links.length) throw new Unpriced(`the avatar needs a wire into ${port}`);
   let seconds = 0;
@@ -2652,7 +2659,9 @@ function voiceBound(g, n, port) {
       || wiredInto(g, source.id, /^length$/)) return null;
     const length = source.fields?.length;
     if (!["string", "number"].includes(typeof length) || !(num(length) > 0)) return null;
-    seconds = Math.max(seconds, Math.ceil(num(length)));
+    if (num(length) < min) throw new Unpriced(`this talking avatar needs at least ${min}s of audio`,
+      "use a longer recording and increase the length of the cut");
+    seconds = Math.max(seconds, Math.min(max, Math.ceil(num(length))));
   }
   return seconds;
 }
@@ -2698,7 +2707,8 @@ function avatarTier(n, g, job, p, { image, two, mode, opts, send }) {
     rate = highest([rate, tier]);
   }
   if (!(rate > 0) && !(num(p.per_video) > 0)) throw new Unpriced("there is no flat clip or per-second avatar price");
-  const bounds = (two ? ["audio", "audio2"] : ["audio"]).map(port => voiceBound(g, n, port));
+  const audioLimits = mode ? TALKING_AUDIO_LIMITS.get(job.id) : undefined;
+  const bounds = (two ? ["audio", "audio2"] : ["audio"]).map(port => voiceBound(g, n, port, audioLimits));
   let seconds = null;
   if (rate > 0) {
     // A plain avatar may cap the bill even for a longer recording. A
@@ -2723,6 +2733,7 @@ function avatarTier(n, g, job, p, { image, two, mode, opts, send }) {
   return { usd, variable: seconds != null, basis: what + (resolution ? ` at ${resolution}` : "") + (samples ? `, ${samples.count} samples` : ""),
     request: { endpoint: "video", measure: "seconds", limit: requested, avatar: {
       voices: seconds == null ? bounds.map(() => null) : bounds,
+      ...(audioLimits && { minSeconds: audioLimits.min }),
       ...(mode && { mode, value: opts[mode] ?? null }),
     }, ...(send.resolution != null && { resolution: String(send.resolution) }),
       ...(send.size != null && { size: String(send.size) }), ...(samples && { samples }) } };
@@ -3152,7 +3163,7 @@ const withoutVoice = (body, key) => JSON.stringify({ ...body, [key]: undefined }
 // be the actual inline WAV the two audio cutters produce. A flat fee or a
 // catalog maximum already covers the whole voice, even if sent as a link.
 function avatarFits(limit, body, fields) {
-  const { voices, mode, value } = limit.avatar;
+  const { voices, mode, value, minSeconds = 0 } = limit.avatar;
   if (fields.length !== voices.length || (mode && (body[mode] ?? null) !== value)) return false;
   if (limit.retry && withoutVoice(body, fields[0]) !== limit.retry.other) return false;
   if (voices.length === 2 ? fields[0] !== "left_audio" || fields[1] !== "right_audio" : fields[0].endsWith("_audio")) return false;
@@ -3166,7 +3177,7 @@ function avatarFits(limit, body, fields) {
       const { bytes } = dataUrlBytes(sound);
       if (bytes.length < 44 || sniffMime(bytes) !== "audio/wav") return false;
       const wav = parseWav(bytes);
-      return wav != null && wav.count > 0 && wav.count <= voices[i] * wav.sampleRate;
+      return wav != null && wav.count > 0 && wav.count >= minSeconds * wav.sampleRate && wav.count <= voices[i] * wav.sampleRate;
     } catch { return false; }
   });
 }
