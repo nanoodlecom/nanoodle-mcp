@@ -297,6 +297,80 @@ test("a two-speaker model reserves both voices, including an extracted clip, and
   await submit(fetch, { left_audio: wav(1), right_audio: wav(2) });
 });
 
+// The three public Avatar rows with left_audio and right_audio differ on
+// whether both inputs are active by default, and on their price guarantees.
+function speakerCatalog(id) {
+  const select = (...values) => ({ type: "select", default: values[0], options: values.map(value => ({ value })) });
+  const voice = { type: "string", default: "", description: "Public URL for this speaker" };
+  const parameters = { resolution: select("480p", "720p"), order: select("meanwhile", "left_right", "right_left"),
+    left_audio: voice, right_audio: voice };
+  const pricing = { currency: "USD", per_second_by_resolution: { "480p": 0.04, "720p": 0.08 },
+    default_resolution: "480p", minimum_billable_duration: 3, maximum_billable_duration: 64 };
+  if (id === "longcat-avatar-1.6") {
+    parameters.generation_mode = select("single", "multi");
+    voice.showWhen = parameters.order.showWhen = { generation_mode: "multi" };
+    pricing.unit = "USD/input_audio_second";
+  } else if (id === "infinitetalk") {
+    parameters.people = select("single", "two");
+    voice.type = "text";
+    return catalog({ currency: "USD", minimum: 0.09 }, { id, supported_parameters: { parameters } });
+  } else pricing.default_duration = 5;
+  return catalog(pricing, { id, supported_parameters: { parameters } });
+}
+
+test("the SDK sends both LongCat cuts at the reserved tier and charges the shared speech once", async t => {
+  const id = "longcat-avatar-1.5/multi", cats = speakerCatalog(id);
+  for (const [resolution, unit] of [["480p", 0.04], ["720p", 0.08]]) {
+    const g = portrait(1.25, { model: id, resolution });
+    g.nodes.push(node("second", "trim", { length: 2.25 }));
+    g.links.push(wire("voice", "second", "audio"), wire("second", "avatar", "audio2", "audio"));
+    const p = priceGraph(g, cats);
+    assert.deepEqual(refusalsForQuote(p), []);
+    assert.deepEqual(p.items.map(i => [i.type, i.usd]), [["tts", 0.005], ["lipsync", 5 * unit]]);
+    assert.deepEqual(p.requestLimits.at(-1).avatar.voices, [2, 3]);
+    const store = createHostedStaging({ graph: g, publicBase: "https://staging.invalid" });
+    t.after(() => store.close());
+    const sent = [];
+    const fetch = guardPricedRequests(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path === "/api/video/status") return Response.json({ status: "COMPLETED", output: { url: "https://fixture.invalid/movie.mp4" } });
+      const body = JSON.parse(init.body);
+      sent.push(body.model);
+      if (path === "/api/v1/audio/speech") return Response.json({ url: wav(4), cost: 0.005 });
+      assert.equal(path, "/api/generate-video");
+      assert.equal(body.resolution, resolution);
+      assert.equal(store.resolveMedia(body.left_audio), wav(1.25));
+      assert.equal(store.resolveMedia(body.right_audio), wav(2.25));
+      return Response.json({ runId: "clip", cost: 3 * unit });
+    }, p.requestLimits, { resolveMedia: store.resolveMedia });
+    await Workflow.fromJSON(p.boundGraph, { apiKey: "test", catalog: cats, fetch, hostMedia: store.hostMedia, pollIntervals: { video: 0 } }).run({});
+    assert.deepEqual(sent, ["test/tts", id]);
+  }
+});
+
+test("a capped voice can be pending but missing, empty and unselected second speakers stay unpriced", () => {
+  for (const id of ["longcat-avatar-1.5/multi", "longcat-avatar-1.6", "infinitetalk"]) {
+    const cats = speakerCatalog(id), g = portrait(null, { model: id });
+    const quote = () => priceGraph(g, cats);
+    const video = () => quote().requestLimits.find(l => l.endpoint === "video");
+    const required = id === "longcat-avatar-1.5/multi";
+    assert.equal(!!video(), id === "longcat-avatar-1.6", id);
+    g.links.push(wire("voice", "avatar", "audio2", "audio"));
+    assert.equal(!!video(), required, id);
+    if (required) {
+      assert.deepEqual(quote().items.map(i => [i.type, i.usd]), [["tts", 0.005], ["lipsync", 2.56]]);
+      assert.deepEqual(video().avatar.voices, [null, null]);
+      g.nodes.push(node("empty", "aupload", { optional: true }));
+      g.links.at(-1).from.node = "empty";
+      assert.equal(video(), undefined);
+    } else {
+      g.nodes.find(n => n.id === "avatar").fields.modelOpts = id === "infinitetalk" ? { people: "two" } : { generation_mode: "multi" };
+      assert.ok(checkGraphSafety(g, { paid: true }).refusals.some(r => r.code === "UNSAFE_FIELD"));
+      assert.equal(video(), undefined);
+    }
+  }
+});
+
 test("a two-speaker avatar checks both staged voices against the current run's quoted lengths", async t => {
   const id = "longcat-avatar-1.5/multi";
   const cats = catalog({ per_second: 0.04, minimum_billable_duration: 3, maximum_billable_duration: 64 }, {

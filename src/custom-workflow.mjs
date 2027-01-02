@@ -1500,7 +1500,7 @@ const KIND_OF = (n) => [...graphModelKinds({ nodes: [n] })][0] || null;
 const num = (x) => (x != null && isFinite(+x) ? +x : null);
 // A talking portrait can be a separate job on a video model. Use the same
 // mode, active parameters and pricing table as the pinned SDK's submitter.
-const [{ videoJobRow, talkKey }, { videoEntry, videoJobOpts, videoPorts },
+const [{ videoJobRow, talkKey, voicePairRow }, { videoEntry, videoJobOpts, videoPorts },
   { avatarNeedsPortrait, checkRequirements }, { parseWav, statedSeconds }, { dataUrlBytes, sniffMime }, { avatarClampSecs },
   { apiMessage, submitRefused }] = await Promise.all(
   ["video-jobs", "video-reference", "requirements", "sound-length", "media", "estimate", "http"].map(sdk));
@@ -2990,20 +2990,26 @@ function serverPrice(n, kind, entry, g, estimate, catalogs, views) {
   return { reason: `a ${n.type} node is not priced on a paid server` };
 }
 
-/** Single-node graph the estimator prices exactly as it would inside the full graph. */
-function nodeSlice(g, n) {
+/** Include the direct inputs the SDK needs to recognize this node's job. */
+function nodeSlice(g, n, entry) {
   const linksIn = g.links.filter((l) => l.to.node === n.id);
   const nodes = [n];
   if (n.type === "lipsync") {
-    // LTX and P-Video need the audio length even for an estimate. Include
-    // only the local cut, so a paid voice generation is still counted once.
-    const wire = linksIn.find(l => l.to.port === "audio");
-    const cut = wire && g.nodes.find(s => s.id === wire.from.node);
-    if (cut?.type === "trim" || cut?.type === "extractaudio") {
-      // A long cut can receive shorter audio. For this estimate use the
-      // longest recording the dispatch guard will allow through.
-      const max = TALKING_AUDIO_LIMITS.get(n.fields?.model)?.max;
-      nodes.push(max && num(cut.fields?.length) > max ? { ...cut, fields: { ...cut.fields, length: max } } : cut);
+    // On models with a speaker pair the SDK checks the source behind each
+    // voice, even in single mode. An empty optional upload is not a voice.
+    // avatarPrice reserves the video alone. The outer loop prices each
+    // upstream generation once, even for a recording wired to both ports.
+    const pair = voicePairRow(entry);
+    for (const wire of linksIn) {
+      if (wire.to.port !== "audio" && !(pair && wire.to.port === "audio2")) continue;
+      const src = g.nodes.find(s => s.id === wire.from.node);
+      if (!src || nodes.some(other => other.id === src.id)) continue;
+      if (src.type === "trim" || src.type === "extractaudio") {
+        // LTX and P-Video need the cut length. Use the longest recording
+        // the dispatch guard will allow when a cut can exceed the limit.
+        const max = TALKING_AUDIO_LIMITS.get(n.fields?.model)?.max;
+        nodes.push(max && num(src.fields?.length) > max ? { ...src, fields: { ...src.fields, length: max } } : src);
+      } else if (pair) nodes.push(src);
     }
   }
   if (n.type === "cleanvoice") {
@@ -3041,7 +3047,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     const entry = catalogEntry(cats, kind, runs);
     // The SDK throws for a bad target even without a catalog. Preserve the
     // per-node refusal for saved graphs that go straight to pricing.
-    const e = invalidDirectorTarget(n) ? null : estimateGraphCost(nodeSlice(g, n), cats);
+    const e = invalidDirectorTarget(n) ? null : estimateGraphCost(nodeSlice(g, n, entry), cats);
     const incompatible = videoInputProblem(n.type, entry, cats);
     let reason = null, fix = null, catalogMissing = false, priced = null;
     if (incompatible) {
