@@ -3,6 +3,7 @@
 // registry, never downloaded again here.
 import { isDeepStrictEqual } from "node:util";
 import { checkedMediaSeconds } from "./hosted-duration.mjs";
+import { qwenUploadFits } from "./hosted-audio-price.mjs";
 import { hostedUrl } from "./hosted-https.mjs";
 
 const ROUTES = {
@@ -160,7 +161,7 @@ async function sourceFits(l, body, { resolveMedia, signal }, measurements) {
   const sources = l.media.map(rule => mediaValue(body, rule, fields, resolveMedia));
   if (!only(body, fields) || sources.includes(null)) return false;
   for (const [index, source] of sources.entries()) {
-    const { kind, seconds } = l.media[index];
+    const { kind, seconds, qwen } = l.media[index];
     if (seconds === null) continue; // flat fee or a priced provider maximum
     if (!(Number.isFinite(seconds) && seconds > 0)) return false;
     // A single dispatch may fit several quotes. Probe each file only once.
@@ -168,10 +169,11 @@ async function sourceFits(l, body, { resolveMedia, signal }, measurements) {
     if (!cached || cached.kind !== kind) {
       const value = source instanceof Blob ? new Uint8Array(await source.arrayBuffer()) : source;
       const actual = await checkedMediaSeconds(value, kind, signal);
-      measurements.set(source, { kind, actual });
+      measurements.set(source, { kind, actual, value });
     }
-    const { actual } = measurements.get(source);
+    const { actual, value } = measurements.get(source);
     if (!(actual > 0 && actual <= seconds)) return false;
+    if (qwen && !qwenUploadFits(source, value, actual, qwen)) return false;
   }
   return true;
 }

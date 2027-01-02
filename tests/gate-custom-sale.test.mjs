@@ -506,7 +506,19 @@ test("a custom quote states its run deadline, what other amounts come to, and wh
   } finally { await w.gate.stop(); await rm(w.out, { recursive: true, force: true }); }
 });
 
-test("wallet mode: the model provider's refund to the wallet never pays a quote, names a payer or is sent on as a late payment's refund, before or after a restart", async () => {
+// A pending watch alone cannot tell whether the gate recognized a refund
+// or the mock ledger has yet to be scanned. Wait for the gate's decision
+// for this quote before checking its public status or advancing the clock.
+async function observedPayment(ctx, w, id) {
+  await ctx.waitFor(() => {
+    const refund = w.logs.some(line => line.includes(`is its refund to this wallet, not the payment of quote ${id}`));
+    const paid = w.events.some(([event, fields]) => event === "paid" && fields.paymentId === id);
+    assert.ok(refund || paid, `gate has not classified the mock transfer for ${id}`);
+  }, { interval: 5, timeout: 5000 });
+  return w.gate.waitForPayment(id, 300);
+}
+
+test("wallet mode: the model provider's refund to the wallet never pays a quote, names a payer or is sent on as a late payment's refund, before or after a restart", async (ctx) => {
   const clock = { at: T0 };
   const w = await world({ wallet: true, clock });
   let n = null;
@@ -521,14 +533,14 @@ test("wallet mode: the model provider's refund to the wallet never pays a quote,
     const q = await quote(w, ARGS);
     const x = q.structuredContent.x402;
     w.chain.receivable[hash()] = { amount: (BigInt(x.amountRaw) + 4321n).toString(), source: NANOGPT };
-    assert.equal(await w.gate.waitForPayment(x.paymentId, 300), "pending");
+    assert.equal(await observedPayment(ctx, w, x.paymentId), "pending");
     assert.deepEqual([(await saved(w, x.paymentId)).status, (await saved(w, x.paymentId)).source], ["pending", null]);
     assert.ok(w.logs.some((l) => l.includes(`is its refund to this wallet, not the payment of quote ${x.paymentId}`)), w.logs.join("\n"));
     assert.deepEqual((await w.state()).providerSources, [NANOGPT], "kept for a restart");
     // A restart: the wallet has paid nobody in this process, and the provider is still known from the file.
     await w.gate.stop();
     n = await w.restart();
-    assert.equal(await n.gate.waitForPayment(x.paymentId, 300), "pending");
+    assert.equal(await observedPayment(ctx, n, x.paymentId), "pending");
     // The payer's own exact send pays it, and the change goes back to the payer, never to the provider.
     const paid = await pay(n, q);
     const res = await run(n, { ...ARGS, _payment_id: paid.paymentId });
@@ -541,8 +553,7 @@ test("wallet mode: the model provider's refund to the wallet never pays a quote,
     clock.at = T0 + 16 * 60_000;
     const xe = qe.structuredContent.x402;
     n.chain.receivable[hash()] = { amount: xe.amountRaw, source: NANOGPT };
-    assert.equal(await n.gate.waitForPayment(xe.paymentId, 300), "expired");
-    await sleep(100);
+    assert.equal(await observedPayment(ctx, n, xe.paymentId), "expired");
     assert.equal((await saved(n, xe.paymentId)).payHash, null);
     // And a paid-looking quote past its run deadline is not refunded to the provider either.
     clock.at = T0 + 60 * 60_000;
@@ -556,7 +567,7 @@ test("wallet mode: the model provider's refund to the wallet never pays a quote,
   }
 });
 
-test("wallet mode: a provider that gives each invoice its own address: each one's refund is known, after a restart too, for a day after it was paid", async () => {
+test("wallet mode: a provider that gives each invoice its own address: each one's refund is known, after a restart too, for a day after it was paid", async (ctx) => {
   const clock = { at: T0 };
   const addr = (i) => deriveAddress(derivePublicKey(deriveSecretKey("7".repeat(64), i)), { useNanoPrefix: true });
   up.s.payTo = (n) => addr(n);
@@ -575,12 +586,12 @@ test("wallet mode: a provider that gives each invoice its own address: each one'
     const q = await quote(n, ARGS);
     const x = q.structuredContent.x402;
     n.chain.receivable[hash()] = { amount: x.amountRaw, source: addr(first) };
-    assert.equal(await n.gate.waitForPayment(x.paymentId, 300), "pending");
+    assert.equal(await observedPayment(ctx, n, x.paymentId), "pending");
     // A day after it was last paid, an address is the provider's no longer (refunds come within minutes).
     clock.at = T0 + 25 * 60 * 60_000;
     const q2 = await quote(n, ARGS);
     n.chain.receivable[hash()] = { amount: q2.structuredContent.x402.amountRaw, source: addr(first + 1) };
-    assert.equal(await n.gate.waitForPayment(q2.structuredContent.x402.paymentId, 300), "paid");
+    assert.equal(await observedPayment(ctx, n, q2.structuredContent.x402.paymentId), "paid");
   } finally {
     up.s.payTo = () => NANOGPT;
     await w.gate.stop(); if (n) await n.gate.stop();
@@ -591,7 +602,7 @@ test("wallet mode: a provider that gives each invoice its own address: each one'
 /** A well-formed Nano address for public key `i` (checksummed; nothing holds its key). */
 const fakeAccount = (i) => deriveAddress(i.toString(16).padStart(64, "0"), { useNanoPrefix: true });
 
-test("wallet mode: each provider refund address is written with when it was last paid; a restart keeps that time, not its own; an S6 file still reads; the flag off reads none", async () => {
+test("wallet mode: each provider refund address is written with when it was last paid; a restart keeps that time, not its own; an S6 file still reads; the flag off reads none", async (ctx) => {
   const clock = { at: T0 };
   const addr = (i) => deriveAddress(derivePublicKey(deriveSecretKey("8".repeat(64), i)), { useNanoPrefix: true });
   up.s.payTo = (n) => addr(n);
@@ -613,12 +624,12 @@ test("wallet mode: each provider refund address is written with when it was last
     restarted.push(n);
     const q = await quote(n, ARGS);
     n.chain.receivable[hash()] = { amount: q.structuredContent.x402.amountRaw, source: addr(first) };
-    assert.equal(await n.gate.waitForPayment(q.structuredContent.x402.paymentId, 300), "pending", "within its day: the provider's refund");
+    assert.equal(await observedPayment(ctx, n, q.structuredContent.x402.paymentId), "pending", "within its day: the provider's refund");
     assert.deepEqual((await n.state()).providerSourcesAt, [T0], "the restart did not restamp it");
     clock.at = T0 + 24 * 60 * 60_000 + 60_000;
     const q2 = await quote(n, ARGS);
     n.chain.receivable[hash()] = { amount: q2.structuredContent.x402.amountRaw, source: addr(first) };
-    assert.equal(await n.gate.waitForPayment(q2.structuredContent.x402.paymentId, 300), "paid", "past its day: a payment like any other");
+    assert.equal(await observedPayment(ctx, n, q2.structuredContent.x402.paymentId), "paid", "past its day: a payment like any other");
     s = await n.state();
     assert.deepEqual([s.providerSources, s.providerSourcesAt], [undefined, undefined], "an address past its day is not written");
     await n.gate.stop();
@@ -631,7 +642,7 @@ test("wallet mode: each provider refund address is written with when it was last
     restarted.push(n2);
     const q3 = await quote(n2, ARGS);
     n2.chain.receivable[hash()] = { amount: q3.structuredContent.x402.amountRaw, source: fakeAccount(7) };
-    assert.equal(await n2.gate.waitForPayment(q3.structuredContent.x402.paymentId, 300), "pending");
+    assert.equal(await observedPayment(ctx, n2, q3.structuredContent.x402.paymentId), "pending");
     s = await n2.state();
     assert.deepEqual([s.providerSources, s.providerSourcesAt], [[fakeAccount(7)], [T0 + 30 * 60 * 60_000]]);
     await n2.gate.stop();
@@ -642,7 +653,7 @@ test("wallet mode: each provider refund address is written with when it was last
     restarted.push(off);
     const t = await off.callTool({ name: "hello", arguments: {} });
     off.chain.receivable[hash()] = { amount: t.structuredContent.x402.amountRaw, source: fakeAccount(7) };
-    assert.equal(await off.gate.waitForPayment(t.structuredContent.x402.paymentId, 300), "paid");
+    assert.equal(await observedPayment(ctx, off, t.structuredContent.x402.paymentId), "paid");
     s = await off.state();
     assert.deepEqual([s.providerSources, s.providerSourcesAt], [undefined, undefined]);
   } finally {
@@ -652,7 +663,7 @@ test("wallet mode: each provider refund address is written with when it was last
   }
 });
 
-test("wallet mode: an address the wallet keeps paying stays the provider's for a day after its latest payment, and that time is written at once, so a crash before the next write keeps it", async () => {
+test("wallet mode: an address the wallet keeps paying stays the provider's for a day after its latest payment, and that time is written at once, so a crash before the next write keeps it", async (ctx) => {
   const clock = { at: T0 };
   const w = await world({ wallet: true, clock });
   const restarted = [];
@@ -668,7 +679,7 @@ test("wallet mode: an address the wallet keeps paying stays the provider's for a
     clock.at = T0 + 25 * 60 * 60_000;
     const q = await quote(w, ARGS);
     w.chain.receivable[hash()] = { amount: q.structuredContent.x402.amountRaw, source: NANOGPT };
-    assert.equal(await w.gate.waitForPayment(q.structuredContent.x402.paymentId, 300), "pending", "the provider's refund, within a day of its latest invoice");
+    assert.equal(await observedPayment(ctx, w, q.structuredContent.x402.paymentId), "pending", "the provider's refund, within a day of its latest invoice");
     assert.deepEqual((await w.state()).providerSourcesAt, [T0 + 20 * 60 * 60_000]);
 
     await w.gate.stop();
@@ -704,7 +715,7 @@ test("wallet mode: an address the wallet keeps paying stays the provider's for a
     restarted.push(n);
     const q2 = await quote(n, ARGS);
     n.chain.receivable[hash()] = { amount: q2.structuredContent.x402.amountRaw, source: NANOGPT };
-    assert.equal(await n.gate.waitForPayment(q2.structuredContent.x402.paymentId, 300), "pending");
+    assert.equal(await observedPayment(ctx, n, q2.structuredContent.x402.paymentId), "pending");
   } finally {
     await w.gate.stop(); for (const r of restarted) await r.gate.stop();
     await rm(w.out, { recursive: true, force: true });
@@ -712,7 +723,7 @@ test("wallet mode: an address the wallet keeps paying stays the provider's for a
   }
 });
 
-test("wallet mode: every provider address within its day is written, up to 4,096, oldest first, and read back with its own time", async () => {
+test("wallet mode: every provider address within its day is written, up to 4,096, oldest first, and read back with its own time", async (ctx) => {
   const clock = { at: T0 };
   const w = await world({ wallet: true, clock });
   let n = null;
@@ -737,10 +748,10 @@ test("wallet mode: every provider address within its day is written, up to 4,096
     // The oldest kept is still the provider's; the one before it is not.
     const q = await quote(n, ARGS);
     n.chain.receivable[hash()] = { amount: q.structuredContent.x402.amountRaw, source: addrs[104] };
-    assert.equal(await n.gate.waitForPayment(q.structuredContent.x402.paymentId, 300), "pending");
+    assert.equal(await observedPayment(ctx, n, q.structuredContent.x402.paymentId), "pending");
     const q2 = await quote(n, ARGS);
     n.chain.receivable[hash()] = { amount: q2.structuredContent.x402.amountRaw, source: addrs[103] };
-    assert.equal(await n.gate.waitForPayment(q2.structuredContent.x402.paymentId, 300), "paid");
+    assert.equal(await observedPayment(ctx, n, q2.structuredContent.x402.paymentId), "paid");
     // A time that is not one (or in the future) counts from the restart; the list itself must be one.
     await n.gate.stop();
     const f2 = JSON.parse(await readFile(join(w.out, "gate-state.json"), "utf8"));
@@ -755,7 +766,7 @@ test("wallet mode: every provider address within its day is written, up to 4,096
   }
 });
 
-test("NANOODLE_PROVIDER_REFUND_SOURCES: an account the operator names never pays a custom quote, though the wallet never paid it; never written; read only with the flag on", async () => {
+test("NANOODLE_PROVIDER_REFUND_SOURCES: an account the operator names never pays a custom quote, though the wallet never paid it; never written; read only with the flag on", async (ctx) => {
   const { providerRefundSourcesSetting } = await import("../src/gate.mjs");
   const OTHER = fakeAccount(66);
   assert.deepEqual(providerRefundSourcesSetting(undefined), []);
@@ -772,7 +783,7 @@ test("NANOODLE_PROVIDER_REFUND_SOURCES: an account the operator names never pays
     const q = await quote(w, ARGS);
     const x = q.structuredContent.x402;
     w.chain.receivable[hash()] = { amount: x.amountRaw, source: OTHER };
-    assert.equal(await w.gate.waitForPayment(x.paymentId, 300), "pending");
+    assert.equal(await observedPayment(ctx, w, x.paymentId), "pending");
     assert.ok(w.logs.some((l) => l.includes(`is its refund to this wallet, not the payment of quote ${x.paymentId}`)));
     assert.equal((await w.state()).providerSources, undefined, "the operator's list is configuration, never written");
     // The caller's own send still pays it.
@@ -782,7 +793,7 @@ test("NANOODLE_PROVIDER_REFUND_SOURCES: an account the operator names never pays
     off = await w.restart({ custom: false, tools: true });
     const t = await off.callTool({ name: "hello", arguments: {} });
     off.chain.receivable[hash()] = { amount: t.structuredContent.x402.amountRaw, source: OTHER };
-    assert.equal(await off.gate.waitForPayment(t.structuredContent.x402.paymentId, 300), "paid");
+    assert.equal(await observedPayment(ctx, off, t.structuredContent.x402.paymentId), "paid");
     assert.ok(!off.logs.some((l) => l.includes("NANOODLE_PROVIDER_REFUND_SOURCES")));
   } finally {
     await w.gate.stop(); if (off) await off.gate.stop();

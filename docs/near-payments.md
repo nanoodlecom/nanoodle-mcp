@@ -1560,11 +1560,12 @@ before the provider does. An image wired into an `llm` is likewise counted at an
   the text it forwards). Every consumer that bills by input is priced with that bound: an
   `llm`'s `system` and `prompt` (plus 1,500 tokens per wired image), capped at the model's
   context length; the text a `decide` judges, added to its question, and its options and
-  levels (a wired `mode` is priced as `pick`, the mode that asks twice); a `tts` or `music`
-  prompt, capped at the model's `max_chars`. Four bytes a token is not a bound on what a
-  tokenizer emits (a line of hyphens can be one token), so a `tts` or `music` prompt is also
-  held to it when the run sends it; text an `llm` or `decide` reads is not (it is billed in
-  tokens, which the server cannot count before the provider does).
+  levels (a wired `mode` is priced as `pick`, the mode that asks twice). Music and Speech
+  prompts stop at the model's input limit. When a Text, Choice or Document wire supplies
+  known speech, the quote counts that text in the model's own units. Qwen Audio 4 counts
+  Han characters twice and other Unicode code points once. Kotoba TTS v2 charges for
+  UTF-8 bytes and accepts up to 12,000 per request. A generated prompt can exceed four
+  bytes per token, so the server also checks the text when it sends the request.
 - Video, audio and chat prices are estimates, so their deposit has twice the headroom.
   Image prices are exact.
 
@@ -1599,15 +1600,14 @@ An unreadable or unpriced request fails with `REQUEST_EXCEEDS_QUOTE`
 before dispatch. Earlier calls can still be billed. Downloads, catalog
 reads and the x402 completion call are outside this check.
 
-A per-character `tts` or `music` model's `max_chars` is lowered, for the run, to the characters
-its prompt was priced for, so a longer prompt (an `llm` that wrote more than four bytes a
-token) is trimmed at a sentence boundary and the result says so ("this run was priced for at
-most N") instead of failing. The engine trims by model, not by node, so nodes on one model
-share one limit, the largest prompt priced among them, and a node whose prompt is wired is
-priced at that shared limit. Only the prompt is trimmed: a `tts` node's `instructions`, or a
-`music` node's `lyrics` or `negative_prompt`, wired from an `llm` that writes more than four
-bytes a token is refused as above. A model whose catalog entry lists no supported parameters cannot be given that limit;
-its over-long request is refused.
+For a hosted run, Speech and Music lower `max_chars` or `max_input_bytes` to the quoted
+prompt allowance. A longer prompt is trimmed to fit a single request. The result reports
+the trim and its units. Steps sharing one model use the largest quoted prompt cap for
+that model. Generated prompts reserve this shared limit. A known Speech prompt or an
+operator's saved `extraJson.input` is priced once at its own length up to the model cap.
+Speech checks the catalog's instruction length separately. The server refuses oversized
+instructions, lyrics and negative prompts. A model with no supported parameters cannot
+be given a prompt limit, so the server rejects any request above its quote.
 
 The quote stores the SHA-256 of that bound graph with its inputs, every value binding
 wrote into the graph (a default written into a blank field, a value clamped into the

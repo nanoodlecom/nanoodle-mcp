@@ -1277,12 +1277,14 @@ export function runNotices(wf, ctx = null) {
     if (!evt || evt.type !== "prompt-trimmed") return;
     const node = byId.get(evt.nodeId);
     const model = node && node.fields && node.fields.model ? ` (${shortModel(node.fields.model)})` : "";
-    // On a paid run the limit can be the characters the run was priced for (withPricedPromptCaps).
-    const priced = (ctx?.pricedRequests || []).some((l) => l && l.measure === "chars" && l.promptChars === evt.cap
+    // On a paid run the cap can come from the quote (withPricedPromptCaps).
+    const bytes = evt.unit === "bytes", units = bytes ? "UTF-8 bytes" : "characters";
+    const priced = (ctx?.pricedRequests || []).some((l) => l &&
+      (bytes ? l.measure === "bytes" && l.promptBytes === evt.cap : l.measure === "chars" && l.promptChars === evt.cap)
       && node && node.fields && l.model === String(node.fields.model || "").trim());
     notices.push(
-      `note: prompt trimmed for "${evt.name}"${model} — the prompt was ${evt.from} characters and ` +
-      `${priced ? "this run was priced for" : "this model accepts"} at most ${evt.cap}, so nanoodle cut it to ${evt.to} characters at a sentence boundary. ` +
+      `note: prompt trimmed for "${evt.name}"${model} — the prompt was ${evt.from} ${units} and ` +
+      `${priced ? "this run was priced for" : "this model accepts"} at most ${evt.cap}, so nanoodle cut it to ${evt.to} ${units}${bytes ? "" : " at a sentence boundary"}. ` +
       `The run used the shortened prompt.`);
   };
   return { onProgress, notices, finish: (result, error) => progress.finish(result, error) };

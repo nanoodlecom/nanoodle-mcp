@@ -8,24 +8,70 @@ import { hostedMediaType } from "./hosted-inputs.mjs";
 import { checkedMediaSeconds } from "./hosted-duration.mjs";
 
 const sdk = name => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
-const [{ sampleKey, checkVoiceSample }, { INLINE_IMAGE_BUDGET }] =
-  await Promise.all(["voice-sample", "image-fit"].map(sdk));
+const [{ sampleKey, checkVoiceSample }, { INLINE_IMAGE_BUDGET }, { catalogFormat, checkSpeechInstructions, speechSpeed },
+  { BAD_SPEECH_INPUT, BYTE_TOO_WIDE, fitSpeechText, speechOverride, utf8Speech }, { plannedSettings }, { knownText }] =
+  await Promise.all(["voice-sample", "image-fit", "audio-params", "speech-parts", "planned-settings", "parts-forecast"].map(sdk));
 
 export { sampleKey };
 const recordingKey = key => /^(?:ref(?:erence)?_?)?audio(?:_?url)?$/i.test(key);
 export const hasSpeechRecording = fields => Object.entries(fields).some(([key, value]) =>
   recordingKey(key) && value != null && value !== "");
 
-export function speechProblem(model, entry, wired) {
+// Only operator-installed workflows may wire speech settings. A known wire
+// overrides the saved field for validation and for the single-request price.
+export function knownSpeechFields(n, g) {
+  const fields = { ...n.fields };
+  for (const key of ["instructions", "extraJson"]) {
+    const value = knownText(n, g, key);
+    if (value != null) fields[key] = value;
+  }
+  return fields;
+}
+
+export function speechProblem(model, entry, wired, n, g) {
   if (wired && entry?.capabilities && entry.capabilities.text_to_speech !== true) {
     return "Choose a Speech model that accepts a voice sample.";
   }
   try {
-    checkVoiceSample(model, { wired, fields: {}, catalog: { audio: entry ? [entry] : [] } });
+    const catalog = { audio: entry ? [entry] : [] };
+    checkVoiceSample(model, { wired, fields: {}, catalog });
+    const fields = knownSpeechFields(n, g);
+    const options = g.links.filter(l => l.to.node === n.id && ["speed", "response_format"].includes(l.to.port));
+    if (entry && options.length) plannedSettings(n, fields, model, options, l => knownText(n, g, l.to.port), catalog);
+    checkSpeechInstructions(fields, entry);
+    const override = speechOverride({ ...n, fields });
+    if (override === null) return BAD_SPEECH_INPUT;
+    if (utf8Speech(entry) && entry.supported_parameters.max_input_bytes < 4) {
+      const wire = knownText(n, g, "prompt");
+      const text = override || String(wire === null ? fields.prompt ?? "" : wire ?? "").trim();
+      if (text && !fitSpeechText(text, entry.supported_parameters.max_input_bytes, entry)) return BYTE_TOO_WIDE;
+    }
   } catch (error) {
     return error.message;
   }
   return null;
+}
+
+// Keep the declared controls on the quote. The SDK clamps a saved speed
+// and omits defaults. The final request must carry only allowed values.
+export function speechLimits({ supported_parameters: sp = {} }) {
+  if (!sp) return null;
+  const format = catalogFormat(sp, "tts"), speed = speechSpeed(sp);
+  const max_length = Number(sp.instructions?.max_length);
+  const instructions = Number.isSafeInteger(max_length) && max_length > 0 ? { max_length, alias: sp.instructions.alias } : null;
+  return format || speed || instructions ? { format, speed, instructions } : null;
+}
+
+function fitsSpeechSettings({ format, speed, instructions }, body) {
+  if (format && Object.hasOwn(body, format.key) && !format.values.includes(body[format.key])) return false;
+  if (speed && Object.hasOwn(body, "speed") &&
+      (!Number.isFinite(body.speed) || body.speed < speed.min || body.speed > speed.max)) return false;
+  if (instructions) {
+    if (["instructions", "instruction"].some(k => Object.hasOwn(body, k) && typeof body[k] !== "string")) return false;
+    try { checkSpeechInstructions({ extraJson: body }, { supported_parameters: { instructions } }); }
+    catch { return false; }
+  }
+  return true;
 }
 
 // A reference file can have an arbitrary duration. Accept it only when
@@ -81,6 +127,10 @@ export async function filterSpeechRequests(fitting, body, options) {
   let checked;
   for (const limit of fitting) {
     if (limit.type && limit.type !== "tts") continue; // The recording endpoints have their own file checks.
+    if (limit.speech && !fitsSpeechSettings(limit.speech, body)) {
+      fitting.delete(limit);
+      continue;
+    }
     const sample = limit.voiceSample;
     if (!sample) {
       if (keys.length) fitting.delete(limit);

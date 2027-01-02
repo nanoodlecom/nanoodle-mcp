@@ -6,7 +6,7 @@ const sdk = name => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodl
 const [
   { CLEANVOICE_DEFAULT_MODEL, CLEANVOICE_FALLBACK_SECS }, { SONG_SPLITTER },
   { audioParams, filledText, opensTrack }, { AUDIO_LYRICS_MODEL_RE, AUDIO_PROMPT_MODEL_RE, AUDIO_STYLE_MODEL_RE },
-  { transcriptFields }, { goesInParts, partsOf, soundType }, { normalizeFields }, { dataUrlBytes, isDataUrl },
+  { QWEN_ASR, transcriptFields, transcriptLanguage }, { goesInParts, partsOf, recordingPlan, soundType }, { normalizeFields }, { dataUrlBytes, isDataUrl },
 ] = await Promise.all(["cleanvoice", "linked-sound", "audio-params", "model-rules", "transcript", "long-recording", "values", "media"].map(sdk));
 
 /** These two SDK runners also select a model when the saved field is blank. */
@@ -26,12 +26,23 @@ const KNOWN = new Set([
   "with_keyterms_per_minute",
 ]);
 
+// Qwen's invoice can be reconciled below its whole-second reservation.
+// These declarations describe how to apply the existing per-second rate.
+const QWEN_TERMS = {
+  billing_basis: "provider_reported_audio_seconds_including_silence",
+  reservation: "ceil(verified_input_audio_seconds)",
+  reconciled_on_completion: true,
+};
+
 /** Both the guide and quote path require a model for the requested task
  * and one billing rule. Never interpret a second charge as a discount. */
 export function supportsHostedAudio(type, entry) {
   const p = entry?.pricing, caps = entry?.capabilities;
   if (typeof entry?.id !== "string" || !entry.id || !p || !caps || (p.currency != null && p.currency !== "USD")) return false;
-  if (Object.keys(p).some(k => !KNOWN.has(k))) return false;
+  const qwen = type === "transcribe" && entry.id === QWEN_ASR;
+  if (Object.keys(p).some(k => !KNOWN.has(k) &&
+    !(qwen && Object.hasOwn(QWEN_TERMS, k) && p[k] === QWEN_TERMS[k]))) return false;
+  if (qwen && (!positive(p.per_second) || (p.billing_increment_seconds ?? 1) !== 1)) return false;
   if (p.minimum != null && !nonnegative(p.minimum)) return false;
   if (type === "remix") {
     if (caps.audio_to_music !== true && caps.music_extension !== true && caps.music_cover !== true) return false;
@@ -51,7 +62,8 @@ export function supportsHostedAudio(type, entry) {
   if (p.rounding != null && !["ceil", "ceil_whole_seconds", "proportional"].includes(p.rounding)) return false;
   if (p.billing_increment_seconds != null && !positive(p.billing_increment_seconds)) return false;
   if (p.minimum_billable_seconds != null && !nonnegative(p.minimum_billable_seconds)) return false;
-  if (p.maximum_billable_seconds != null && !positive(p.maximum_billable_seconds)) return false;
+  if (p.maximum_billable_seconds != null &&
+      (!positive(p.maximum_billable_seconds) || p.maximum_billable_seconds < (p.minimum_billable_seconds ?? 0))) return false;
   if (p.per_billing_interval != null) {
     return p.per_second == null && p.per_minute == null && positive(p.per_billing_interval) && positive(p.billing_interval_seconds);
   }
@@ -62,9 +74,13 @@ export function supportsHostedAudio(type, entry) {
 }
 
 function recordingPrice(p, seconds) {
-  const increment = p.billing_increment_seconds ?? 1;
-  const quantity = Math.ceil(Math.max(seconds, p.minimum_billable_seconds ?? 0) / increment) * increment;
-  const usd = p.per_second != null ? p.per_second * quantity
+  const proportional = p.rounding === "proportional";
+  const increment = p.billing_increment_seconds ?? (proportional ? null : 1);
+  const length = Math.max(seconds, p.minimum_billable_seconds ?? 0);
+  const quantity = Math.min(increment ? Math.ceil(length / increment) * increment : length, p.maximum_billable_seconds ?? Infinity);
+  const bySecond = proportional || (p.rounding === "ceil" && p.billing_increment_seconds === 1);
+  const rate = p.per_second ?? (bySecond && p.per_minute != null ? p.per_minute / 60 : null);
+  const usd = rate != null ? rate * quantity
     : p.per_minute != null ? p.per_minute * Math.ceil(quantity / 60)
     : p.per_billing_interval * Math.ceil(quantity / p.billing_interval_seconds);
   return Math.max(usd, p.minimum ?? 0);
@@ -79,12 +95,28 @@ const badSource = { reason: "the source recording has no known duration bound",
 // intact even when re-encoding it as WAV would require multiple submits.
 function singleTranscription(entry, bound, recording) {
   const model = entry.id;
-  if (partsOf(bound, { model, row: entry, ogg: false }).count === 1) return true;
-  if (!isDataUrl(recording)) return false;
+  const fits = partsOf(bound, { model, row: entry, ogg: false }).count === 1;
+  if (model !== QWEN_ASR && fits) return true;
+  if (!isDataUrl(recording)) return fits;
   const seconds = mediaSeconds(recording, "audio");
   if (!(seconds > 0 && seconds <= bound)) return false;
   const { bytes, mime } = dataUrlBytes(recording);
+  if (model === QWEN_ASR) {
+    // A sufficiently small PCM WAV can go as-is, even past the normal
+    // split boundary. Other file types may need multiple converted parts.
+    const plan = recordingPlan({ model, row: entry, data: bytes, bytes: bytes.length, seconds });
+    return !plan || plan.count === 1;
+  }
   return !goesInParts({ model, row: entry, type: soundType(bytes, mime), bytes: bytes.length, seconds });
+}
+
+// After conversion only a file the SDK would send intact can consume the
+// quote. A fresh conversion or a second part would not match the paid plan.
+export function qwenUploadFits(file, data, seconds, limits) {
+  if (file?.name !== "audio.wav" || file.type !== "audio/wav" || !(seconds > 0)) return false;
+  try {
+    return recordingPlan({ model: QWEN_ASR, row: { supported_parameters: limits }, seconds, bytes: data.length, data }) === null;
+  } catch { return false; }
 }
 
 function remixPrice(node, entry, wires, cap) {
@@ -163,9 +195,19 @@ export function hostedAudioPrice(node, entry, graph) {
       if (!singleTranscription(entry, bound, recording)) {
         return { reason: "the SDK may split this recording into multiple paid transcriptions", fix: "trim it to 110 seconds or less" };
       }
+      // An intact PCM upload has an exact fractional duration. Reserve it
+      // on proportional models and require the same bound on the wire.
+      if (entry.pricing.rounding === "proportional" && /^data:audio\/wav[;,]/i.test(recording) &&
+          !graph.links.some(l => l.to.node === source.id)) {
+        seconds = Math.min(bound, mediaSeconds(recording, "audio") ?? bound);
+      }
       request.endpoint = "transcribe";
-      request.media = [{ key: "file", kind: "audio", seconds: bound, forms: ["file"] }];
-      request.expected = { language: fields.language?.trim() || "auto", ...transcriptFields(fields.output, entry) };
+      request.media = [{ key: "file", kind: "audio", seconds, forms: ["file"] }];
+      request.expected = { language: transcriptLanguage(entry.id, fields.language), ...transcriptFields(fields.output, entry) };
+      if (entry.id === QWEN_ASR) {
+        const { min_duration_seconds, max_duration_seconds, max_file_size_mb, max_request_body_mb } = sp;
+        request.media[0].qwen = { min_duration_seconds, max_duration_seconds, max_file_size_mb, max_request_body_mb };
+      }
     } else if (type === "cleanvoice") {
       // Node lacks a browser media element, so the SDK asks for a one-minute
       // quote. The provider remeasures the actual staged bytes. Cover both.

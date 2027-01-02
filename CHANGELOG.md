@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.1
+
+- Hosted Speech checks the selected voice model’s limits and prices the text supplied by wires and saved settings. Qwen Audio 4 counts Han characters twice. Kotoba uses UTF-8 bytes. The server keeps each step within one quoted request.
+- Transcribe validates Qwen audio uploads, automatic language detection and output choices before sending. Quotes account for the provider’s minimum duration and rounding.
+- Uses `nanoodle` 0.41.1 for workflow execution and export.
+
 ## 0.27.0
 
 - Game exports use `nanoodle` 0.41.0. Studio 5 learns Natural, Upbeat and Gentle as inputs to one conditional ParticleGAN. Give a character a default delivery on Voice Network and change it for any line in Game. The speaker keeps the same voice, with mouth shapes and captions timed to that reading.
