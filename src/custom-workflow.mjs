@@ -2470,6 +2470,30 @@ function videoTierViews(entry) {
   return (pick.length ? pick : [...tiers.keys()]).map((t) => ({ ...base, ...tiers.get(t) }));
 }
 
+// The engine withholds a price for impossible jobs. Report the missing
+// input to the author before falling back to an unrecognized tariff.
+function videoInputProblem(type, entry, catalogs) {
+  if (!entry || !["tvideo", "ivideo", "lipsync", "vedit"].includes(type)) return null;
+  if (type === "lipsync") {
+    const it = videoEntry(catalogs, entry.id), mode = talkKey(it);
+    if (!mode && !entry.capabilities?.audio_input) return "the catalog does not list an audio input for this avatar";
+    if (!mode && it.mods?.includes("video") && !it.mods.includes("image")) {
+      return "this model needs a source video, which the Avatar step cannot send";
+    }
+  }
+  if (type === "tvideo" || type === "ivideo") {
+    const capability = type === "ivideo" ? "image_to_video" : "text_to_video";
+    if (entry.capabilities?.[capability] === false) return `the catalog excludes ${capability.replaceAll("_", "-")} for this model`;
+  }
+  // Some edit-only rows also advertise text and image generation.
+  try { checkNeeds(type, entry); }
+  catch (e) {
+    if (e.code !== "unsupported-model-input") throw e;
+    return e.message;
+  }
+  return null;
+}
+
 /**
  * A tvideo or ivideo node at the resolution and duration its bound request carries
  * (bindPaidGraph writes the model's defaults in), with the catalog's minimums,
@@ -2482,17 +2506,6 @@ function videoTierViews(entry) {
  * state their price exactly.
  */
 function videoPrice(n, entry, g) {
-  // Some edit-only rows also advertise text and image generation. Apply the
-  // runner's input requirements before offering a price or a guide entry.
-  try { checkNeeds(n.type, entry); }
-  catch (e) {
-    if (e.code !== "unsupported-model-input") throw e;
-    throw new Unpriced(e.message);
-  }
-  const capability = n.type === "ivideo" ? "image_to_video" : "text_to_video";
-  if (entry.capabilities?.[capability] === false) {
-    throw new Unpriced(`the catalog excludes ${capability.replaceAll("_", "-")} for this model`);
-  }
   let best = null;
   for (const pricing of videoTierViews(entry)) {
     const r = videoTierPrice(n, { ...entry, pricing }, g);
@@ -2668,10 +2681,6 @@ function voiceBound(g, n, port, { min = 0, max = Infinity } = {}) {
 
 function avatarPrice(n, entry, g, catalogs) {
   const model = entry.id, it = videoEntry(catalogs, model), mode = talkKey(it);
-  if (!mode && !entry.capabilities?.audio_input) throw new Unpriced("the catalog does not list an audio input for this avatar");
-  if (!mode && it.mods?.includes("video") && !it.mods.includes("image")) {
-    throw new Unpriced("this model needs a source video, which the Avatar step cannot send");
-  }
   const image = avatarNeedsPortrait(catalogs, model);
   const carries = effectiveWire(g);
   const wired = g.links.filter(l => l.to.node === n.id && carries(l)).map(l => l.to.port);
@@ -2987,8 +2996,11 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     // The SDK throws for a bad target even without a catalog. Preserve the
     // per-node refusal for saved graphs that go straight to pricing.
     const e = invalidDirectorTarget(n) ? null : estimateGraphCost(nodeSlice(g, n), cats);
+    const incompatible = videoInputProblem(n.type, entry, cats);
     let reason = null, fix = null, catalogMissing = false, priced = null;
-    if (!e) {
+    if (incompatible) {
+      reason = incompatible;
+    } else if (!e) {
       reason = n.type === "artdirector" ? "the design target is unknown" : "the animation target is unknown";
       fix = n.type === "artdirector" ? "set fields.target to spellforge or livingworlds" : "set fields.target to animate2d, particlemorph or inktransition";
     // The generic SDK forecast cannot see uploaded durations through every
