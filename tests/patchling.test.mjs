@@ -377,6 +377,21 @@ for (const mode of ["stdio", "free HTTP", "paid HTTP"]) {
       await t.test(`${type} guide and free estimate`, options, () => checkPricing(server, type));
       await t.test(`${type} execution`, options, () => run(server, type));
     }
+    if (mode === "free HTTP") {
+      await t.test("a blank context line past the end of a game needs no repair request", browserTest, async () => {
+        // Keep the blank inside the script. The last space in the diff goes past the page.
+        const page = originalGame.replace("const goal", "let goal").replace("};\nrequestAnimationFrame", "};\n\nrequestAnimationFrame");
+        const build = ["```html", page, "", "```"].join("\n");
+        const edit = ["```diff", "--- a/index.html", "+++ b/index.html", "@@", "   ],", " };", "+goal = 600;",
+          " ", " requestAnimationFrame(tick);", '+document.title = "Flag Run";', " </script></body></html>", " ", "```"].join("\n");
+        const { result } = await execute(server, graph("game"), [build, edit]);
+        assert.deepEqual(state.sent.map(r => r.model), [BUILDER, BUILDER]);
+        assert.match(block(result, "Result.report"), /^finished: every check holds/);
+        const html = (await readArtifact(server, result, "Result", "html")).toString();
+        assert.ok(html.includes("goal = 600;"));
+        assert.ok(html.includes('document.title = "Flag Run";'));
+      });
+    }
     await t.test("animated corrects a rejected edit and loops the uploaded GLB", browserTest,
       () => run(server, "animated", animatedUpload(), animationEdits));
     await t.test("invalid animated settings and missing mesh are refused before charging or chatting", async () => {
