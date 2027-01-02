@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.26.0
+
+- Use `nanoodle` 0.40.0 for game exports. One Voice Network supplies four persistent characters with the Studio 4 English voice. All eleven generators use conditional ParticleGAN and run on the player’s device.
+
 ## 0.25.0
 
 - Game uses `nanoodle` 0.39.0 for local English speech. Connect a Voice Network and ask for up to four readings of a line per character. Each speaker keeps the same voice, with the mouth and captions following the chosen take. Saved games work offline.
