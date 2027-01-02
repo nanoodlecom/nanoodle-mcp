@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.28.0
+
+- Run Circuit, Case and Program with `nanoodle` 0.43.3. Circuit and Case require the circuit kit. Program checks the source without executing it. A saved board with failed checks blocks a paid follow-up.
+- Train Network and Game inputs from trained networks are available through local stdio. The hosted runner declines these jobs before charging.
+- Check the selected video operation, required media and known input limits before accepting a hosted job. Decline a quote when the server cannot bound its cost.
+- Keep both Avatar voices in the price calculation and count a shared speech step once. LTX 2.5, Happy and P-Video also check staged audio against the reserved duration.
+
 ## 0.27.2
 
 - Hosted game edits can now apply both insertions when the suggested patch ends with a blank line past the end of the page. This avoids an extra chat request to repair a valid edit.
