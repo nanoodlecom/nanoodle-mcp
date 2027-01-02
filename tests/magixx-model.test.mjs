@@ -87,3 +87,47 @@ test("MAGIXX chooses the current video listing first and leaves unrelated model 
     assert.match(p.unpriced[0].reason, /model is missing/);
   }
 });
+
+test("a funded saved video cannot switch from its quoted model through a stale MAGIXX option", async t => {
+  const selected = "pixverse-v5", baseUrl = "https://saved-model.invalid";
+  const video = [entry(current), { id: selected, capabilities: { text_to_video: true },
+    pricing: { currency: "USD", base_prices_by_resolution: { "720p": 0.15 }, duration_multipliers: { "5": 1 } },
+    supported_parameters: { parameters: {
+      duration: { type: "select", default: "5", options: [{ value: "5" }] },
+      resolution: { type: "select", default: "720p", options: [{ value: "720p" }] },
+    } },
+  }];
+  const sent = [], dir = await mkdtemp(join(tmpdir(), "magixx-option-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/v1/video-models") return Response.json({ data: video });
+    assert.equal(path, "/api/generate-video");
+    sent.push(JSON.parse(init.body).model);
+    // Inspect the request and stop without starting a job or a status poll.
+    return Response.json({ error: { message: "Stopped at submit" } }, { status: 400 });
+  });
+  const saved = graph(selected), wired = graph(selected);
+  saved.nodes[0].fields.modelOpts = { model: legacy };
+  wired.nodes.push({ id: "opts", type: "text", fields: { text: JSON.stringify({ model: current }) } });
+  wired.links.push({ from: { node: "opts", port: "text" }, to: { node: "film", port: "modelOpts" } });
+  for (const [name, g, code] of [["saved", saved, "UNSAFE_FIELD"], ["wired", wired, "UNSAFE_WIRING"]]) {
+    const { safety, pricing } = await computePrice({ graph: g }, { baseUrl, paid: true });
+    assert.equal(safety.ok, false);
+    assert.ok(safety.refusals.some(r => r.code === code));
+    assert.equal(pricing.boundGraph.nodes[0].fields.model, selected);
+    assert.deepEqual(pricing.requestLimits.map(l => l.model), [selected]);
+    await writeFile(join(dir, name + ".json"), JSON.stringify(g));
+  }
+  // Operator-installed tools recheck the funded budget even where caller
+  // graph options would be refused at intake.
+  const registry = await loadTools({ dirs: [dir], outDir: join(dir, "out"), apiKey: "fixture", baseUrl, hosted: true, log() {} });
+  const estimates = await attachEstimates(registry, { baseUrl });
+  for (const name of ["saved", "wired"]) {
+    assert.equal(estimates[name].usd, 0.15);
+    const call = fundedMaxUsd => registry.callTool({ name, arguments: {} }, { fundedMaxUsd });
+    await assert.rejects(call("0.14"), { code: "QUOTE_BUDGET_EXCEEDED" });
+    await assert.rejects(call("0.15"), /Stopped at submit/);
+  }
+  assert.deepEqual(sent, [selected, selected]);
+});
