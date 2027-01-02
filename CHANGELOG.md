@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.28.1
+
+- Use `nanoodle` 0.43.4. Workflows saved with the former `wavespeed-ai/magixx` video ID use the current `magixx` listing. A stale MAGIXX option cannot change the video model after a quote.
+- Look up the video catalog before a writer selects a model. A known MAGIXX step without a listing stops before a writer prepares its options. The hosted service still declines MAGIXX quotes when it cannot bound the charge.
+
 ## 0.28.0
 
 - Run Circuit, Case and Program with `nanoodle` 0.43.3. Circuit and Case require the circuit kit. Program checks the source without executing it. A saved board with failed checks blocks a paid follow-up.
