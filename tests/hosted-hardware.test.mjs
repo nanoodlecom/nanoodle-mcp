@@ -50,6 +50,17 @@ test("Hardware guide examples, output caps, comparisons and diff repairs match t
   assert.ok(priceGraph(change.workflowGraph, { chat: [chat[0]] }).unpriced.length);
 });
 
+test("a saved pass cannot override a named board failure in the workflow or its inputs", () => {
+  const failed = { ...board, status: "passed", failed: ["design_rules"] };
+  for (const type of ["case", "program"]) {
+    for (const result of [check(wired(type, failed)), check(wired(type), { Board: JSON.stringify(failed) })]) {
+      assert.ok(result.refusals.some(r => r.code === "CANNOT_RUN" && /design rules/.test(r.message)), type);
+    }
+    assert.deepEqual(check(wired(type, failed), { Board: JSON.stringify(board) }).refusals, []);
+  }
+  assert.deepEqual(check(wired("circuit", failed)).refusals, []);
+});
+
 test("refuse known bad wiring, board checks and module inputs before billing", () => {
   for (const type of ["case", "program"]) {
     for (const g of [step(type), wired(type, {}), wired(type, { ...board, status: "failed" }),

@@ -1286,8 +1286,10 @@ or `{"node_type":"program"}` for a complete sample graph. Call
 | `program` | Wire `circuit.circuit` to `circuit` for a board with a module and connected digital pins | CircuitPython source and a report of static checks |
 
 To reuse a saved board, send the complete `circuit` JSON through a Text
-node. The downstream step trusts the saved board's check results. Read
-the report before using any files. A failed check can leave a preview
+node. Case and Program read the saved results without repeating the board
+checks. A named failure blocks both steps even if the saved status says
+`passed`. Run Circuit again to repair the board. Read the report before
+using any files. A failed check can leave a preview
 without a ZIP. The executor never runs the CircuitPython program or tests
 the physical board. See [rounds and pricing](docs/near-payments.md#patchling-steps).
 

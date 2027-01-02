@@ -105,7 +105,6 @@ const gameNetwork = type => Object.values(GAME_INPUTS).includes(type);
 const { faceSettings } = await sdk("face/settings");
 const { checkFitFields } = await sdk("humanoid/catalog");
 const { designSettings, checkDesignSources } = await sdk("atelier/settings");
-const { readCircuit, refuseFailedBoard } = await sdk("circuit-text");
 const { checkNeeds } = await sdk("model-needs");
 const { TRAINED_PORT_RE } = await sdk("io-specs");
 const [
@@ -1236,8 +1235,6 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
       const pending = new Set(known.has("prompt") ? [] : ["prompt"]);
       try {
         checkRequirements(n.type, { ...n, fields: values }, { ports, media, pending });
-        const board = media.has("circuit") && readCircuit(media.get("circuit"));
-        if (board && n.type !== "circuit") refuseFailedBoard(board, "Finish the board first");
       } catch (error) { cannotRun(error.message); }
     }
     if (paidFit(n.type)) {
