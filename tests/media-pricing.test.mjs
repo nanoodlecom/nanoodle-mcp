@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { Workflow } from "nanoodle";
 import { authoringGuide, checkGraphSafety, guardPricedRequests, priceGraph, pricedLines, refusalsForQuote } from "../src/custom-workflow.mjs";
 import { currentProviderStep, guardCostReports } from "../src/provider-costs.mjs";
+import { createHostedStaging } from "../src/hosted-staging.mjs";
 
 const { emptyWav } = await import(new URL("./audio-ops.mjs", import.meta.resolve("nanoodle")));
 const wav = seconds => "data:audio/wav;base64," + Buffer.from(emptyWav(seconds * 8000, 1, 8000).bytes).toString("base64");
@@ -96,6 +97,60 @@ test("a talking-avatar job uses its own rates, never the ordinary clip, dubbing 
   assert.equal(p.items.at(-1).usd, 0.76);
   assert.equal(p.requestLimits.at(-1).avatar.value, "talking-avatar");
   assert.equal(p.requestLimits.at(-1).limit, 0);
+});
+
+test("LTX 2.5 Avatar always bills the voice at 1080p and guards the settings actually sent", async () => {
+  for (const [edition, low, rate] of [["fast", 0.10, 0.14], ["pro", 0.12, 0.17]]) {
+    const id = "lightricks/ltx-2.5/" + edition;
+    const cats = catalog({
+      currency: "USD", per_second_by_resolution: { "720p": low, "1080p": rate },
+      default_resolution: "1080p", default_duration: 6,
+    }, { id, capabilities: { audio_input: true, text_to_video: true, image_to_video: true },
+      supported_parameters: { parameters: {
+        duration: { type: "select", default: "6", options: [{ value: "6" }, { value: "8" }] },
+        resolution: { type: "select", default: "1080p", options: [{ value: "720p" }, { value: "1080p" }] },
+      } } });
+    const fields = { model: id, duration: "6", resolution: "720p" };
+    const quote = length => priceGraph(portrait(length, fields), cats);
+    assert.equal(quote(10.5).items.at(-1).usd, 11 * rate);
+    const p = quote(1.1);
+    assert.equal(p.items.at(-1).usd, 2 * rate);
+    assert.match(p.items.at(-1).basis, /1080p/);
+    const [guide] = authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models;
+    assert.ok(guide.unitPrice.includes("$" + rate));
+    assert.match(guide.unitPrice, /1080p/);
+    assert.ok(!guide.unitPrice.includes("720p"));
+    let sent = 0;
+    const fetch = guardPricedRequests(async () => { sent++; return Response.json({ runId: "clip" }); }, p.requestLimits);
+    const send = extra => submit(fetch, { ...fields, audioDataUrl: wav(1), ...extra });
+    await assert.rejects(send({ audioDataUrl: wav(2.125) }), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await assert.rejects(send({ resolution: "1080p" }), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await send({});
+    assert.equal(sent, 1);
+    assert.ok(quote(null).unpriced.some(u => u.model === id));
+    delete cats.video[0].pricing.per_second_by_resolution["1080p"];
+    assert.ok(quote(2).unpriced.some(u => u.model === id));
+    assert.deepEqual(authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models, []);
+  }
+});
+
+test("the guide and dispatch guard exclude Avatar jobs without a matching hosted price contract", async () => {
+  const rates = { "480p": 0.1, "720p": 0.2 };
+  for (const [id, terms] of [
+    ["davinci-magihuman", { billing: "Selected output duration multiplied by the resolution rate.",
+      per_second_by_resolution: { "720p": 0.04 }, supported_durations: [5, 6, 7, 8, 9, 10], default_duration: 5 }],
+    ["heygen/avatar-6", { unit: "generated_video_second", per_second_by_resolution: { "1080p": 0.1 }, maximum_input_audio_seconds: 8 }],
+    ["pixverse/music-video/vibemv", { minimum: 0.6 }],
+    ["veed-fabric-1.0", { unit: "USD/input_audio_second", default_version: "1.0", per_second_by_resolution: rates,
+      versions: { "1.0": { default_resolution: "480p", per_second_by_resolution: rates, minimum_billable_duration: 3, maximum_duration: 120 } } }],
+  ]) {
+    const cats = catalog({ currency: "USD", ...terms }, { id });
+    const p = priceGraph(portrait(id.includes("vibemv") ? 12 : 5, { model: id }), cats);
+    assert.ok(p.unpriced.some(u => u.model === id), id);
+    assert.deepEqual(authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models, [], id);
+    const fetch = guardPricedRequests(assert.fail, p.requestLimits);
+    await assert.rejects(submit(fetch, { model: id, audioDataUrl: wav(5) }), { code: "REQUEST_EXCEEDS_QUOTE" });
+  }
 });
 
 test("flat fees support preset avatars, while unsupported rates and missing portraits refuse the quote", () => {
@@ -240,6 +295,29 @@ test("a two-speaker model reserves both voices, including an extracted clip, and
   const fetch = guardPricedRequests(async () => new Response(), p.requestLimits);
   await assert.rejects(submit(fetch, { left_audio: wav(2), right_audio: wav(1) }), { code: "REQUEST_EXCEEDS_QUOTE" });
   await submit(fetch, { left_audio: wav(1), right_audio: wav(2) });
+});
+
+test("a two-speaker avatar checks both staged voices against the current run's quoted lengths", async t => {
+  const id = "longcat-avatar-1.5/multi";
+  const cats = catalog({ per_second: 0.04, minimum_billable_duration: 3, maximum_billable_duration: 64 }, {
+    id, supported_parameters: { parameters: { left_audio: {}, right_audio: {} } },
+  });
+  const g = portrait(1, { model: id });
+  g.nodes.push(node("second", "trim", { length: 2 }));
+  g.links.push(wire("second", "avatar", "audio2", "audio"));
+  const p = priceGraph(g, cats);
+  const store = createHostedStaging({ graph: g, publicBase: "https://staging.invalid" });
+  t.after(() => store.close());
+  const file = (port, length) => store.hostMedia({ nodeId: "avatar", type: "lipsync", port, value: wav(length) });
+  const left = await file("audio", 1), right = await file("audio2", 2);
+  let sent = 0;
+  const fetch = guardPricedRequests(async () => { sent++; return Response.json({ runId: "clip" }); },
+    p.requestLimits, { resolveMedia: store.resolveMedia });
+  const send = voice => submit(fetch, { model: id, left_audio: voice, right_audio: right });
+  await assert.rejects(send("https://staging.invalid/stage/unrelated.wav"), { code: "REQUEST_EXCEEDS_QUOTE" });
+  await assert.rejects(send(right), { code: "REQUEST_EXCEEDS_QUOTE" });
+  await send(left);
+  assert.equal(sent, 1);
 });
 
 test("LongCat's minimum applies without catalog bounds and size-selected tiers cannot change at dispatch", async () => {

@@ -2653,6 +2653,8 @@ const AVATAR_TERMS = new Set([
 const AVATAR_UNITS = new Set(["per_video", "USD/clip", "per_second", "second", "USD/second",
   "input_audio_second", "USD/input_audio_second", "USD/billed_second", "per_output_second", "USD/output_video_second"]);
 
+const ltxAvatar = id => id === "lightricks/ltx-2.5/fast" || id === "lightricks/ltx-2.5/pro";
+
 // Published driving-audio limits for these talking-avatar jobs. The price
 // table's minimum and maximum may instead describe ordinary video outputs.
 const TALKING_AUDIO_LIMITS = new Map([
@@ -2706,9 +2708,13 @@ function avatarTier(n, g, job, p, { image, two, mode, opts, send }) {
   if (p.unit != null && !AVATAR_UNITS.has(p.unit)) throw new Unpriced(`the avatar bills ${p.unit}, which is not a supported audio rate`);
   // A size can itself select a tier (e.g. 1080p_9:16). In that case
   // the default resolution is not a bound. Reserve the highest rate.
-  const resolution = send.resolution ?? (send.size == null ? p.default_resolution : null);
+  // LTX's selectors still travel on the request, but apply only to ordinary
+  // clips. Its audio job follows the voice and always bills at 1080p.
+  const ltx = ltxAvatar(job.id);
+  const resolution = ltx ? "1080p" : send.resolution ?? (send.size == null ? p.default_resolution : null);
   const requested = requestSize("seconds", send);
   const rates = p.per_second_by_resolution;
+  if (ltx && (p.currency !== "USD" || !(num(rates?.["1080p"]) > 0))) throw new Unpriced("LTX Avatar needs a USD rate for 1080p");
   let rate = num(p.per_second);
   if (rates != null) {
     const tier = resolution == null ? highest(numbers(rates)) : Object.hasOwn(rates, resolution) ? num(rates[resolution]) : null;
@@ -2733,7 +2739,7 @@ function avatarTier(n, g, job, p, { image, two, mode, opts, send }) {
     if (cap && cap < minimum) throw new Unpriced("the avatar has inconsistent billing limits");
     // A pair can speak in sequence. Reserve both voices even when overlaid.
     const longest = bounds.includes(null) ? cap : bounds.reduce((a, b) => a + b, 0);
-    seconds = Math.max(minimum, Math.ceil(requested), Math.min(cap ?? Infinity, longest));
+    seconds = Math.max(minimum, ltx ? 0 : Math.ceil(requested), Math.min(cap ?? Infinity, longest));
   }
   const samples = billedSamples(n, job);
   const price = Math.max((rate ?? 0) * (seconds ?? 0), num(p.per_video) ?? 0, num(p.minimum) ?? 0);
@@ -2961,6 +2967,18 @@ function serverPrice(n, kind, entry, g, estimate, catalogs, views) {
 function nodeSlice(g, n) {
   const linksIn = g.links.filter((l) => l.to.node === n.id);
   const nodes = [n];
+  if (n.type === "lipsync") {
+    // LTX and P-Video need the audio length even for an estimate. Include
+    // only the local cut, so a paid voice generation is still counted once.
+    const wire = linksIn.find(l => l.to.port === "audio");
+    const cut = wire && g.nodes.find(s => s.id === wire.from.node);
+    if (cut?.type === "trim" || cut?.type === "extractaudio") {
+      // A long cut can receive shorter audio. For this estimate use the
+      // longest recording the dispatch guard will allow through.
+      const max = TALKING_AUDIO_LIMITS.get(n.fields?.model)?.max;
+      nodes.push(max && num(cut.fields?.length) > max ? { ...cut, fields: { ...cut.fields, length: max } } : cut);
+    }
+  }
   if (n.type === "cleanvoice") {
     const link = linksIn.find((l) => l.to.port === "audio" || l.to.port === "video");
     const src = link && g.nodes.find((x) => x.id === link.from.node);
@@ -3174,16 +3192,19 @@ const withoutVoice = (body, key) => JSON.stringify({ ...body, [key]: undefined }
 // A duration in the JSON is not proof of a voice length. A paid cut must
 // be the actual inline WAV the two audio cutters produce. A flat fee or a
 // catalog maximum already covers the whole voice, even if sent as a link.
-function avatarFits(limit, body, fields) {
+function avatarFits(limit, body, fields, resolveMedia) {
   const { voices, mode, value, minSeconds = 0 } = limit.avatar;
   if (fields.length !== voices.length || (mode && (body[mode] ?? null) !== value)) return false;
   if (limit.retry && withoutVoice(body, fields[0]) !== limit.retry.other) return false;
   if (voices.length === 2 ? fields[0] !== "left_audio" || fields[1] !== "right_audio" : fields[0].endsWith("_audio")) return false;
   if ((limit.resolution == null && body.resolution != null) || (limit.size == null && body.size != null)) return false;
   return fields.every((field, i) => {
-    const sound = body[field];
+    let sound = body[field];
     if (typeof sound !== "string" || !sound) return false;
     if (voices[i] == null) return true;
+    // The two-voice job takes public links. Check the same immutable
+    // recordings the server staged for this run, without fetching a URL.
+    if (voices.length === 2 && /^https:\/\//i.test(sound)) sound = resolveMedia?.(sound);
     if (!/^data:audio\/wav;base64,/i.test(sound)) return false;
     try {
       const { bytes } = dataUrlBytes(sound);
@@ -3321,7 +3342,7 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
       if (!fitting.has(l)) { inputMismatch = true; continue; }
       // Ordinary video limits must never authorize a talking portrait on
       // the same model, including after its own limit has been used up.
-      if (l.avatar ? !avatarFits(l, body, voices) : voices.length) { voiceMismatch = true; continue; }
+      if (l.avatar ? !avatarFits(l, body, voices, resolveMedia) : voices.length) { voiceMismatch = true; continue; }
       if (l.stage && !(patchlingInputSize(l, body) <= l.inputBytes)) { inputMismatch = true; continue; }
       if ((l.samples && (body[l.samples.key] ?? null) !== l.samples.sent)
         || (l.size != null && String(body.size) !== l.size)
@@ -4511,6 +4532,11 @@ function smallestNumber(o) {
 
 function modelSummary(kind, m, nodeTypes) {
   const p = (m && m.pricing) || {};
+  if (kind === "video" && ltxAvatar(m.id) && nodeTypes.includes("lipsync")) {
+    const rates = p.per_second_by_resolution, rate = num(rates["1080p"]);
+    const ordinary = nodeTypes.length > 1 ? " Other clips use the selected resolution." : "";
+    return { sort: rate, unitPrice: `Avatar reserves $${exactUsd(rate)} per started audio second at 1080p.${ordinary}` };
+  }
   if (kind === "chat") {
     const pin = num(p.prompt), pout = num(p.completion);
     if (pin == null && pout == null) return { sort: null, unitPrice: "price varies (not quotable)" };
