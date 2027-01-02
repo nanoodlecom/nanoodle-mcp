@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.0
+
+- Game exports use `nanoodle` 0.41.0. Studio 5 learns Natural, Upbeat and Gentle as inputs to one conditional ParticleGAN. Give a character a default delivery on Voice Network and change it for any line in Game. The speaker keeps the same voice, with mouth shapes and captions timed to that reading.
+
 ## 0.26.0
 
 - Use `nanoodle` 0.40.0 for game exports. One Voice Network supplies four persistent characters with the Studio 4 English voice. All eleven generators use conditional ParticleGAN and run on the player’s device.
