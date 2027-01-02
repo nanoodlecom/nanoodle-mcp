@@ -1406,7 +1406,7 @@ HTTP serves the HTML as a download. To edit over HTTP, wire one Game's
 `game` output to the next Game's `game` port. Leave `fields.game` empty
 and omit `Game_to_change`. See [rounds and pricing](docs/near-payments.md#patchling-steps).
 
-To tune how the game plays, connect one or more Network steps. Each step
+To tune how the game plays, connect one or more of these four Network steps. Each step
 returns a JSON recipe on its `network` output. It runs locally without a
 model or browser. Game uses paid chat calls to build and test a page.
 The downloaded page includes the selected networks for offline play.
@@ -1421,6 +1421,17 @@ The downloaded page includes the selected networks for offline play.
 Call `noodle_guide` with `{"node_type":"collisionnet","format_only":true}`
 and try its free example. For Collision, Effects and Steering, choose a `style`
 from the table, a whole `strength` from 0 to 100 and a `seed` from 0 to 9999.
+
+**Train Network is available only over local stdio.** A `trainnet` step
+uses paid chat calls to write and refine a program that makes examples.
+Chromium checks the examples and local workers train the network. Set
+`prompt`, optionally wire reference images, and use `model`, `rounds`,
+`reasoningEffort` and `training` (`quick`, `normal` or `long`) to control the run.
+The outputs are `network` (JSON text), `preview` (HTML), `image`, `sheet`,
+`guide` and `report`. Wire `network` into another Train Network's `network`
+input to revise it, or connect up to four networks to Game's `trained`,
+`trained2`, `trained3` and `trained4` inputs. Text can supply saved network
+JSON on the same ports. These inputs also require local stdio.
 
 Games exported with this version include the [Studio 4 voice](https://github.com/nanoodlecom/nanoodle/blob/main/scripts/voice/README.md#what-is-generated) when the voice wire is connected. Its eleven conditional ParticleGANs share 1.26 MB of model files across the cast. Saved HTML games keep the version they were exported with.
 
@@ -1985,7 +1996,9 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` supports **all 69 executor node types** in the pinned SDK. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
+Hosted `run_noodle` supports **72 of the 73 node types** in the pinned SDK.
+Train Network and Game's `trained` inputs require local stdio.
+Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
 | What runs | Node types |
@@ -1996,6 +2009,7 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
 | Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `skeleton`, `motiondirector`, `artdirector` |
+| Hardware | `circuit`, `case`, `program` |
 | Game networks | `collisionnet`, `effectsnet`, `steeringnet`, `voicenet` |
 | Local game assets | `spellforge`, `livingworlds` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
@@ -2240,7 +2254,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows the pinned SDK.** Stdio supports all 69 SDK
+- **Local coverage follows the pinned SDK.** Stdio supports all 73 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).

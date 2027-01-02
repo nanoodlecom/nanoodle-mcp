@@ -223,7 +223,7 @@ test("HTTP tool schemas stop advertising file paths and short links", async () =
   assert.match(localEcho.inputSchema.properties.Photo.description, /file path or https URL/);
 });
 
-test("allowUnsafeGraphs (trusted networks only) runs any node type, but still never reads server paths or follows short links", async () => {
+test("allowUnsafeGraphs on trusted networks allows internal endpoints and still refuses server paths and short links", async () => {
   const { registry, outDir } = await registryFor({ remote: true, allowUnsafeGraphs: true });
   const before = hits.length;
   const r = await registry.callTool({ name: "run_noodle", arguments: { graph: endpointGraph() } });

@@ -375,7 +375,7 @@ test("every engine node type is sorted by whether it reads a caller's media on t
   for (const type of [...without, ...sending, ...Object.keys(PROVIDER_STEPS_READING_MEDIA)]) assert.ok(Object.hasOwn(NODE_TYPES, type), `${type} is an engine node type`);
   // render3d renders a 3D model with a local browser and may encode video with ffmpeg.
   for (const type of ["resize", "vframes", "combine", "soundtrack", "trim", "extractaudio", "inpaint", "decide", "lipsync", "slice-3d", "sprite-stack-render", "render3d",
-    "game", "draw2d", "build3d", "circuit", "case", "program", "splitsong", "videosound"]) {
+    "game", "draw2d", "build3d", "trainnet", "circuit", "case", "program", "splitsong", "videosound"]) {
     assert.ok(reading.has(type), `${type} reads media on this machine`);
   }
 });

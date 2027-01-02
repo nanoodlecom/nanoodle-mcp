@@ -135,13 +135,13 @@ test("noodle_guide lists the allowed node types, the wiring rules, an example an
   const r = await registry.callTool({ name: "noodle_guide", arguments: { kind: "chat" } });
   const g = r.structuredContent;
   const allowed = g.nodeTypes.filter((t) => t.allowed).map((t) => t.type);
-  assert.deepEqual(allowed.sort(), Object.keys(NODE_TYPES).sort());
+  assert.deepEqual([...allowed, "trainnet"].sort(), Object.keys(NODE_TYPES).sort());
   for (const t of [
     "text", "llm", "image", "tvideo", "tts", "resize", "lipsync",
     "upload", "aupload", "mupload", "vupload", "dupload", "split", "compare", "endpoint",
     "vision", "inpaint", "vedit", "videosound", "splitsong", "remix", "transcribe", "cleanvoice",
   ]) assert.ok(allowed.includes(t), t);
-  assert.deepEqual(g.nodeTypes.filter(t => !t.allowed), []);
+  assert.deepEqual(g.nodeTypes.filter(t => !t.allowed).map(t => t.type), ["trainnet"]);
   assert.ok(g.wiringRules.length >= 5);
   assert.deepEqual(g.example.nodes.map((n) => n.type), ["text", "llm", "image"]);
   assert.deepEqual(g.models.map((m) => m.id), ["z-ai/glm-5.3-flash"]);

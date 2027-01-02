@@ -38,6 +38,9 @@ test("only matching output ports can create HTML, document and ZIP downloads", (
   assert.equal(extForMedia(html, mime), "bin");
   assert.equal(extForMedia(html, mime, { type: "game", port: "image" }), "bin");
   assert.equal(extForMedia(html, mime, { type: "game", port: "game" }), "html");
+  assert.equal(extForMedia(html, mime, { type: "trainnet", port: "preview", local: true }), "html");
+  assert.equal(extForMedia(html, mime, { type: "trainnet", port: "network", local: true }), "bin");
+  assert.equal(extForMedia(html, mime, { type: "trainnet", port: "preview" }), "bin");
   assert.equal(extForMedia([], "application/zip", { type: "dupload", port: "document" }), "bin");
   for (const type of ["circuit", "case"]) {
     assert.equal(extForMedia([], "application/zip", { type, port: "files" }), "zip");
@@ -102,6 +105,33 @@ test("companions keep their names and avoid duplicate files when the first usabl
   const parts = ["first", "scenes.1", "last"].map(name => ({ name, type: "text" }));
   assert.deepEqual(list("split", { first: "start", "scenes.1": "", last: "done" }, "start", parts),
     [["A", "first", "start"], ["A.scenes.1", "scenes.1", ""], ["A.last", "last", "done"]]);
+});
+
+test("stdio returns the full network text and saves all three Train Network files with their own ports", async t => {
+  const outDir = await directory(t);
+  const provider = nanoGptMock({ catalogs: { chat } });
+  t.mock.method(globalThis, "fetch", provider.fetch);
+  const flow = { nodes: [{ id: "n", name: "Waves", type: "trainnet", fields: { model: chat[0].id, prompt: "Waves" } }], links: [] };
+  const network = JSON.stringify({ weights: "x".repeat(120000) });
+  const out = { network, preview: page, image: screenshot, sheet: screenshot, guide: "Use", report: "Done" };
+  const run = t.mock.method(Workflow.prototype, "run", async () => ({
+    outputs: { Waves: network }, nodes: { n: done(out) },
+    warnings: [], errors: [], gated: [], payments: [], costUsd: 0, costExact: true,
+  }));
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", outDir, log() {} });
+  const result = await registry.callTool({ name: "run_noodle", arguments: { graph: flow } });
+  const text = result.content.map(block => block.text);
+  assert.ok(text.some(line => line.endsWith(network)));
+  assert.ok(text.includes("Waves.guide: Use"));
+  assert.ok(text.includes("Waves.report: Done"));
+  for (const [port, ext, bytes] of [["preview", "html", game], ["image", "jpg", "a screenshot"], ["sheet", "jpg", "a screenshot"]]) {
+    const prefix = "Waves." + port + ": saved ";
+    const path = text.find(line => line.startsWith(prefix))?.slice(prefix.length);
+    assert.ok(path?.endsWith("." + ext), port);
+    assert.equal(await readFile(path, "utf8"), bytes);
+  }
+  assert.equal(run.mock.callCount(), 1);
+  assert.deepEqual(provider.chatBodies(), []);
 });
 
 test("the run view offers a game download and a screenshot preview without embedding the page", t => {

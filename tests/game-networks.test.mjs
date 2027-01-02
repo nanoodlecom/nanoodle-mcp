@@ -14,6 +14,25 @@ const model = "fixture/maker";
 const make = node("play", "game", { model, rounds: 0, prompt: "Bounce off a bumper and collect a pearl." });
 const fetch = () => assert.fail("no model or media request expected");
 
+test("a hosted quote cannot reserve a Game call with a trained network or a Train Network sibling", () => {
+  const train = node("learn", "trainnet", { model, prompt: "Draw waves", training: "quick" });
+  const saved = node("t", "text", { text: "{}" });
+  const chat = [{ id: model, context_length: 131072, max_output_tokens: 65536, pricing: { prompt: .1, completion: .2 } }];
+  for (const [g, code] of [
+    [graph([train, make]), "NODE_NOT_ALLOWED"],
+    [graph([train, make], [wire("learn", "network", "play", "trained")]), "NODE_NOT_ALLOWED"],
+    [graph([saved, make], [wire("t", "text", "play", "trained99")]), "UNSAFE_WIRING"],
+    [graph([node("play", "game", { ...make.fields, trained: "{}" })]), "UNSAFE_FIELD"],
+    [graph([node("play", "game", { ...make.fields, trained3: [] })]), "UNSAFE_FIELD"],
+  ]) {
+    assert.equal(check(g).refusals[0].code, code);
+    const quote = priceGraph(g, { chat });
+    assert.ok(quote.refusals.some(r => r.code === code));
+    assert.deepEqual(quote.requestLimits, []);
+    assert.equal(canRenderFree(g), false);
+  }
+});
+
 test("each network guide supplies a free, runnable recipe without fetching a model catalog", async () => {
   for (const [kind, options] of Object.entries(kinds)) {
     const type = kind + "net";

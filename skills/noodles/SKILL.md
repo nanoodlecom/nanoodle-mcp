@@ -78,8 +78,9 @@ node types, wiring rules, an example graph and the priced models, then
 cost per node, the 20% service fee, the deposit and the likely refund — fix
 anything it lists before running.
 
-Hosted `run_noodle` supports all 69 executor
-node types. Check the actual model, settings, wires and inputs with
+Hosted `run_noodle` supports 72 of the SDK's 73 node types.
+Train Network (`trainnet`) and Game's `trained`, `trained2`, … inputs
+require local stdio. Check the actual model, settings, wires and inputs with
 `price_noodle`. A caller-supplied graph with at least one executable
 step, no model steps and no creator payout can run free. Since 0.16.1,
 this includes graphs made entirely of Text, Choice or Join. Comments

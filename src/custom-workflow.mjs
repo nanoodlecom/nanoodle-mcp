@@ -107,6 +107,7 @@ const { checkFitFields } = await sdk("humanoid/catalog");
 const { designSettings, checkDesignSources } = await sdk("atelier/settings");
 const { readCircuit, refuseFailedBoard } = await sdk("circuit-text");
 const { checkNeeds } = await sdk("model-needs");
+const { TRAINED_PORT_RE } = await sdk("io-specs");
 const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
   { GAME_ROUNDS, CRAFT_ROUNDS, HARDWARE_ROUNDS, HARDWARE_ROUNDS_MAX, HARDWARE_LOOKS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
@@ -205,6 +206,7 @@ const WHY = {
 };
 
 const allow = (why) => Object.freeze({ allowed: true, why });
+const LOCAL_TRAINING = "Train Network (trainnet) and Game's trained, trained2, … inputs are available only over local stdio. Train Network uses paid chat calls and trains on your computer.";
 
 export const NODE_POLICY = Object.freeze({
   text: allow(WHY.text), choice: allow(WHY.text), join: allow(WHY.text),
@@ -213,6 +215,7 @@ export const NODE_POLICY = Object.freeze({
   collisionnet: allow("Local collision recipe for Game. No model call."),
   effectsnet: allow("Local particle burst recipe for Game. No model call."),
   steeringnet: allow("Local steering recipe for Game. No model call."),
+  trainnet: Object.freeze({ allowed: false, why: LOCAL_TRAINING }),
   game: allow(WHY.maker), draw2d: allow(WHY.maker), build3d: allow(WHY.maker),
   circuit: allow("Designs or changes a circuit board. The server needs the circuit kit with sandboxed Chromium. Check the report before using the files."),
   case: allow("Designs a printable enclosure around a circuit board. The server needs the circuit kit with sandboxed Chromium and 3D support."),
@@ -250,6 +253,25 @@ export const NODE_POLICY = Object.freeze({
   soundtrack: allow(WHY.local), trim: allow(WHY.local), extractaudio: allow(WHY.local),
   endpoint: allow(WHY.endpoint),
 });
+
+/** Apply the same boundary to custom graphs, saved tools and trusted HTTP
+ * listeners. A Text step can supply a trained network without a trainer. */
+export function hostedTrainingRefusal(graph) {
+  const blocked = (n, code) => ({ code, nodeId: n.id, type: n.type, message: label(n) + ": " + LOCAL_TRAINING });
+  const games = new Map();
+  for (const n of graph.nodes) {
+    if (n.type === "trainnet") return blocked(n, "NODE_NOT_ALLOWED");
+    if (n.type !== "game") continue;
+    games.set(n.id, n);
+    if (Object.entries(n.fields ?? {}).some(([key, value]) => TRAINED_PORT_RE.test(key) && hasSavedGame(value))) {
+      return blocked(n, "UNSAFE_FIELD");
+    }
+  }
+  if (games.size) for (const { to } of graph.links) {
+    if (games.has(to.node) && TRAINED_PORT_RE.test(to.port)) return blocked(games.get(to.node), "UNSAFE_WIRING");
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -957,6 +979,11 @@ export function checkGraphSafety(graph, { inputs = {}, limits = DEFAULT_LIMITS, 
     return done(null);
   }
   const g = wf.graph;
+  const training = hostedTrainingRefusal(g);
+  if (training) {
+    refusals.push(training);
+    return done(g);
+  }
   const settingProblem = savedSettingRefusal(g);
   if (settingProblem) {
     refusals.push(settingProblem);
@@ -3002,6 +3029,7 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
   const cats = catalogs || {};
   const bound = bindPaidGraph(workflowGraph, cats, inputs);
   const g = pricingCopy(bound.graph, inputs, cats);
+  const training = hostedTrainingRefusal(g);
   const items = [], unpriced = [], requestLimits = [], lines = [];
   let estimatedCostUsd = 0;
   for (const n of g.nodes) {
@@ -3070,11 +3098,11 @@ export function priceGraph(workflowGraph, catalogs, { inputs = {} } = {}) {
     estimatedCostUsd, fixedPrice, items, unpriced,
     ...(g.nodes.some(n => n.type === "compare" || (n.type === "decide" && n.fields.branch === true)) ? { conditional: true } : {}),
     /** Refusals found while binding (models priced only by a live quote). */
-    refusals: [...bound.refusals, ...pictureRefusals(g, cats)],
+    refusals: [...bound.refusals, ...pictureRefusals(g, cats), ...(training ? [training] : [])],
     /** The graph to run: what was priced, with maxTokens and durations written in. */
     boundGraph: bound.graph,
     /** What each of its provider requests may carry, as priced (see guardPricedRequests). */
-    requestLimits,
+    requestLimits: training ? [] : requestLimits,
     serviceFeeRate: SERVICE_FEE_RATE,
     likelyChargeUsd: estimatedCostUsd * (1 + SERVICE_FEE_RATE),
     headroom,
@@ -4594,10 +4622,10 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
     const hosted = HOSTED_GUIDE[type];
     const gp = pol.allowed ? hosted || GUIDE_PORTS[type] : null;
     const mediaHelp = MEDIA_NODE_HELP[type];
-    const settings = hosted ? hostedSettings(type, hosted.keyFields) : isHostedMediaType(type) || patchlingChat(type)
+    const settings = hosted ? hostedSettings(type, hosted.keyFields) : isHostedMediaType(type) || patchlingChat(type) || type === "trainnet"
       ? (SETTING_SPECS[type] || []).map(({ f, ...spec }) => ({ field: f, ...spec })) : null;
     if (patchlingChat(type)) settings.push({ field: "maxTokens", label: "Output tokens per main call", kind: "number", def: String(outputDefault(type)) });
-    const keyFields = isHostedMediaType(type)
+    const keyFields = isHostedMediaType(type) || type === "trainnet"
       ? [...(INPUT_SPECS[type] || []).map(s => s.f), ...settings.map(s => s.field)] : [...(hosted?.keyFields || KEY_FIELDS[type] || [])];
     // These three text fields can also be wired, but are absent from the settings menu.
     if (type === "animate2d") keyFields.push("plan", "layout", "clip");
@@ -4720,6 +4748,7 @@ export function authoringGuide({ catalogs = {}, kind = null, search = null, limi
       ` fields: ${t.fields}`,
     ].join("")),
     MODEL_KINDS_LINE,
+    LOCAL_TRAINING,
     "",
     "Hosted media workflows:",
     "Animate 2D, Particle backdrop and Transition image render silent MP4s at 24 fps. Set duration to 1–30 seconds. Local executors need Chromium and ffmpeg with H.264 support.",

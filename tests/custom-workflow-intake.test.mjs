@@ -484,7 +484,7 @@ const candidates = (() => {
   for (const f of readdirSync(src).filter((f) => f.endsWith(".mjs"))) {
     for (const m of readFileSync(join(src, f), "utf8").matchAll(/["'`]([A-Za-z_][A-Za-z0-9_]*)["'`]/g)) cands.add(m[1]);
   }
-  for (const p of ["img", "image", "ref", "vid", "clip", "frame", "mesh", "audio"]) for (const d of ["", "0", "1", "2", "9", "10", "48"]) cands.add(p + d);
+  for (const p of ["img", "image", "ref", "vid", "clip", "frame", "mesh", "audio", "trained"]) for (const d of ["", "0", "1", "2", "9", "10", "48"]) cands.add(p + d);
   return [...cands];
 })();
 const enginePorts = new Map();
@@ -503,7 +503,7 @@ function engineWireablePorts(type) {
   return ports;
 }
 const family = (type, p) => type === "lipsync" || type === "transitionimage" ? p
-  : p.replace(/^(img|image|ref|vid|clip|frame|mesh|audio)\d+$/, "$1<n>");
+  : p.replace(/^(img|image|ref|vid|clip|frame|mesh|audio|trained)\d+$/, "$1<n>");
 
 test("only the approved prose and local controls accept text wires on a paid server (critic-5)", () => {
   for (const type of ALLOWED) {
@@ -663,7 +663,7 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     collisionnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
     effectsnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
     steeringnet: ["runIf", "seed", "strength", "style", "timeoutMs"],
-    game: ["audio", "collision", "effects", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "steering", "timeoutMs", "vid", "vid<n>", "voice"],
+    game: ["audio", "collision", "effects", "game", "image", "image<n>", "mesh", "mesh<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "steering", "timeoutMs", "trained", "trained<n>", "vid", "vid<n>", "voice"],
     draw2d: ["drawing", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     build3d: ["image", "image<n>", "mesh", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
     circuit: ["circuit", "image", "image<n>", "model", "prompt", "reasoningEffort", "rounds", "runIf", "timeoutMs"],
@@ -710,7 +710,7 @@ test("the engine's wireable ports are the ones this server has decided on (a new
     vframes: ["dir", "endSec", "frames", "gap", "runIf", "startSec", "stride", "timeoutMs", "video"],
     vlettering: ["aspect", "audio", "background", "backgroundColor", "color", "duration", "ending", "finish", "font", "material", "place", "runIf", "size", "start", "text", "timeoutMs", "video", "x", "y"],
   };
-  assert.deepEqual(ALLOWED.slice().sort(), Object.keys(NODE_TYPES).sort());
+  assert.deepEqual([...ALLOWED, "trainnet"].sort(), Object.keys(NODE_TYPES).sort());
   assert.deepEqual(ALLOWED.slice().sort(), Object.keys(KNOWN).sort());
   for (const type of ALLOWED) assert.deepEqual([...new Set(engineWireablePorts(type).map(p => family(type, p)))].sort(), KNOWN[type], type);
   for (const type of ALLOWED) assert.deepEqual([...cw.TEXT_WIRE_PORTS[type]], DECIDED_TEXT_PORTS[type], type);
