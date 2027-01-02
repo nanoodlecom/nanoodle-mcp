@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.27.2
+
+- Hosted game edits can now apply both insertions when the suggested patch ends with a blank line past the end of the page. This avoids an extra chat request to repair a valid edit.
+- Uses `nanoodle` 0.41.2 with Patchling 0.4.2 for workflow execution and export.
+
 ## 0.27.1
 
 - Hosted Speech checks the selected voice model’s limits and prices the text supplied by wires and saved settings. Qwen Audio 4 counts Han characters twice. Kotoba uses UTF-8 bytes. The server keeps each step within one quoted request.
