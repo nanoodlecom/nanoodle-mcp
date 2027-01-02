@@ -35,6 +35,7 @@ no account either. The MCP implementation here is hand-rolled (stdio +
 streamable HTTP, JSON-RPC 2.0 — small enough to read). **nanoodle-mcp**
 uses [`nanoodle`](https://github.com/nanoodlecom/nanoodle-js) (MIT) for
 [Game, Draw 2D, Build 3D, Animated and Motion Director](#game-draw-2d-build-3d-animated-and-motion-director),
+[Circuit, Case and Program](#circuit-case-and-program),
 [game assets](#make-a-character-spell-or-world), [talking faces](#give-a-3d-face-a-voice), [transitions](#make-a-transition) and the other steps. It loads
 [`nanocurrency`](https://github.com/marvinroger/nanocurrency-js) (GPL-3.0) for
 signing Nano blocks only on the x402 paths. See
@@ -249,6 +250,11 @@ workflow before any model request. Otherwise the SDK checks
 and Motion Director edit plans without a browser.
 See the [hosted browser checks](docs/hosted-execution.md#browser-checks)
 for HTTP and Agent Market.
+
+Circuit and Case also need the [circuit kit](https://github.com/nanoodlecom/nanoodle-js#design-a-circuit-board-and-its-case).
+Install it separately and set `NANOODLE_CIRCUIT_KIT` to its directory
+in the server environment. Program can use saved circuit text without a
+kit or browser.
 
 Install FFmpeg and ffprobe on `PATH` with `apt install ffmpeg` on Debian or
 Ubuntu, or `brew install ffmpeg` on macOS.
@@ -1266,6 +1272,27 @@ in `fields.model`. A processor that opens a link to the GLB needs a server
 with a [public HTTPS address](docs/hosted-execution.md#temporary-media-links).
 Call `price_noodle` with the graph and the file inputs before running.
 
+### Circuit, Case and Program
+
+Ask `noodle_guide` for `{"node_type":"circuit"}`, `{"node_type":"case"}`
+or `{"node_type":"program"}` for a complete sample graph. Call
+`price_noodle` first. Each step uses a paid chat model and accepts a
+`prompt` and optional reference pictures on `image`, `image2` and so on.
+
+| Step | Input | Result when used as the final step |
+| --- | --- | --- |
+| `circuit` | Describe a board or wire an existing board to `circuit` to change it | Board preview, schematic, GLB, parts, netlist, reusable `circuit` JSON, report and available ZIP |
+| `case` | Wire `circuit.circuit` to `circuit` and optionally `circuit.model` to `mesh` | Enclosure GLB, preview, report and available ZIP |
+| `program` | Wire `circuit.circuit` to `circuit` for a board with a module and connected digital pins | CircuitPython source and a report of static checks |
+
+To reuse a saved board, send the complete `circuit` JSON through a Text
+node. Case and Program read the saved results without repeating the board
+checks. A named failure blocks both steps even if the saved status says
+`passed`. Run Circuit again to repair the board. Read the report before
+using any files. A failed check can leave a preview
+without a ZIP. The executor never runs the CircuitPython program or tests
+the physical board. See [rounds and pricing](docs/near-payments.md#patchling-steps).
+
 <a id="game-draw-2d-build-3d-and-motion-director"></a>
 
 ### Game, Draw 2D, Build 3D, Animated and Motion Director
@@ -1381,7 +1408,7 @@ HTTP serves the HTML as a download. To edit over HTTP, wire one Game's
 `game` output to the next Game's `game` port. Leave `fields.game` empty
 and omit `Game_to_change`. See [rounds and pricing](docs/near-payments.md#patchling-steps).
 
-To tune how the game plays, connect one or more Network steps. Each step
+To tune how the game plays, connect one or more of these four Network steps. Each step
 returns a JSON recipe on its `network` output. It runs locally without a
 model or browser. Game uses paid chat calls to build and test a page.
 The downloaded page includes the selected networks for offline play.
@@ -1396,6 +1423,17 @@ The downloaded page includes the selected networks for offline play.
 Call `noodle_guide` with `{"node_type":"collisionnet","format_only":true}`
 and try its free example. For Collision, Effects and Steering, choose a `style`
 from the table, a whole `strength` from 0 to 100 and a `seed` from 0 to 9999.
+
+**Train Network is available only over local stdio.** A `trainnet` step
+uses paid chat calls to write and refine a program that makes examples.
+Chromium checks the examples and local workers train the network. Set
+`prompt`, optionally wire reference images, and use `model`, `rounds`,
+`reasoningEffort` and `training` (`quick`, `normal` or `long`) to control the run.
+The outputs are `network` (JSON text), `preview` (HTML), `image`, `sheet`,
+`guide` and `report`. Wire `network` into another Train Network's `network`
+input to revise it, or connect up to four networks to Game's `trained`,
+`trained2`, `trained3` and `trained4` inputs. Text can supply saved network
+JSON on the same ports. These inputs also require local stdio.
 
 Games exported with this version include the [Studio 4 voice](https://github.com/nanoodlecom/nanoodle/blob/main/scripts/voice/README.md#what-is-generated) when the voice wire is connected. Its eleven conditional ParticleGANs share 1.26 MB of model files across the cast. Saved HTML games keep the version they were exported with.
 
@@ -1960,7 +1998,9 @@ the quoted amount to the pay-to account from the wallet, then run it again with
 
 ### What a paid server will run
 
-Hosted `run_noodle` supports **all 69 executor node types** in the pinned SDK. Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
+Hosted `run_noodle` supports **72 of the 73 node types** in the pinned SDK.
+Train Network and Game's `trained` inputs require local stdio.
+Check the [full list and restrictions](docs/near-payments.md#which-graphs-a-paid-server-will-run)
 and use `price_noodle` on the exact graph and inputs before running it.
 
 | What runs | Node types |
@@ -1971,6 +2011,7 @@ and use `price_noodle` on the exact graph and inputs before running it.
 | Chat, images and 3D models | `llm`, `decide`, `vision`, `image`, `edit`, `inpaint`, `model3d` |
 | Audio and video models | `tvideo`, `ivideo`, `vedit`, `videosound`, `music`, `tts`, `lipsync`, `remix`, `transcribe`, `cleanvoice`, `splitsong` |
 | Patchling models | `game`, `draw2d`, `build3d`, `animated`, `facerig`, `skeleton`, `motiondirector`, `artdirector` |
+| Hardware | `circuit`, `case`, `program` |
 | Game networks | `collisionnet`, `effectsnet`, `steeringnet`, `voicenet` |
 | Local game assets | `spellforge`, `livingworlds` |
 | Animation and transitions | `animate2d`, `particles`, `transitionimage`, `transitionvideo` |
@@ -2215,7 +2256,7 @@ Honest list — most of these are inherited from the executor:
   clients reset their tool timeout on these.
 - **Graph changes.** Stdio picks up changes to `--graphs`. Restart an HTTP
   server to reload its saved tools.
-- **Local coverage follows the pinned SDK.** Stdio supports all 69 SDK
+- **Local coverage follows the pinned SDK.** Stdio supports all 73 SDK
   types, including `comment` as an annotation. A graph with an unknown
   node type is skipped at startup with a stderr note. Hosted custom graphs
   use the [paid-server policy](#what-a-paid-server-will-run).

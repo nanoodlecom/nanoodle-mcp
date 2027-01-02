@@ -74,7 +74,7 @@ async function scripted(type, replies, { spend, failed = false } = {}) {
   return { meter, runResult, sent: seen.length };
 }
 
-for (const type of ["game", "draw2d", "build3d"]) {
+for (const type of ["game", "draw2d", "build3d", "circuit", "case", "program"]) {
   test(`${type} retains the price of a failed build and charges no unused repairs`, async () => {
     const { meter } = await scripted(type, [{ usd: 0.004 }], { failed: true });
     assert.deepEqual(meter().nodes, [{ nodeId: "result", usdNano: 4_000_000n, basis: BASIS.reported, code: "empty-result" }]);

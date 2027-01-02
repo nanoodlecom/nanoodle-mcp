@@ -106,7 +106,7 @@ export function mediaSeconds(value, kind) {
 // A single uploaded recording can feed many priced steps. Decode its
 // immutable text only once per pricing graph. Never cache a dispatch check.
 const uploads = new WeakMap();
-function uploadSeconds(node, media) {
+export function uploadSeconds(node, media) {
   const value = node.fields?.[media];
   if (typeof value !== "string") return mediaSeconds(value, media);
   const previous = uploads.get(node);

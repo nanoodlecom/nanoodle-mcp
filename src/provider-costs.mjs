@@ -23,7 +23,8 @@ const GUARDED = Symbol("provider cost reports guarded");
 const request = new AsyncLocalStorage();
 const attempts = new WeakMap();
 const dispatches = new WeakMap();
-const MAKERS = new Set(["game", "draw2d", "build3d", "animated", "facerig", "skeleton", "motiondirector", "artdirector"]);
+const MAKERS = new Set(["game", "draw2d", "build3d", "animated", "facerig", "skeleton", "motiondirector", "artdirector",
+  "circuit", "case", "program"]);
 export const DEFAULT_CHAT_OUTPUT_TOKENS = 2000;
 
 /** Non-serialised evidence kept with the engine's node record for settlement. */

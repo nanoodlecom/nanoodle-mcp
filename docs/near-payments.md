@@ -1121,8 +1121,10 @@ NEAR per call. Each alone behaves exactly as before.
 
 ## Which graphs a paid server will run
 
-Hosted `run_noodle` supports all 69 node types
-in the pinned SDK. The server checks fields, typed wires, model
+Hosted `run_noodle` supports 72 of the pinned SDK's 73 node types.
+Train Network (`trainnet`) and Game's `trained`, `trained2`, … inputs require
+local stdio, including when a Text step supplies saved network JSON.
+The server checks fields, typed wires, model
 prices and [host support](hosted-execution.md#browser-checks). A price
 check does not visit a supplied URL or contact a custom service.
 
@@ -1153,6 +1155,7 @@ tools and workflows with creator payouts keep their existing terms.
 | `llm`, `decide` | yes | NanoGPT chat and decision models. |
 | `vision` | yes | A picture, a vision model with a known context and a bounded answer. |
 | `game`, `draw2d`, `build3d` | yes | Generate and test code in a sandboxed browser. The quote covers the build, edits and possible repairs. |
+| `circuit`, `case`, `program` | yes | [Circuit and Case](../README.md#circuit-case-and-program) need a circuit kit. Program produces source with static checks. |
 | `animated` | yes | Add a clip to a GLB. The quote includes the requested limit on keyframe corrections. |
 | `localskeleton` | yes | Fit a standing humanoid GLB. A small local model directs Patchling with no model charge. Check the joints on the sheet. |
 | `skeleton` | yes | Fit a standing humanoid with one paid Patchling edit. A vision model gets four rendered views. |
@@ -1160,6 +1163,7 @@ tools and workflows with creator payouts keep their existing terms.
 | `facerig` | yes | Fit a GLB in one Patchling call. Review the pose sheet before reusing the fitted model. |
 | `lipsync3d` | yes | Animate a fitted face from a recording or prepare it for game dialogue with `mode=game`. No model charge. |
 | `collisionnet`, `effectsnet`, `steeringnet`, `voicenet` | yes | Each returns a free local recipe. Building a Game with these recipes uses model credit. |
+| `trainnet` | **no** | Only local stdio can train a network or wire saved weights into Game. |
 | `motiondirector` | yes | One bounded chat call edits a motion plan and returns JSON text. |
 | `artdirector` | yes | One bounded Patchling chat edit returns a JSON design plan. |
 | `spellforge`, `livingworlds` | yes | [Generate game assets](../README.md#make-a-character-spell-or-world) in a sandboxed browser with no model charge. |
@@ -1305,7 +1309,19 @@ outputs](../README.md#game-draw-2d-build-3d-animated-and-motion-director).
 | --- | ---: | ---: | ---: |
 | `game` | 0–8 | 3 | 32,768 |
 | `draw2d`, `build3d`, `animated` | 0–6 | 2 | 12,288 |
+| `circuit`, `case`, `program` | 0–8 | 4 | 12,288 |
 | `motiondirector`, `artdirector`, `facerig`, `skeleton` | — | — | 4,096 |
+
+[Circuit and Case](../README.md#circuit-case-and-program) can make three
+main calls even at zero rounds. The quote covers a plan, a design, up to
+`rounds` edits and a comparison after each design or edit, with at most
+four comparisons overall. Changing a board uses at least one edit in
+place of the initial design. Program covers one code request and up to
+`rounds` edits. Each edit can also use a repair by `tencent/hy4-flash`.
+Main calls allow 262,144 input tokens plus prompt bytes for the kit
+instructions, board, code and checks, capped by the model context.
+With pictures the quote reserves the full context. A vision model can see
+the kit's previews even when the workflow supplies no pictures.
 
 [Face Rig and Lip Sync 3D](hosted-execution.md#face-rig-and-lip-sync-3d)
 each take a single GLB. With a saved rig and a recording, a custom

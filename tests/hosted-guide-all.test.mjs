@@ -2,7 +2,7 @@
 // a model request or need a wallet. Run the pure logic examples in the SDK.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { NODE_TYPES, Workflow, graphModelKinds } from "nanoodle";
+import { NODE_TYPES, SETTING_SPECS, Workflow, graphModelKinds } from "nanoodle";
 import {
   assertGraphSafe, authoringGuide, DEFAULT_LIMITS, GUIDE_NODE_MODEL_KIND, priceGraph, pricedLines, TEXT_WIRE_PORTS,
 } from "../src/custom-workflow.mjs";
@@ -35,9 +35,20 @@ test("noodle_guide and the MCP schema expose every SDK node and the hosted port 
   const { content, structuredContent: guide } = await noodleGuide({ format_only: true }, noNetwork);
   const text = content[0].text;
   const types = Object.keys(NODE_TYPES);
-  assert.deepEqual(schema.properties.node_type.enum.slice().sort(), [...types, "decide-branch"].sort());
+  assert.deepEqual(schema.properties.node_type.enum.slice().sort(), [...types.filter(t => t !== "trainnet"), "decide-branch"].sort());
   assert.deepEqual(guide.nodeTypes.map(n => n.type), types);
   for (const item of guide.nodeTypes) {
+    if (item.type === "trainnet") {
+      assert.equal(item.allowed, false);
+      assert.match(item.why, /local stdio/);
+      assert.ok(text.includes(item.why));
+      assert.equal(GUIDE_NODE_MODEL_KIND[item.type], undefined);
+      assert.deepEqual(item.keyFields, ["prompt", "model", "rounds", "reasoningEffort", "training"]);
+      assert.deepEqual(item.settings, SETTING_SPECS.trainnet.map(({ f, ...spec }) => ({ field: f, ...spec })));
+      assert.deepEqual(item.inputs, ["network"]);
+      assert.deepEqual(item.outputs, NODE_TYPES.trainnet.outputs);
+      continue;
+    }
     assert.ok(item.allowed && item.fields && item.why, item.type);
     assert.deepEqual(item.textPorts, TEXT_WIRE_PORTS[item.type], item.type);
     assert.equal(text.split("\n").filter(line => line.startsWith("- " + item.type + " (")).length, 1, item.type);

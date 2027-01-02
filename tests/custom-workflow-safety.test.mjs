@@ -27,10 +27,26 @@ test("NODE_POLICY covers every engine node type, and nothing else", () => {
 const NEW_METERED = ["cleanvoice", "inpaint", "remix", "splitsong", "transcribe", "vedit", "videosound", "vision"];
 const NEW_FREE = ["aupload", "compare", "dupload", "endpoint", "mupload", "split", "upload", "vupload"];
 
-test("the hosted policy supports all executor types", () => {
+test("Train Network is the only executor step reserved for local stdio", () => {
   const types = Object.keys(NODE_POLICY).sort();
-  assert.deepEqual(types, Object.keys(NODE_TYPES).sort());
-  assert.deepEqual(types.filter(t => NODE_POLICY[t].allowed), types);
+  assert.deepEqual(types.filter(t => !NODE_POLICY[t].allowed), ["trainnet"]);
+});
+
+test("both hosted support tables name each allowed SDK node once", () => {
+  const allowed = Object.keys(NODE_TYPES).filter(type => NODE_POLICY[type].allowed).sort();
+  for (const [file, title, column] of [
+    ["README.md", "| What runs | Node types |", 2],
+    ["docs/near-payments.md", "| Node type | Allowed | Requirements and behavior |", 1],
+  ]) {
+    const markdown = readFileSync(new URL("../" + file, import.meta.url), "utf8");
+    const table = markdown.split(title)[1].split("\n\n")[0];
+    const types = table.split("\n").flatMap(line => {
+      const cells = line.split("|");
+      if (column === 1 && cells[2]?.trim() !== "yes") return [];
+      return [...(cells[column] || "").matchAll(/`([\w-]+)`/g)].map(match => match[1]);
+    });
+    assert.deepEqual(types.sort(), allowed, file);
+  }
 });
 
 for (const type of [...NEW_FREE, ...NEW_METERED]) {

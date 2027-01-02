@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -28,6 +28,39 @@ async function setup(t) {
   const load = options => loadTools({ dirs: [], outDir, apiKey: null, log() {}, ...options });
   return { outDir, load };
 }
+
+test("only local stdio exposes Train Network and saved network wires, even on trusted listeners", async t => {
+  const { outDir, load } = await setup(t);
+  const calls = t.mock.method(Workflow.prototype, "run", () => assert.fail("unexpected workflow run"));
+  const fields = { prompt: "Draw waves", model: "fixture/maker", rounds: 0 };
+  const graphs = {
+    learn: { nodes: [{ id: "learn", type: "trainnet", fields: { ...fields, training: "quick" } }], links: [] },
+    play: {
+      nodes: [{ id: "t", type: "text", fields: { text: "{}" } }, { id: "g", type: "game", fields }],
+      links: [{ from: { node: "t", port: "text" }, to: { node: "g", port: "trained2" } }],
+    },
+  };
+  for (const [name, graph] of Object.entries(graphs)) {
+    await writeFile(join(outDir, name + ".json"), JSON.stringify(graph));
+  }
+  const registry = options => load({ dirs: [outDir], apiKey: "fake", ...options });
+  const names = r => r.listTools().map(tool => tool.name).filter(name => name in graphs).sort();
+  assert.deepEqual(names(await registry({})), ["learn", "play"]);
+  for (const opts of [{ remote: true }, { hosted: true }, { remote: true, allowUnsafeGraphs: true }, { publicBase: "https://output.invalid" }]) {
+    const server = await registry(opts);
+    assert.deepEqual(names(server), []);
+    for (const g of Object.values(graphs)) {
+      const params = run(g, {});
+      const { structuredContent: price } = await server.callTool({ ...params, name: "price_noodle" });
+      assert.equal(price.thisServer.ok, false);
+      assert.equal(price.thisServer.refusals.length, 1);
+      assert.match(price.thisServer.refusals[0].message, /Train Network/);
+      assert.ok(!price.pricing);
+      await assert.rejects(server.callTool(params), /Train Network/);
+    }
+  }
+  assert.equal(calls.mock.callCount(), 0);
+});
 
 test("a render-only price reports zero deposit locally and on HTTP, with the server's own input checks", async t => {
   const { load } = await setup(t);
@@ -98,7 +131,8 @@ test("the internal free path refuses models, share links, empty workflows and ot
     g.nodes.push({ id: "other", type, fields: { prompt: "hello", model: "fixture" } });
     // Steps with required media may fail preflight before the free-path check.
     await assert.rejects(registry.callTool(run(g), free), e => /without model calls/.test(e.message)
-      || e.refusals?.some(r => r.nodeId === "other" && r.type === type && ["CANNOT_RUN", "UNSAFE_FIELD"].includes(r.code)), type);
+      || e.refusals?.some(r => r.nodeId === "other" && r.type === type &&
+        (type === "trainnet" ? r.code === "NODE_NOT_ALLOWED" : ["CANNOT_RUN", "UNSAFE_FIELD"].includes(r.code))), type);
   }
   for (const url of ["https://da.gd/demo", "https://nanoodle.com/#g=example", "#j=example"]) {
     await assert.rejects(registry.callTool({ name: "run_noodle", arguments: { url } }, free), /requires a workflow graph/);

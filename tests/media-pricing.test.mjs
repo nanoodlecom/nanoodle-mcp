@@ -3,8 +3,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Workflow } from "nanoodle";
-import { checkGraphSafety, guardPricedRequests, priceGraph, pricedLines, refusalsForQuote } from "../src/custom-workflow.mjs";
+import { authoringGuide, checkGraphSafety, guardPricedRequests, priceGraph, pricedLines, refusalsForQuote } from "../src/custom-workflow.mjs";
 import { currentProviderStep, guardCostReports } from "../src/provider-costs.mjs";
+import { createHostedStaging } from "../src/hosted-staging.mjs";
 
 const { emptyWav } = await import(new URL("./audio-ops.mjs", import.meta.resolve("nanoodle")));
 const wav = seconds => "data:audio/wav;base64," + Buffer.from(emptyWav(seconds * 8000, 1, 8000).bytes).toString("base64");
@@ -98,6 +99,60 @@ test("a talking-avatar job uses its own rates, never the ordinary clip, dubbing 
   assert.equal(p.requestLimits.at(-1).limit, 0);
 });
 
+test("LTX 2.5 Avatar always bills the voice at 1080p and guards the settings actually sent", async () => {
+  for (const [edition, low, rate] of [["fast", 0.10, 0.14], ["pro", 0.12, 0.17]]) {
+    const id = "lightricks/ltx-2.5/" + edition;
+    const cats = catalog({
+      currency: "USD", per_second_by_resolution: { "720p": low, "1080p": rate },
+      default_resolution: "1080p", default_duration: 6,
+    }, { id, capabilities: { audio_input: true, text_to_video: true, image_to_video: true },
+      supported_parameters: { parameters: {
+        duration: { type: "select", default: "6", options: [{ value: "6" }, { value: "8" }] },
+        resolution: { type: "select", default: "1080p", options: [{ value: "720p" }, { value: "1080p" }] },
+      } } });
+    const fields = { model: id, duration: "6", resolution: "720p" };
+    const quote = length => priceGraph(portrait(length, fields), cats);
+    assert.equal(quote(10.5).items.at(-1).usd, 11 * rate);
+    const p = quote(1.1);
+    assert.equal(p.items.at(-1).usd, 2 * rate);
+    assert.match(p.items.at(-1).basis, /1080p/);
+    const [guide] = authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models;
+    assert.ok(guide.unitPrice.includes("$" + rate));
+    assert.match(guide.unitPrice, /1080p/);
+    assert.ok(!guide.unitPrice.includes("720p"));
+    let sent = 0;
+    const fetch = guardPricedRequests(async () => { sent++; return Response.json({ runId: "clip" }); }, p.requestLimits);
+    const send = extra => submit(fetch, { ...fields, audioDataUrl: wav(1), ...extra });
+    await assert.rejects(send({ audioDataUrl: wav(2.125) }), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await assert.rejects(send({ resolution: "1080p" }), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await send({});
+    assert.equal(sent, 1);
+    assert.ok(quote(null).unpriced.some(u => u.model === id));
+    delete cats.video[0].pricing.per_second_by_resolution["1080p"];
+    assert.ok(quote(2).unpriced.some(u => u.model === id));
+    assert.deepEqual(authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models, []);
+  }
+});
+
+test("the guide and dispatch guard exclude Avatar jobs without a matching hosted price contract", async () => {
+  const rates = { "480p": 0.1, "720p": 0.2 };
+  for (const [id, terms] of [
+    ["davinci-magihuman", { billing: "Selected output duration multiplied by the resolution rate.",
+      per_second_by_resolution: { "720p": 0.04 }, supported_durations: [5, 6, 7, 8, 9, 10], default_duration: 5 }],
+    ["heygen/avatar-6", { unit: "generated_video_second", per_second_by_resolution: { "1080p": 0.1 }, maximum_input_audio_seconds: 8 }],
+    ["pixverse/music-video/vibemv", { minimum: 0.6 }],
+    ["veed-fabric-1.0", { unit: "USD/input_audio_second", default_version: "1.0", per_second_by_resolution: rates,
+      versions: { "1.0": { default_resolution: "480p", per_second_by_resolution: rates, minimum_billable_duration: 3, maximum_duration: 120 } } }],
+  ]) {
+    const cats = catalog({ currency: "USD", ...terms }, { id });
+    const p = priceGraph(portrait(id.includes("vibemv") ? 12 : 5, { model: id }), cats);
+    assert.ok(p.unpriced.some(u => u.model === id), id);
+    assert.deepEqual(authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models, [], id);
+    const fetch = guardPricedRequests(assert.fail, p.requestLimits);
+    await assert.rejects(submit(fetch, { model: id, audioDataUrl: wav(5) }), { code: "REQUEST_EXCEEDS_QUOTE" });
+  }
+});
+
 test("flat fees support preset avatars, while unsupported rates and missing portraits refuse the quote", () => {
   const g = portrait(null);
   g.links.shift();
@@ -106,6 +161,54 @@ test("flat fees support preset avatars, while unsupported rates and missing port
   assert.match(priceGraph(g, catalog({ per_video: 0.10 })).unpriced[0].reason, /portrait/);
   const unsupported = catalog({ per_second: 0.05, unidentified_fee: 0.10 });
   assert.match(priceGraph(portrait(3), unsupported).unpriced[0].reason, /unidentified_fee/);
+});
+
+test("Avatar cannot quote video dubbing as an audio-only preset", () => {
+  const id = "kling-lipsync-a2v";
+  const cats = catalog({ currency: "USD", per_second: 0.03, minimum_billable_duration: 3, maximum_billable_duration: 600 }, {
+    id, capabilities: { audio_input: true, image_to_video: false, video_to_video: true },
+    architecture: { modality: "video+audio->video", input_modalities: ["video", "audio"] },
+  });
+  const g = portrait(4, { model: id });
+  for (const links of [g.links, g.links.slice(1)]) {
+    const p = priceGraph({ ...g, links }, cats);
+    assert.deepEqual(p.requestLimits.map(r => r.model), ["test/tts"]);
+    assert.match(p.unpriced[0].reason, /source video/i);
+    assert.ok(refusalsForQuote(p).length);
+  }
+  assert.deepEqual(authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models, []);
+});
+
+test("talking-avatar input limits apply to the actual WAV, independently of ordinary clip billing", async () => {
+  for (const [id, min, max, rate] of [
+    ["alibaba/happy-wan", 2, 45, 0.1], ["alibaba/happy-wan/prime", 2, 45, 0.14],
+    ["pruna-ai/p-video-2-pro/text-to-video", 1, 180, 0.035],
+  ]) {
+    const pruna = id.startsWith("pruna-"), mode = pruna ? "generation_mode" : "mode";
+    const resolution = pruna ? "768p" : "720p";
+    const rates = { [resolution]: rate };
+    const cats = catalog(pruna ? {
+      speed_per_second_by_resolution: rates, default_mode: "speed", minimum_billable_duration: 5, maximum_billable_duration: 15,
+    } : {
+      talking_avatar_per_second_by_resolution: rates, minimum_billable_duration: 2, maximum_billable_duration: 45,
+    }, { id, architecture: { input_modalities: ["text", "image", "video", "audio"] },
+      supported_parameters: { parameters: {
+        [mode]: { type: "select", default: "auto", options: [{ value: "auto" }, { value: "talking-avatar" }] },
+        resolution: { type: "select", default: resolution, options: [{ value: resolution }] },
+      } } });
+    assert.match(priceGraph(portrait(min - 0.1, { model: id }), cats).unpriced[0]?.reason ?? "", /at least/);
+    // A long cut is only an upper bound. Its input may be shorter.
+    const p = priceGraph(portrait(max + 1, { model: id }), cats);
+    assert.equal(p.items.at(-1).usd, max * rate);
+    let sent = 0;
+    const fetch = guardPricedRequests(async () => { sent++; return Response.json({ runId: "clip" }); }, p.requestLimits);
+    const send = length => fetch("https://fixture.invalid/api/generate-video", { method: "POST",
+      body: JSON.stringify({ model: id, resolution, [mode]: "talking-avatar", [pruna ? "audio" : "audioDataUrl"]: wav(length) }) });
+    await assert.rejects(send(min - 1 / 8000), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await assert.rejects(send(max + 1 / 8000), { code: "REQUEST_EXCEEDS_QUOTE" });
+    await send(min);
+    assert.equal(sent, 1);
+  }
 });
 
 test("a text-only Decide cannot supply a required avatar portrait, even through another Decide", () => {
@@ -192,6 +295,103 @@ test("a two-speaker model reserves both voices, including an extracted clip, and
   const fetch = guardPricedRequests(async () => new Response(), p.requestLimits);
   await assert.rejects(submit(fetch, { left_audio: wav(2), right_audio: wav(1) }), { code: "REQUEST_EXCEEDS_QUOTE" });
   await submit(fetch, { left_audio: wav(1), right_audio: wav(2) });
+});
+
+// The three public Avatar rows with left_audio and right_audio differ on
+// whether both inputs are active by default, and on their price guarantees.
+function speakerCatalog(id) {
+  const select = (...values) => ({ type: "select", default: values[0], options: values.map(value => ({ value })) });
+  const voice = { type: "string", default: "", description: "Public URL for this speaker" };
+  const parameters = { resolution: select("480p", "720p"), order: select("meanwhile", "left_right", "right_left"),
+    left_audio: voice, right_audio: voice };
+  const pricing = { currency: "USD", per_second_by_resolution: { "480p": 0.04, "720p": 0.08 },
+    default_resolution: "480p", minimum_billable_duration: 3, maximum_billable_duration: 64 };
+  if (id === "longcat-avatar-1.6") {
+    parameters.generation_mode = select("single", "multi");
+    voice.showWhen = parameters.order.showWhen = { generation_mode: "multi" };
+    pricing.unit = "USD/input_audio_second";
+  } else if (id === "infinitetalk") {
+    parameters.people = select("single", "two");
+    voice.type = "text";
+    return catalog({ currency: "USD", minimum: 0.09 }, { id, supported_parameters: { parameters } });
+  } else pricing.default_duration = 5;
+  return catalog(pricing, { id, supported_parameters: { parameters } });
+}
+
+test("the SDK sends both LongCat cuts at the reserved tier and charges the shared speech once", async t => {
+  const id = "longcat-avatar-1.5/multi", cats = speakerCatalog(id);
+  for (const [resolution, unit] of [["480p", 0.04], ["720p", 0.08]]) {
+    const g = portrait(1.25, { model: id, resolution });
+    g.nodes.push(node("second", "trim", { length: 2.25 }));
+    g.links.push(wire("voice", "second", "audio"), wire("second", "avatar", "audio2", "audio"));
+    const p = priceGraph(g, cats);
+    assert.deepEqual(refusalsForQuote(p), []);
+    assert.deepEqual(p.items.map(i => [i.type, i.usd]), [["tts", 0.005], ["lipsync", 5 * unit]]);
+    assert.deepEqual(p.requestLimits.at(-1).avatar.voices, [2, 3]);
+    const store = createHostedStaging({ graph: g, publicBase: "https://staging.invalid" });
+    t.after(() => store.close());
+    const sent = [];
+    const fetch = guardPricedRequests(async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path === "/api/video/status") return Response.json({ status: "COMPLETED", output: { url: "https://fixture.invalid/movie.mp4" } });
+      const body = JSON.parse(init.body);
+      sent.push(body.model);
+      if (path === "/api/v1/audio/speech") return Response.json({ url: wav(4), cost: 0.005 });
+      assert.equal(path, "/api/generate-video");
+      assert.equal(body.resolution, resolution);
+      assert.equal(store.resolveMedia(body.left_audio), wav(1.25));
+      assert.equal(store.resolveMedia(body.right_audio), wav(2.25));
+      return Response.json({ runId: "clip", cost: 3 * unit });
+    }, p.requestLimits, { resolveMedia: store.resolveMedia });
+    await Workflow.fromJSON(p.boundGraph, { apiKey: "test", catalog: cats, fetch, hostMedia: store.hostMedia, pollIntervals: { video: 0 } }).run({});
+    assert.deepEqual(sent, ["test/tts", id]);
+  }
+});
+
+test("a capped voice can be pending but missing, empty and unselected second speakers stay unpriced", () => {
+  for (const id of ["longcat-avatar-1.5/multi", "longcat-avatar-1.6", "infinitetalk"]) {
+    const cats = speakerCatalog(id), g = portrait(null, { model: id });
+    const quote = () => priceGraph(g, cats);
+    const video = () => quote().requestLimits.find(l => l.endpoint === "video");
+    const required = id === "longcat-avatar-1.5/multi";
+    assert.equal(!!video(), id === "longcat-avatar-1.6", id);
+    g.links.push(wire("voice", "avatar", "audio2", "audio"));
+    assert.equal(!!video(), required, id);
+    if (required) {
+      assert.deepEqual(quote().items.map(i => [i.type, i.usd]), [["tts", 0.005], ["lipsync", 2.56]]);
+      assert.deepEqual(video().avatar.voices, [null, null]);
+      g.nodes.push(node("empty", "aupload", { optional: true }));
+      g.links.at(-1).from.node = "empty";
+      assert.equal(video(), undefined);
+    } else {
+      g.nodes.find(n => n.id === "avatar").fields.modelOpts = id === "infinitetalk" ? { people: "two" } : { generation_mode: "multi" };
+      assert.ok(checkGraphSafety(g, { paid: true }).refusals.some(r => r.code === "UNSAFE_FIELD"));
+      assert.equal(video(), undefined);
+    }
+  }
+});
+
+test("a two-speaker avatar checks both staged voices against the current run's quoted lengths", async t => {
+  const id = "longcat-avatar-1.5/multi";
+  const cats = catalog({ per_second: 0.04, minimum_billable_duration: 3, maximum_billable_duration: 64 }, {
+    id, supported_parameters: { parameters: { left_audio: {}, right_audio: {} } },
+  });
+  const g = portrait(1, { model: id });
+  g.nodes.push(node("second", "trim", { length: 2 }));
+  g.links.push(wire("second", "avatar", "audio2", "audio"));
+  const p = priceGraph(g, cats);
+  const store = createHostedStaging({ graph: g, publicBase: "https://staging.invalid" });
+  t.after(() => store.close());
+  const file = (port, length) => store.hostMedia({ nodeId: "avatar", type: "lipsync", port, value: wav(length) });
+  const left = await file("audio", 1), right = await file("audio2", 2);
+  let sent = 0;
+  const fetch = guardPricedRequests(async () => { sent++; return Response.json({ runId: "clip" }); },
+    p.requestLimits, { resolveMedia: store.resolveMedia });
+  const send = voice => submit(fetch, { model: id, left_audio: voice, right_audio: right });
+  await assert.rejects(send("https://staging.invalid/stage/unrelated.wav"), { code: "REQUEST_EXCEEDS_QUOTE" });
+  await assert.rejects(send(right), { code: "REQUEST_EXCEEDS_QUOTE" });
+  await send(left);
+  assert.equal(sent, 1);
 });
 
 test("LongCat's minimum applies without catalog bounds and size-selected tiers cannot change at dispatch", async () => {

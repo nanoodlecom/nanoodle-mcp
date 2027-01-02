@@ -42,7 +42,7 @@ import { keyedInputs, matchInputs } from "./workflow-inputs.mjs";
 import { SFW_TOOL, createSfwTool, refreshBuiltinDeposits } from "./subnano.mjs";
 import { Workflow, MediaRef, mediaFromFile, estimateGraphCost, graphModelKinds, NODE_TYPES, displayName } from "nanoodle";
 import { readGraphArgs, checkGraphSafety, priceGraph, bindPaidGraph, forecastGraphCost, refusalsForQuote, pricingVocabulary, authoringGuide, GUIDE_NODE_MODEL_KIND, GraphRefusedError, DEFAULT_LIMITS, guardPricedRequests, guardBilledErrors, withPricedPromptCaps } from "./custom-workflow.mjs";
-import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, hasSavedGame, savedGameRefusal, savedSettingRefusal, patchlingChat, pricedLines } from "./custom-workflow.mjs";
+import { assertGraphSafe, limitRefusals, MAX_REFUSALS, preloadCheck, MAX_LOAD_NODES, hasSavedGame, savedGameRefusal, savedSettingRefusal, hostedTrainingRefusal, patchlingChat, pricedLines } from "./custom-workflow.mjs";
 import { estUsd, exactUsd, speechRefusals } from "./custom-workflow.mjs";
 import { gunzipSync } from "node:zlib";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -367,11 +367,12 @@ const MIME_EXT = {
 };
 
 /** Extension from mime, falling back to magic bytes — hosted media often arrives as octet-stream.
- * A server's HTML error response is never a game. Only the engine's Game
- * port and Document input get the new downloadable file extensions. */
+ * Restrict active downloads to the engine's matching output ports. */
 export function extForMedia(bytes, mime, output = null) {
   const type = String(mime || "").split(";")[0].trim().toLowerCase();
   if (output?.type === "game" && output.port === "game" && type === "text/html") return "html";
+  if (output?.local && output.type === "trainnet" && output.port === "preview" && type === "text/html") return "html";
+  if (["circuit", "case"].includes(output?.type) && output.port === "files" && type === "application/zip") return "zip";
   if (output?.type === "dupload" && output.port === "document") {
     if (type === "application/pdf") return "pdf";
     if (type === "text/plain") return "txt";
@@ -459,6 +460,8 @@ export const CHIP_KINDS = {
   ...Object.fromEntries(Object.values(GAME_INPUTS).map(type => [type, "text"])),
   text: "text", join: "text", choice: "text", transcribe: "text", dupload: "text", split: "text", compare: "text",
   llm: "llm", vision: "llm", decide: "llm", game: "llm", motiondirector: "llm", artdirector: "llm",
+  trainnet: "llm",
+  circuit: "image", case: "image", program: "llm",
   draw2d: "image", build3d: "image", render3d: "image", "slice-3d": "image", "sprite-stack-render": "image",
   spellforge: "image", livingworlds: "image",
   animated: "image", facerig: "image", lipsync3d: "image", skeleton: "image", localskeleton: "image", moveset: "image",
@@ -517,8 +520,12 @@ function graphIntent(graph) {
 // field on arbitrary nodes: a provider's metadata can contain signed links.
 const MULTI_PORT_RESULTS = new Map([
   ["game", "a playable HTML game, available screenshots (start, map and cast) and a playtest report"],
+  ["trainnet", "trained network JSON, an HTML preview, sample image, sheet, guide and report"],
   ["draw2d", "a PNG drawing, sprite sheet, JSON layout and report"],
   ["build3d", "a GLB model, preview, pose sheet and report"],
+  ["circuit", "a board preview, schematic, GLB, parts list, netlist, circuit text, report and available ZIP files"],
+  ["case", "a GLB enclosure, preview, report and available ZIP files"],
+  ["program", "CircuitPython code and its static check report. The program is never run"],
   ["animated", "a GLB with a new animation clip, preview, pose sheet and report"],
   ["localskeleton", "a fitted humanoid GLB, joint views and report"],
   ["skeleton", "a fitted humanoid GLB, joint views and report"],
@@ -777,6 +784,7 @@ const runNoodleTool = (spendSource, { remote = false, checked = remote, local = 
     "For a recorded line, use Face Rig (facerig) once, then Lip Sync 3D (lipsync3d) with a fitted GLB and audio. " +
     "For speech during play, connect voicenet.network to game.voice. Reusing a rig avoids new placement charges. " +
     "To add a motion clip to a GLB, wire its model output to Animated (animated.mesh). " +
+    "For hardware, wire circuit.circuit to case.circuit or program.circuit. Circuit and Case need the circuit kit. Read the reports before using the files. " +
     "Use Build 3D (build3d) for a paid character model. Spell Forge and Living Worlds render locally. Art Director adds one optional paid edit. " +
     (local
       ? `Each NanoGPT model call spends real credit from ${spendSource}. Local steps alone use no model credit. `
@@ -809,6 +817,7 @@ const priceNoodleTool = ({ remote = false, local = false } = {}) => ({
     "Skeleton (skeleton) uses one chat call. Local Skeleton (localskeleton) and Moveset (moveset) run without a provider. " +
     "Face Rig (facerig) makes one chat call. Lip Sync 3D (lipsync3d) can run free with a saved rig and a recording. " +
     "For Animated, include the GLB source and its wire to animated.mesh. Set rounds to 0 for one edit. " +
+    "Circuit and Case require the circuit kit and can make several calls even with rounds=0. Program checks CircuitPython by reading it. " +
     "Spell Forge and Living Worlds use no model credit. Art Director adds a single chat call. " +
     (remote ? "Pricing never downloads uploads or contacts custom endpoints. The run checks remote files and endpoint availability. " : "") +
     "Workflow: design with noodle_guide → price_noodle → run_noodle.",
@@ -825,6 +834,7 @@ const noodleGuideTool = () => ({
     "types this server runs (inputs, outputs, key fields), the wiring rules, a complete example " +
     "graph, hosted NanoGPT model candidates with their unit prices, Game, Draw 2D, Build 3D, Animated (node_type: animated), Skeleton, Local Skeleton (localskeleton), Moveset, Face Rig (facerig), Lip Sync 3D (lipsync3d), Motion Director, " +
     "Game networks (collisionnet, effectsnet, steeringnet, voicenet), Art Director (artdirector), Spell Forge (spellforge), Living Worlds (livingworlds), " +
+    "Circuit (circuit), Case (case), Program (program), " +
     "and wiring for media steps including slice-3d, sprite-stack-render, particles, animate2d, transitionimage and transitionvideo. " +
     "Covers uploads and documents, Split and Compare, opt-in public HTTPS endpoints, vision, inpainting, video editing and audio processing. " +
     "Voice Network gives Game local English speech without a recording. " +
@@ -881,6 +891,8 @@ export const PROVIDER_STEPS_READING_MEDIA = Object.freeze({
   inpaint: /^/, decide: /^img\d*$/, lipsync: /^audio\d*$/,
   tts: /^audio$/, // an inline voice sample may need probing and conversion
   game: /^/, draw2d: /^/, build3d: /^/, splitsong: /^audio$/, videosound: /^video$/,
+  trainnet: /^image\d*$/,
+  circuit: /^image\d*$/, case: /^(?:image\d*|mesh)$/, program: /^image\d*$/,
   animated: /^/, facerig: /^mesh$/, skeleton: /^mesh$/,
 });
 /**
@@ -991,6 +1003,8 @@ export function callerMediaFetch(fetch = globalThis.fetch, opts = {}) {
 /** A saved page can contain executable code. Even operator-saved tools and
  * trusted-network listeners only accept a Game produced within the same run. */
 function remoteGameRefusal(graph) {
+  const training = hostedTrainingRefusal(graph);
+  if (training) return training;
   const games = new Map(graph.nodes.filter(n => n.type === "game").map(n => [n.id, n]));
   if (!games.size) return null;
   for (const game of games.values()) {
@@ -1481,7 +1495,7 @@ async function saveArtifact({ value, key, type, port, variation }, prefix, outDi
   // bytes() before naming: for hosted media the mime is only known after the fetch
   const bytes = await value.bytes(hostedRunOptions());
   const safeKey = key.replace(/[^\w.-]+/g, "_");
-  const ext = extForMedia(bytes, value.mime, { type, port });
+  const ext = extForMedia(bytes, value.mime, { type, port, local: !publicBase });
   const stamp = `${Date.now()}-${++saveSeq}` + (publicBase ? `-${randomBytes(6).toString("hex")}` : "");
   const suffix = `-${stamp}.${ext}`;
   // Both stem parts are ASCII. Leave space for the full collision suffix and extension.
@@ -2144,7 +2158,9 @@ export async function computePrice(args, { baseUrl, publicBase, fetch = globalTh
   // Only a server that follows short links repairs a damaged share link; a paid one refuses it, and says so here.
   const repaired = read.recovered ? [{ code: "BAD_GRAPH", message: "the share link is damaged or cut short and was repaired as best it could be, so check that this is the workflow you meant; a paid server does not repair damaged links, so copy the whole link again or pass the graph itself as \"graph\"" }] : [];
   const refusals = [...repaired, ...check.refusals];
-  if (!check.workflowGraph) return { read, safety: { ok: false, refusals }, pricing: null, catalogs: {} };
+  if (!check.workflowGraph || (hosted && hostedTrainingRefusal(check.workflowGraph))) {
+    return { read, safety: { ok: false, refusals }, pricing: null, catalogs: {} };
+  }
   refusals.push(...inputRefusals(check.workflowGraph, read.inputs, { remote: hosted, hosted, checkedUploads: hosted }));
   if (hosted && !refusals.length) refusals.push(...hostedEndpointProblems(check.workflowGraph, { baseUrl }));
   const catalogs = await fetchCatalogs(graphModelKinds(check.workflowGraph), {
@@ -2218,6 +2234,8 @@ const UNCHECKED_NOTE = " This operator turned the graph safety checks off for a 
 function runStoppers(read, { checked, remote, hosted, baseUrl }) {
   if (checked) {
     const c = checkGraphSafety(read.graph, { inputs: read.inputs, limits: RUN_CHECK_LIMITS });
+    // The graph and HTTP input checks enforce the same local-only restriction.
+    if (!c.ok && c.workflowGraph && hostedTrainingRefusal(c.workflowGraph)) return c.refusals.map(onThisServer);
     const issues = [...c.refusals.map(onThisServer), ...(c.workflowGraph ? inputRefusals(c.workflowGraph, read.inputs, { remote, hosted, checkedUploads: true }) : [])];
     if (c.workflowGraph && !issues.length) issues.push(...hostedEndpointProblems(c.workflowGraph, { baseUrl }));
     return issues;

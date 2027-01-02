@@ -6,6 +6,11 @@ import { checkedMediaSeconds } from "./hosted-duration.mjs";
 import { qwenUploadFits } from "./hosted-audio-price.mjs";
 import { hostedUrl } from "./hosted-https.mjs";
 
+const { REF_KEYS } = await import(new URL("./video-reference.mjs", import.meta.resolve("nanoodle")));
+// Only a Video edit quote covers a source clip. An ordinary generation
+// or portrait quote never includes the cost of reference videos.
+const VIDEO_INPUTS = ["videoUrl", "videoDataUrl", "video", "video_url", "videos", "video_urls", ...REF_KEYS.refvideo];
+
 const ROUTES = {
   vision: "chat", inpaint: "image", model3d: "video", transcribe: "transcribe", cleanvoice: "audio",
   splitsong: "audio", remix: "audio", videosound: "audio", vedit: "video",
@@ -161,9 +166,12 @@ async function sourceFits(l, body, { resolveMedia, signal }, measurements) {
   const sources = l.media.map(rule => mediaValue(body, rule, fields, resolveMedia));
   if (!only(body, fields) || sources.includes(null)) return false;
   for (const [index, source] of sources.entries()) {
-    const { kind, seconds, qwen } = l.media[index];
-    if (seconds === null) continue; // flat fee or a priced provider maximum
-    if (!(Number.isFinite(seconds) && seconds > 0)) return false;
+    const { kind, seconds, qwen, maxInputSeconds } = l.media[index];
+    // A maximum price can still require a bounded input. Check inline and
+    // staged bytes, leaving an unmeasurable provider link at the full hold.
+    const bound = maxInputSeconds != null && !link(source) ? Math.min(seconds ?? Infinity, maxInputSeconds) : seconds;
+    if (bound === null) continue; // flat fee or a priced provider maximum
+    if (!(Number.isFinite(bound) && bound > 0)) return false;
     // A single dispatch may fit several quotes. Probe each file only once.
     const cached = measurements.get(source);
     if (!cached || cached.kind !== kind) {
@@ -172,7 +180,7 @@ async function sourceFits(l, body, { resolveMedia, signal }, measurements) {
       measurements.set(source, { kind, actual, value });
     }
     const { actual, value } = measurements.get(source);
-    if (!(actual > 0 && actual <= seconds)) return false;
+    if (!(actual > 0 && actual <= bound)) return false;
     if (qwen && !qwenUploadFits(source, value, actual, qwen)) return false;
   }
   return true;
@@ -184,7 +192,7 @@ async function sourceFits(l, body, { resolveMedia, signal }, measurements) {
 function ordinaryFits(endpoint, body) {
   if (endpoint === "transcribe") return false;
   if (endpoint === "image") return !owns(body, "maskDataUrl") && !owns(body, "mask_url");
-  if (endpoint === "video") return !owns(body, "videoUrl") && !owns(body, "videoDataUrl");
+  if (endpoint === "video") return !VIDEO_INPUTS.some(k => owns(body, k));
   if (endpoint === "audio") return !["audio", "audio_url", "video_url", "file", "file_url"].some(k => owns(body, k));
   return true;
 }

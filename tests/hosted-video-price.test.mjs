@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { NanoClient } from "nanoodle";
 import { authoringGuide, checkGraphSafety, guardPricedRequests, priceGraph } from "../src/custom-workflow.mjs";
@@ -82,6 +83,76 @@ test("P-Video Edit reserves the higher quality rate even if the provider changes
   assert.equal(quote(changed).usd, 4 * 0.05);
   assert.ok(quote(pruna, { modelOpts: { draft: true } }).reason);
   assert.ok(quote({ ...pruna, pricing: { ...pruna.pricing, full_per_second: 0 } }).reason);
+});
+
+test("P-Video Edit declines overlong uploads and rechecks the clip even at the full reservation", async t => {
+  const sdk = import.meta.resolve("nanoodle");
+  const { MP4CAT } = await import(new URL("./mp4cat.mjs", sdk));
+  const { findProgram } = await import(new URL("./ffmpeg.mjs", sdk));
+  const clip = await readFile(new URL("./fixtures/sdk/clipA.mp4", import.meta.url));
+  const repeat = n => "data:video/mp4;base64," + Buffer.from(MP4CAT.concatMp4(Array(n).fill(clip))).toString("base64");
+  const valid = repeat(14), over = repeat(16);
+  const upload = video => ({ id: "film", type: "vupload", fields: { video } });
+  assert.equal(quote(pruna, {}, source(15)).usd, 15 * 0.045);
+  assert.match(quote(pruna, {}, upload(over)).reason, /15 seconds/);
+  assert.match(quote(pruna, { maxSourceSeconds: 4 }, upload(over)).reason, /15 seconds/);
+  const p = priceGraph(graph(pruna, {}, upload(valid)), { video: [pruna] });
+  assert.equal(p.estimatedCostUsd, 15 * 0.045);
+  if (!await findProgram("ffprobe")) return t.skip("requires ffprobe for dispatch");
+  const sent = [];
+  const fetch = guardPricedRequests(async (_, init) => {
+    sent.push(JSON.parse(init.body));
+    return Response.json({ runId: "edit" });
+  }, p.requestLimits, { resolveMedia: () => over });
+  const send = fields => fetch("https://fixture.invalid/api/generate-video", {
+    method: "POST", body: JSON.stringify({ model: pruna.id, prompt: "Soft rain", ...fields }),
+  });
+  await assert.rejects(send({ videoDataUrl: over }), { code: "REQUEST_EXCEEDS_QUOTE" });
+  await assert.rejects(send({ videoUrl: "https://fixture.invalid/staged.mp4" }), { code: "REQUEST_EXCEEDS_QUOTE" });
+  await send({ videoDataUrl: valid });
+  assert.equal(sent.length, 1);
+});
+
+test("the guide and paid quotes require a source clip for P-Video Edit despite its generation flags", () => {
+  const row = {
+    ...pruna, capabilities: { video_to_video: true, image_to_video: true, text_to_video: true },
+    architecture: { input_modalities: ["text", "image", "video"] }, supported_tasks: ["edit"],
+    supported_parameters: { parameters: { ...pruna.supported_parameters.parameters,
+      task: { type: "string", enum: ["edit"], options: [{ value: "edit" }] } } },
+  };
+  const catalogs = { video: [row] };
+  const g = graph(row, {}, { id: "film", type: "vupload", fields: { video: "https://fixture.invalid/in.mp4" } });
+  assert.equal(priceGraph(g, catalogs).items.at(-1).usd, 15 * 0.045);
+  assert.deepEqual(authoringGuide({ catalogs, nodeType: "vedit" }).structured.models.map(m => m.id), [row.id]);
+  for (const type of ["tvideo", "ivideo"]) {
+    const draft = { nodes: [{ ...g.nodes[1], type }], links: [] };
+    if (type === "ivideo") {
+      draft.nodes.push({ id: "still", type: "upload", fields: { image: "https://fixture.invalid/frame.png" } });
+      draft.links.push({ from: { node: "still", port: "image" }, to: { node: "finish", port: "image" } });
+    }
+    const p = priceGraph(draft, catalogs);
+    assert.deepEqual(p.requestLimits, []);
+    assert.match(p.unpriced[0].reason, /needs a video/i);
+    assert.deepEqual(authoringGuide({ catalogs, nodeType: type }).structured.models, []);
+  }
+});
+
+test("a still image cannot be submitted to a text-only video generator", () => {
+  const row = {
+    id: "pruna-ai/p-video/text-to-video", capabilities: { image_to_video: false, text_to_video: true },
+    architecture: { input_modalities: ["text"] },
+    pricing: { currency: "USD", per_second_by_resolution: { "720p": 0.02, "1080p": 0.04 },
+      default_duration: 5, default_resolution: "720p" },
+  };
+  const catalogs = { video: [row] };
+  const job = { id: "film", type: "tvideo", fields: { model: row.id, prompt: "Soft rain" } };
+  assert.equal(priceGraph({ nodes: [job], links: [] }, catalogs).items[0].usd, 0.1);
+  const p = priceGraph({ nodes: [
+    { id: "still", type: "upload", fields: { image: "https://fixture.invalid/frame.png" } },
+    { ...job, type: "ivideo" },
+  ], links: [{ from: { node: "still", port: "image" }, to: { node: "film", port: "image" } }] }, catalogs);
+  assert.deepEqual(p.requestLimits, []);
+  assert.match(p.unpriced[0].reason, /image.to.video/i);
 });
 
 test("output-priced edits pin the exact SDK duration, resolution and aspect ratio", () => {

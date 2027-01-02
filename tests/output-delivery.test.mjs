@@ -32,12 +32,20 @@ async function directory(t) {
   return dir;
 }
 
-test("only Game and Document output ports can create HTML and document downloads", () => {
+test("only matching output ports can create HTML, document and ZIP downloads", () => {
   const html = Buffer.from(game);
   const mime = "text/html; charset=UTF-8";
   assert.equal(extForMedia(html, mime), "bin");
   assert.equal(extForMedia(html, mime, { type: "game", port: "image" }), "bin");
   assert.equal(extForMedia(html, mime, { type: "game", port: "game" }), "html");
+  assert.equal(extForMedia(html, mime, { type: "trainnet", port: "preview", local: true }), "html");
+  assert.equal(extForMedia(html, mime, { type: "trainnet", port: "network", local: true }), "bin");
+  assert.equal(extForMedia(html, mime, { type: "trainnet", port: "preview" }), "bin");
+  assert.equal(extForMedia([], "application/zip", { type: "dupload", port: "document" }), "bin");
+  for (const type of ["circuit", "case"]) {
+    assert.equal(extForMedia([], "application/zip", { type, port: "files" }), "zip");
+    assert.equal(extForMedia([], "application/zip", { type, port: "model" }), "bin");
+  }
   for (const [type, ext] of [["application/pdf", "pdf"], ["text/markdown", "md"], ["text/csv", "csv"], ["text/plain", "txt"]]) {
     assert.equal(extForMedia([], type), "bin");
     assert.equal(extForMedia([], type, { type: "dupload", port: "document" }), ext);
@@ -48,9 +56,9 @@ test("only hosted download names are public, with attachment and sandbox headers
   const dir = await directory(t);
   const hosted = "run_noodle-Result-1797544869812-3-a1b2c3d4e5f6.";
   const local = "run_noodle-Result-1797544869812-3.html";
-  const privateFiles = ["index.html", "notes.txt", "sales.csv", "readme.md", "budget.pdf"];
+  const privateFiles = ["index.html", "notes.txt", "sales.csv", "readme.md", "budget.pdf", "other.zip"];
   const linked = "run_noodle-Result-1797544869812-1-a1b2c3d4e5f6.html";
-  const types = { html: "text/html", txt: "text/plain", csv: "text/csv", md: "text/markdown", pdf: "application/pdf" };
+  const types = { html: "text/html", txt: "text/plain", csv: "text/csv", md: "text/markdown", pdf: "application/pdf", zip: "application/zip" };
   for (const file of [...privateFiles, local]) await writeFile(join(dir, file), "private");
   await symlink(join(dir, "notes.txt"), join(dir, linked));
   for (const ext of Object.keys(types)) await writeFile(join(dir, hosted + ext), game);
@@ -74,7 +82,7 @@ test("only hosted download names are public, with attachment and sandbox headers
       assert.doesNotMatch(await r.text(), /private/);
     }
   }
-  assert.equal(await sweepOutDir({ dir, ttlMs: 1, now: () => Date.now() + 1000 }), 6);
+  assert.equal(await sweepOutDir({ dir, ttlMs: 1, now: () => Date.now() + 1000 }), Object.keys(types).length + 1);
   assert.deepEqual((await readdir(dir)).sort(), [...privateFiles, linked].sort());
 });
 
@@ -99,6 +107,33 @@ test("companions keep their names and avoid duplicate files when the first usabl
     [["A", "first", "start"], ["A.scenes.1", "scenes.1", ""], ["A.last", "last", "done"]]);
 });
 
+test("stdio returns the full network text and saves all three Train Network files with their own ports", async t => {
+  const outDir = await directory(t);
+  const provider = nanoGptMock({ catalogs: { chat } });
+  t.mock.method(globalThis, "fetch", provider.fetch);
+  const flow = { nodes: [{ id: "n", name: "Waves", type: "trainnet", fields: { model: chat[0].id, prompt: "Waves" } }], links: [] };
+  const network = JSON.stringify({ weights: "x".repeat(120000) });
+  const out = { network, preview: page, image: screenshot, sheet: screenshot, guide: "Use", report: "Done" };
+  const run = t.mock.method(Workflow.prototype, "run", async () => ({
+    outputs: { Waves: network }, nodes: { n: done(out) },
+    warnings: [], errors: [], gated: [], payments: [], costUsd: 0, costExact: true,
+  }));
+  const registry = await loadTools({ dirs: [], apiKey: "fixture", outDir, log() {} });
+  const result = await registry.callTool({ name: "run_noodle", arguments: { graph: flow } });
+  const text = result.content.map(block => block.text);
+  assert.ok(text.some(line => line.endsWith(network)));
+  assert.ok(text.includes("Waves.guide: Use"));
+  assert.ok(text.includes("Waves.report: Done"));
+  for (const [port, ext, bytes] of [["preview", "html", game], ["image", "jpg", "a screenshot"], ["sheet", "jpg", "a screenshot"]]) {
+    const prefix = "Waves." + port + ": saved ";
+    const path = text.find(line => line.startsWith(prefix))?.slice(prefix.length);
+    assert.ok(path?.endsWith("." + ext), port);
+    assert.equal(await readFile(path, "utf8"), bytes);
+  }
+  assert.equal(run.mock.callCount(), 1);
+  assert.deepEqual(provider.chatBodies(), []);
+});
+
 test("the run view offers a game download and a screenshot preview without embedding the page", t => {
   const elements = {};
   globalThis.document = {
@@ -110,6 +145,7 @@ test("the run view offers a game download and a screenshot preview without embed
   view.render({ result: { content: [
     { type: "text", text: "Result: https://pay.test/out/demo.html" },
     { type: "text", text: "Result.image: https://pay.test/out/demo.jpg" },
+    { type: "text", text: "Board.files: https://pay.test/out/board.zip" },
     { type: "text", text: "Result.report: Two checks passed" },
   ] } });
   assert.deepEqual(elements["test-media"].children.map(el => el.tag), ["img"]);
@@ -117,6 +153,7 @@ test("the run view offers a game download and a screenshot preview without embed
   assert.equal(link.href, "https://pay.test/out/demo.html");
   assert.equal(link.download, "demo.html");
   assert.equal(link.textContent, "Download game");
+  assert.equal(elements["test-output-links"].children.at(-1).textContent, "Download ZIP");
   assert.equal(elements["test-output"].textContent, "Result.report: Two checks passed");
 });
 
