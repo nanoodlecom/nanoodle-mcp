@@ -188,6 +188,9 @@ function documentedCopy(wf, inputs, catalogs) {
       const mc = entry && entry.supported_parameters && entry.supported_parameters.max_chars;
       if (mc) c = Math.min(c, mc);
       f.prompt = "x".repeat(c);
+      // This literal now includes the wire's full bound. Otherwise the SDK
+      // follows the original wire again and guesses a generated text's size.
+      if (n.type === "tts") copy.links = copy.links.filter(l => l.to.node !== n.id || l.to.port !== "prompt");
     }
   }
   return copy;

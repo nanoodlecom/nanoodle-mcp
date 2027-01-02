@@ -50,12 +50,12 @@ import {
 import { IMG_INPUT_ROLES } from "nanoodle";
 import { gunzipSync, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { dispatchFetch } from "./hosted-run.mjs";
-import { DEFAULT_CHAT_OUTPUT_TOKENS, currentProviderStep, preparePricedDispatch, recordPricedRequest, singleSpeechModels } from "./provider-costs.mjs";
+import { DEFAULT_CHAT_OUTPUT_TOKENS, currentProviderStep, preparePricedDispatch, recordPricedRequest } from "./provider-costs.mjs";
 import { hostedOutputType, inspectHostedLogic } from "./hosted-logic.mjs";
 import { hostedInputRefusals, hostedInputKeys, isHostedSource } from "./hosted-inputs.mjs";
 import { hostedEndpointProblems } from "./hosted-endpoint.mjs";
 import { hostedAudioModelId, hostedAudioPrice } from "./hosted-audio-price.mjs";
-import { filterSpeechRequests, hasSpeechRecording, knownSamplePrice, sampleKey, speechProblem } from "./hosted-speech.mjs";
+import { filterSpeechRequests, hasSpeechRecording, knownSamplePrice, sampleKey, knownSpeechFields, speechLimits, speechProblem } from "./hosted-speech.mjs";
 import { hostedVideoPrice, VIDEO_SOUND_MODEL } from "./hosted-video-price.mjs";
 import { sourceSecondsCap } from "./hosted-duration.mjs";
 import { visionPrice, inpaintPrice } from "./hosted-image-price.mjs";
@@ -99,6 +99,7 @@ const sdk = (name) => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoo
 const [{ isAnswer, takesRunIf }, { documentText }, { optionalNode, sourcesOf }] =
   await Promise.all(["branches", "documents", "graph"].map(sdk));
 const { networkSettings } = await sdk("game-network-settings");
+const { speechLength, speechOverride, hanWeighted, utf8Speech } = await sdk("speech-parts");
 // A Game input accepts only a recipe produced by its own network step.
 const gameNetwork = type => Object.values(GAME_INPUTS).includes(type);
 const { faceSettings } = await sdk("face/settings");
@@ -107,7 +108,7 @@ const { designSettings, checkDesignSources } = await sdk("atelier/settings");
 const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
   { GAME_ROUNDS, CRAFT_ROUNDS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
-  { imageSettings, videoSettings, samplesOf }, { audioSettings }, { knownText },
+  { imageSettings, videoSettings, samplesOf }, { audioSettings, extraParams }, { knownText, speechMeasure },
   { fieldValue }, { checkMotionTargets }, { animationSettings },
 ] = await Promise.all(["game", "craft", "model-rules", "motion-director", "picture-sets", "model-settings", "audio-params", "parts-forecast", "values", "motion-wires", "animation-settings"].map(sdk));
 
@@ -1511,14 +1512,14 @@ function speechWires(graph, catalogs, inputs) {
   const audio = new Set((g.links || []).filter(l => l.to.port === "audio" && carries(l)).map(l => l.to.node));
   return g.nodes.filter(n => n.type === "tts").map(n => {
     const model = modelIdOf(n.fields?.model);
-    return { n, model, entry: catalogEntry(catalogs, "audio", model), wired: audio.has(n.id) };
+    return { n, g, model, entry: catalogEntry(catalogs, "audio", model), wired: audio.has(n.id) };
   });
 }
 
 export function speechRefusals(graph, catalogs, inputs) {
   const problems = [];
-  for (const { n, model, entry, wired } of speechWires(graph, catalogs, inputs)) {
-    const problem = speechProblem(model, entry, wired);
+  for (const { n, g, model, entry, wired } of speechWires(graph, catalogs, inputs)) {
+    const problem = speechProblem(model, entry, wired, n, g);
     if (problem) problems.push({ code: "BAD_FIELD", nodeId: n.id, type: n.type, model: clipName(model),
       message: `${label(n)}. ${problem}` });
   }
@@ -1614,14 +1615,20 @@ const DECIDE_OUT_CHARS = 256;
 const LIVE_QUOTE_RE = /live quote/i;
 
 /**
- * A length-only stand-in for a text field in the pricing copy. The estimator
- * only reads `.length`, so a bound of millions of characters costs no memory.
+ * A length-only stand-in for a text field in the pricing copy. For speech
+ * the SDK must recognize the measured units before it tries to split text.
+ * No step needs to allocate a string for a bound of millions of characters.
  * The pricing copy is never run. Stand-ins are recorded in LEN_ONLY, so a
  * caller's own array or object (which also has a length, or can be given one)
  * is never mistaken for one.
  */
 const LEN_ONLY = new WeakSet();
-const lenOnly = (n) => { const v = Object.freeze({ length: Math.max(0, Math.floor(n)) }); LEN_ONLY.add(v); return v; };
+function lenOnly(n, speech = false) {
+  const length = Math.max(0, Math.floor(n));
+  const v = speech ? speechMeasure(length) : Object.freeze({ length });
+  LEN_ONLY.add(v);
+  return v;
+}
 /**
  * The text the run makes from a field value. The runner turns any value into text with
  * String(): a one-element array is its element, a longer one its elements joined with
@@ -1856,6 +1863,33 @@ function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
   return { inBound };
 }
 
+// Price known speech in the model's units. For uncertain wires allow both
+// the byte bound and the saved fallback. A saved extraJson.input overrides
+// both. Only the pricing copy loses the wires whose text is accounted for.
+function pricedPrompt(n, entry, g, inBound) {
+  const f = n.fields, speech = n.type === "tts";
+  if (speech) Object.assign(f, knownSpeechFields(n, g));
+  const override = speech && speechOverride(n);
+  const wire = speech && knownText(n, g, "prompt");
+  if (override) {
+    const { input, ...other } = extraParams(f);
+    f.extraJson = other;
+  }
+  let units;
+  if (override || typeof wire === "string") {
+    units = speechLength(override || wire.trim(), entry);
+    g.links = g.links.filter(l => l.to.node !== n.id || (l.to.port !== "prompt" && l.to.port !== "extraJson"));
+  } else {
+    const literal = speech && (hanWeighted(entry) || utf8Speech(entry))
+      ? speechLength(asText(f.prompt ?? "").trim(), entry) : textLen(f.prompt);
+    units = Math.max(literal, inBound(n.id, "prompt"));
+  }
+  const sp = entry?.supported_parameters;
+  const cap = num(speech && utf8Speech(entry) ? sp.max_input_bytes : sp?.max_chars);
+  const fitted = cap > 0 ? Math.min(units, cap) : units;
+  return lenOnly(speech ? fitted || 600 : fitted, speech);
+}
+
 /**
  * The pricing copy: the bound graph with the inputs applied and every billed
  * text field replaced by its upper bound, so wired text (inputs, joins, LLM
@@ -1871,8 +1905,8 @@ function textBounds(g, { otherText = MAX_TEXT_CHARS } = {}) {
  *     priced per request in patchlingPrice;
  *   - decide: question + the wired text it judges, its options and levels; a
  *     wired mode is priced as pick, the mode that asks twice;
- *   - tts / music: the prompt in characters (a wired prompt at its byte bound,
- *     which is never fewer), capped at the model's max_chars.
+ *   - tts / music: the prompt in the model's units up to its declared cap.
+ *     A generated prompt uses the incoming byte bound.
  */
 function pricingCopy(boundGraph, inputs, catalogs) {
   const g = applyInputs(boundGraph, inputs);
@@ -1881,7 +1915,6 @@ function pricingCopy(boundGraph, inputs, catalogs) {
     if (!isPaidNode(n)) continue;
     const f = n.fields = { ...(n.fields || {}) };
     const wired = (port) => g.links.some((l) => l.to.node === n.id && l.to.port === port);
-    const len = (port) => Math.max(textLen(f[port]), wired(port) ? inBound(n.id, port) : 0);
     const tokens = (port) => Math.max(textBytes(f[port]), wired(port) ? inBound(n.id, port) : 0);
     const entry = catalogEntry(catalogs, KIND_OF(n), modelIdOf(f.model));
     const ctx = num(entry && entry.context_length);
@@ -1902,11 +1935,20 @@ function pricingCopy(boundGraph, inputs, catalogs) {
       f.levels = lenOnly(tokens("levels") * CHARS_PER_TOKEN);
       if (wired("mode") && f.branch !== true) f.mode = "pick";
     } else if (n.type === "tts" || n.type === "music") {
-      const maxChars = num(entry && entry.supported_parameters && entry.supported_parameters.max_chars);
-      const c = len("prompt");
-      f.prompt = lenOnly(maxChars && maxChars > 0 ? Math.min(c, maxChars) : c);
+      f.prompt = pricedPrompt(n, entry, g, inBound);
       // The other text the request carries is not trimmed by the runner: counted whole.
-      for (const k of AUDIO_TEXT_FIELDS[n.type]) f[k] = lenOnly(len(k));
+      for (const k of AUDIO_TEXT_FIELDS[n.type]) {
+        if (n.type !== "tts") {
+          f[k] = lenOnly(Math.max(textLen(f[k]), inBound(n.id, k)));
+          continue;
+        }
+        let extra = {};
+        try { extra = extraParams(f); } catch {} // SDK preflight refuses malformed operator settings.
+        const units = v => speechLength(asText(v ?? ""), entry);
+        const count = Object.hasOwn(extra, k) ? units(extra[k]) : knownText(n, g, k) != null ? units(f[k])
+          : Math.max(units(f[k]), inBound(n.id, k));
+        f[k] = lenOnly(count + units(extra.instruction));
+      }
     }
   }
   sharePromptCaps(g, catalogs);
@@ -1914,10 +1956,10 @@ function pricingCopy(boundGraph, inputs, catalogs) {
 }
 
 /**
- * Nodes on one per-character audio model share one prompt limit at run time:
- * the run's catalog lowers that model's max_chars to the largest prompt priced
- * among them (withPricedPromptCaps). The SDK trims music by model and the
- * hosted speech adapter uses that same cap. A wired prompt is generated text,
+ * Nodes on one text-priced audio model share a prompt limit at run time.
+ * The run's catalog lowers that cap to the largest prompt priced among them
+ * (withPricedPromptCaps). The SDK trims music by model and the hosted speech
+ * adapter uses that same cap. A remaining prompt wire carries generated text,
  * priced at 4 bytes a token, and English
  * runs longer than that, so on such a node it is trimmed only at that shared
  * limit and can come out longer than its own price. The send-time guard
@@ -1933,7 +1975,7 @@ function sharePromptCaps(g, catalogs) {
     if ((n.type !== "tts" && n.type !== "music") || !isPaidNode(n)) continue;
     const model = modelIdOf(n.fields.model);
     const p = (catalogEntry(catalogs, KIND_OF(n), model) || {}).pricing || {};
-    if (!(num(p.per_thousand_chars) > 0 || num(p.per_prompt_char_block) > 0)) continue; // not billed per character
+    if (!(num(p.per_thousand_chars) > 0 || num(p.per_prompt_char_block) > 0 || num(p.per_thousand_utf8_bytes) > 0)) continue;
     if (!byModel.has(model)) byModel.set(model, []);
     byModel.get(model).push(n);
   }
@@ -1942,7 +1984,7 @@ function sharePromptCaps(g, catalogs) {
     // audioPrice's own prompt count: an empty prompt is priced at the estimator's 600.
     const shared = Math.max(...nodes.map((n) => textLen(n.fields.prompt) || 600));
     for (const n of nodes) {
-      if (g.links.some((l) => l.to.node === n.id && l.to.port === "prompt")) n.fields.prompt = lenOnly(shared);
+      if (g.links.some((l) => l.to.node === n.id && l.to.port === "prompt")) n.fields.prompt = lenOnly(shared, n.type === "tts");
     }
   }
 }
@@ -1960,7 +2002,7 @@ function sharePromptCaps(g, catalogs) {
  * no maxTokens is counted at the limit the run sends (2,000 tokens, or the model's own
  * lower limit), not the 500 the estimator assumes, because the provider's invoice is a
  * prepayment at that limit. Like the pricing copy, chat input stops at the model's context
- * length and a tts or music prompt at its max_chars (the runner trims it there). Pure.
+ * length and a tts or music prompt at its catalog limit (the runner trims it there). Pure.
  */
 export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {}) {
   const g = applyInputs(bindPaidGraph(workflowGraph, catalogs).graph, inputs);
@@ -1983,9 +2025,7 @@ export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {})
       f.options = lenOnly(bytes("options"));
       f.levels = lenOnly(bytes("levels"));
     } else if (n.type === "tts" || n.type === "music") {
-      const maxChars = num(entry && entry.supported_parameters && entry.supported_parameters.max_chars);
-      const c = Math.max(textLen(f.prompt), wired("prompt") ? inBound(n.id, "prompt") : 0);
-      f.prompt = lenOnly(maxChars && maxChars > 0 ? Math.min(c, maxChars) : c);
+      f.prompt = pricedPrompt(n, entry, g, inBound);
       fitted.add(n.id);
     }
   }
@@ -1993,7 +2033,7 @@ export function forecastGraphCost(workflowGraph, catalogs, { inputs = {} } = {})
   // calls. Hosted speech fits one prompt before dispatch (guardCostReports).
   // Here the fitted length already includes what the wire can bring.
   if (fitted.size) g.links = g.links.filter(l => l.to.port !== "prompt" || !fitted.has(l.to.node));
-  return estimateGraphCost(g, singleSpeechModels(catalogs, g.nodes)?.catalog ?? catalogs);
+  return estimateGraphCost(g, catalogs);
 }
 
 // ---------------------------------------------------------------------------
@@ -2639,12 +2679,26 @@ const AUDIO_TEXT_FIELDS = Object.freeze({ tts: ["instructions"], music: ["lyrics
  */
 function audioPrice(n, entry, g) {
   const p = entry.pricing || {}, sp = entry.supported_parameters || {}, f = n.fields || {};
-  assertKnownTerms(p, (k) => AUDIO_TERMS.has(k));
   const prompt = textLen(f.prompt) || 600; // an empty prompt never runs; the estimator's own allowance
   const { send } = audioSettings(n, entry);
-  const chars = prompt + textLen(send.language) + (AUDIO_TEXT_FIELDS[n.type] || []).reduce((sum, k) => sum + textLen(f[k]), 0);
+  if (n.type === "tts" && utf8Speech(entry)) {
+    // An input byte price is exact only for one text and no other paid terms.
+    assertKnownTerms(p, k => k === "currency" || k === "per_thousand_utf8_bytes");
+    if (p.currency !== "USD" || sp.character_weighting || textLen(f.instructions) || send.language ||
+        g.links.some(l => l.to.node === n.id && l.to.port === "audio" && effectiveWire(g)(l))) {
+      throw new Unpriced("a UTF-8 byte price needs a single unweighted USD speech input without instructions or a recording");
+    }
+    return { usd: num(p.per_thousand_utf8_bytes) * (prompt / 1000),
+      request: { endpoint: "audio", measure: "bytes", limit: prompt, promptBytes: prompt },
+      basis: `up to ${prompt} UTF-8 bytes at catalog price` };
+  }
+  assertKnownTerms(p, (k) => AUDIO_TERMS.has(k));
+  const weighted = n.type === "tts" && hanWeighted(entry);
+  const language = weighted ? speechLength(asText(send.language ?? ""), entry) : textLen(send.language);
+  const chars = prompt + language + (AUDIO_TEXT_FIELDS[n.type] || []).reduce((sum, k) => sum + textLen(f[k]), 0);
   let usd, request = { endpoint: "audio", measure: null, limit: 0 };
   if (num(p.per_thousand_chars) > 0 || num(p.per_prompt_char_block) > 0) request = { endpoint: "audio", measure: "chars", limit: chars, promptChars: prompt };
+  if (weighted && request.measure === "chars") request.characterWeighting = sp.character_weighting;
   if (p.per_thousand_chars != null) usd = Math.max((num(p.per_thousand_chars) ?? 0) * chars / 1000 + (num(p.per_generation) ?? 0), num(p.minimum) ?? 0);
   else if (p.per_prompt_char_block != null) usd = Math.max(Math.ceil(chars / (num(p.prompt_char_block_size) || 1)) * (num(p.per_prompt_char_block) ?? 0), num(p.minimum) ?? 0);
   else if (p.per_generation != null) usd = num(p.per_generation);
@@ -2656,6 +2710,8 @@ function audioPrice(n, entry, g) {
       : Math.max(Math.ceil(secs / (num(p.billing_interval_seconds) || 60)) * (num(p.per_billing_interval) ?? 0), num(p.minimum) ?? 0);
     request = { endpoint: "audio", measure: "seconds", limit: secs };
   } else throw new Unpriced(`its catalog lists no price this server can apply to a ${n.type} node`);
+  const controls = n.type === "tts" && speechLimits(entry);
+  if (controls) request.speech = controls;
   const samples = billedSamples(n, entry);
   if (samples) {
     usd *= samples.count;
@@ -2979,10 +3035,10 @@ const BILLED_PATHS = [
 ];
 /** Keys of an audio request that a per-character model does not bill as text: the model, the voice and the file format. */
 const UNBILLED_AUDIO_KEYS = new Set(["model", "voice", "response_format", "output_format"]);
-const MEASURE_UNIT = { tokens: "output tokens (max_tokens)", images: "images", seconds: "seconds", duration: "seconds", chars: "characters" };
+const MEASURE_UNIT = { tokens: "output tokens (max_tokens)", images: "images", seconds: "seconds", duration: "seconds", chars: "characters", bytes: "UTF-8 bytes" };
 
 /** How much of a limit's measure a request body carries. Anything that cannot be read as such counts as too much. */
-function requestSize(measure, body, sampleKey) {
+function requestSize(measure, body, { voiceSample, characterWeighting, promptChars } = {}) {
   const whole = (v, absent) => (v == null ? absent : Number.isSafeInteger(v) && v >= 1 ? v : Infinity);
   if (measure === "tokens") return whole(body.max_tokens, Infinity); // a request with no limit is unbounded
   if (measure === "images") return whole(body.n, 1);
@@ -2996,11 +3052,19 @@ function requestSize(measure, body, sampleKey) {
     }
     return s;
   }
+  if (measure === "bytes") {
+    if (typeof body.input !== "string" || !body.input.trim() ||
+        Object.entries(body).some(([k, v]) => k === "speed" ? !Number.isFinite(v)
+          : !["model", "input", "voice", "response_format"].includes(k) || typeof v !== "string")) return Infinity;
+    return Buffer.byteLength(body.input, "utf8");
+  }
   if (measure === "chars") {
     let c = 0;
+    const row = characterWeighting && { supported_parameters: { character_weighting: characterWeighting } };
+    if (row && (!hanWeighted(row) || typeof body.input !== "string" || speechLength(body.input, row) > promptChars)) return Infinity;
     for (const [k, v] of Object.entries(body)) {
-      if (k === sampleKey || UNBILLED_AUDIO_KEYS.has(k) || v == null || typeof v === "number" || typeof v === "boolean") continue;
-      c += typeof v === "string" ? v.length : (JSON.stringify(v) ?? "").length;
+      if (k === voiceSample?.key || UNBILLED_AUDIO_KEYS.has(k) || v == null || typeof v === "number" || typeof v === "boolean") continue;
+      c += speechLength(typeof v === "string" ? v : JSON.stringify(v) ?? "", row);
     }
     return c;
   }
@@ -3170,7 +3234,7 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
         continue;
       }
       if (l.t3Options && !t3Matches(body, l.t3Options)) { t3Mismatch = true; continue; }
-      const size = needsOutputLimit(l) && !Object.hasOwn(body, "max_tokens") ? l.limit : requestSize(l.measure, body, l.voiceSample?.key);
+      const size = needsOutputLimit(l) && !Object.hasOwn(body, "max_tokens") ? l.limit : requestSize(l.measure, body, l);
       const limit = l.measure ? l.limit : 0;
       if (size <= limit) {
         if (!best || limit < best.limit || (limit === best.limit && l.inputTokens < best.inputTokens)) best = l;
@@ -3293,8 +3357,8 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
 }
 
 /**
- * The run's catalog with each per-character audio model's max_chars lowered to the
- * characters its prompt was priced for (the largest, when nodes share the model).
+ * The run's catalog with each audio model's input cap lowered to the characters
+ * or UTF-8 bytes its prompt was priced for (the largest when nodes share the model).
  * The SDK or guardCostReports trims a longer prompt to fit and reports it. A model
  * whose catalog entry has no supported_parameters is left alone (adding them would change
  * what the engine sends); guardPricedRequests still refuses its over-long requests. Pure.
@@ -3302,8 +3366,10 @@ export function guardPricedRequests(fetch, limits, { sent = null, resolveMedia }
 export function withPricedPromptCaps(catalogs, limits) {
   const caps = new Map();
   for (const l of Array.isArray(limits) ? limits : []) {
-    if (l && l.endpoint === "audio" && l.measure === "chars" && Number.isFinite(l.promptChars) && l.promptChars >= 1) {
-      caps.set(l.model, Math.max(caps.get(l.model) ?? 0, Math.floor(l.promptChars)));
+    if (l?.endpoint !== "audio") continue;
+    const units = l.measure === "bytes" ? l.promptBytes : l.measure === "chars" ? l.promptChars : null;
+    if (Number.isFinite(units) && units >= 1) {
+      caps.set(l.model, Math.max(caps.get(l.model) ?? 0, Math.floor(units)));
     }
   }
   if (!caps.size || !catalogs || !Array.isArray(catalogs.audio)) return catalogs;
@@ -3312,8 +3378,9 @@ export function withPricedPromptCaps(catalogs, limits) {
     audio: catalogs.audio.map((m) => {
       const sp = m && m.supported_parameters;
       if (!m || !caps.has(String(m.id)) || !sp || typeof sp !== "object" || Array.isArray(sp)) return m;
-      const listed = num(sp.max_chars), cap = caps.get(String(m.id));
-      return listed != null && listed > 0 && listed <= cap ? m : { ...m, supported_parameters: { ...sp, max_chars: cap } };
+      const key = utf8Speech(m) ? "max_input_bytes" : "max_chars";
+      const listed = num(sp[key]), cap = caps.get(String(m.id));
+      return listed != null && listed > 0 && listed <= cap ? m : { ...m, supported_parameters: { ...sp, [key]: cap } };
     }),
   };
 }
@@ -3798,7 +3865,7 @@ const KEY_FIELDS = {
   decide: ["model", "mode", "question", "options", "levels"],
   image: ["model", "prompt", "size", "variations"], edit: ["model", "prompt", "size", "variations"],
   tvideo: ["model", "prompt", "duration", "resolution", "aspect"], ivideo: ["model", "prompt", "duration", "resolution", "aspect"],
-  music: ["model", "prompt", "duration"], tts: ["model", "prompt", "voice", "language", "speed", "instructions"],
+  music: ["model", "prompt", "duration"], tts: ["model", "prompt", "voice", "language", "speed", "instructions", "response_format"],
   model3d: ["model", "prompt", "modelOpts"],
 };
 
@@ -3838,7 +3905,7 @@ const GUIDE_PORTS = {
   ivideo: { media: "image (first frame), endframe (last frame)", fields: "model (a video model), duration (seconds; default: the model's), resolution, aspect" },
   music: { fields: "model (an audio model), duration (seconds)" },
   tts: { media: "audio (one voice sample on compatible models)", fields: [
-    "Set model and prompt. Optional settings include voice, language, speed and instructions.",
+    "Set model and prompt. Optional settings include voice, language, speed, instructions and response_format. Formats, speed ranges and instruction limits depend on the model.",
     "For a model listed with voiceSample, wire aupload.audio or trim.audio into tts.audio. The recording replaces voice.",
     "Use voxtral-mini-tts-3-0 for an optional inline sample of up to 30 seconds. F5 requires a sample. Both HeyGen voices accept an optional sample.",
     "F5 and HeyGen use a temporary public HTTPS link. Check the model listing and price_noodle before running.",

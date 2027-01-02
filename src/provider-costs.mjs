@@ -14,7 +14,10 @@
  * individual attempts that the engine aggregates into a step's total.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { fitPromptText, NODE_TYPES } from "nanoodle";
+import { NODE_TYPES } from "nanoodle";
+
+const { fitSpeechText, speechLength, utf8Speech } =
+  await import(new URL("./speech-parts.mjs", import.meta.resolve("nanoodle")));
 
 const GUARDED = Symbol("provider cost reports guarded");
 const request = new AsyncLocalStorage();
@@ -114,16 +117,18 @@ function checkedArg(arg, spend, call, step) {
 // allow a single request. Hold the catalog cap here for that model, so the
 // SDK neither rejects a long literal in preflight nor splits generated text.
 // Fit the final wired text at the client boundary, using the SDK's own trim.
-export function singleSpeechModels(catalog, nodes) {
+function singleSpeechModels(catalog, nodes, learned) {
   const caps = new Map();
   const models = new Set(nodes.filter(n => n.type === "tts").map(n => String(n.fields?.model || "").trim()));
   if (!models.size || !Array.isArray(catalog?.audio)) return null;
   const audio = catalog.audio.map(row => {
     if (!models.has(row?.id)) return row;
-    const { max_chars, ...settings } = row.supported_parameters ?? {};
-    const cap = Math.floor(Number(max_chars));
-    if (!Number.isSafeInteger(cap) || cap <= 0) return row;
-    caps.set(row.id, Math.min(cap, caps.get(row.id) ?? Infinity));
+    const key = utf8Speech(row) ? "max_input_bytes" : "max_chars";
+    const { [key]: max, ...settings } = row.supported_parameters ?? {};
+    const listed = Math.floor(Number(max));
+    const cap = Math.min(Number.isSafeInteger(listed) && listed > 0 ? listed : Infinity, learned?.get("audio:" + row.id) ?? Infinity);
+    if (Number.isSafeInteger(cap) && cap > 0) caps.set(row.id, Math.min(cap, caps.get(row.id) ?? Infinity));
+    else return row;
     return { ...row, supported_parameters: settings };
   });
   return caps.size ? { caps, catalog: { ...catalog, audio } } : null;
@@ -176,11 +181,22 @@ function guardRun(wf, singleSpeech, spend) {
   // request and still needs its own identity on a direct run.
   if (typeof wf.run !== "function" || !nodes.some(n => n.type === "endpoint" || NODE_TYPES[n.type]?.network)) return;
   const types = new Map(nodes.map(n => [String(n.id), n.type]));
-  const speech = singleSpeech && singleSpeechModels(wf.catalog, nodes);
   const run = wf.run;
   wf.run = async function (inputs, options = {}) {
     const byStep = new Map(), trims = [];
+    // A reused SDK workflow can learn a lower limit from a rejection. Fit
+    // it here too. Let the SDK remember new caps, but keep it from buying
+    // several parts with a single hosted allowance.
+    const learned = this._promptCaps;
+    const speech = singleSpeech && singleSpeechModels(this.catalog, nodes, learned);
     const receiver = speech ? Object.assign(Object.create(this), { catalog: speech.catalog }) : this;
+    if (speech && learned) {
+      const held = new Set([...speech.caps.keys()].map(id => "audio:" + id));
+      receiver._promptCaps = {
+        get: key => held.has(key) ? undefined : learned.get(key),
+        set: (key, value) => learned.set(key, value),
+      };
+    }
     const finish = step => {
       if (step.closed) return;
       step.closed = true;
@@ -199,13 +215,18 @@ function guardRun(wf, singleSpeech, spend) {
         if (NODE_TYPES[type]?.network) byStep.set(nodeId, step);
         request.enterWith({ client: wf.client, nodeId, type, calls, step, fit(model, text) {
           const cap = speech?.caps?.get(model);
-          if (!cap || typeof text !== "string" || text.length <= cap) return text;
-          const fitted = fitPromptText(text, cap);
-          const trim = { nodeId: evt.nodeId, name: evt.name, from: text.length, to: fitted.length, cap };
+          if (!cap || typeof text !== "string") return text;
+          // The byte unit is declared by the cap held out of the SDK's copy.
+          const row = wf.catalog.audio.find(m => m?.id === model);
+          const from = speechLength(text, row);
+          if (from <= cap) return text;
+          const fitted = fitSpeechText(text, cap, row);
+          const trim = { nodeId: evt.nodeId, name: evt.name, from, to: speechLength(fitted, row), cap,
+            ...(utf8Speech(row) ? { unit: "bytes" } : {}) };
           trims.push(trim);
           // The engine treats progress observers as best effort.
           try { Promise.resolve(options.onProgress?.({ type: "prompt-trimmed", ...trim })).catch(() => {}); } catch {}
-          if (!fitted) throw Object.assign(new Error("the speech prompt cannot fit the quoted character limit"), { code: "REQUEST_EXCEEDS_QUOTE" });
+          if (!fitted) throw Object.assign(new Error(`the speech prompt cannot fit the quoted ${utf8Speech(row) ? "byte" : "character"} limit`), { code: "REQUEST_EXCEEDS_QUOTE" });
           return fitted;
         } });
       } else if (byStep.has(nodeId) && ["node-done", "node-error", "node-gated", "node-skipped"].includes(evt.type)) {
