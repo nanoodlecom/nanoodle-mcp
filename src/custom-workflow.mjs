@@ -100,6 +100,7 @@ const [{ isAnswer, takesRunIf }, { documentText }, { optionalNode, sourcesOf }] 
   await Promise.all(["branches", "documents", "graph"].map(sdk));
 const { networkSettings } = await sdk("game-network-settings");
 const { speechLength, speechOverride, hanWeighted, utf8Speech } = await sdk("speech-parts");
+const { catItem, modelId } = await sdk("catalog");
 // A Game input accepts only a recipe produced by its own network step.
 const gameNetwork = type => Object.values(GAME_INPUTS).includes(type);
 const { faceSettings } = await sdk("face/settings");
@@ -1559,6 +1560,9 @@ function exactBinary(x) {
 }
 
 function catalogEntry(catalogs, kind, id) {
+  // The video submitter uses the current MAGIXX listing first, even for a
+  // saved legacy ID, and can still read a catalog with only the old listing.
+  if (kind === "video") return catItem(catalogs, kind, id);
   const arr = catalogs && Array.isArray(catalogs[kind]) ? catalogs[kind] : null;
   if (!arr || !id) return null;
   return arr.find((m) => m && String(m.id) === id) || null;
@@ -1763,6 +1767,7 @@ export function bindPaidGraph(workflowGraph, catalogs, inputs) {
     }
     if (n.type === "cleanvoice" || n.type === "splitsong") f.model = hostedAudioModelId(n);
     if (n.type === "videosound" && !modelIdOf(f.model)) f.model = VIDEO_SOUND_MODEL;
+    if (kind === "video" && typeof f.model === "string") f.model = modelId(n);
     const model = modelIdOf(f.model);
     const entry = catalogEntry(catalogs, kind, model);
     if (isDirector(n.type)) f.target = directorTarget(n);
