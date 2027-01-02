@@ -403,27 +403,4 @@ jobs:
       - name: Start the CLI with an empty npm cache outside the checkout
         env:
           VERSION: ${{ needs.package.outputs.version }}
-          npm_config_ignore_scripts: 'true'
-          npm_config_audit: 'false'
-        run: |
-          set -euo pipefail
-          cd "$(mktemp -d)"
-          export npm_config_cache="$PWD/cache"
-          package=nanoodle-mcp
-          tag=latest
-          spec="$package"
-          if [[ "$VERSION" == *-* ]]; then tag=next; spec="$package@next"; fi
-          # A new version can appear before its dist-tag or archive is visible.
-          for attempt in {1..31}; do
-            if curl -fsS --max-time 8 "https://registry.npmjs.org/$package/$tag" |
-              jq -e --arg name "$package" --arg version "$VERSION" '.name == $name and .version == $version' >/dev/null &&
-              curl -fsSI --max-time 8 "https://registry.npmjs.org/$package/-/$package-$VERSION.tgz" >/dev/null; then
-              break
-            fi
-            if (( attempt == 31 )); then
-              echo "::error::npm $package@$tag does not serve $VERSION. Check the dist-tag and archive before retrying."
-              exit 1
-            fi
-            sleep 10
-          done
-          bash "$GITHUB_WORKSPACE/.github/scripts/check-stdio.sh" "$VERSION" npx --yes "$spec"
+        run: node .github/scripts/verify-install.mjs
