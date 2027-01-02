@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Workflow } from "nanoodle";
-import { checkGraphSafety, guardPricedRequests, priceGraph, pricedLines, refusalsForQuote } from "../src/custom-workflow.mjs";
+import { authoringGuide, checkGraphSafety, guardPricedRequests, priceGraph, pricedLines, refusalsForQuote } from "../src/custom-workflow.mjs";
 import { currentProviderStep, guardCostReports } from "../src/provider-costs.mjs";
 
 const { emptyWav } = await import(new URL("./audio-ops.mjs", import.meta.resolve("nanoodle")));
@@ -106,6 +106,22 @@ test("flat fees support preset avatars, while unsupported rates and missing port
   assert.match(priceGraph(g, catalog({ per_video: 0.10 })).unpriced[0].reason, /portrait/);
   const unsupported = catalog({ per_second: 0.05, unidentified_fee: 0.10 });
   assert.match(priceGraph(portrait(3), unsupported).unpriced[0].reason, /unidentified_fee/);
+});
+
+test("Avatar cannot quote video dubbing as an audio-only preset", () => {
+  const id = "kling-lipsync-a2v";
+  const cats = catalog({ currency: "USD", per_second: 0.03, minimum_billable_duration: 3, maximum_billable_duration: 600 }, {
+    id, capabilities: { audio_input: true, image_to_video: false, video_to_video: true },
+    architecture: { modality: "video+audio->video", input_modalities: ["video", "audio"] },
+  });
+  const g = portrait(4, { model: id });
+  for (const links of [g.links, g.links.slice(1)]) {
+    const p = priceGraph({ ...g, links }, cats);
+    assert.deepEqual(p.requestLimits.map(r => r.model), ["test/tts"]);
+    assert.match(p.unpriced[0].reason, /source video/i);
+    assert.ok(refusalsForQuote(p).length);
+  }
+  assert.deepEqual(authoringGuide({ catalogs: cats, nodeType: "lipsync" }).structured.models, []);
 });
 
 test("a text-only Decide cannot supply a required avatar portrait, even through another Decide", () => {

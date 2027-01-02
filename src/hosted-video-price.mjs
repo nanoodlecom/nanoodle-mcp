@@ -4,7 +4,7 @@
  * Pin the corresponding request fields and source checks in the quote.
  */
 import { NODE_TYPES } from "nanoodle";
-import { durationBound, sourceSecondsCap } from "./hosted-duration.mjs";
+import { durationBound, sourceSecondsCap, uploadSeconds } from "./hosted-duration.mjs";
 
 const sdk = name => import(new URL(`./${name}.mjs`, import.meta.resolve("nanoodle")));
 const [{ videoSettings }, { VIDEO_SOUND_MODEL, videoSoundSeconds }] =
@@ -68,8 +68,10 @@ function editRate(node, entry) {
   }
   if (entry.id === "pruna-ai/p-video/edit" && terms(p, [...bounds, "full_per_second", "draft_per_second"]) &&
       positive(p.full_per_second) && positive(p.draft_per_second)) {
-    // The SDK leaves quality to the provider when there are no modelOpts.
-    return { send, rate: Math.max(number(p.full_per_second), number(p.draft_per_second)) };
+    // P-Video limits the input clip itself. The SDK leaves quality to the
+    // provider when there are no modelOpts, so reserve the higher rate.
+    return { send, rate: Math.max(number(p.full_per_second), number(p.draft_per_second)),
+      maxInputSeconds: number(p.maximum_billable_duration) };
   }
   if (entry.id === "runwayml/aleph-2" && p.unit === "USD/source_video_second" &&
       terms(p, [...bounds, "unit", "price_per_second", "price_per_5_seconds", "minimum", "maximum"]) &&
@@ -124,11 +126,17 @@ export function hostedVideoPrice(node, entry, graph) {
     fix: "choose a Video edit model in noodle_guide and use one of its listed resolutions and durations" };
   // A provider can return a link. Unlike a staged upload, its bytes cannot
   // be checked on submission. Reserve the whole source price in that case.
-  const remote = wires.some(w => w.to.port === "video" &&
-    NODE_TYPES[graph.nodes.find(n => n.id === w.from.node)?.type]?.network === true);
+  const sources = wires.filter(w => w.to.port === "video").map(w => graph.nodes.find(n => n.id === w.from.node));
+  const remote = sources.some(n => NODE_TYPES[n?.type]?.network === true);
+  const { send, rate, output, maxInputSeconds } = price;
+  // A requested duration or an upper bound on a trim is no measurement.
+  // Check a known upload here and all available bytes again at dispatch.
+  if (maxInputSeconds && sources.some(n => n?.type === "vupload" && uploadSeconds(n, "video") > maxInputSeconds)) {
+    return { reason: `this video edit model accepts source clips up to ${maxInputSeconds} seconds`,
+      fix: "trim the source clip before Video edit" };
+  }
   if (remote && cap != null) return { reason: "a provider video link cannot be checked against fields.maxSourceSeconds",
     fix: "wire Trim video before Video edit, or omit maxSourceSeconds to use the model's billing limit" };
-  const { send, rate, output } = price;
   const max = number(p.maximum_billable_duration);
   const billed = output ?? (remote ? max : Math.max(number(p.minimum_billable_duration), Math.min(source ?? max, max)));
   // A smaller quote for a measured source must hold for the actual bytes
@@ -140,5 +148,6 @@ export function hostedVideoPrice(node, entry, graph) {
     (send.resolution ? ` at ${send.resolution}` : "");
   return { usd, variable: true, basis,
     request: { type, endpoint: "video", usd, measure: null, limit: 0, expected: send, dynamic: { prompt: null },
-      media: [{ kind: "video", key: ["videoUrl", "videoDataUrl"], forms: ["url", "inline"], seconds: proof, providerUrl: remote }] } };
+      media: [{ kind: "video", key: ["videoUrl", "videoDataUrl"], forms: ["url", "inline"],
+        seconds: proof, providerUrl: remote, ...(maxInputSeconds && { maxInputSeconds }) }] } };
 }

@@ -106,6 +106,7 @@ const { faceSettings } = await sdk("face/settings");
 const { checkFitFields } = await sdk("humanoid/catalog");
 const { designSettings, checkDesignSources } = await sdk("atelier/settings");
 const { readCircuit, refuseFailedBoard } = await sdk("circuit-text");
+const { checkNeeds } = await sdk("model-needs");
 const [
   { GAME_REPAIR_MODEL: REPAIR_MODEL, GAME_ROUNDS_MAX }, { CRAFT_ROUNDS_MAX },
   { GAME_ROUNDS, CRAFT_ROUNDS, HARDWARE_ROUNDS, HARDWARE_ROUNDS_MAX, HARDWARE_LOOKS, SONG_COUNT_RE }, { checkDirector }, { picturesAsked },
@@ -2481,6 +2482,17 @@ function videoTierViews(entry) {
  * state their price exactly.
  */
 function videoPrice(n, entry, g) {
+  // Some edit-only rows also advertise text and image generation. Apply the
+  // runner's input requirements before offering a price or a guide entry.
+  try { checkNeeds(n.type, entry); }
+  catch (e) {
+    if (e.code !== "unsupported-model-input") throw e;
+    throw new Unpriced(e.message);
+  }
+  const capability = n.type === "ivideo" ? "image_to_video" : "text_to_video";
+  if (entry.capabilities?.[capability] === false) {
+    throw new Unpriced(`the catalog excludes ${capability.replaceAll("_", "-")} for this model`);
+  }
   let best = null;
   for (const pricing of videoTierViews(entry)) {
     const r = videoTierPrice(n, { ...entry, pricing }, g);
@@ -2648,6 +2660,9 @@ function voiceBound(g, n, port) {
 function avatarPrice(n, entry, g, catalogs) {
   const model = entry.id, it = videoEntry(catalogs, model), mode = talkKey(it);
   if (!mode && !entry.capabilities?.audio_input) throw new Unpriced("the catalog does not list an audio input for this avatar");
+  if (!mode && it.mods?.includes("video") && !it.mods.includes("image")) {
+    throw new Unpriced("this model needs a source video, which the Avatar step cannot send");
+  }
   const image = avatarNeedsPortrait(catalogs, model);
   const carries = effectiveWire(g);
   const wired = g.links.filter(l => l.to.node === n.id && carries(l)).map(l => l.to.port);

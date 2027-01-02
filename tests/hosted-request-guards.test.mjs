@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { Workflow } from "nanoodle";
-import { guardPricedRequests } from "../src/custom-workflow.mjs";
+import { guardPricedRequests, priceGraph } from "../src/custom-workflow.mjs";
 import { createHostedStaging } from "../src/hosted-staging.mjs";
 import { currentProviderStep, guardCostReports } from "../src/provider-costs.mjs";
 
@@ -238,6 +238,31 @@ test("Sound for video holds the caller to the quoted whole seconds and the stage
     { video_url: staged + "?other" }, { input: [] }]) await reject(post("audio", { ...body, ...extra }));
   await post("audio", body);
   assert.deepEqual(requests.map(r => r.body), [body]);
+});
+
+test("an ordinary video quote cannot pay for a source or a list of billable reference clips", async () => {
+  const model = "kling-4.0";
+  const row = {
+    id: model, capabilities: { text_to_video: true, video_to_video: true },
+    architecture: { input_modalities: ["text", "image", "video", "audio"] },
+    pricing: { currency: "USD", per_second_by_resolution: { "1080p": 0.2585 },
+      video_input_per_counted_second_by_resolution: { "1080p": 0.1551 }, minimum: 0.5181 },
+    supported_parameters: { parameters: {
+      duration: { type: "number", default: 5 }, resolution: { type: "select", default: "1080p", options: [{ value: "1080p" }] },
+      reference_videos: { type: "list" },
+    } },
+  };
+  const fields = { model, prompt: "Soft rain", duration: "5", resolution: "1080p" };
+  const p = priceGraph({ nodes: [{ id: "film", type: "tvideo", fields }], links: [] }, { video: [row] });
+  assert.equal(p.estimatedCostUsd, 5 * 0.2585);
+  const { post, requests } = guard(p.requestLimits);
+  for (const extra of [{ videoUrl: staged }, { videoDataUrl: clip }, { video: staged }, { videos: [staged] },
+    { video_url: staged }, { video_urls: [staged] }, { reference_videos: [staged] },
+    { reference_video_urls: [staged] }, { referenceVideos: [staged] }]) {
+    await reject(post("video", { ...fields, ...extra }));
+  }
+  await post("video", fields);
+  assert.deepEqual(requests.map(r => r.body), [fields]);
 });
 
 test("Video edit accepts one measured clip and the exact priced output settings", async t => {
